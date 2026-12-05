@@ -104,8 +104,10 @@ impl EngineError {
             // A creation held back by a cross-partition deletion fence
             // (#2279): retryable once the deletion resolves.
             E::InstanceUnavailable { .. }
+            | E::PartitionFenced { .. }
             | E::DefinitionNotYetInstalled { .. }
-            | E::ResourceDeletionInProgress { .. } => K::Unavailable,
+            | E::ResourceDeletionInProgress { .. }
+            | E::StartDispatchAckPending { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
             | E::ResourceNotFound { .. }
@@ -164,6 +166,7 @@ impl EngineError {
             | E::InvalidProcessModel { .. }
             | E::JobUpdateInvalid { .. }
             | E::AgentHistoryInvalid { .. }
+            | E::StagedInstallTooLarge { .. }
             | E::AgentInstanceElementNotEligible { .. }
             | E::AgentInstanceMissingAgentDefinition { .. }
             | E::AgentInstanceJobRequiredForHistory { .. }
@@ -459,10 +462,12 @@ mod tests {
             [
                 "DefinitionNotYetInstalled",
                 "InstanceUnavailable",
-                "ResourceDeletionInProgress"
+                "PartitionFenced",
+                "ResourceDeletionInProgress",
+                "StartDispatchAckPending"
             ]
         );
-        assert_eq!(environmental, ["InstanceUnavailable"]);
+        assert_eq!(environmental, ["InstanceUnavailable", "PartitionFenced"]);
         assert!(environmental.iter().all(|e| unavailable.contains(e)));
     }
 }

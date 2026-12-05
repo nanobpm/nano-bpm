@@ -20,9 +20,17 @@
 #
 # Usage:
 #   scripts/upgrade-harness.sh old-ref FEATURE        # newest v* tag lacking FEATURE
+#                                                     # (or base commit, see below)
 #                                                     # (empty: none can roll to HEAD)
-#   scripts/upgrade-harness.sh build-old OUTDIR [TAG] # build TAG's server into OUTDIR/bin
-#   scripts/upgrade-harness.sh run OUTDIR [TAG]       # build-old + run the scenarios
+#   scripts/upgrade-harness.sh build-old OUTDIR [REF] # build REF's server into OUTDIR/bin
+#   scripts/upgrade-harness.sh run OUTDIR [REF]       # build-old + run the scenarios
+#
+# REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
+# `old-ref` falls back to the newest base-branch commit in HEAD lacking
+# FEATURE when no release tag can roll onto HEAD (#2404): a latch introduced in
+# the same release cycle as an upgrade boundary still gets a real
+# previous-build <-> HEAD rolling upgrade (the build just before the latch
+# landed), instead of being skipped until the next release.
 #
 # OUTDIR/bin/<tag>/nanobpm-gateway-rest-server is reused when present, so CI
 # caches OUTDIR/bin keyed by the tag.
@@ -96,6 +104,10 @@ cmd_old_ref() {
       [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ] || return 1
       if [ "$rc" -eq 10 ]; then
         echo "::notice::newest tag lacking '$feature' is $tag, but $tag -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); no rolling-upgradable old release, skipping" >&2
+        if [ "${NANO_UPGRADE_ALLOW_UNRELEASED:-}" = 1 ]; then
+          unreleased_old_ref "$feature"
+          return
+        fi
         return 0
       fi
       echo "$tag"
@@ -106,11 +118,60 @@ cmd_old_ref() {
   return 1
 }
 
+# The release version REF ships as: a `vX.Y.Z` tag names it; any other ref
+# (an unreleased commit) is lifted to its own ledger's highest boundary, as
+# HEAD is (`head-version`).
+ref_version() {
+  local ref="$1" cargo ledger rc=0 out
+  case "$ref" in
+    v[0-9]*) echo "$ref"; return 0 ;;
+  esac
+  cargo="$(git -C "$ROOT" show "$ref:server/Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1)"
+  if [ -z "$cargo" ]; then
+    echo "::error::could not determine $ref's version from server/Cargo.toml" >&2
+    return 1
+  fi
+  ledger="$(mktemp)"
+  git -C "$ROOT" show "$ref:engine-core/examples/determinism/upgrade-boundaries.json" > "$ledger" || rc=$?
+  [ "$rc" -eq 0 ] && { out=$(node "$ROOT/scripts/upgrade-boundary.mjs" head-version "$cargo" "$ledger") || rc=$?; }
+  rm -f "$ledger"
+  [ "$rc" -eq 0 ] && [ -n "$out" ] || { echo "::error::could not determine $ref's release version" >&2; return 1; }
+  echo "$out"
+}
+
+# Opt-in fallback (NANO_UPGRADE_ALLOW_UNRELEASED=1): the newest commit on the
+# base branch's first-parent line (NANO_UPGRADE_BASE_REF, default origin/main)
+# that is an ancestor of HEAD and lacks FEATURE, if it can roll onto HEAD.
+# Walking the BASE line, not HEAD's, matters on a PR branch: its own earlier
+# commits may carry a half-built protocol under no feature name. Prints nothing
+# when there is none.
+unreleased_old_ref() {
+  local feature="$1" commit version rc base="${NANO_UPGRADE_BASE_REF:-origin/main}"
+  git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
+  for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
+    git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
+    if ! git -C "$ROOT" show "$commit:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+      version=$(ref_version "$commit") || return 1
+      rc=0
+      check_straddle "$version" >/dev/null || rc=$?
+      case "$rc" in
+        0) echo "::notice::no release lacking '$feature' can roll to v$NEW_VERSION; using unreleased commit $commit (v$version) as the previous build" >&2
+           echo "$commit" ;;
+        10) echo "::notice::newest commit lacking '$feature' ($commit) cannot roll to v$NEW_VERSION either" >&2 ;;
+        *) return 1 ;;
+      esac
+      return 0
+    fi
+  done
+  return 0
+}
+
 # An explicitly passed tag (e.g. workflow_dispatch input) gets the same check
 # as a derived one: a straddling tag errors out here, not at the join gate.
 require_rollable() {
-  local boundary rc=0
-  boundary=$(check_straddle "$1") || rc=$?
+  local boundary version rc=0
+  version=$(ref_version "$1") || exit 1
+  boundary=$(check_straddle "$version") || rc=$?
   case "$rc" in
     0) ;;
     10) echo "::error::$1 -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); the cluster-join gate would refuse it" >&2; exit 1 ;;
@@ -179,5 +240,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,35p' "$0"; exit 2 ;;
+  *) sed -n '2,42p' "$0"; exit 2 ;;
 esac

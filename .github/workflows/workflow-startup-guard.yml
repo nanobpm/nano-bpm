@@ -1,0 +1,35 @@
+# Startup-failure guard (#2505).
+#
+# A run GitHub rejects before any job starts ends in `startup_failure` and
+# posts no check, so it fails silently (dependabot-push.yml did on every run).
+# Daily, list the last ~26h of runs across all workflows and fail when any
+# ended in startup_failure. Logic: scripts/workflow-startup-guard.mjs.
+
+name: Workflow startup-failure guard
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  guard:
+    name: no startup_failure runs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
+      - name: Fail on recent startup_failure runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          since=$(date -u -d '26 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          # Unfiltered newest-first paging (a `created` filter caps at 1,000).
+          node scripts/workflow-startup-guard.mjs "$since"

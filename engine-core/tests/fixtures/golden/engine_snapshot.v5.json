@@ -612,10 +612,14 @@
       "resources": {}
     },
     "deleted_resources": {},
+    "deletion_fence_attempt": {},
+    "deletion_fence_released": {},
     "deletion_fenced_resources": [],
+    "deletion_release_outbox": {},
     "event_gateway_runtime_latched": true,
     "form_versions": {},
     "forms": {},
+    "history_cleanup_intents": [],
     "incidents": {
       "107": {
         "created_at": 1700000000026,

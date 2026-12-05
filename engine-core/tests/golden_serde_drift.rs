@@ -1264,6 +1264,24 @@ fn build_event_witnesses() -> Vec<Event> {
             }),
             delivery_key: 25,
             source_definition_key: 21,
+            ack_protocol: true,
+        },
+        // The #2404 start-dispatch receipt frames (additive variants).
+        Event::StartInstanceDispatchDelivered {
+            delivery_key: 25,
+            partition: 1,
+        },
+        Event::StartInstanceDispatchAcknowledged {
+            delivery_key: 25,
+            partition: 1,
+            // #2501: additive low watermark.
+            low_watermark: 30,
+        },
+        Event::StartInstanceDispatchSettled {
+            delivery_key: 25,
+            partition: 1,
+            // #2501: additive low watermark.
+            low_watermark: 30,
         },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).
@@ -1419,6 +1437,10 @@ fn build_event_witnesses() -> Vec<Event> {
         // #2004 event-gateway-runtime-v1 latch record (additive variant).
         Event::EventGatewayRuntimeActivated { partition: 1 },
         Event::MessageCorrelationAckV2Activated { partition: 1 },
+        // #2387 staged-deployment-install latch record (additive variant).
+        Event::DeploymentInstallStagingActivated { partition: 0 },
+        // #2404 start-dispatch-ack-v1 latch record (additive variant).
+        Event::StartDispatchAckActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,
@@ -1445,6 +1467,15 @@ fn build_event_witnesses() -> Vec<Event> {
             recipient_partition: 2,
             subscription_key: Some(6),
             close_tombstone: true,
+            awaiting_ack: false,
+        },
+        // The #2404 pinned start-dispatch entry (additive field).
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 25,
+            recipient_partition: 1,
+            subscription_key: None,
+            close_tombstone: false,
+            awaiting_ack: true,
         },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
@@ -1630,6 +1661,25 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::ClusterVariableDeleted {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
+        },
+        // #2447 resource-deletion release outbox (additive variants, no
+        // version bump): only a multi-partition engine emits them, so the
+        // single-partition executed corpus never does. Pinned here with
+        // every field non-default (`tombstone: true`) so a rename fails the
+        // drift guard instead of breaking replay of old journals.
+        Event::ResourceDeletionReleaseQueued {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
+        },
+        Event::ResourceDeletionReleaseAcked {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
         },
     ]
 }

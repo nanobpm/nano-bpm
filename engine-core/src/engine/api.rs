@@ -161,6 +161,9 @@ impl Engine {
             | Command::DeleteProcessInstanceHistory { .. }
             | Command::DeleteResource { .. }
             | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
@@ -185,12 +188,15 @@ impl Engine {
             | Command::InstallDeployment { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
             | Command::CreateAgentInstance { .. }
             | Command::UpdateAgentInstance { .. }
             | Command::CompleteAgentInstance { .. }
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
-            | Command::SetLenientCompletion { .. } => false,
+            | Command::SetLenientCompletion { .. }
+            | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }
 

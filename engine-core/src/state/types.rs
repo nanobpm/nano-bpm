@@ -2487,6 +2487,12 @@ pub const SETTLED_TOKENS_PER_JOB_CAP: usize = 8;
 /// consumed — a duplicate correlation, not a degraded dedup. The pinned set is
 /// bounded by the deliveries still awaiting their ack on a message partition
 /// (at most one per subscription).
+///
+/// A keyed start-instance dispatch is pinned the same way (#2404,
+/// [`RoutedDelivery::awaiting_ack`]) until its sender acknowledges the
+/// receipt: the sender re-drives the dispatch from durable state until then,
+/// so evicting its dedup entry would let a re-drive mint a second instance.
+/// That pinned set is bounded by the dispatches still awaiting an ack.
 pub const ROUTED_DELIVERY_LEDGER_CAP: usize = 65_536;
 
 /// One routed-delivery ledger entry (#1497): the source-minted `delivery_key`
@@ -2524,6 +2530,17 @@ pub struct RoutedDelivery {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub settled: bool,
+    /// A keyed start-instance dispatch whose sender has not yet acknowledged
+    /// the receipt (#2404): pinned outside the cap, because the sender
+    /// re-drives the dispatch until it sees the receipt, and an evicted entry
+    /// would let that re-drive mint a second process instance. Cleared by
+    /// [`RoutedDeliveries::settle_start_dispatch`]. Additive, omitted when
+    /// `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub awaiting_ack: bool,
 }
 
 /// The durable answer to one ack-paced buffered delivery (#1949): see
@@ -2650,6 +2667,42 @@ impl RoutedDeliveries {
                 .map(|r| (e.delivery_key, e.subscription_key.unwrap_or(0), r))
         })
     }
+    /// Delivery keys of every start-instance dispatch still awaiting its
+    /// sender's acknowledgement (#2404), in applied order.
+    pub fn unacknowledged_start_dispatches(&self) -> impl Iterator<Item = Key> + '_ {
+        self.order
+            .values()
+            .filter(|e| e.awaiting_ack)
+            .map(|e| e.delivery_key)
+    }
+    /// Whether `delivery_key` is a start dispatch still awaiting its sender's
+    /// acknowledgement (#2404).
+    pub fn is_awaiting_ack(&self, delivery_key: Key) -> bool {
+        self.keys
+            .get(&delivery_key)
+            .and_then(|seq| self.order.get(seq))
+            .is_some_and(|e| e.awaiting_ack)
+    }
+    /// The sender acknowledged start dispatch `delivery_key` (#2404): it no
+    /// longer re-drives it, so the entry becomes an ordinary, cap-bounded
+    /// dedup entry. Returns whether it was pinned.
+    pub fn settle_start_dispatch(&mut self, delivery_key: Key) -> bool {
+        let Some(&seq) = self.keys.get(&delivery_key) else {
+            return false;
+        };
+        let Some(entry) = self.order.get_mut(&seq) else {
+            return false;
+        };
+        if !entry.awaiting_ack {
+            return false;
+        }
+        entry.awaiting_ack = false;
+        if entry.receipt.is_none() {
+            self.evictable.insert(seq);
+        }
+        self.evict();
+        true
+    }
     /// Number of unpinned (evictable) entries; exposed for invariant tests.
     pub fn evictable_len(&self) -> usize {
         self.evictable.len()
@@ -2696,8 +2749,10 @@ impl RoutedDeliveries {
             if let Some(entry) = self.order.get_mut(&seq) {
                 entry.receipt = None;
                 entry.settled = true;
+                if !entry.awaiting_ack {
+                    self.evictable.insert(seq);
+                }
             }
-            self.evictable.insert(seq);
         }
         self.evict();
         true
@@ -2717,13 +2772,11 @@ impl RoutedDeliveries {
                 self.tombstones.insert(sub, entry.delivery_key);
             }
         }
-        match &entry.receipt {
-            Some(receipt) => {
-                self.receipts.insert(entry.delivery_key, receipt.clone());
-            }
-            None => {
-                self.evictable.insert(seq);
-            }
+        if let Some(receipt) = &entry.receipt {
+            self.receipts.insert(entry.delivery_key, receipt.clone());
+        }
+        if entry.receipt.is_none() && !entry.awaiting_ack {
+            self.evictable.insert(seq);
         }
         self.order.insert(seq, entry);
         self.evict();
@@ -3000,6 +3053,56 @@ pub struct State {
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    /// Deployment records staged by an install unit too large for one
+    /// replicated command (#2387), in seed order: invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them. Maintained
+    /// by `DeploymentInstallStaged` / `DeploymentInstallStagingCleared`.
+    /// `serde(default)` so older snapshots deserialize with nothing staged;
+    /// omitted when empty so a snapshot without a unit in flight keeps its
+    /// pre-#2387 encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub staged_deployment_install: Vec<crate::event::Event>,
+    /// The unit id the staging buffer holds records of (#2387; `0` when
+    /// empty): a `Continue`/`Commit` batch of any other unit stages and
+    /// publishes nothing. Omitted when `0`, like the buffer.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_unit: u64,
+    /// Whether this partition has EVER staged a deployment install unit
+    /// (#2387). One-way and snapshot-persisted, so the
+    /// `staged-deployment-install-v1` peer requirement (and the leader's
+    /// staged-install latch) survives a process restart after the buffer has
+    /// drained. Omitted when `false` so an unused partition keeps its
+    /// pre-#2387 snapshot encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_ever_used: bool,
+    /// The last batch position staged into the buffer (#2387; `0` after a
+    /// `Begin` or when empty): only position `seq + 1` of the staged unit is
+    /// accepted next. Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_seq: u64,
+    /// The staged records' total atomic-frame footprint (#2387, summed
+    /// [`crate::Event::install_record_frame_bytes`]; `0` when empty): a
+    /// staged batch that would push it past
+    /// [`crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES`] is
+    /// refused, since the `Commit` re-emits the whole unit into one frame.
+    /// Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_bytes: u64,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3008,6 +3111,15 @@ pub struct State {
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// Deleted process definitions whose deletion was requested with
+    /// `deleteHistory: true` (#2280): the durable history-cleanup intent,
+    /// recorded by the same `ResourceDeleted` record that tombstones them, so
+    /// it can never be lost between the deletion and the scheduling of its
+    /// cleanup batch. A retried deletion of such a key re-drives the cleanup
+    /// instead of answering 404. `serde(default)` so older snapshots
+    /// deserialize with none recorded.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub history_cleanup_intents: BTreeSet<Key>,
     /// Resource keys held by a cross-partition deletion fence on this
     /// partition (#2279): no new instance of them is created here until the
     /// deletion tombstones them or the fence is released. Maintained by
@@ -3016,6 +3128,30 @@ pub struct State {
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fenced_resources: BTreeSet<Key>,
+    /// #2447: the deletion attempt of each held fence in
+    /// `deletion_fenced_resources` that carries one (a key without an entry
+    /// holds a legacy, attempt-less fence). Read through
+    /// [`State::deletion_fence_held_attempt`]. `serde(default)` so older
+    /// snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_attempt: BTreeMap<Key, u64>,
+    /// #2447: the highest deletion attempt released on this partition, per
+    /// resource. A fence copy of an attempt at or below it is stale and never
+    /// re-installs the fence; on the deployment partition a released (aborted)
+    /// attempt refuses the deciding `DeleteResource`. Cleared by the
+    /// tombstone. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_released: BTreeMap<Key, u64>,
+    /// #2447: the deployment partition's durable release outbox: per
+    /// resource, per target partition, the release (or deletion copy) still
+    /// owed there. Appended by `ResourceDeletionReleaseQueued` in the same
+    /// command as the abort or the deciding deletion, drained by
+    /// `ResourceDeletionReleaseAcked`. Survives the tombstone (the deletion
+    /// copies are owed then). Only ever populated on the deployment
+    /// partition. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_release_outbox:
+        BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -3133,6 +3269,22 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub message_start_locks: BTreeMap<String, BTreeMap<String, Key>>,
+    /// Keyed cross-partition start dispatches this (sender) partition
+    /// emitted but whose delivery the target has not yet acknowledged (#2404):
+    /// `delivery_key` → the exact [`crate::Event::StartInstanceDispatched`].
+    /// The routing pump only holds a dispatch in memory, so without this a
+    /// sender restart before delivery lost the start (and could leave a
+    /// message-start correlation key locked). Derived only from
+    /// [`crate::Event::StartInstanceDispatched`] (insert, non-zero key) and
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (remove); the host
+    /// re-drives every entry ([`crate::Engine::pending_start_dispatches`]),
+    /// and the target deduplicates by delivery key. `serde(default)`:
+    /// snapshots written before #2404 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_start_dispatches: BTreeMap<Key, crate::Event>,
     /// Message starts waiting for a held lock (#2137), in publish order:
     /// `process_id` → `correlation_key` → queue. Derived only from
     /// [`crate::Event::MessageStartDeferred`] /
@@ -3242,6 +3394,29 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether a replicated envelope has EVER enabled `start-dispatch-ack-v1`
+    /// on this partition (#2404): from then on a keyed start dispatch is
+    /// retained until acknowledged and every delivery is answered. One-way
+    /// and snapshotted; set only by applying
+    /// [`crate::Event::StartDispatchAckActivated`], so journal replay
+    /// restores it too. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub start_dispatch_ack_latched: bool,
+    /// Per sender partition, the highest low watermark (#2501) a
+    /// [`crate::Event::StartInstanceDispatchSettled`] carried: every
+    /// acknowledgement-protocol dispatch key that sender minted below it was
+    /// acknowledged, so a late copy of one is a duplicate even once its
+    /// routed-delivery entry is evicted. Monotonic. Additive; populated only
+    /// past the `start-dispatch-ack-v1` latch, so it rides the same snapshot
+    /// format boundary ([`crate::SNAPSHOT_FORMAT_VERSION`] 6).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub start_dispatch_watermarks: BTreeMap<u64, Key>,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.
@@ -4845,6 +5020,35 @@ impl State {
         }
     }
 
+    /// The attempt of the deletion fence held on `key` (#2447): `None` when
+    /// no fence is held, `Some(0)` for a legacy, attempt-less fence.
+    pub fn deletion_fence_held_attempt(&self, key: Key) -> Option<u64> {
+        if self.deletion_fenced_resources.contains(&key) {
+            Some(self.deletion_fence_attempt.get(&key).copied().unwrap_or(0))
+        } else {
+            None
+        }
+    }
+
+    /// The highest deletion attempt released on `key` here (#2447), `0` when
+    /// none was.
+    /// #2447: the outbox entry the deployment partition still owes `target`
+    /// for `key`, if any.
+    pub fn deletion_release_owed(
+        &self,
+        key: Key,
+        target: u64,
+    ) -> Option<crate::engine::resource_deletion::ReleaseOutboxEntry> {
+        self.deletion_release_outbox
+            .get(&key)
+            .and_then(|m| m.get(&target))
+            .copied()
+    }
+
+    pub fn deletion_fence_released_attempt(&self, key: Key) -> u64 {
+        self.deletion_fence_released.get(&key).copied().unwrap_or(0)
+    }
+
     /// The number of resident live (active, suspended or terminating)
     /// instances that may be executing process-definition version `key`
     /// (#1954). A legacy instance created before definition-key pinning
@@ -4865,17 +5069,38 @@ impl State {
             .count()
     }
 
+    /// Whether the deletion of `resource_key` recorded a durable
+    /// `deleteHistory` cleanup intent (#2280).
+    pub fn has_history_cleanup_intent(&self, resource_key: Key) -> bool {
+        self.history_cleanup_intents.contains(&resource_key)
+    }
+
+    /// The tombstoned kind of `resource_key` when its deletion recorded a
+    /// durable `deleteHistory` cleanup intent (#2280, #2306), so a retry
+    /// re-drives the cleanup for the kind that was actually deleted.
+    pub fn history_cleanup_intent_kind(
+        &self,
+        resource_key: Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        if !self.history_cleanup_intents.contains(&resource_key) {
+            return None;
+        }
+        self.deleted_resources.get(&resource_key).copied()
+    }
+
     /// The deployment-seed records of every deleted resource (#1954): one
     /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
     /// a deleted version drops it, and never re-installs it from the seed's
     /// own deploy records (which no longer carry it). Empty when nothing was
     /// ever deleted, which keeps such a seed decodable by old-binary peers.
+    /// Each record carries its durable `deleteHistory` intent (#2280).
     pub fn resource_deletion_seed(&self) -> Vec<crate::event::Event> {
         self.deleted_resources
             .iter()
             .map(|(key, kind)| crate::event::Event::ResourceDeleted {
                 resource_key: *key,
                 kind: *kind,
+                delete_history: self.history_cleanup_intents.contains(key),
             })
             .collect()
     }
@@ -5650,6 +5875,7 @@ mod routed_ledger_eviction_tests {
             close_tombstone: false,
             receipt,
             settled: false,
+            awaiting_ack: false,
         }
     }
 
@@ -5760,4 +5986,10 @@ mod pending_call_release_index_tests {
         assert!(state.pending_call_releases.is_empty());
         assert!(state.pending_call_releases_by_parent.is_empty());
     }
+}
+
+/// serde `skip_serializing_if` helper for a `u64` that defaults to `0`.
+#[cfg(feature = "serde")]
+pub(crate) fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }

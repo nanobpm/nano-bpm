@@ -37,6 +37,7 @@ mod expression;
 mod flow_scope;
 pub(crate) mod gateway_route;
 mod incidents;
+pub mod install_stage;
 mod jobs;
 pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
@@ -53,6 +54,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub(crate) mod start_dispatch;
 mod start_message_guard;
 mod step_budget;
 mod step_guard;
@@ -88,7 +90,10 @@ pub use limits::{
 };
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
-pub use memory::SNAPSHOT_FORMAT_VERSION;
+pub use memory::{
+    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
+};
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
@@ -343,6 +348,11 @@ pub struct Engine {
     /// open remote subscription that opened while the gate was closed.
     /// Per-command scratch, consumed by `plan_command_at`.
     remote_backlog_scan_pending: bool,
+    /// Set while planning a [`Command::InstallDeployment`] (#2387): the
+    /// command journals its install records alone, so the gate-opening
+    /// backlog scan and its activation latch wait for the next command.
+    /// Per-command scratch, cleared on every exit.
+    defer_gate_follow_ons: bool,
     /// The CURRENT replicated envelope's remote-buffered-delivery bit (#1949),
     /// as last passed to [`Engine::set_remote_buffered_delivery`]. Drives the
     /// one-time [`Event::RemoteBufferedDeliveryActivated`] record.
@@ -381,6 +391,11 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
+    /// The CURRENT replicated envelope's `start-dispatch-ack-v1` bit (#2404),
+    /// as last passed to [`Engine::set_start_dispatch_ack`]. Drives the
+    /// one-time [`Event::StartDispatchAckActivated`] record; the
+    /// acknowledgement protocol itself is gated on the durable latch only.
+    start_dispatch_ack_envelope: bool,
     /// Start of the log window the drain sweeps (`complete_drained_subprocesses`,
     /// `complete_finished_instances`) derive their touched-instance set from.
     /// `0` for a whole command; advanced to the fire point each time the
@@ -842,6 +857,15 @@ pub enum EngineError {
     },
     /// Invalid history shape, configuration, or request-level history patch (400).
     AgentHistoryInvalid { reason: String },
+    /// A staged `InstallDeployment` batch would grow its unit past
+    /// [`install_stage::MAX_STAGED_INSTALL_BYTES`] (#2387): the unit's
+    /// `Commit` re-emits every staged record into one atomic journal frame,
+    /// which could not then be persisted or replayed. Nothing is staged.
+    StagedInstallTooLarge {
+        staged_bytes: u64,
+        carried_bytes: u64,
+        limit: u64,
+    },
     /// `CompleteJob`/`FailJob` referenced a job that has never been activated. A
     /// job must be activated at least once before it can be completed or failed.
     JobNotActivated { job_key: Key },
@@ -1267,12 +1291,25 @@ pub enum EngineError {
     /// read back right now, so the command was not applied (#1388). Transient
     /// and retryable (503) — distinct from [`EngineError::InstanceNotFound`].
     InstanceUnavailable { instance_key: Key },
+    /// The partition's journal is FENCED (#2447): a write it could not journal
+    /// left live state ahead of the durable log, so the partition is out of
+    /// service until it is rebuilt from disk. Nothing was applied. Environmental
+    /// and retryable (503): a healthy replica, or this one once rebuilt, takes
+    /// the command.
+    PartitionFenced { partition: u64 },
     /// A routed start named a process this partition has no installed
     /// definition for and no deletion tombstone of: the deployment has not
     /// reached this partition yet (#1954). Retryable (503) and deterministic
     /// (not environmental): every replica rejects it alike, the delivery is not
     /// recorded, and the sender re-delivers.
     DefinitionNotYetInstalled { process_id: String },
+    /// A routed start dispatch whose sender requires the `start-dispatch-ack-v1`
+    /// receipt protocol (#2404) reached a partition whose own latch is not
+    /// active: recording it unpinned would let the dedup entry be evicted while
+    /// the sender still re-drives it, minting a duplicate instance. Retryable
+    /// (503) and deterministic: the delivery is not recorded and the sender
+    /// re-drives it until this partition activates the protocol.
+    StartDispatchAckPending { delivery_key: Key },
 }
 
 impl std::fmt::Display for EngineError {
@@ -1283,6 +1320,15 @@ impl std::fmt::Display for EngineError {
             EngineError::AgentInstanceAlreadyExists { element_instance_key, agent_instance_key } => write!(f, "element instance {element_instance_key} is already associated with agent instance {agent_instance_key}"),
             EngineError::AgentInstanceActiveWriter { agent_instance_key, element_instance_key } => write!(f, "agent instance {agent_instance_key} still has an active writer on element instance {element_instance_key}"),
             EngineError::AgentHistoryInvalid { reason } => write!(f, "invalid agent history: {reason}"),
+            EngineError::StagedInstallTooLarge {
+                staged_bytes,
+                carried_bytes,
+                limit,
+            } => write!(
+                f,
+                "staged deployment install unit too large: {staged_bytes} staged + {carried_bytes} \
+                 carried bytes exceeds the {limit}-byte atomic journal frame budget"
+            ),
             EngineError::ModificationInstructionNotYetSupported { instance_key, instruction } => write!(
                 f,
                 "Expected to modify process instance '{instance_key}' but it contains '{instruction}', which is not yet supported"
@@ -1464,6 +1510,13 @@ impl std::fmt::Display for EngineError {
             EngineError::InstanceNotFound { instance_key } => {
                 write!(f, "no active process instance with key {instance_key}")
             }
+            EngineError::PartitionFenced { partition } => {
+                write!(
+                    f,
+                    "partition {partition} is fenced: its journal refused a write, so it \
+                     is out of service until rebuilt from disk; retry"
+                )
+            }
             EngineError::InstanceUnavailable { instance_key } => {
                 write!(
                     f,
@@ -1475,6 +1528,13 @@ impl std::fmt::Display for EngineError {
                 write!(
                     f,
                     "process definition {resource_key} is being deleted; retry"
+                )
+            }
+            EngineError::StartDispatchAckPending { delivery_key } => {
+                write!(
+                    f,
+                    "start dispatch {delivery_key} requires the start-dispatch-ack \
+                     protocol, not yet active on this partition; retry"
                 )
             }
             EngineError::DefinitionNotYetInstalled { process_id } => {
@@ -1828,6 +1888,8 @@ impl EngineError {
             // recovers; a peer with a healthy store applies the same command
             // fine.
             EngineError::InstanceUnavailable { .. } => true,
+            // A fenced journal (#2447) is local to THIS replica's storage.
+            EngineError::PartitionFenced { .. } => true,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is
@@ -1835,6 +1897,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::StartDispatchAckPending { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }
@@ -1853,6 +1916,7 @@ impl EngineError {
             | EngineError::AgentInstanceAlreadyExists { .. }
             | EngineError::AgentInstanceActiveWriter { .. }
             | EngineError::AgentHistoryInvalid { .. }
+            | EngineError::StagedInstallTooLarge { .. }
             | EngineError::JobNotActivated { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }

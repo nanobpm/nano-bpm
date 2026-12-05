@@ -19,7 +19,7 @@
 mod boundary_ledger;
 pub mod cluster_join;
 
-use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -308,9 +308,25 @@ mod lease_contract_tests {
                 resource_key: 42,
                 release: true,
                 operation_reference: None,
+                attempt: 0,
             }
         ));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #2447: an attempt-scoped fence carries its attempt on the wire.
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletionFence", "corr": 7, "partition": 2,
+            "resourceKey": 42, "release": false, "attempt": 3
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletionFence {
+                attempt: 3,
+                release: false,
+                ..
+            }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -374,10 +390,12 @@ mod lease_contract_tests {
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
         };
+        assert!(!*ended, "absent `ended` decodes as false");
         assert_eq!(
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
@@ -398,6 +416,21 @@ mod lease_contract_tests {
             }
         ));
         assert_eq!(serde_json::to_value(&frame_t).unwrap(), wire_t);
+        // #2281: the additive `ended` flag round-trips its exact spelling.
+        let wire_e = serde_json::json!({
+            "type": "listDefinitionInstances", "corr": 6,
+            "processDefinitionKeys": [7], "suspended": false, "ended": true
+        });
+        let frame_e: ClientFrame = serde_json::from_value(wire_e.clone()).unwrap();
+        assert!(matches!(
+            frame_e,
+            ClientFrame::ListDefinitionInstances {
+                ended: true,
+                terminating: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -522,6 +555,7 @@ mod lease_contract_tests {
             version: INSTALL_INTO_PARTITION_VERSION,
             partition: 2,
             events: Vec::new(),
+            stage: InstallStage::Publish,
         };
         let wire = serde_json::to_value(&frame).unwrap();
         assert_eq!(wire["type"], "installDeploymentIntoPartition");
@@ -652,9 +686,26 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// The [`ClientFrame::InstallDeploymentIntoPartition`] format this build
-/// speaks (#2284). A receiver refuses every other version.
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of an
+/// unstaged (single-batch) install (#2284).
 pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a STAGED
+/// install batch (#2387): a peer predating staged publication refuses it
+/// (unknown version) instead of ignoring the stage and publishing the batch
+/// at once.
+pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
+
+/// The frame version an install batch at `stage` is sent under (#2387): the
+/// single derivation used both by the sender and by the receiver's check,
+/// so the two cannot drift. A receiver refuses a frame whose version
+/// disagrees with its stage.
+pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallStage) -> u32 {
+    if stage.is_publish() {
+        INSTALL_INTO_PARTITION_VERSION
+    } else {
+        INSTALL_INTO_PARTITION_VERSION_STAGED
+    }
+}
 
 /// Client → server frames.
 ///
@@ -847,6 +898,12 @@ pub enum ClientFrame {
         version: u32,
         partition: u64,
         events: Vec<Event>,
+        /// Where this batch sits in a staged install unit (#2387). Additive:
+        /// absent decodes as `Publish` and is omitted when `Publish`; a
+        /// staged batch is sent under
+        /// [`INSTALL_INTO_PARTITION_VERSION_STAGED`].
+        #[serde(default, skip_serializing_if = "InstallStage::is_publish")]
+        stage: InstallStage,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned
@@ -1022,6 +1079,15 @@ pub enum ClientFrame {
         /// `FEATURE_RESOURCE_DELETION`, so every recipient understands it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminating: bool,
+        /// Additive (#2281): list the ENDED (`COMPLETED` or `TERMINATED`)
+        /// instances instead, across the live read model AND the terminal
+        /// archive (takes precedence over `terminating` and `suspended`). The
+        /// peer first waits for its own read-model projection, and answers a
+        /// non-200 rather than a partial list when it cannot enumerate its
+        /// history completely. Only sent to a peer advertising
+        /// `FEATURE_DEFINITION_HISTORY_LISTING`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ended: bool,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
@@ -1555,6 +1621,8 @@ pub enum ClientFrame {
     /// [`cluster_join::FEATURE_RESOURCE_DELETION_FENCE`]. Answered by a
     /// `CommandResult`: 200 (no body), 409 when instances of the definition
     /// are still live on the partition, or 503/5xx with the detail string.
+    /// `attempt` (#2447) is the deletion attempt minted on the deployment
+    /// partition; `0` (absent) is the legacy, attempt-less fence.
     #[serde(rename_all = "camelCase")]
     ApplyResourceDeletionFence {
         corr: u64,
@@ -1563,7 +1631,15 @@ pub enum ClientFrame {
         release: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_zero_attempt")]
+        attempt: u64,
     },
+}
+
+/// `skip_serializing_if` for an additive attempt number whose zero is the
+/// legacy/absent sentinel (#2447).
+fn is_zero_attempt(v: &u64) -> bool {
+    *v == 0
 }
 
 impl ClientFrame {

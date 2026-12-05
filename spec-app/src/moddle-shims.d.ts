@@ -19,7 +19,8 @@ declare module "dmn-moddle" {
   export interface ParseResult {
     rootElement: any;
   }
-  export default class DmnModdle {
+  // dmn-moddle >= 12 has a named export only (`export { simple as DmnModdle }`).
+  export class DmnModdle {
     constructor(packages?: Record<string, unknown>);
     fromXML(xml: string, typeName?: string): Promise<ParseResult>;
   }

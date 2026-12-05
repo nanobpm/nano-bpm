@@ -258,12 +258,104 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
 
 /// Applies [`Event::ResourceDeletionFenceChanged`] (#2279): installs or lifts
 /// the cross-partition start fence of a resource deletion. Idempotent.
-pub(super) fn apply_resource_deletion_fence(state: &mut State, resource_key: Key, fenced: bool) {
+///
+/// #2447: a fence carries its deletion attempt. A release lifts the held fence
+/// only when it is the same attempt (or either side is legacy, attempt `0`),
+/// and raises the released high-water mark, so a delayed fence copy of a
+/// released attempt stays stale.
+pub(super) fn apply_resource_deletion_fence(
+    state: &mut State,
+    resource_key: Key,
+    fenced: bool,
+    attempt: u64,
+) {
     state.resource_deletion_fence_used = true;
     if fenced {
         state.deletion_fenced_resources.insert(resource_key);
+        if attempt == 0 {
+            state.deletion_fence_attempt.remove(&resource_key);
+        } else {
+            state.deletion_fence_attempt.insert(resource_key, attempt);
+        }
     } else {
+        let held = state.deletion_fence_held_attempt(resource_key);
+        if crate::engine::resource_deletion::release_lifts(held, attempt) {
+            state.deletion_fenced_resources.remove(&resource_key);
+            state.deletion_fence_attempt.remove(&resource_key);
+        }
+        if attempt != 0 {
+            let released = state
+                .deletion_fence_released
+                .entry(resource_key)
+                .or_insert(0);
+            if attempt > *released {
+                *released = attempt;
+            }
+        }
+    }
+}
+
+/// Applies [`Event::ResourceDeletionFenceReleasedThrough`] (#2447): lifts a
+/// held fence of any attempt at or below `through` and raises the released
+/// high-water mark. Idempotent and monotone.
+pub(super) fn apply_resource_deletion_fence_through(
+    state: &mut State,
+    resource_key: Key,
+    through: u64,
+) {
+    state.resource_deletion_fence_used = true;
+    let held = state.deletion_fence_held_attempt(resource_key);
+    if crate::engine::resource_deletion::release_through_lifts(held, through) {
         state.deletion_fenced_resources.remove(&resource_key);
+        state.deletion_fence_attempt.remove(&resource_key);
+    }
+    if through != 0 {
+        let released = state
+            .deletion_fence_released
+            .entry(resource_key)
+            .or_insert(0);
+        if through > *released {
+            *released = through;
+        }
+    }
+}
+
+/// Applies [`Event::ResourceDeletionReleaseQueued`] (#2447): merges the owed
+/// release into the deployment partition's outbox.
+pub(super) fn apply_release_queued(
+    state: &mut State,
+    resource_key: Key,
+    target: u64,
+    through: u64,
+    tombstone: bool,
+) {
+    let owed = state.deletion_release_owed(resource_key, target);
+    let merged = crate::engine::resource_deletion::outbox_merge(owed, through, tombstone);
+    state
+        .deletion_release_outbox
+        .entry(resource_key)
+        .or_default()
+        .insert(target, merged);
+}
+
+/// Applies [`Event::ResourceDeletionReleaseAcked`] (#2447): removes the
+/// outbox entry the acknowledgement covers.
+pub(super) fn apply_release_acked(
+    state: &mut State,
+    resource_key: Key,
+    target: u64,
+    through: u64,
+    tombstone: bool,
+) {
+    let owed = state.deletion_release_owed(resource_key, target);
+    if !crate::engine::resource_deletion::outbox_ack_clears(owed, through, tombstone) {
+        return;
+    }
+    if let Some(targets) = state.deletion_release_outbox.get_mut(&resource_key) {
+        targets.remove(&target);
+        if targets.is_empty() {
+            state.deletion_release_outbox.remove(&resource_key);
+        }
     }
 }
 
@@ -273,14 +365,28 @@ pub(super) fn apply_resource_deletion_fence(state: &mut State, resource_key: Key
 /// tombstone that keeps an out-of-order deploy copy from resurrecting it.
 /// Idempotent: re-applying (replay, re-seed) finds nothing left to remove.
 pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
-    let Event::ResourceDeleted { resource_key, kind } = event else {
+    let Event::ResourceDeleted {
+        resource_key,
+        kind,
+        delete_history,
+    } = event
+    else {
         return;
     };
     let key = *resource_key;
     state.deleted_resources.insert(key, *kind);
+    // The durable `deleteHistory` cleanup intent (#2280), for the kinds whose
+    // history a deletion cleans up: process definitions (process instances)
+    // and DRDs (decision instances, #2306). Sticky: a re-applied record
+    // without the flag never clears it.
+    if crate::engine::resource_deletion::records_cleanup_intent(*kind, *delete_history) {
+        state.history_cleanup_intents.insert(key);
+    }
     // The deletion completes the fence (#2279): the tombstone now refuses
     // new instances on its own.
     state.deletion_fenced_resources.remove(&key);
+    state.deletion_fence_attempt.remove(&key);
+    state.deletion_fence_released.remove(&key);
     match kind {
         crate::engine::resource_deletion::DeletedResourceKind::Process => {
             let removed = remove_version(

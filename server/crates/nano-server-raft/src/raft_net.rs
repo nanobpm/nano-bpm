@@ -837,7 +837,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -877,10 +878,42 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     ..
                 }
             );
+            // #2280: a recorded `deleteHistory` intent would be dropped by a
+            // legacy peer, whose `ResourceDeleted` then diverges the digest.
+            if matches!(
+                item.command,
+                Command::DeleteResource {
+                    delete_history: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
+            }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_ACK_V2);
+            }
+            // #2404: an entry that may record the start-dispatch-ack latch,
+            // or that carries one of its acknowledgement commands, is
+            // undecodable (or silently legacy) on a peer without it.
+            let start_ack_command = matches!(
+                item.command,
+                Command::AcknowledgeStartInstanceDispatch { .. }
+                    | Command::SettleStartInstanceDispatch { .. }
+                    // A marked dispatch: a peer without the feature ignores
+                    // `ack_protocol` and would start it where an unlatched
+                    // upgraded replica rejects it (r4792555159).
+                    | Command::DispatchStartInstance {
+                        ack_protocol: true,
+                        ..
+                    }
+            );
+            if (item.start_dispatch_ack || start_ack_command)
+                && !required.contains(&FEATURE_START_DISPATCH_ACK)
+            {
+                required.push(FEATURE_START_DISPATCH_ACK);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -912,7 +945,22 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
                 Command::DeleteResource { .. } => FEATURE_RESOURCE_DELETION,
-                Command::FenceResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_FENCE,
+                // #2387: a staged install batch (entry version 3) is
+                // published at once by a pre-staging replica, so it never
+                // ships to a peer that does not advertise staging.
+                Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
+                    FEATURE_STAGED_DEPLOYMENT_INSTALL
+                }
+                Command::ActivateDeploymentInstallStaging {} => FEATURE_STAGED_DEPLOYMENT_INSTALL,
+                // #2447: the deletion attempt (opened on partition 0, carried
+                // by every fence and release) is part of the unreleased fence
+                // capability and ships inside the v0.16.0 upgrade boundary.
+                // The release outbox (#2447) rides the same unreleased
+                // capability, so an older member never sees its records.
+                Command::FenceResourceDeletion { .. }
+                | Command::BeginResourceDeletion { .. }
+                | Command::ReleaseResourceDeletionFenceThrough { .. }
+                | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1009,6 +1057,7 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
+                    start_dispatch_ack: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1173,6 +1222,24 @@ mod codec_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
             ]
         );
+        // #2404 (r4792555159): a marked start dispatch needs the feature even
+        // with the envelope bit unset; an unmarked one requires nothing.
+        let dispatch = |ack_protocol: bool| Command::DispatchStartInstance {
+            process_id: "p".to_string(),
+            start_element_id: "s".to_string(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 9,
+            source_definition_key: 0,
+            ack_protocol,
+        };
+        assert_eq!(
+            required_features_for(&req(vec![entry(dispatch(true))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK]
+        );
+        assert!(required_features_for(&req(vec![entry(dispatch(false))])).is_empty());
         // #1856 review: a stamped entry is never shipped to a peer that would
         // ignore the deadline map; an unstamped one requires nothing.
         let mut stamped = entry(Command::cancel_instance(1));
@@ -1196,8 +1263,54 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::DeleteResource {
                 resource_key: 1,
                 distributed: None,
+                attempt: 0,
+                delete_history: false,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+        );
+        // #2387: a staged install batch never ships to a peer that cannot
+        // stage it; an unstaged (`Publish`) install requires nothing new.
+        for stage in [
+            nanobpmn_engine_core::InstallStage::Begin { unit: 7 },
+            nanobpmn_engine_core::InstallStage::Continue { unit: 7, seq: 1 },
+            nanobpmn_engine_core::InstallStage::Commit { unit: 7, seq: 2 },
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
+                "{stage:?}"
+            );
+        }
+        assert!(
+            required_features_for(&req(vec![entry(Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::Publish,
+            })]))
+            .is_empty()
+        );
+        // The partition-0 staging latch never ships to a pre-staging peer.
+        assert_eq!(
+            required_features_for(&req(vec![entry(
+                Command::ActivateDeploymentInstallStaging {}
+            )])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL]
+        );
+        // #2280: one carrying the `deleteHistory` intent also needs a peer
+        // that records it, or that peer's digest diverges.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::DeleteResource {
+                resource_key: 1,
+                distributed: None,
+                attempt: 0,
+                delete_history: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+            ]
         );
         // #2279: nor does its cross-partition start fence.
         for release in [false, true] {
@@ -1205,7 +1318,34 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
                     resource_key: 1,
                     release,
+                    attempt: 2,
                 })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+            );
+        }
+        // #2447: nor does the attempt that opens a deletion on partition 0.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
+                resource_key: 1,
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+        );
+        // #2447: nor does the release outbox (the monotone release and its
+        // acknowledgement), so an older member never sees its records.
+        for command in [
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key: 1,
+                through: 2,
+            },
+            Command::AckResourceDeletionRelease {
+                resource_key: 1,
+                target: 1,
+                through: 2,
+                tombstone: true,
+            },
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(command)])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
             );
         }
@@ -1422,6 +1562,7 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
+                        start_dispatch_ack: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

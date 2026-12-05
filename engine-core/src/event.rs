@@ -20,6 +20,16 @@ fn is_zero_key(k: &Key) -> bool {
     *k == 0
 }
 
+/// `skip_serializing_if` predicate for an additive `bool` field defaulting to `false`.
+#[cfg(feature = "serde")]
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+pub(crate) fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// `skip_serializing_if` predicate for an additive `u64` field whose zero is
 /// the legacy/absent sentinel.
 #[cfg(feature = "serde")]
@@ -470,6 +480,18 @@ pub enum Event {
     ResourceDeleted {
         resource_key: Key,
         kind: crate::engine::resource_deletion::DeletedResourceKind,
+        /// The durable `deleteHistory` cleanup intent (#2280): the deletion was
+        /// requested with `deleteHistory: true`, so the history of the deleted
+        /// process definition's ended instances is owed a cleanup batch. Recorded
+        /// atomically with the deletion, so a cancelled handler or a lost
+        /// forwarded reply never loses it: a retried deletion finds the intent
+        /// and re-drives the cleanup instead of answering 404. Additive: absent
+        /// (and omitted when `false`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
     },
 
     /// The cross-partition start fence of a resource deletion (#2279) was
@@ -484,6 +506,58 @@ pub enum Event {
         partition: u64,
         resource_key: Key,
         fenced: bool,
+        /// #2447: the deletion attempt this fence (or release) belongs to,
+        /// minted on the deployment partition by `BeginResourceDeletion`. A
+        /// release lifts only its own attempt's fence and raises the
+        /// partition's released high-water mark, so a delayed fence copy of a
+        /// released attempt never re-installs it. `0` is the legacy,
+        /// attempt-less record: additive, `serde(default)`, and omitted when
+        /// zero so a pre-#2447 record reserializes to its original bytes (the
+        /// journal-chain digest folds the serialized form).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        attempt: u64,
+    },
+
+    /// #2447: every deletion fence on `partition` up to and including
+    /// attempt `through` is lifted, and the partition's released high-water
+    /// mark is raised to `through`. The monotone release a deployment
+    /// partition's release outbox delivers: it lifts whatever older attempt
+    /// is still held (a lost release of attempt 1 is recovered by a later
+    /// release through 2) and never a newer attempt's fence. Per-partition,
+    /// routed by the explicit `partition`. Additive, replay-safe new variant.
+    ResourceDeletionFenceReleasedThrough {
+        partition: u64,
+        resource_key: Key,
+        through: u64,
+    },
+
+    /// #2447: the deployment partition (`partition`) owes partition `target`
+    /// the release of every deletion fence of `resource_key` through attempt
+    /// `through` (`tombstone: true`: the deletion copy itself). Appended in
+    /// the same command as the abort or the deciding deletion, so the owed
+    /// release is durable the moment the decision is; a retry loop on the
+    /// deployment partition's leader drains it until `target` acknowledges.
+    /// Entries merge: the watermark only rises and a tombstone is sticky.
+    /// Additive, replay-safe new variant.
+    ResourceDeletionReleaseQueued {
+        partition: u64,
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        tombstone: bool,
+    },
+
+    /// #2447: `target` acknowledged the release (or deletion copy) the
+    /// deployment partition owed it. Emitted only when the acknowledgement
+    /// covers the queued entry (a tombstone, or a release at or above its
+    /// watermark), which it then removes; a duplicate or late
+    /// acknowledgement emits nothing. Additive, replay-safe new variant.
+    ResourceDeletionReleaseAcked {
+        partition: u64,
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        tombstone: bool,
     },
 
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
@@ -1148,6 +1222,17 @@ pub enum Event {
         /// close tombstone for `subscription_key`.
         #[cfg_attr(feature = "serde", serde(default))]
         close_tombstone: bool,
+        /// `true` for a keyed start-instance dispatch (#2404): the entry is
+        /// pinned outside the ledger cap until the sender acknowledges the
+        /// receipt ([`Event::StartInstanceDispatchSettled`]), because the
+        /// sender re-drives the dispatch until then and an evicted entry
+        /// would let the re-drive mint a second instance. Additive, omitted
+        /// when `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        awaiting_ack: bool,
     },
     /// A job's remaining retries were updated (e.g. by an operator recovering a
     /// parked job before resolving its incident). Does not change job state.
@@ -1383,6 +1468,39 @@ pub enum Event {
         #[cfg_attr(feature = "serde", serde(default))]
         revision: u64,
     },
+
+    /// Deployment records of an install unit too large for one replicated
+    /// command, STAGED on this partition (#2387,
+    /// [`crate::Command::InstallDeployment`] with a `Begin`/`Continue`
+    /// stage): appended to the staging buffer, invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them, so a
+    /// create landing between two batches never sees a partial unit.
+    /// `unit` is the staged unit's id (the buffer adopts it), so a later
+    /// batch of a different, interleaved unit is refused. Additive,
+    /// replay-safe new variant.
+    DeploymentInstallStaged {
+        records: Vec<Event>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        unit: u64,
+        /// The batch's position in its unit (`0` for `Begin`): the buffer
+        /// adopts it, so only the unit's next batch is accepted.
+        #[cfg_attr(feature = "serde", serde(default))]
+        seq: u64,
+    },
+
+    /// The install staging buffer was emptied (#2387): by a `Begin` batch
+    /// discarding a stale partial unit, or by a `Commit` batch immediately
+    /// before it publishes the staged records. Additive, replay-safe new
+    /// variant.
+    DeploymentInstallStagingCleared {},
+
+    /// The deployment partition recorded that this cluster crossed the
+    /// staged-deployment-install upgrade boundary (#2387, proposed by
+    /// [`crate::Command::ActivateDeploymentInstallStaging`]). One-way latch,
+    /// journaled so replay and snapshots restore it on every replica: from
+    /// here on the retained log depends on `staged-deployment-install-v1`.
+    /// Partition-level; names no instance. Additive, replay-safe new variant.
+    DeploymentInstallStagingActivated { partition: u64 },
 
     /// A business id was assigned to a root process instance as part of a job
     /// completion (Camunda 8.10 `JobCompletionRequest.businessId`). Emitted at
@@ -2438,6 +2556,14 @@ pub enum Event {
     /// element. One-way latch, recorded in the journal so replay restores it.
     /// Partition-level; names no instance.
     MessageCorrelationAckV2Activated { partition: u64 },
+    /// A replicated envelope enabled `start-dispatch-ack-v1` on this
+    /// partition for the first time (#2404): every cluster member runs the
+    /// start-dispatch acknowledgement protocol, so from here on a keyed
+    /// [`Event::StartInstanceDispatched`] is retained until acknowledged and
+    /// a target answers every keyed delivery. One-way latch, recorded in the
+    /// journal so replay restores it: the rolling-upgrade boundary of the
+    /// protocol. Partition-level; names no instance.
+    StartDispatchAckActivated { partition: u64 },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -2529,6 +2655,68 @@ pub enum Event {
         /// digest (r4781698748).
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
         source_definition_key: Key,
+        /// Whether the sender runs the durable acknowledgement protocol
+        /// (#2404): only such a dispatch is retained in
+        /// [`crate::State::pending_start_dispatches`] until
+        /// [`Event::StartInstanceDispatchAcknowledged`]. `false` on an older
+        /// record — its sender never wrote an acknowledgement, so retaining it
+        /// on replay would re-drive an already-delivered start whose target
+        /// dedup entry may be evicted (r4786571174). Omitted on the wire when
+        /// `false`, so a legacy frame keeps its historical digest.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        ack_protocol: bool,
+    },
+    /// The target partition processed a keyed routed
+    /// [`crate::Command::DispatchStartInstance`] (#2404): it minted the
+    /// instance, suppressed it terminally (deleted / suspended definition), or
+    /// found the delivery already recorded (a re-delivery). Either way the
+    /// sender need not re-deliver it any more. The host routes it as a
+    /// [`crate::Command::AcknowledgeStartInstanceDispatch`] to the sender
+    /// (`partition_of(delivery_key)`: the key was minted there), which drops
+    /// the dispatch from its durable pending set. State-neutral here;
+    /// `partition` is this (target) partition: the delivery key is foreign.
+    StartInstanceDispatchDelivered { delivery_key: Key, partition: u64 },
+    /// The sender received [`Event::StartInstanceDispatchDelivered`] (#2404):
+    /// the keyed [`Event::StartInstanceDispatched`] `delivery_key` leaves
+    /// [`crate::State::pending_start_dispatches`], so no restart re-drives it.
+    /// Also a routing record: the host routes it as a
+    /// [`crate::Command::SettleStartInstanceDispatch`] to the target
+    /// `partition`, which unpins its dedup entry. Owned by the sender (the
+    /// delivery key was minted there).
+    StartInstanceDispatchAcknowledged {
+        delivery_key: Key,
+        /// The target partition that processed the dispatch.
+        #[cfg_attr(feature = "serde", serde(default))]
+        partition: u64,
+        /// The sender's low watermark (#2501) once this acknowledgement is
+        /// applied: the smallest dispatch key still pending, or the next key
+        /// the sender will mint when none is. Every acknowledgement-protocol
+        /// dispatch the sender minted below it is acknowledged, i.e. was
+        /// delivered, so the target rejects a late copy of one as a duplicate
+        /// even after evicting its dedup entry. `0` on an older record (no
+        /// watermark); omitted on the wire when `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        low_watermark: Key,
+    },
+    /// The target applied the sender's acknowledgement (#2404): the
+    /// dispatch's routed-delivery ledger entry, pinned outside the ledger cap
+    /// since delivery (the sender could still re-drive it), becomes an
+    /// ordinary cap-bounded entry. `partition` is this (target) partition:
+    /// the delivery key is foreign.
+    ///
+    /// It also raises the target's watermark for the sender (#2501,
+    /// [`crate::State::start_dispatch_watermarks`]); the entry is unpinned
+    /// only once that watermark covers its key (or `low_watermark` is `0`, an
+    /// older record), so it is never evicted while a late copy could still
+    /// mint a second instance.
+    StartInstanceDispatchSettled {
+        delivery_key: Key,
+        partition: u64,
+        /// The sender's low watermark carried by the acknowledgement (see
+        /// [`Event::StartInstanceDispatchAcknowledged`]). `0` on an older
+        /// record; omitted on the wire when `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        low_watermark: Key,
     },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,
@@ -2691,6 +2879,33 @@ pub enum Event {
 }
 
 impl Event {
+    /// A cheap estimate of this record's payload inside an install command:
+    /// the verbatim source a deployment record carries, else a small
+    /// constant. The single estimate behind
+    /// [`crate::Command::approx_bytes`] for `InstallDeployment` and
+    /// [`Event::install_record_frame_bytes`].
+    pub fn install_record_approx_bytes(&self) -> u64 {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
+            Event::FormDeployed { schema, .. } => schema.len() as u64,
+            Event::GenericResourceDeployed { content, .. } => content.len() as u64,
+            _ => 64,
+        }
+    }
+
+    /// This record's footprint in the atomic journal frame a staged
+    /// install unit's `Commit` re-emits it into (#2387): the larger of its
+    /// serialized length (under `serde`) and
+    /// [`Event::install_record_approx_bytes`], plus the per-record journal
+    /// framing. Deterministic, so every replica tracks the same staged
+    /// total.
+    pub fn install_record_frame_bytes(&self) -> u64 {
+        let bytes = self.install_record_approx_bytes();
+        #[cfg(feature = "serde")]
+        let bytes = bytes.max(serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64));
+        bytes.saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
+    }
+
     /// Whether this event is one of the loss-lifecycle variants the #1608
     /// settlement backfill folds (`OrphanStampSuperseded`,
     /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
@@ -2848,9 +3063,13 @@ impl Event {
             | Event::MessageSubscriptionResumed { .. }
             | Event::MessageCorrelationSettled { .. }
             | Event::MessageCorrelationReceiptSettled { .. }
+            | Event::StartInstanceDispatchDelivered { .. }
+            | Event::StartInstanceDispatchAcknowledged { .. }
+            | Event::StartInstanceDispatchSettled { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
+            | Event::StartDispatchAckActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -2863,8 +3082,14 @@ impl Event {
             | Event::ClusterVariableDeleted { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
+            | Event::DeploymentInstallStaged { .. }
+            | Event::DeploymentInstallStagingCleared {}
+            | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
+            | Event::ResourceDeletionFenceReleasedThrough { .. }
+            | Event::ResourceDeletionReleaseQueued { .. }
+            | Event::ResourceDeletionReleaseAcked { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -2952,6 +3177,8 @@ impl Event {
                 | Event::MessageCorrelationSettled { .. }
                 | Event::MessageSubscriptionClosing { .. }
                 | Event::StartInstanceDispatched { .. }
+                | Event::StartInstanceDispatchDelivered { .. }
+                | Event::StartInstanceDispatchAcknowledged { .. }
                 | Event::MessageStartLockReleaseDispatched { .. }
         )
     }
@@ -3074,11 +3301,28 @@ impl Event {
             | Event::MessageCorrelationAcknowledged { partition, .. }
             | Event::MessageSubscriptionResumed { partition, .. }
             | Event::MessageCorrelationSettled { partition, .. }
+            | Event::StartInstanceDispatchDelivered { partition, .. }
+            | Event::StartInstanceDispatchSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition }
+            | Event::DeploymentInstallStagingActivated { partition }
+            | Event::StartDispatchAckActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
-            | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
+            | Event::ResourceDeletionFenceChanged { partition, .. }
+            | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
+            | Event::ResourceDeletionReleaseQueued { partition, .. }
+            | Event::ResourceDeletionReleaseAcked { partition, .. } => *partition,
+            // The acknowledgement is recorded on the SENDER, which minted the
+            // delivery key; `partition` names the target (r4786571419).
+            Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
+                crate::state::partition_of(*delivery_key)
+            }
+            // A dispatch is retained on the SENDER, which minted its delivery
+            // key (r4788183702); a legacy record (`0`) carries no such key.
+            Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+                crate::state::partition_of(*delivery_key)
+            }
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the
@@ -3178,6 +3422,13 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            // Staged install records (#2387) carry the keys of the records
+            // they stage, exactly as the published records will.
+            Event::DeploymentInstallStaged { records, .. } => {
+                for record in records {
+                    m = m.max(record.max_key());
+                }
+            }
             // Routes with the deploy it undoes (the deployment partition); a
             // non-minting record, so it never advances the allocator.
             Event::ResourceDeleted { resource_key, .. } => m = m.max(*resource_key),

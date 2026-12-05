@@ -655,6 +655,51 @@ impl Engine {
             .collect()
     }
 
+    /// The keyed cross-partition start dispatches this (sender) partition
+    /// emitted whose delivery the target has not yet acknowledged (#2404),
+    /// rebuilt from durable state as the exact
+    /// [`Event::StartInstanceDispatched`] originally emitted. The host
+    /// re-drives these, so a dispatch held only in memory when the sender
+    /// restarted (or lost leadership) is not lost; the target deduplicates by
+    /// delivery key and answers every delivery with
+    /// [`Event::StartInstanceDispatchDelivered`]. Ordered by delivery key.
+    pub fn pending_start_dispatches(&self) -> Vec<Event> {
+        self.state
+            .pending_start_dispatches
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the keyed start dispatch `delivery_key` is still awaiting its
+    /// target's acknowledgement on this (sender) partition (#2404). The host
+    /// checks it before every delivery attempt, so a queued or late retry of a
+    /// dispatch already acknowledged — whose target dedup entry may since be
+    /// unpinned and evicted — is never delivered again (r4786571325).
+    pub fn is_start_dispatch_pending(&self, delivery_key: Key) -> bool {
+        self.state
+            .pending_start_dispatches
+            .contains_key(&delivery_key)
+    }
+
+    /// The receipts this (target) partition gave to keyed start dispatches
+    /// whose sender has not yet acknowledged them (#2404): every pinned
+    /// start-dispatch ledger entry, rebuilt as the exact
+    /// [`Event::StartInstanceDispatchDelivered`] that answered it. The host
+    /// re-drives these, so a lost receipt or a lost
+    /// [`Event::StartInstanceDispatchAcknowledged`] can never pin an entry
+    /// forever: the sender answers every receipt. Ordered by applied order.
+    pub fn pending_start_dispatch_receipts(&self) -> Vec<Event> {
+        self.state
+            .routed_deliveries
+            .unacknowledged_start_dispatches()
+            .map(|delivery_key| Event::StartInstanceDispatchDelivered {
+                delivery_key,
+                partition: self.partition_id,
+            })
+            .collect()
+    }
+
     /// The answers this (instance) partition gave to ack-paced deliveries
     /// whose settlement it has not yet seen (#1949): every pinned receipt,
     /// rebuilt as the exact [`Event::MessageCorrelationAcknowledging`] that

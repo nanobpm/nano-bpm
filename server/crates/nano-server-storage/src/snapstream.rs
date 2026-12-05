@@ -40,6 +40,8 @@
 //! ```text
 //! {"format_version":3,"incarnation":…,"engine_fingerprint":"…"}\n   (header)
 //! {"covered_events":…,"control":{…}}\n                              (control frame)
+//!   — or, once the stage latch is set (#2404), the same frame keyed
+//!   `"latched_control"` instead of `"control"`, so pre-#2404 readers refuse it
 //! {"instances":[<InstanceSnapshot>, …]}\n                           (chunk frame, ×N)
 //! {"instances":[],"end":true}\n                                     (terminal frame)
 //! ```
@@ -85,10 +87,29 @@ pub(crate) struct InstanceChunk {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlFrame {
     covered_events: u64,
+    /// Written as [`LATCHED_CONTROL_KEY`] once the engine has recorded the
+    /// `start-dispatch-ack-v1` latch (#2404), see [`LatchedControlFrame`].
+    #[serde(alias = "latched_control")]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
     /// `seglog::PersistedSnapshot::base_id`. Additive: absent decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_id: Option<u64>,
+}
+
+/// The post-latch control frame shape (#2404). Identical to [`ControlFrame`]
+/// except that the engine skeleton is keyed `latched_control` instead of
+/// `control`. A pre-#2404 reader requires the `control` key, so it REFUSES a
+/// post-latch snapshot (missing field) instead of silently dropping the latch,
+/// the pending dispatches and the dedup pins. This is the rollback fence for
+/// the Raft snapshot path, whose readers (`restore_from_current_snapshot`,
+/// `install_snapshot_inner`) skip the envelope header without checking its
+/// version; the seglog path is fenced by the header version as well.
+#[derive(serde::Serialize)]
+struct LatchedControlFrame<'a> {
+    covered_events: u64,
+    latched_control: &'a EngineSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
     base_id: Option<u64>,
 }
 
@@ -255,14 +276,25 @@ where
     // Header (always-parseable envelope line) then the control frame.
     w.write_all(header_line.as_bytes())?;
     w.write_all(b"\n")?;
-    serde_json::to_writer(
-        &mut w,
-        &ControlFrame {
-            covered_events,
-            control,
-            base_id,
-        },
-    )
+    if control.state.start_dispatch_ack_latched {
+        serde_json::to_writer(
+            &mut w,
+            &LatchedControlFrame {
+                covered_events,
+                latched_control: &control,
+                base_id,
+            },
+        )
+    } else {
+        serde_json::to_writer(
+            &mut w,
+            &ControlFrame {
+                covered_events,
+                control,
+                base_id,
+            },
+        )
+    }
     .map_err(into_invalid_data)?;
     w.write_all(b"\n")?;
 
@@ -1196,6 +1228,51 @@ mod tests {
             assert_eq!(map.get(&0).map(|(c, _)| *c), Some(5));
             assert_eq!(bases.get(&0).copied(), base_id);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// #2404 rollback fence for the Raft snapshot path: a post-latch snapshot
+    /// keys its control skeleton `latched_control`, which a pre-#2404 reader
+    /// (whose `ControlFrame` requires `control` and whose Raft readers skip the
+    /// header version) refuses, while this build still reads it. An unlatched
+    /// snapshot keeps the `control` key so an old member installs it mid-roll.
+    #[test]
+    fn latched_control_frame_is_refused_by_the_pre_latch_reader() {
+        /// Byte-for-byte the pre-#2404 control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreLatchControlFrame {
+            covered_events: u64,
+            control: EngineSnapshot,
+        }
+        for latched in [false, true] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            snap.state.start_dispatch_ack_latched = latched;
+            let path = tmp_path(if latched { "latched" } else { "unlatched" });
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            let old = serde_json::from_str::<PreLatchControlFrame>(control_line);
+            assert_eq!(old.is_err(), latched, "old reader must refuse iff latched");
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(restored.state.start_dispatch_ack_latched, latched);
+            assert_eq!(restored.state.instances.len(), 3);
+            let _ = std::fs::remove_file(&path);
         }
     }
 

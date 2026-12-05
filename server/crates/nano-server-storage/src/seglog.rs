@@ -98,7 +98,7 @@ pub fn journal_compress_from_env() -> bool {
 /// at one byte — which lets a single segment freely interleave the two (the
 /// compression flag can flip across a restart while the same active segment is
 /// still open).
-const FRAME_MAGIC: u8 = 0x1E;
+pub(crate) const FRAME_MAGIC: u8 = 0x1E;
 /// Frame carries the batch verbatim (compression declined but framing kept).
 const CODEC_RAW: u8 = 0;
 /// Frame body is raw-deflate (mirrors the Raft wire codec in `raft_net.rs`).
@@ -113,12 +113,12 @@ const CODEC_DEFLATE_CRC: u8 = 3;
 /// Frame header: `magic(1) | codec(1) | raw_len(u32 LE) | comp_len(u32 LE)`,
 /// followed — for the checksummed codecs only — by [`FRAME_CRC_LEN`] bytes of
 /// CRC-32 (LE) over the frame's PLAINTEXT.
-const FRAME_HEADER_LEN: usize = 10;
+pub(crate) const FRAME_HEADER_LEN: usize = 10;
 /// Length of the plaintext CRC-32 trailing a checksummed codec's header.
 const FRAME_CRC_LEN: usize = 4;
 
 /// Whether `codec` carries a plaintext CRC-32 after its header.
-fn codec_has_crc(codec: u8) -> bool {
+pub(crate) fn codec_has_crc(codec: u8) -> bool {
     matches!(codec, CODEC_RAW_CRC | CODEC_DEFLATE_CRC)
 }
 
@@ -172,8 +172,10 @@ fn frame_compress(buf: &[u8], events: u64) -> Option<Vec<u8>> {
 }
 
 /// The largest payload one atomic frame can carry: the frame header stores the
-/// payload lengths as `u32`.
-pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize = u32::MAX as usize;
+/// payload lengths as `u32`. Derived from engine-core's single source of truth,
+/// which also bounds a staged install unit's `Commit` frame (#2387).
+pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize =
+    nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES as usize;
 
 /// Frames `buf` (newline-terminated records) as ONE all-or-nothing journal
 /// record (#1405): the reader ([`decode_segment_bytes`]) drops a torn frame
@@ -184,7 +186,21 @@ pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize = u32::MAX as usize;
 /// `buf` exceeds [`MAX_ATOMIC_FRAME_BYTES`] — the caller must fail closed
 /// rather than split the entry across non-atomic writes.
 pub(crate) fn frame_atomic(buf: &[u8], events: u64, compress: bool) -> io::Result<Vec<u8>> {
-    frame_atomic_capped(buf, events, compress, MAX_ATOMIC_FRAME_BYTES)
+    #[cfg(test)]
+    let cap = TEST_FRAME_CAP
+        .with(|c| c.get())
+        .unwrap_or(MAX_ATOMIC_FRAME_BYTES);
+    #[cfg(not(test))]
+    let cap = MAX_ATOMIC_FRAME_BYTES;
+    frame_atomic_capped(buf, events, compress, cap)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`frame_atomic`]'s cap on the current thread, so a
+    /// caller's oversized-batch refusal path is testable without a 4 GiB buffer.
+    pub(crate) static TEST_FRAME_CAP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// [`frame_atomic`] with an explicit size cap (testable without a 4 GiB buffer).
@@ -1487,14 +1503,23 @@ fn engine_fingerprint() -> String {
 }
 
 /// Serializes the always-parseable snapshot envelope header for `dir` as a
-/// single-line JSON string (no trailing newline), at the current
-/// [`SNAPSHOT_FORMAT_VERSION`]. Used by the streaming/sidecar snapshot writer
-/// (#1337), which frames the header on its own line before the control + chunk
-/// frames; the shape is fixed for all time so any reader can learn the
-/// `format_version` before attempting the body.
-pub fn snapshot_envelope_header_line(dir: &Path) -> io::Result<String> {
+/// single-line JSON string (no trailing newline). Used by the streaming/sidecar
+/// snapshot writer (#1337), which frames the header on its own line before the
+/// control + chunk frames; the shape is fixed for all time so any reader can
+/// learn the `format_version` before attempting the body.
+///
+/// `start_dispatch_ack_latched` is whether ANY engine the snapshot holds has
+/// recorded the `start-dispatch-ack-v1` latch (#2404). It selects the written
+/// version through [`nanobpmn_engine_core::snapshot_format_version`]: the
+/// current [`SNAPSHOT_FORMAT_VERSION`] once latched (a rolled-back binary then
+/// refuses the post-latch data), the previous one before, so an old member of a
+/// mixed-version cluster can still install it mid-roll.
+pub fn snapshot_envelope_header_line(
+    dir: &Path,
+    start_dispatch_ack_latched: bool,
+) -> io::Result<String> {
     let header = SnapshotHeader {
-        format_version: SNAPSHOT_FORMAT_VERSION,
+        format_version: nanobpmn_engine_core::snapshot_format_version(start_dispatch_ack_latched),
         incarnation: read_or_init_incarnation(dir)?,
         engine_fingerprint: engine_fingerprint(),
     };
@@ -2235,7 +2260,8 @@ fn write_snapshot_parts(
     covered_events: u64,
 ) -> io::Result<()> {
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
-    let header_line = snapshot_envelope_header_line(dir)?;
+    let header_line =
+        snapshot_envelope_header_line(dir, capture.control.state.start_dispatch_ack_latched)?;
     let base_id = floor_stamp(dir, None, covered_events)?;
     crate::snapstream::write_streaming_snapshot_from_stores(
         &final_path,
@@ -3004,7 +3030,10 @@ fn write_multi_snapshot_streaming_based(
     base_ids: &crate::snapstream::MultiBaseIds,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
-    let header_line = snapshot_envelope_header_line(dir)?;
+    let latched = entries
+        .iter()
+        .any(|(_, _, capture, ..)| capture.control.state.start_dispatch_ack_latched);
+    let header_line = snapshot_envelope_header_line(dir, latched)?;
     crate::snapstream::write_multi_streaming_snapshot(&final_path, &header_line, entries, base_ids)
 }
 
@@ -4120,7 +4149,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    use nanobpmn_engine_core::{Command, ProcessBuilder};
+    use nanobpmn_engine_core::{
+        Command, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
+    };
 
     use super::*;
 
@@ -4557,7 +4588,9 @@ mod tests {
         let mut lines = text.lines();
         let header = lines.next().expect("header line");
         assert!(
-            header.contains(&format!("\"format_version\":{SNAPSHOT_FORMAT_VERSION}")),
+            header.contains(&format!(
+                "\"format_version\":{PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION}"
+            )),
             "chunked framing header at the current format version, got: {header}"
         );
         let control = lines.next().expect("control frame");
@@ -4681,7 +4714,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let mut vars0 = std::collections::BTreeMap::new();
             vars0.insert("data".to_string(), Value::Str("p0-payload".to_string()));
@@ -5099,7 +5132,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Each partition: original report, retry, quarantine, resolve —
             // a legacy resolved loss episode per partition.
@@ -5472,7 +5505,7 @@ mod tests {
 
             // Deploy on partition 0, replicate the definition in-memory to p1.
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -5563,7 +5596,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
             let _ = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let _ = j1.apply_synced(Command::create_instance("demo")).unwrap();
 
@@ -5621,7 +5654,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Pre-snapshot instance on partition 0.
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
@@ -5703,7 +5736,7 @@ mod tests {
             j1.set_varstore(Arc::clone(&varstore));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Create with initial variables, then merge a second batch — all
             // BEFORE the checkpoint (so they live only in the store + control
@@ -5815,7 +5848,7 @@ mod tests {
             j1.set_varstore(Arc::clone(&varstore));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // One instance per partition, then a lean checkpoint on both so the
             // post-checkpoint spills below are genuinely PENDING (never promoted).
@@ -5972,7 +6005,7 @@ mod tests {
             j0.set_spill(spill, 0);
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
             let mut vars = std::collections::BTreeMap::new();
             vars.insert(
                 "data".to_string(),
@@ -6069,8 +6102,9 @@ mod tests {
             // Durable copy on the first-owned partition (tagged 1, keyed 0);
             // in-memory on the rest. Dropping the writer at block end flushes it.
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
-            j2.install_deployment(&deploy_events);
+            j2.install_deployment(&deploy_events).unwrap();
 
             let e1 = j1.apply_synced(Command::create_instance("demo")).unwrap();
             let inst1 = e1.iter().find_map(|e| e.instance_key()).unwrap();
@@ -6145,6 +6179,7 @@ mod tests {
             j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j1.set_exporter(tx, Arc::new(AtomicU64::new(0)));
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
             let _ = j1.snapshot_and_rotate().expect("flush via rotate");
         }
@@ -6206,6 +6241,7 @@ mod tests {
         let deletion = Event::ResourceDeleted {
             resource_key,
             kind: nanobpmn_engine_core::DeletedResourceKind::Resource,
+            delete_history: false,
         };
         let mut tagged: Vec<(u64, Event)> = deployed.iter().map(|e| (1, e.clone())).collect();
         tagged.push((1, deletion.clone()));
@@ -6302,8 +6338,9 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j2.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
-            j2.install_deployment(&deploy_events);
+            j2.install_deployment(&deploy_events).unwrap();
             let seg = Arc::clone(&recovery.shared);
             let (snap1, covered1) = j1.snapshot_and_rotate().expect("flush via rotate");
             if compact_and_migrate {
@@ -6980,6 +7017,8 @@ mod tests {
             .apply_synced(Command::DeleteResource {
                 resource_key: v2,
                 distributed: None,
+                attempt: 0,
+                delete_history: false,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();
@@ -7137,6 +7176,43 @@ mod tests {
             .expect("loader error must carry a typed SnapshotLoadError")
     }
 
+    /// #2404: once the `start-dispatch-ack-v1` latch is recorded, local and
+    /// combined snapshots are written at the current format, which a
+    /// pre-#2404 build (newest readable format
+    /// `PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`) refuses as a
+    /// `FormatMismatch` instead of silently dropping the latch and the
+    /// pending dispatches. An unlatched snapshot stays at the previous format
+    /// (see `envelope_round_trips_and_stamps_header`), so an old member of a
+    /// mixed cluster can still install it mid-roll.
+    #[test]
+    fn start_dispatch_ack_latched_snapshot_is_written_at_the_current_format() {
+        const { assert!(SNAPSHOT_FORMAT_VERSION > PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION) };
+        let dir = temp_dir("envelope-start-dispatch-latched");
+        fs::create_dir_all(&dir).unwrap();
+        let mut latched = demo_snapshot();
+        latched.state.start_dispatch_ack_latched = true;
+
+        write_snapshot(&dir, latched.clone(), 3).expect("write");
+        assert_eq!(
+            peek_snapshot_format_version(&snap_path(&dir, 3)).unwrap(),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let (loaded, _) = load_latest_snapshot(&dir).expect("load").expect("present");
+        assert!(loaded.state.start_dispatch_ack_latched);
+
+        // Combined snapshot: ONE latched partition makes the file post-latch.
+        write_multi_snapshot(&dir, vec![(0, 4, demo_snapshot()), (1, 6, latched)])
+            .expect("write multi");
+        assert_eq!(
+            peek_snapshot_format_version(&dir.join(MULTI_SNAP_NAME)).unwrap(),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let map = load_multi_snapshot(&dir).expect("load").expect("present");
+        assert!(map.get(&1).unwrap().1.state.start_dispatch_ack_latched);
+        assert!(!map.get(&0).unwrap().1.state.start_dispatch_ack_latched);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// GREEN: a snapshot round-trips through the envelope, and the header stamps
     /// the current format version, a non-zero incarnation, and a build
     /// fingerprint — all readable without touching the payload body.
@@ -7150,7 +7226,11 @@ mod tests {
         // The on-disk file is `header-line \n payload`.
         let bytes = fs::read(snap_path(&dir, covered)).unwrap();
         let (header, payload) = parse_envelope(&bytes).expect("parse header");
-        assert_eq!(header.format_version, SNAPSHOT_FORMAT_VERSION);
+        // Not latched (#2404): the format an old member still reads.
+        assert_eq!(
+            header.format_version,
+            PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
+        );
         assert_ne!(header.incarnation, 0, "incarnation must be populated");
         assert!(
             header
@@ -7996,7 +8076,7 @@ mod tests {
         let path = snap_path(&dir, recovery.total_events);
         assert_eq!(
             peek_snapshot_format_version(&path).unwrap(),
-            Some(SNAPSHOT_FORMAT_VERSION),
+            Some(PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION),
             "the migrator rewrote a v3 snapshot"
         );
         let text = fs::read_to_string(&path).unwrap();
@@ -8333,7 +8413,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -8412,7 +8492,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -8581,7 +8661,7 @@ mod tests {
         assert_eq!(map.get(&1).unwrap().0, 6);
         assert_eq!(
             peek_snapshot_format_version(&dir.join(MULTI_SNAP_NAME)).unwrap(),
-            Some(SNAPSHOT_FORMAT_VERSION)
+            Some(PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION)
         );
 
         // Overwrite with a future-version header + valid payload.
@@ -9121,7 +9201,7 @@ mod tests {
                 j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
                 let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-                j1.install_deployment(&deploy_events);
+                j1.install_deployment(&deploy_events).unwrap();
                 let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
                 let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
                 let e1 = j1.apply_synced(Command::create_instance("demo")).unwrap();

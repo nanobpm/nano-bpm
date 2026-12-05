@@ -8,13 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
-    limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
-    RunToCompletion, Step, StepDriver,
+    install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
+    publication_decision, resource_deletion, start_dispatch, start_message_guard, step_guard,
+    Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
 use crate::model::{ElementId, ElementKind, IncomingFlow, ProcessDefinition, SequenceFlow, Value};
+use crate::state::start_dispatch_dedup;
 use crate::state::{self, Key, ProcessInstanceState};
 
 impl Engine {
@@ -121,8 +122,16 @@ impl Engine {
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
+        // #2404: record the start-dispatch-ack latch on any command applied
+        // under an enabling envelope, not only on a start dispatch.
+        self.start_dispatch_ack_active(log);
         self.emit_pending_correlation_ack(log);
-        self.emit_remote_buffered_delivery_activation(log);
+        // An install command's frame carries its records alone (#2387): the
+        // latch is left for the next command, whose envelope then re-arms
+        // the backlog scan the latch would otherwise end.
+        if !self.defer_gate_follow_ons {
+            self.emit_remote_buffered_delivery_activation(log);
+        }
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the
         // cascade reads (#1827): a write path that bypassed it fails here.
@@ -138,6 +147,7 @@ impl Engine {
     pub(super) fn clear_command_scratch(&mut self) {
         self.operation_reference = None;
         self.terminal_deadline_stamps.clear();
+        self.defer_gate_follow_ons = false;
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
@@ -214,10 +224,18 @@ impl Engine {
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
+        // A staged install `Commit` re-emits its whole unit into ONE atomic
+        // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
+        // no install command may append unbudgeted follow-on events: the
+        // gate-opening backlog deliveries go to the next command instead.
+        self.defer_gate_follow_ons = matches!(
+            command,
+            Command::InstallDeployment { stage, .. } if !stage.is_publish()
+        );
         // The gate just opened (#1949): offer every open REMOTE subscription
         // that opened while it was closed its backlog on this command's
         // quiescent pass (the flag is cleared once the command applies).
-        if self.remote_backlog_scan_pending {
+        if self.remote_backlog_scan_pending && !self.defer_gate_follow_ons {
             let partition_id = self.partition_id;
             let remote_open: Vec<Key> = self
                 .state
@@ -3141,6 +3159,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3272,6 +3291,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3547,6 +3567,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: true,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3806,6 +3827,8 @@ impl Engine {
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                delete_history,
+                ..
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
@@ -3814,34 +3837,65 @@ impl Engine {
                 if resource_deletion::distributed_step(tombstoned)
                     == resource_deletion::DeletionStep::Delete
                 {
-                    self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeleted {
+                            resource_key,
+                            kind,
+                            delete_history,
+                        },
+                    );
                 }
             }
 
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             } => {
-                // Gather (#2279): the tombstone, the held fence and the live
-                // instances of the definition resident on this partition at
-                // this log position.
+                // Gather (#2279, #2447): the tombstone, the held fence and its
+                // attempt, the released high-water mark and the live instances
+                // of the definition resident on this partition at this log
+                // position.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-                let fenced = self.state.deletion_fenced_resources.contains(&resource_key);
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
                 if release {
-                    if resource_deletion::release_emits(fenced) {
+                    if !tombstoned && resource_deletion::release_emits(held, released, attempt) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
                                 partition: self.partition_id,
                                 resource_key,
                                 fenced: false,
+                                attempt,
                             },
                         );
+                        // On the deployment partition this release is the
+                        // attempt's logged abort: the releases it owes every
+                        // other partition are queued in the same command, so
+                        // they are durable the moment the abort is (#2447).
+                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                            let mut target = 1;
+                            while target < self.num_partitions {
+                                self.emit(
+                                    &mut log,
+                                    Event::ResourceDeletionReleaseQueued {
+                                        partition: self.partition_id,
+                                        resource_key,
+                                        target,
+                                        through: attempt,
+                                        tombstone: false,
+                                    },
+                                );
+                                target += 1;
+                            }
+                        }
                     }
                 } else {
                     let live = self.state.live_instances_of_definition(resource_key);
                     // Decide: the pure kernel.
-                    match resource_deletion::fence_step(tombstoned, fenced, live) {
+                    match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
                         resource_deletion::FenceStep::RejectLiveInstances => {
                             return Err(EngineError::ResourceHasLiveInstances {
                                 resource_key,
@@ -3855,19 +3909,118 @@ impl Engine {
                                     partition: self.partition_id,
                                     resource_key,
                                     fenced: true,
+                                    attempt,
                                 },
                             );
                         }
                         resource_deletion::FenceStep::AlreadyFenced
+                        | resource_deletion::FenceStep::Stale
                         | resource_deletion::FenceStep::AlreadyDeleted => {}
                     }
+                }
+            }
+
+            Command::BeginResourceDeletion { resource_key } => {
+                // Gather (#2447): as for a fence, on the deployment partition.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                // An unknown key opens no attempt (#2447 review): its abort
+                // would leave released-attempt entries that only a tombstone
+                // clears, so distinct unknown keys would grow state forever.
+                // A tombstoned key still begins (retries re-drive the copies).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return Err(EngineError::ResourceNotFound { resource_key });
+                }
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                let attempt = resource_deletion::next_attempt(held, released);
+                let live = self.state.live_instances_of_definition(resource_key);
+                // Decide: the pure kernel. A fresh attempt is never stale.
+                match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
+                    resource_deletion::FenceStep::RejectLiveInstances => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
+                    }
+                    resource_deletion::FenceStep::Fence => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionFenceChanged {
+                                partition: self.partition_id,
+                                resource_key,
+                                fenced: true,
+                                attempt,
+                            },
+                        );
+                    }
+                    resource_deletion::FenceStep::AlreadyFenced
+                    | resource_deletion::FenceStep::Stale
+                    | resource_deletion::FenceStep::AlreadyDeleted => {}
+                }
+            }
+
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through,
+            } => {
+                // Gather (#2447): the tombstone, the held fence and the
+                // released high-water mark at this log position.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                // Decide: the pure kernel.
+                if !tombstoned && resource_deletion::release_through_emits(held, released, through)
+                {
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeletionFenceReleasedThrough {
+                            partition: self.partition_id,
+                            resource_key,
+                            through,
+                        },
+                    );
+                }
+            }
+
+            Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through,
+                tombstone,
+            } => {
+                // Gather (#2447): the owed outbox entry; decide: the kernel.
+                let owed = self.state.deletion_release_owed(resource_key, target);
+                if resource_deletion::outbox_ack_clears(owed, through, tombstone) {
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeletionReleaseAcked {
+                            partition: self.partition_id,
+                            resource_key,
+                            target,
+                            through,
+                            tombstone,
+                        },
+                    );
                 }
             }
 
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                delete_history,
+                attempt,
             } => {
+                // An attempt aborted on this (the deployment) partition
+                // refuses its deciding entry (#2447): the other partitions'
+                // fences are being released, so it must never delete.
+                if !resource_deletion::decide_admitted(
+                    self.state.deletion_fence_held_attempt(resource_key),
+                    self.state.deletion_fence_released_attempt(resource_key),
+                    attempt,
+                ) && !self.state.deleted_resources.contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                }
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
                 let kind = self.state.deployed_resource_kind(resource_key);
@@ -3880,7 +4033,33 @@ impl Engine {
                 // Decide: the pure kernel.
                 match (resource_deletion::deletion_step(kind, live), kind) {
                     (resource_deletion::DeletionStep::Delete, Some(kind)) => {
-                        self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeleted {
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
+                        // The deletion copies every other partition is owed
+                        // are queued with the decision itself (#2447), so a
+                        // crash before the fan-out never strands a fence.
+                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                            let mut target = 1;
+                            while target < self.num_partitions {
+                                self.emit(
+                                    &mut log,
+                                    Event::ResourceDeletionReleaseQueued {
+                                        partition: self.partition_id,
+                                        resource_key,
+                                        target,
+                                        through: attempt,
+                                        tombstone: true,
+                                    },
+                                );
+                                target += 1;
+                            }
+                        }
                     }
                     (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
                         return Err(EngineError::ResourceHasLiveInstances {
@@ -3926,12 +4105,70 @@ impl Engine {
                 }
             }
 
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
                 // Every carried deployment record, unconditionally (#2284): the
-                // emitted events depend on the command alone, so every replica
-                // journals the same records whatever it already holds.
-                for event in events {
-                    if event.is_deployment() {
+                // emitted events depend on the command and the log-derived
+                // staging buffer alone, so every replica journals the same
+                // records whatever definitions it already holds.
+                let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
+                // Gather (the staging buffer and its unit), then decide: the
+                // pure kernel. A batch of a unit other than the staged one
+                // stages and publishes nothing (#2387).
+                let step = install_stage::install_step(
+                    stage,
+                    !self.state.staged_deployment_install.is_empty()
+                        || self.state.staged_deployment_install_unit != 0,
+                    self.state.staged_deployment_install_unit,
+                    self.state.staged_deployment_install_seq,
+                );
+                // The unit's `Commit` re-emits every staged record into ONE
+                // atomic journal frame, so refuse a staged batch that would
+                // grow the unit past what that frame can carry (#2387).
+                if step.stage_carried || step.publish_staged {
+                    let staged_bytes = if step.publish_staged
+                        || matches!(stage, install_stage::InstallStage::Continue { .. })
+                    {
+                        self.state.staged_deployment_install_bytes
+                    } else {
+                        0
+                    };
+                    let carried_bytes = carried
+                        .iter()
+                        .map(Event::install_record_frame_bytes)
+                        .fold(0u64, u64::saturating_add);
+                    if !install_stage::staged_total_fits(staged_bytes, carried_bytes) {
+                        return Err(EngineError::StagedInstallTooLarge {
+                            staged_bytes,
+                            carried_bytes,
+                            limit: install_stage::MAX_STAGED_INSTALL_BYTES,
+                        });
+                    }
+                }
+                if step.discard_staged {
+                    self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                }
+                if step.stage_carried {
+                    // A staged unit publishes only on its commit batch (#2387),
+                    // so a create between batches never sees part of it. Every
+                    // accepted staged batch emits (even empty) so the buffer
+                    // takes its unit id and advances its position.
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStaged {
+                            records: carried,
+                            unit: stage.unit(),
+                            seq: stage.seq(),
+                        },
+                    );
+                } else if step.publish_carried {
+                    if step.publish_staged {
+                        let staged = self.state.staged_deployment_install.clone();
+                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                        for event in staged {
+                            self.emit(&mut log, event);
+                        }
+                    }
+                    for event in carried {
                         self.emit(&mut log, event);
                     }
                 }
@@ -4742,13 +4979,61 @@ impl Engine {
                 message_start,
                 delivery_key,
                 source_definition_key,
+                ack_protocol,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered dispatch
-                // whose `delivery_key` this partition already recorded is
-                // acknowledged WITHOUT minting a second process instance — the
-                // lost-ack duplicate the re-drive would otherwise create.
-                if delivery_key != 0 && self.state.routed_deliveries.contains(delivery_key) {
-                    return Ok((log, queue));
+                // is acknowledged WITHOUT minting a second process instance.
+                // The decision is the pure `start_dispatch::receive_gate`
+                // kernel (#2452): a duplicate is re-acknowledged (#2404) only
+                // past the `start-dispatch-ack-v1` latch, so before it the
+                // previous release's (silent) dedup runs unchanged; an
+                // `ack_protocol` dispatch reaching a partition that cannot pin
+                // its dedup entry is rejected retryably, recording nothing,
+                // so the sender's re-drive delivers it once the protocol
+                // activates here. The not-yet-latched check records no latch:
+                // a later validation error discards this command's events, so
+                // a latch applied here would stay set live with no journaled
+                // activation (r4792555115). `receipt_plan` below records it.
+                // A late copy below the sender's low watermark (#2501) is a
+                // duplicate too, even once its ledger entry is evicted
+                // (`start_dispatch_dedup::dispatch_gate`).
+                let already_recorded = start_dispatch_dedup::dispatch_gate(
+                    delivery_key,
+                    ack_protocol,
+                    self.state.routed_deliveries.contains(delivery_key),
+                    self.state
+                        .start_dispatch_watermarks
+                        .get(&crate::partition_of(delivery_key))
+                        .copied()
+                        .unwrap_or(0),
+                ) == start_dispatch_dedup::DispatchGate::Duplicate;
+                match start_dispatch::receive_gate(
+                    delivery_key != 0,
+                    already_recorded,
+                    ack_protocol,
+                    self.start_dispatch_ack_envelope,
+                    self.state.start_dispatch_ack_latched,
+                ) {
+                    start_dispatch::ReceiveGate::Duplicate {
+                        record_activation,
+                        reack,
+                    } => {
+                        self.record_start_dispatch_latch(&mut log, record_activation);
+                        if reack {
+                            self.emit(
+                                &mut log,
+                                Event::StartInstanceDispatchDelivered {
+                                    delivery_key,
+                                    partition: self.partition_id,
+                                },
+                            );
+                        }
+                        return Ok((log, queue));
+                    }
+                    start_dispatch::ReceiveGate::RejectAckPending => {
+                        return Err(EngineError::StartDispatchAckPending { delivery_key });
+                    }
+                    start_dispatch::ReceiveGate::Proceed => {}
                 }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
@@ -4867,7 +5152,17 @@ impl Engine {
                         message_start,
                     );
                 }
-                if delivery_key != 0 {
+                // The acknowledgement protocol (#2404) runs only past the
+                // replicated `start-dispatch-ack-v1` latch, so a mixed-version
+                // cluster journals the previous release's events for the same
+                // command (`start_dispatch::receipt_plan`, #2452).
+                let plan = start_dispatch::receipt_plan(
+                    delivery_key != 0,
+                    self.start_dispatch_ack_envelope,
+                    self.state.start_dispatch_ack_latched,
+                );
+                self.record_start_dispatch_latch(&mut log, plan.record_activation);
+                if plan.record_delivery {
                     self.emit(
                         &mut log,
                         Event::RoutedDeliveryRecorded {
@@ -4875,6 +5170,94 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: None,
                             close_tombstone: false,
+                            // Pinned until the sender acknowledges the
+                            // receipt: it re-drives the dispatch until then,
+                            // so the dedup entry must outlive the cap (#2404).
+                            awaiting_ack: plan.awaiting_ack,
+                        },
+                    );
+                }
+                if plan.emit_receipt {
+                    // Tell the sender to stop re-driving it (#2404).
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchDelivered {
+                            delivery_key,
+                            partition: self.partition_id,
+                        },
+                    );
+                }
+            }
+
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                // Every receipt is answered, pending or not: the target
+                // re-drives its receipt until the answer settles its pinned
+                // dedup entry, so a lost answer must be re-sent. The apply
+                // drops the dispatch from the pending set (a no-op once
+                // already acknowledged). A key not minted here is foreign
+                // and ignored.
+                if start_dispatch::answers_receipt(
+                    delivery_key != 0,
+                    crate::partition_of(delivery_key) == self.partition_id,
+                ) {
+                    // The watermark the target may reject late copies below
+                    // (#2501), as of this acknowledgement. The keys are
+                    // ordered and the kernel excludes only the acknowledged
+                    // key, so the two smallest suffice: this bounds the work
+                    // per receipt instead of scanning the whole pending set.
+                    let pending: Vec<Key> = self
+                        .state
+                        .pending_start_dispatches
+                        .keys()
+                        .take(2)
+                        .copied()
+                        .collect();
+                    let low_watermark = start_dispatch_dedup::low_watermark(
+                        &pending,
+                        delivery_key,
+                        self.peek_next_key(),
+                    );
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchAcknowledged {
+                            delivery_key,
+                            partition,
+                            low_watermark,
+                        },
+                    );
+                }
+            }
+
+            Command::SettleStartInstanceDispatch {
+                delivery_key,
+                low_watermark,
+            } => {
+                // Only a still-pinned entry is settled, and only when the
+                // settlement unpins it or raises the sender's watermark
+                // (#2501): a duplicate settlement is a no-op.
+                let watermark = self
+                    .state
+                    .start_dispatch_watermarks
+                    .get(&crate::partition_of(delivery_key))
+                    .copied()
+                    .unwrap_or(0);
+                if start_dispatch_dedup::settlement_changes(
+                    start_dispatch::settles(
+                        self.state.routed_deliveries.is_awaiting_ack(delivery_key),
+                    ),
+                    delivery_key,
+                    low_watermark,
+                    watermark,
+                ) {
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchSettled {
+                            delivery_key,
+                            partition: self.partition_id,
+                            low_watermark,
                         },
                     );
                 }
@@ -5200,6 +5583,17 @@ impl Engine {
                 // strand a leader-local activation it never saw.
                 if lenient {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
+                }
+            }
+            Command::ActivateDeploymentInstallStaging {} => {
+                // One-way (#2387): the latch is recorded once; a repeat is a
+                // no-op, so a re-proposal after a lost ack is harmless.
+                if !self.state.staged_deployment_install_ever_used {
+                    let partition = self.partition_id;
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStagingActivated { partition },
+                    );
                 }
             }
         }

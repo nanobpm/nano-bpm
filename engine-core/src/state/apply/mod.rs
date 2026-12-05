@@ -37,8 +37,28 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::ResourceDeletionFenceChanged {
             resource_key,
             fenced,
+            attempt,
             ..
-        } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced),
+        } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced, *attempt),
+        Event::ResourceDeletionFenceReleasedThrough {
+            resource_key,
+            through,
+            ..
+        } => resource::apply_resource_deletion_fence_through(state, *resource_key, *through),
+        Event::ResourceDeletionReleaseQueued {
+            resource_key,
+            target,
+            through,
+            tombstone,
+            ..
+        } => resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone),
+        Event::ResourceDeletionReleaseAcked {
+            resource_key,
+            target,
+            through,
+            tombstone,
+            ..
+        } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }
@@ -52,6 +72,30 @@ pub fn apply(state: &mut State, event: &Event) {
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}
+        // Staged install records (#2387): buffered, not applied, until the
+        // unit's commit batch publishes them as ordinary deployment events.
+        Event::DeploymentInstallStaged { records, unit, seq } => {
+            state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_ever_used = true;
+            state.staged_deployment_install_seq = *seq;
+            for record in records {
+                state.staged_deployment_install_bytes = state
+                    .staged_deployment_install_bytes
+                    .saturating_add(record.install_record_frame_bytes());
+            }
+            state
+                .staged_deployment_install
+                .extend(records.iter().cloned());
+        }
+        Event::DeploymentInstallStagingActivated { .. } => {
+            state.staged_deployment_install_ever_used = true;
+        }
+        Event::DeploymentInstallStagingCleared {} => {
+            state.staged_deployment_install.clear();
+            state.staged_deployment_install_unit = 0;
+            state.staged_deployment_install_seq = 0;
+            state.staged_deployment_install_bytes = 0;
+        }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
         | Event::ScopedVariablesUpdated { .. }
@@ -75,7 +119,8 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessInstanceMigrated { .. }
         | Event::ProcessInstanceModified { .. }
         | Event::ProcessInstanceTerminated { .. }
-        | Event::StartInstanceDispatched { .. } => instance::apply_instance(state, event),
+        | Event::StartInstanceDispatched { .. }
+        | Event::StartInstanceDispatchAcknowledged { .. } => instance::apply_instance(state, event),
         Event::ElementActivating { .. }
         | Event::ElementCompleting { .. }
         | Event::ElementActivated { .. }
@@ -160,6 +205,7 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::RemoteBufferedDeliveryActivated { .. }
         | Event::EventGatewayRuntimeActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
+        | Event::StartDispatchAckActivated { .. }
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already
@@ -188,6 +234,34 @@ pub fn apply(state: &mut State, event: &Event) {
         // The resume handshake (#1949) is a routing record only: the state it
         // re-offers lives on the message partition.
         Event::MessageSubscriptionResuming { .. } | Event::MessageCorrelationSettled { .. } => {}
+        // The target's delivery receipt (#2404) is a routing record only: the
+        // pending dispatch it clears lives on the sender partition.
+        Event::StartInstanceDispatchDelivered { .. } => {}
+        // The sender's acknowledgement (#2404) unpins the target's dedup entry.
+        // It also raises the sender's watermark (#2501), and unpins the entry
+        // only once that watermark covers it.
+        Event::StartInstanceDispatchSettled {
+            delivery_key,
+            low_watermark,
+            ..
+        } => {
+            use crate::state::start_dispatch_dedup::{raise, settles};
+            let sender = crate::partition_of(*delivery_key);
+            let watermark = raise(
+                state
+                    .start_dispatch_watermarks
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or(0),
+                *low_watermark,
+            );
+            if watermark != 0 {
+                state.start_dispatch_watermarks.insert(sender, watermark);
+            }
+            if settles(*delivery_key, *low_watermark, watermark) {
+                state.routed_deliveries.settle_start_dispatch(*delivery_key);
+            }
+        }
         // A Raft applied-entry record (#1405): state-neutral bookkeeping the
         // replay loop folds into the engine's `raft_applied` (see
         // `Engine::replay_partition` / `apply_replayed_events`); it mutates no

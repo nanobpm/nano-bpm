@@ -29,9 +29,15 @@ fn deploy(engine: &mut Engine, def: ProcessDefinition) -> Key {
 }
 
 fn delete(engine: &mut Engine, key: Key) -> Result<Vec<Event>, EngineError> {
+    delete_attempt(engine, key, 0)
+}
+
+fn delete_attempt(engine: &mut Engine, key: Key, attempt: u64) -> Result<Vec<Event>, EngineError> {
     engine.apply_command(Command::DeleteResource {
         resource_key: key,
         distributed: None,
+        attempt,
+        delete_history: false,
     })
 }
 
@@ -84,7 +90,8 @@ fn deleting_the_latest_version_re_points_latest_at_the_previous_one() {
         events,
         vec![Event::ResourceDeleted {
             resource_key: v2,
-            kind: DeletedResourceKind::Process
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
         }]
     );
     assert!(engine.state().process_by_key(v2).is_none());
@@ -202,6 +209,7 @@ fn deletion_never_advances_the_key_allocator() {
     let deleted = Event::ResourceDeleted {
         resource_key: key + 1_000,
         kind: DeletedResourceKind::Form,
+        delete_history: false,
     };
     assert!(deleted.is_non_minting_deletion());
     assert!(deleted.is_deployment());
@@ -231,7 +239,8 @@ fn deleting_forms_resources_and_drgs_re_points_latest() {
         delete(&mut engine, f2).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: f2,
-            kind: DeletedResourceKind::Form
+            kind: DeletedResourceKind::Form,
+            delete_history: false,
         }]
     );
     assert_eq!(engine.state().forms["f"].key, f1);
@@ -267,7 +276,8 @@ fn deleting_forms_resources_and_drgs_re_points_latest() {
         delete(&mut engine, drg).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: drg,
-            kind: DeletedResourceKind::DecisionRequirements
+            kind: DeletedResourceKind::DecisionRequirements,
+            delete_history: false,
         }]
     );
     assert!(engine.state().decision_requirements.is_empty());
@@ -289,12 +299,15 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
     let copy = || Command::DeleteResource {
         resource_key: v1,
         distributed: Some(DeletedResourceKind::Process),
+        attempt: 0,
+        delete_history: false,
     };
     assert_eq!(
         engine.apply_command(copy()).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: v1,
-            kind: DeletedResourceKind::Process
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
         }]
     );
     assert!(engine.state().process_by_key(v1).is_none());
@@ -307,6 +320,8 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
     let copy_form = Command::DeleteResource {
         resource_key: 777,
         distributed: Some(DeletedResourceKind::Form),
+        attempt: 0,
+        delete_history: false,
     };
     assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
     assert!(engine.state().deleted_resources.contains_key(&777));
@@ -371,6 +386,7 @@ fn deletion_archive_is_independent_of_deploy_and_delete_delivery_order() {
         .map(|(resource_key, kind)| Event::ResourceDeleted {
             resource_key: *resource_key,
             kind: *kind,
+            delete_history: false,
         })
         .collect();
 
@@ -532,6 +548,7 @@ fn suspension_after_deletion_is_ignored_in_every_delivery_order() {
     let deleted = Event::ResourceDeleted {
         resource_key: key,
         kind: DeletedResourceKind::Process,
+        delete_history: false,
     };
     let mut suspend_first = Engine::new();
     crate::state::apply(&mut suspend_first.state, &suspend);
@@ -580,6 +597,7 @@ fn deferred_message_start_pinned_to_a_deleted_version_is_dropped() {
         &Event::ResourceDeleted {
             resource_key: v2,
             kind: DeletedResourceKind::Process,
+            delete_history: false,
         },
     );
     let mut log = Vec::new();
@@ -627,6 +645,7 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
         }),
         delivery_key: 78,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let events = engine.apply_command(dispatch.clone()).unwrap();
     assert!(
@@ -663,6 +682,7 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             message_start: None,
             delivery_key: 79,
             source_definition_key: v1,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -694,6 +714,7 @@ fn dispatched_start_before_definition_installed_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 81,
         source_definition_key: 4242,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert!(
@@ -738,6 +759,7 @@ fn dispatched_timer_start_delivered_after_deletion_starts_nothing() {
             message_start: None,
             delivery_key: 80,
             source_definition_key: v2,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(
@@ -806,6 +828,7 @@ fn key_less_dispatched_start_after_only_version_deleted_is_suppressed() {
             message_start: None,
             delivery_key: 82,
             source_definition_key: 0,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -838,6 +861,7 @@ fn key_less_dispatched_start_runs_surviving_or_redeployed_version() {
         message_start: None,
         delivery_key: dk,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let created = |ev: &[Event]| {
         ev.iter()
@@ -895,6 +919,7 @@ fn pinned_message_start_before_pinned_version_installed_does_not_run_older_versi
         }),
         delivery_key: 83,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch).unwrap_err();
     assert!(
@@ -928,6 +953,7 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
         }),
         delivery_key: 84,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let result = engine.apply_command(dispatch);
     assert!(result.is_ok(), "{result:?}");
@@ -935,10 +961,156 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
 }
 
 fn fence(engine: &mut Engine, key: Key, release: bool) -> Result<Vec<Event>, EngineError> {
+    fence_attempt(engine, key, release, 0)
+}
+
+fn fence_attempt(
+    engine: &mut Engine,
+    key: Key,
+    release: bool,
+    attempt: u64,
+) -> Result<Vec<Event>, EngineError> {
     engine.apply_command(Command::FenceResourceDeletion {
         resource_key: key,
         release,
+        attempt,
     })
+}
+
+fn fenced_attempt(events: &[Event]) -> Option<u64> {
+    events.iter().find_map(|e| match e {
+        Event::ResourceDeletionFenceChanged {
+            fenced: true,
+            attempt,
+            ..
+        } => Some(*attempt),
+        _ => None,
+    })
+}
+
+/// #2447: on the deployment partition a deletion runs as an attempt. Begin
+/// mints it and fences the partition; its logged abort (an attempt-scoped
+/// release) lifts the fence AND refuses the attempt's deciding entry, even
+/// if that entry commits after the abort, so a deletion never completes
+/// while the other partitions' fences are being released. A new attempt
+/// gets a higher number and may then decide.
+#[test]
+fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    assert_eq!(first, 1);
+    assert_eq!(
+        create(&mut engine, Some(v1)).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+
+    // The logged abort lifts the fence on this partition ...
+    let events = fence_attempt(&mut engine, v1, true, first).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ResourceDeletionFenceChanged { fenced: false, attempt, .. } if *attempt == first)));
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    // ... and the deciding entry ordered after it never deletes.
+    assert_eq!(
+        delete_attempt(&mut engine, v1, first).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(!engine.state().deleted_resources.contains_key(&v1));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+
+    // A new attempt is rejected while an instance is live, then proceeds.
+    assert!(matches!(
+        engine.apply_command(begin.clone()).unwrap_err(),
+        EngineError::ResourceHasLiveInstances { .. }
+    ));
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+    let second = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    assert!(second > first);
+    delete_attempt(&mut engine, v1, second).unwrap();
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+    // Once deleted, a late begin is a no-op.
+    assert!(engine.apply_command(begin).unwrap().is_empty());
+}
+
+/// #2447: on every other partition a fence never lapses and is lifted only by
+/// the release of its own attempt. A fan-out copy of an attempt delayed past
+/// its release (in either order) installs nothing, a stale release never
+/// lifts a newer attempt's fence, and no amount of log progress lifts it.
+#[test]
+fn fence_is_lifted_only_by_its_own_release_and_delayed_copies_are_stale() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+
+    // Held across unrelated log progress: there is no local lapse.
+    fence_attempt(&mut engine, v1, false, 1).unwrap();
+    let other = deploy(&mut engine, orders("b"));
+    for _ in 0..3 {
+        create(&mut engine, Some(other)).unwrap();
+    }
+    assert_eq!(
+        create(&mut engine, Some(v1)).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+
+    // A newer attempt supersedes; the older attempt's release cannot lift it.
+    fence_attempt(&mut engine, v1, false, 2).unwrap();
+    fence_attempt(&mut engine, v1, true, 1).unwrap();
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(2));
+    // A delayed copy of the superseded attempt changes nothing.
+    assert!(fence_attempt(&mut engine, v1, false, 1).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(2));
+
+    // Its own release lifts it; a re-delivered release is a no-op.
+    assert!(!fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), None);
+    assert!(fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    // The fence copy delayed past the release installs nothing.
+    assert!(fence_attempt(&mut engine, v1, false, 2).unwrap().is_empty());
+    create(&mut engine, Some(v1)).unwrap();
+
+    // A release that overtakes its fence copy still records the attempt, so
+    // the copy arriving afterwards is stale.
+    let v2 = deploy(&mut engine, orders("c"));
+    assert!(!fence_attempt(&mut engine, v2, true, 7).unwrap().is_empty());
+    assert!(fence_attempt(&mut engine, v2, false, 7).unwrap().is_empty());
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+}
+
+/// #2447 review: a release of a NEWER attempt raises the released watermark
+/// without lifting an older held fence (a fence(2) copy may never arrive).
+/// The older attempt's delayed release must still lift its own fence, even
+/// though it is below the watermark, or creation stays blocked forever.
+#[test]
+fn a_release_below_the_watermark_still_lifts_its_own_held_fence() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence_attempt(&mut engine, v1, false, 1).unwrap();
+    // Release of attempt 2 overtakes its own fence copy: records watermark 2.
+    assert!(!fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(1));
+    // The delayed release of attempt 1 lifts attempt 1's fence.
+    let events = fence_attempt(&mut engine, v1, true, 1).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ResourceDeletionFenceChanged {
+            fenced: false,
+            attempt: 1,
+            ..
+        }
+    )));
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), None);
+    create(&mut engine, Some(v1)).unwrap();
+    // Re-delivered, it is a no-op; the watermark did not move backwards.
+    assert!(fence_attempt(&mut engine, v1, true, 1).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_released_attempt(v1), 2);
+    assert!(fence_attempt(&mut engine, v1, false, 2).unwrap().is_empty());
 }
 
 /// #2279: the cross-partition start fence is decided at the partition's own
@@ -1009,6 +1181,8 @@ fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
         .apply_command(Command::DeleteResource {
             resource_key: v1,
             distributed: Some(DeletedResourceKind::Process),
+            attempt: 0,
+            delete_history: false,
         })
         .unwrap();
     assert!(engine.state().deletion_fenced_resources.is_empty());
@@ -1034,6 +1208,7 @@ fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 83,
         source_definition_key: v1,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert_eq!(
@@ -1057,6 +1232,7 @@ fn fence_record_routes_by_its_partition_and_mints_nothing() {
         partition: 3,
         resource_key: crate::state::compose_key(0, 7),
         fenced: true,
+        attempt: 1,
     };
     assert_eq!(event.owning_partition(), 3);
     assert!(!event.is_deployment());
@@ -1223,4 +1399,480 @@ fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
         refused > 0 && refused < 64,
         "condition must vary: {refused}"
     );
+}
+
+/// #2447: the deciding `DeleteResource` is bound to its attempt. After
+/// attempt 1 is aborted and attempt 2 begins (fencing only partition 0 so
+/// far), a delayed deciding entry of attempt 1 must not delete: attempt 2
+/// has not yet fenced the other partitions, so instances may still be
+/// created there. Attempt 2's own deciding entry then deletes.
+#[test]
+fn delayed_deciding_entry_of_an_aborted_attempt_is_refused_under_a_newer_attempt() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    fence_attempt(&mut engine, v1, true, first).unwrap();
+    let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    assert!(second > first);
+
+    assert_eq!(
+        delete_attempt(&mut engine, v1, first).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(!engine.state().deleted_resources.contains_key(&v1));
+
+    delete_attempt(&mut engine, v1, second).unwrap();
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+}
+
+/// #2447 review: an attempt opened for a key that names no deployed (or
+/// tombstoned) resource would leave a released-attempt entry behind on every
+/// contacted partition, so distinct unknown keys grew state without bound.
+/// `BeginResourceDeletion` rejects them before any state is written.
+#[test]
+fn begin_deletion_of_unknown_key_is_rejected_without_fence_state() {
+    let mut engine = Engine::new();
+    deploy(&mut engine, orders("a"));
+    let err = engine
+        .apply_command(Command::BeginResourceDeletion {
+            resource_key: 999_999,
+        })
+        .unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceNotFound {
+            resource_key: 999_999
+        }
+    );
+    assert_eq!(engine.state().deletion_fence_released_attempt(999_999), 0);
+    assert!(engine
+        .state()
+        .deletion_fence_held_attempt(999_999)
+        .is_none());
+}
+
+/// #2280: a `deleteHistory` deletion records its cleanup intent durably on
+/// the `ResourceDeleted` record itself, so the intent is in partition state
+/// the moment the deletion is, survives a re-seed, and a plain deletion
+/// records none.
+#[test]
+fn delete_history_intent_is_recorded_with_the_deletion() {
+    let mut engine = Engine::new();
+    let def = deploy(&mut engine, orders("a"));
+    let events = engine
+        .apply_command(Command::DeleteResource {
+            resource_key: def,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![Event::ResourceDeleted {
+            resource_key: def,
+            kind: DeletedResourceKind::Process,
+            delete_history: true,
+        }]
+    );
+    assert!(engine.state().has_history_cleanup_intent(def));
+    // The deployment seed carries the intent, so a seeded replica has it too.
+    assert!(engine
+        .state()
+        .resource_deletion_seed()
+        .contains(&Event::ResourceDeleted {
+            resource_key: def,
+            kind: DeletedResourceKind::Process,
+            delete_history: true,
+        }));
+    let mut seeded = Engine::new();
+    seeded.install_deployment(&engine.state().resource_deletion_seed());
+    assert!(seeded.state().has_history_cleanup_intent(def));
+
+    let mut plain = Engine::new();
+    let def2 = deploy(&mut plain, orders("a"));
+    delete(&mut plain, def2).unwrap();
+    assert!(!plain.state().has_history_cleanup_intent(def2));
+}
+
+/// #2280/#2306: the intent is only meaningful for a kind with history (a
+/// process definition or a DRD); a form, a generic resource, or a re-applied
+/// record without the flag never records or clears it. The intent reports the
+/// tombstoned kind, so a retry re-drives the right cleanup.
+#[test]
+fn delete_history_intent_is_history_kinds_only_and_sticky() {
+    // Explicit expectations (not derived from `has_deletable_history`), so a
+    // predicate regression that admits a form or generic resource fails here.
+    for (key, kind, expected) in [
+        (
+            20,
+            DeletedResourceKind::Process,
+            Some(DeletedResourceKind::Process),
+        ),
+        (
+            21,
+            DeletedResourceKind::DecisionRequirements,
+            Some(DeletedResourceKind::DecisionRequirements),
+        ),
+        (22, DeletedResourceKind::Form, None),
+        (23, DeletedResourceKind::Resource, None),
+    ] {
+        let mut state = crate::state::State::default();
+        crate::state::apply(
+            &mut state,
+            &Event::ResourceDeleted {
+                resource_key: key,
+                kind,
+                delete_history: true,
+            },
+        );
+        assert_eq!(state.history_cleanup_intent_kind(key), expected, "{kind:?}");
+        assert_eq!(state.has_history_cleanup_intent(key), expected.is_some());
+    }
+    let mut state = crate::state::State::default();
+    crate::state::apply(
+        &mut state,
+        &Event::ResourceDeleted {
+            resource_key: 7,
+            kind: DeletedResourceKind::Form,
+            delete_history: true,
+        },
+    );
+    assert!(!state.has_history_cleanup_intent(7));
+    for delete_history in [true, false] {
+        crate::state::apply(
+            &mut state,
+            &Event::ResourceDeleted {
+                resource_key: 9,
+                kind: DeletedResourceKind::Process,
+                delete_history,
+            },
+        );
+    }
+    assert!(state.has_history_cleanup_intent(9));
+}
+
+/// #2280: the additive field is replay-compatible — an older record without
+/// it decodes with no intent, and a record without the intent serializes
+/// exactly as before.
+#[cfg(feature = "serde")]
+#[test]
+fn resource_deleted_without_intent_keeps_the_legacy_wire_shape() {
+    let legacy = r#"{"ResourceDeleted":{"resource_key":5,"kind":"Process"}}"#;
+    let decoded: Event = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        decoded,
+        Event::ResourceDeleted {
+            resource_key: 5,
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy);
+    let cmd: Command =
+        serde_json::from_str(r#"{"DeleteResource":{"resource_key":5,"distributed":null}}"#)
+            .unwrap();
+    assert!(matches!(
+        cmd,
+        Command::DeleteResource {
+            delete_history: false,
+            ..
+        }
+    ));
+}
+
+fn queued(events: &[Event]) -> Vec<(u64, u64, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ResourceDeletionReleaseQueued {
+                target,
+                through,
+                tombstone,
+                ..
+            } => Some((*target, *through, *tombstone)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ack(engine: &mut Engine, key: Key, target: u64, through: u64, tombstone: bool) -> Vec<Event> {
+    engine
+        .apply_command(Command::AckResourceDeletionRelease {
+            resource_key: key,
+            target,
+            through,
+            tombstone,
+        })
+        .unwrap()
+}
+
+/// #2447 (human decision A): the abort of an attempt on the deployment
+/// partition queues, in the same command, the release it owes every other
+/// partition, so the owed release is durable the moment the abort is. An
+/// acknowledgement drains it; a duplicate or late one changes nothing.
+#[test]
+fn abort_queues_a_durable_release_for_every_target_and_acks_drain_it() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    let abort = fence_attempt(&mut engine, v1, true, first).unwrap();
+    assert_eq!(queued(&abort), vec![(1, first, false), (2, first, false)]);
+    // A repeated abort queues nothing new.
+    assert!(queued(&fence_attempt(&mut engine, v1, true, first).unwrap()).is_empty());
+    let owed = |e: &Engine, t| e.state().deletion_release_owed(v1, t);
+    assert_eq!(owed(&engine, 1).map(|e| e.through), Some(first));
+
+    // A late, lower acknowledgement does not drain the entry.
+    assert!(ack(&mut engine, v1, 1, 0, false).is_empty());
+    assert!(owed(&engine, 1).is_some());
+    assert_eq!(ack(&mut engine, v1, 1, first, false).len(), 1);
+    assert!(owed(&engine, 1).is_none());
+    // Duplicate acknowledgement: nothing.
+    assert!(ack(&mut engine, v1, 1, first, false).is_empty());
+    assert!(owed(&engine, 2).is_some(), "target 2 is still owed");
+
+    // A second attempt's abort raises target 2's owed watermark.
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    fence_attempt(&mut engine, v1, true, second).unwrap();
+    assert_eq!(owed(&engine, 2).map(|e| e.through), Some(second));
+    // The acknowledgement of the older release no longer covers it.
+    assert!(ack(&mut engine, v1, 2, first, false).is_empty());
+    assert_eq!(ack(&mut engine, v1, 2, second, false).len(), 1);
+    assert!(engine
+        .state()
+        .deletion_release_outbox
+        .get(&v1)
+        .is_none_or(|m| m.get(&2).is_none()));
+}
+
+/// #2447: the deciding deletion of an attempt queues the deletion copy
+/// (tombstone) every other partition is owed, which survives the tombstone
+/// itself and a release-only acknowledgement; only a tombstone ack drains it.
+#[test]
+fn deciding_deletion_queues_tombstones_that_only_a_tombstone_ack_drains() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(2);
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
+    assert_eq!(queued(&decided), vec![(1, attempt, true)]);
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 1)
+        .is_some_and(|e| e.tombstone));
+    assert!(ack(&mut engine, v1, 1, u64::MAX, false).is_empty());
+    assert_eq!(ack(&mut engine, v1, 1, attempt, true).len(), 1);
+    assert!(engine.state().deletion_release_owed(v1, 1).is_none());
+}
+
+/// #2447: legacy (attempt-less) decisions and every decision on a
+/// single-partition host queue nothing.
+#[test]
+fn legacy_and_single_partition_decisions_queue_nothing() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    assert!(queued(&fence(&mut engine, v1, true).unwrap()).is_empty());
+    assert!(queued(&delete(&mut engine, v1).unwrap()).is_empty());
+
+    let mut single = Engine::new();
+    let v2 = deploy(&mut single, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v2 };
+    let a = fenced_attempt(&single.apply_command(begin).unwrap()).unwrap();
+    assert!(queued(&fence_attempt(&mut single, v2, true, a).unwrap()).is_empty());
+}
+
+/// #2447 review: a remote partition still holding attempt 1's fence after
+/// partition 0's watermark advanced to 2 is lifted by the monotone release
+/// through 2; a newer attempt's fence is never lifted by it; repeats are
+/// no-ops; a delayed fence copy at or below the watermark stays stale.
+#[test]
+fn release_through_lifts_older_fences_and_never_a_newer_one() {
+    let mut target = Engine::with_partition(1);
+    target.set_num_partitions(2);
+    let key = 77;
+    fence_attempt(&mut target, key, false, 1).unwrap();
+    let through = |e: &mut Engine, t| {
+        e.apply_command(Command::ReleaseResourceDeletionFenceThrough {
+            resource_key: key,
+            through: t,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        through(&mut target, 2),
+        vec![Event::ResourceDeletionFenceReleasedThrough {
+            partition: 1,
+            resource_key: key,
+            through: 2,
+        }]
+    );
+    assert!(target.state().deletion_fence_held_attempt(key).is_none());
+    assert!(through(&mut target, 2).is_empty(), "idempotent");
+    assert!(
+        through(&mut target, 1).is_empty(),
+        "a lower release is a no-op"
+    );
+    // A delayed fence copy of attempt 2 (released) installs nothing.
+    assert!(fence_attempt(&mut target, key, false, 2)
+        .unwrap()
+        .is_empty());
+    // A newer attempt's fence survives a release through an older mark.
+    fence_attempt(&mut target, key, false, 3).unwrap();
+    assert!(through(&mut target, 2).is_empty());
+    assert_eq!(target.state().deletion_fence_held_attempt(key), Some(3));
+    // Never acts on a tombstoned partition.
+    target
+        .apply_command(Command::DeleteResource {
+            resource_key: key,
+            distributed: Some(DeletedResourceKind::Resource),
+            attempt: 0,
+            delete_history: false,
+        })
+        .unwrap();
+    assert!(through(&mut target, 9).is_empty());
+}
+
+/// #2447: replicas are byte-identical after replay: replaying the deployment
+/// partition's journal (aborts, queued releases, acks, the deletion and its
+/// queued tombstones) rebuilds the same outbox and fence state.
+#[cfg(feature = "serde")]
+#[test]
+fn release_outbox_replays_byte_identically() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let mut journal = Vec::new();
+    let mut run = |engine: &mut Engine, c: Command| {
+        let evs = engine.apply_command(c).unwrap();
+        journal.extend(evs.clone());
+        evs
+    };
+    let v1 = {
+        let evs = run(&mut engine, Command::DeployProcess(orders("a")));
+        evs.iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let a1 = fenced_attempt(&run(&mut engine, begin.clone())).unwrap();
+    run(
+        &mut engine,
+        Command::FenceResourceDeletion {
+            resource_key: v1,
+            release: true,
+            attempt: a1,
+        },
+    );
+    run(
+        &mut engine,
+        Command::AckResourceDeletionRelease {
+            resource_key: v1,
+            target: 1,
+            through: a1,
+            tombstone: false,
+        },
+    );
+    let a2 = fenced_attempt(&run(&mut engine, begin)).unwrap();
+    run(
+        &mut engine,
+        Command::DeleteResource {
+            resource_key: v1,
+            distributed: None,
+            attempt: a2,
+            delete_history: false,
+        },
+    );
+    let mut replica = Engine::replay(journal.clone());
+    replica.set_num_partitions(3);
+    let bytes = |e: &Engine| {
+        (
+            serde_json::to_string(&e.state().deletion_release_outbox).unwrap(),
+            serde_json::to_string(&e.state().deletion_fence_released).unwrap(),
+            serde_json::to_string(&e.state().deletion_fenced_resources).unwrap(),
+        )
+    };
+    assert_eq!(bytes(&engine), bytes(&replica));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 1)
+        .is_some_and(|e| e.tombstone));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 2)
+        .is_some_and(|e| e.tombstone && e.through == a2));
+}
+
+/// #2447 review: the command an `ApplyResourceDeletionFence` frame commits
+/// lifts a legacy (attempt-less) fence on a legacy release, and an
+/// attempt-bound fence on its attempt's release.
+#[test]
+fn fence_frame_release_lifts_legacy_and_attempt_fences() {
+    for attempt in [0u64, 3] {
+        let mut target = Engine::with_partition(1);
+        target.set_num_partitions(2);
+        let key = 78;
+        target
+            .apply_command(crate::fence_frame_command(key, false, attempt))
+            .unwrap();
+        assert!(target.state().deletion_fence_held_attempt(key).is_some());
+        target
+            .apply_command(crate::fence_frame_command(key, true, attempt))
+            .unwrap();
+        assert!(
+            target.state().deletion_fence_held_attempt(key).is_none(),
+            "attempt {attempt} release must lift the fence"
+        );
+    }
+}
+
+/// #2487: through the command path, for all four kinds, a committed
+/// `deleteHistory` deletion records the intent exactly for the history kinds,
+/// and a process definition with a live instance is rejected without one.
+#[test]
+fn delete_history_intent_through_the_command_for_every_kind() {
+    let mut engine = Engine::new();
+    let (_, keys) = deploy_every_kind(&mut engine);
+    let (process, _) = keys[0];
+    let live = instance_key(&create(&mut engine, Some(process)).unwrap());
+    assert!(matches!(
+        engine.apply_command(Command::DeleteResource {
+            resource_key: process,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+        }),
+        Err(EngineError::ResourceHasLiveInstances { .. })
+    ));
+    assert!(!engine.state().has_history_cleanup_intent(process));
+    assert!(engine.state().instances.contains_key(&live));
+    for (key, kind) in keys.iter().copied().skip(1) {
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: key,
+                distributed: None,
+                attempt: 0,
+                delete_history: true,
+            })
+            .unwrap();
+        let expected = matches!(kind, DeletedResourceKind::DecisionRequirements);
+        assert_eq!(
+            engine.state().has_history_cleanup_intent(key),
+            expected,
+            "{kind:?}"
+        );
+    }
 }

@@ -204,6 +204,14 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
             reason: "internal cross-partition resume confirmation; \
                  single-partition test engine never paces",
         },
+        Command::AcknowledgeStartInstanceDispatch { .. } => Surface::NotSurfaced {
+            reason: "internal cross-partition receipt of a routed start dispatch; \
+                 single-partition test engine never dispatches starts",
+        },
+        Command::SettleStartInstanceDispatch { .. } => Surface::NotSurfaced {
+            reason: "internal cross-partition settlement of a routed start dispatch's \
+                 dedup entry; single-partition test engine never dispatches starts",
+        },
         Command::SettleMessageCorrelationReceipt { .. } => Surface::NotSurfaced {
             reason: "internal cross-partition settlement of a paced delivery's receipt; \
                  single-partition test engine never paces",
@@ -238,6 +246,21 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         Command::DeleteResource { .. } => Surface::NotSurfaced {
             reason: "resource deletion is a server/REST seam (POST /resources/{resourceKey}/deletion, #1954); \
                  the in-browser test engine exposes no resource deletion driver",
+        },
+        Command::BeginResourceDeletion { .. } => Surface::NotSurfaced {
+            reason: "opening a resource-deletion attempt is an internal step of the server's resource deletion \
+                 (#2447), proposed on the deployment partition's Raft log; the in-browser test engine has no \
+                 resource deletion driver",
+        },
+        Command::ReleaseResourceDeletionFenceThrough { .. } => Surface::NotSurfaced {
+            reason: "the monotone deletion-fence release is delivered by the server's release outbox (#2447) \
+                 through each partition's Raft log; the in-browser test engine has one partition and no \
+                 resource deletion driver",
+        },
+        Command::AckResourceDeletionRelease { .. } => Surface::NotSurfaced {
+            reason: "release-outbox acknowledgements are an internal step of the server's resource deletion \
+                 (#2447), proposed on the deployment partition's Raft log; the in-browser test engine has no \
+                 resource deletion driver",
         },
         Command::FenceResourceDeletion { .. } => Surface::NotSurfaced {
             reason: "the cross-partition deletion fence is an internal step of the server's resource deletion \
@@ -286,6 +309,12 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         // no leader-local activation to tolerate.
         Command::SetLenientCompletion { .. } => Surface::NotSurfaced {
             reason: "host-internal cluster replication command proposed by the partition leader, not a public worker/JS API",
+        },
+        // Proposed by a clustered host's deployment-partition leader (#2387)
+        // to latch the staged-install upgrade boundary; a single in-browser
+        // engine never stages installs across partitions.
+        Command::ActivateDeploymentInstallStaging {} => Surface::NotSurfaced {
+            reason: "host-internal cluster upgrade latch proposed by the deployment-partition leader, not a public worker/JS API",
         },
     }
 }

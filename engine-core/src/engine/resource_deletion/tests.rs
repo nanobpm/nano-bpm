@@ -124,30 +124,236 @@ fn dispatched_start_step_matches_legacy_over_all_inputs() {
     }
 }
 
-/// #2279: the fence decision over every input up to a small live count. A
-/// tombstone wins, live instances reject, a held fence is idempotent, and
-/// otherwise the fence is installed.
+/// #2279, #2447: the fence decision over every input up to a small bound. A
+/// tombstone wins; a copy of a released or superseded attempt is stale; live
+/// instances reject; a fence held for the same attempt is idempotent; and
+/// otherwise the fence is installed. A fence never lapses: no input lifts it.
 #[test]
 fn fence_step_is_exact_over_every_input() {
+    let helds = [None, Some(0u64), Some(1), Some(2), Some(3)];
     for tombstoned in [false, true] {
-        for fenced in [false, true] {
-            for live in 0usize..4 {
-                let step = fence_step(tombstoned, fenced, live);
-                let expected = if tombstoned {
-                    FenceStep::AlreadyDeleted
-                } else if live > 0 {
-                    FenceStep::RejectLiveInstances
-                } else if fenced {
-                    FenceStep::AlreadyFenced
-                } else {
-                    FenceStep::Fence
-                };
-                assert_eq!(step, expected, "{tombstoned} {fenced} {live}");
+        for held in helds {
+            for released in 0u64..4 {
+                for attempt in 0u64..4 {
+                    for live in 0usize..3 {
+                        let step = fence_step(tombstoned, held, released, attempt, live);
+                        let superseded = held.is_some_and(|h| attempt < h);
+                        let expected = if tombstoned {
+                            FenceStep::AlreadyDeleted
+                        } else if attempt != 0 && (attempt <= released || superseded) {
+                            FenceStep::Stale
+                        } else if live > 0 {
+                            FenceStep::RejectLiveInstances
+                        } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
+                            FenceStep::AlreadyFenced
+                        } else {
+                            FenceStep::Fence
+                        };
+                        assert_eq!(
+                            step, expected,
+                            "{tombstoned} {held:?} {released} {attempt} {live}"
+                        );
+                        // Never installs over a live instance or a newer
+                        // attempt, and never re-installs a released one.
+                        if step == FenceStep::Fence {
+                            assert_eq!(live, 0);
+                            assert!(attempt == 0 || attempt > released);
+                            assert!(held.is_none_or(|h| attempt >= h));
+                        }
+                    }
+                }
             }
         }
     }
-    assert!(release_emits(true));
-    assert!(!release_emits(false));
     assert!(creation_fenced(true));
     assert!(!creation_fenced(false));
+}
+
+/// #2447: releases are attempt-scoped. A legacy release lifts any held fence;
+/// an attempt release emits once per new attempt (raising the high-water mark
+/// even with no fence held) and lifts only its own attempt's fence.
+#[test]
+fn release_is_attempt_scoped_over_every_input() {
+    let helds = [None, Some(0u64), Some(1), Some(2), Some(3)];
+    for held in helds {
+        for released in 0u64..4 {
+            for attempt in 0u64..4 {
+                let emits = release_emits(held, released, attempt);
+                let expected = if attempt == 0 {
+                    held.is_some()
+                } else {
+                    attempt > released || held.is_some_and(|h| h == 0 || h == attempt)
+                };
+                assert_eq!(emits, expected, "{held:?} {released} {attempt}");
+                let lifts = release_lifts(held, attempt);
+                let expected = held.is_some_and(|h| attempt == 0 || h == 0 || h == attempt);
+                assert_eq!(lifts, expected, "{held:?} {attempt}");
+            }
+        }
+    }
+}
+
+/// #2487: the cleanup intent over every kind, live count and flag, against
+/// explicit per-kind expectations (not derived from `has_deletable_history`).
+#[test]
+fn cleanup_intent_is_exact_for_every_kind() {
+    for kind in KINDS {
+        for live in 0..4usize {
+            for delete_history in [false, true] {
+                let expected = delete_history
+                    && match kind {
+                        None => false,
+                        Some(DeletedResourceKind::Process) => live == 0,
+                        Some(DeletedResourceKind::DecisionRequirements) => true,
+                        Some(DeletedResourceKind::Form) | Some(DeletedResourceKind::Resource) => {
+                            false
+                        }
+                    };
+                assert_eq!(
+                    deletion_records_cleanup_intent(kind, live, delete_history),
+                    expected,
+                    "{kind:?} {live} {delete_history}"
+                );
+            }
+        }
+    }
+}
+
+/// #2447: a new attempt is above every attempt fenced or released, and the
+/// deciding command is refused only after an abort (released, none held).
+#[test]
+fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
+    for held in [None, Some(0u64), Some(1), Some(5)] {
+        for released in [0u64, 1, 4, 7] {
+            let next = next_attempt(held, released);
+            assert!(next > released, "{held:?} {released}");
+            assert!(held.is_none_or(|h| next > h), "{held:?} {released}");
+            assert_eq!(
+                fence_step(false, held, released, next, 0),
+                FenceStep::Fence,
+                "a fresh attempt is never stale"
+            );
+        }
+    }
+    assert_eq!(next_attempt(Some(u64::MAX), 0), u64::MAX);
+    // Legacy, attempt-less deciding entries.
+    assert!(decide_admitted(Some(0), 0, 0));
+    assert!(decide_admitted(Some(4), 3, 0));
+    assert!(decide_admitted(None, 0, 0));
+    assert!(!decide_admitted(None, 3, 0));
+    // Attempt-bound: only while its own attempt's fence is held.
+    assert!(decide_admitted(Some(2), 1, 2));
+    assert!(
+        !decide_admitted(Some(2), 1, 1),
+        "aborted attempt under a newer one"
+    );
+    assert!(!decide_admitted(None, 1, 1), "aborted attempt");
+    assert!(
+        !decide_admitted(Some(0), 0, 1),
+        "legacy fence is not this attempt's"
+    );
+    assert!(!decide_admitted(None, 0, 1));
+}
+
+/// #2447: the release-outbox kernels over every small input, against
+/// closed-form oracles (the Kani harness `resource_deletion_release_outbox_exact`
+/// proves the same over all `u64`s).
+#[test]
+fn release_outbox_kernels_over_every_input() {
+    let helds = [None, Some(0), Some(1), Some(2), Some(3)];
+    for held in helds {
+        for released in 0..4 {
+            for through in 0..4 {
+                let lifts = release_through_lifts(held, through);
+                assert_eq!(lifts, matches!(held, Some(h) if h <= through));
+                let emits = release_through_emits(held, released, through);
+                assert_eq!(emits, through != 0 && (through > released || lifts));
+                let held_after = if lifts { None } else { held };
+                assert!(!release_through_emits(
+                    held_after,
+                    released.max(through),
+                    through
+                ));
+            }
+        }
+    }
+    // Held attempt 1 while the watermark has advanced to 2: a release through
+    // 2 recovers the lost release of 1; a newer attempt 3 is never lifted.
+    assert!(release_through_lifts(Some(1), 2));
+    assert!(release_through_emits(Some(1), 2, 2));
+    assert!(!release_through_lifts(Some(3), 2));
+
+    let entries = [
+        None,
+        Some(ReleaseOutboxEntry {
+            through: 1,
+            tombstone: false,
+        }),
+        Some(ReleaseOutboxEntry {
+            through: 2,
+            tombstone: true,
+        }),
+    ];
+    for existing in entries {
+        for through in 0..4 {
+            for tombstone in [false, true] {
+                let m = outbox_merge(existing, through, tombstone);
+                assert!(m.through >= through && (m.tombstone || !tombstone));
+                if let Some(e) = existing {
+                    assert!(m.through >= e.through && (m.tombstone || !e.tombstone));
+                }
+                for a_through in 0..4 {
+                    for a_tomb in [false, true] {
+                        assert_eq!(
+                            outbox_ack_clears(Some(m), a_through, a_tomb),
+                            a_tomb || (!m.tombstone && m.through <= a_through)
+                        );
+                        assert!(!outbox_ack_clears(None, a_through, a_tomb));
+                    }
+                }
+            }
+        }
+    }
+    assert!(queues_releases(0, 1));
+    assert!(!queues_releases(0, 0), "legacy decisions queue nothing");
+    assert!(
+        !queues_releases(1, 1),
+        "only the deployment partition queues"
+    );
+}
+
+/// #2447 review: the live-count consult predicate agrees with the kernel —
+/// it is true exactly when some live count can make `fence_step` reject.
+#[test]
+fn fence_consults_live_matches_fence_step_exhaustively() {
+    for tombstoned in [false, true] {
+        for held in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for released in 0..4u64 {
+                for attempt in 0..4u64 {
+                    let rejects = fence_step(tombstoned, held, released, attempt, 1)
+                        == FenceStep::RejectLiveInstances;
+                    let idle = fence_step(tombstoned, held, released, attempt, 0);
+                    assert_eq!(
+                        fence_consults_live(tombstoned, held, released, attempt),
+                        rejects
+                    );
+                    if !rejects {
+                        assert_eq!(fence_step(tombstoned, held, released, attempt, 7), idle);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn records_cleanup_intent_per_kind() {
+    use DeletedResourceKind::*;
+    assert!(records_cleanup_intent(Process, true));
+    assert!(records_cleanup_intent(DecisionRequirements, true));
+    assert!(!records_cleanup_intent(Form, true));
+    assert!(!records_cleanup_intent(Resource, true));
+    for k in [Process, DecisionRequirements, Form, Resource] {
+        assert!(!records_cleanup_intent(k, false), "{k:?}");
+    }
 }

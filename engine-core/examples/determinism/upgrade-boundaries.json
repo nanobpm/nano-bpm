@@ -40,7 +40,8 @@
         "call-release-output-retained (#2118)",
         "message-delivery-record (#1943)",
         "deployment-raft-log (#2229)",
-        "call-tree-activation-budget (#2370)"
+        "call-tree-activation-budget (#2370)",
+        "resource-deletion-attempts (#2447)"
       ]
     }
   ]

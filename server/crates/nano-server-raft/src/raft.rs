@@ -143,6 +143,16 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
+    /// Whether this command may record the one-way `start-dispatch-ack-v1`
+    /// latch (#2404): the rolling-upgrade boundary of the durable
+    /// start-dispatch acknowledgement protocol, committed through this log.
+    /// Decided once by the proposing leader — `true` only while every cluster
+    /// member advertises
+    /// [`FEATURE_START_DISPATCH_ACK`](nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK)
+    /// — and applied identically on every replica. Additive: absent decodes
+    /// as `false`, omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_dispatch_ack: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -198,6 +208,10 @@ struct ReplicatedCommandWireOut<'a> {
     event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     message_correlation_ack_v2: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    start_dispatch_ack: bool,
+    #[serde(skip_serializing_if = "is_base_cluster_version")]
+    cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
     entry_version: u32,
 }
@@ -226,6 +240,8 @@ impl Serialize for ReplicatedCommand {
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
+            start_dispatch_ack: self.start_dispatch_ack,
+            cluster_version: cluster_version_for(self.start_dispatch_ack),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -255,6 +271,12 @@ pub fn budget_scope_for(budget_semantics: u32) -> Option<nanobpmn_engine_core::B
 pub const ENTRY_VERSION_LEGACY: u32 = 1;
 /// The entry format carrying a [`Command::InstallDeployment`] (#2284).
 pub const ENTRY_VERSION_DEPLOYMENT_INSTALL: u32 = 2;
+/// The entry format carrying a STAGED [`Command::InstallDeployment`] batch
+/// (#2387, a `stage` other than `Publish`). A replica predating staged
+/// publication would ignore the stage and publish the batch at once, so it
+/// must reject the entry instead (fail closed on the unknown version) rather
+/// than diverge from its upgraded peers.
+pub const ENTRY_VERSION_STAGED_INSTALL: u32 = 3;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -268,10 +290,12 @@ fn is_legacy_entry_version(version: &u32) -> bool {
 /// derivation used both when building an entry and when validating a decoded
 /// one, so the two cannot drift.
 pub fn entry_version_for(command: &Command) -> u32 {
-    if matches!(command, Command::InstallDeployment { .. }) {
-        ENTRY_VERSION_DEPLOYMENT_INSTALL
-    } else {
-        ENTRY_VERSION_LEGACY
+    match command {
+        Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
+            ENTRY_VERSION_STAGED_INSTALL
+        }
+        Command::InstallDeployment { .. } => ENTRY_VERSION_DEPLOYMENT_INSTALL,
+        _ => ENTRY_VERSION_LEGACY,
     }
 }
 
@@ -296,6 +320,52 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
+/// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
+/// (#2404): the latch flag plus the cluster version it implies.
+const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
+
+/// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
+/// that this field fences has been committed. Absent on the wire.
+pub const CLUSTER_VERSION_BASE: u32 = 0;
+/// The cluster version of an entry applied under the committed
+/// `start-dispatch-ack-v1` transition (#2404).
+pub const CLUSTER_VERSION_START_DISPATCH_ACK: u32 = 1;
+/// The newest committed cluster version this build can apply (#2404).
+///
+/// Once a cluster-version transition commits, rolling back to an older binary
+/// is a downgrade, which nano-bpm does not support: the upgrade boundary is
+/// one-way. This build therefore fails closed on an entry stamped with a
+/// higher version instead of silently ignoring the unknown latch flag(s) it
+/// implies; because Raft log entries are decoded when a node reloads its log,
+/// such a node refuses to start with [`cluster_version_error`]'s message.
+/// A future one-way latch bumps this and [`cluster_version_for`] together.
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_DISPATCH_ACK;
+
+fn is_base_cluster_version(version: &u32) -> bool {
+    *version == CLUSTER_VERSION_BASE
+}
+
+/// The cluster version an entry with these one-way latch flags is stamped
+/// with (#2404): the single derivation used when encoding an entry and when
+/// validating a decoded one, so the stamp cannot drift from the flags.
+pub fn cluster_version_for(start_dispatch_ack: bool) -> u32 {
+    if start_dispatch_ack {
+        CLUSTER_VERSION_START_DISPATCH_ACK
+    } else {
+        CLUSTER_VERSION_BASE
+    }
+}
+
+/// The fail-closed decode error for a committed cluster version this build
+/// does not support (#2404).
+pub fn cluster_version_error(found: u32) -> String {
+    format!(
+        "replicated entry carries committed cluster version {found}, but this binary supports \
+         at most {SUPPORTED_CLUSTER_VERSION}: the cluster has been upgraded past this release \
+         and downgrading is not supported; start a binary at least as new as the one that \
+         committed the transition"
+    )
+}
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -322,6 +392,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let start_ack = if self.start_dispatch_ack {
+            START_DISPATCH_ACK_FIELD_BYTES
+        } else {
+            0
+        };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -332,7 +407,14 @@ impl ReplicatedCommand {
         } else {
             CALL_TREE_COMMAND_KEY_EXTRA_BYTES
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
+        self.command.approx_bytes()
+            + stamps
+            + remote
+            + gateway
+            + ack_v2
+            + start_ack
+            + version
+            + budget
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -392,6 +474,13 @@ impl ReplicatedCommand {
     fn enable_message_correlation_ack_v2(&mut self) {
         self.message_correlation_ack_v2 = true;
     }
+
+    /// Enables the `start-dispatch-ack-v1` latch for this command (#2404):
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_START_DISPATCH_ACK`](nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK).
+    fn enable_start_dispatch_ack(&mut self) {
+        self.start_dispatch_ack = true;
+    }
 }
 
 /// Raw wire shape of a [`ReplicatedCommand`], used to lift the legacy nested
@@ -415,6 +504,11 @@ struct ReplicatedCommandWire {
     event_gateway_runtime: bool,
     #[serde(default)]
     message_correlation_ack_v2: bool,
+    #[serde(default)]
+    start_dispatch_ack: bool,
+    /// Committed cluster version (#2404); absent decodes as the base version.
+    #[serde(default)]
+    cluster_version: u32,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
 }
@@ -470,13 +564,27 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 ));
             }
         };
+        // #2404: a cluster version past this build means the cluster was
+        // upgraded beyond it; refuse (downgrade unsupported) rather than
+        // ignore the latch flags this build does not know.
+        if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
+            return Err(cluster_version_error(wire.cluster_version));
+        }
+        let expected_cluster_version = cluster_version_for(wire.start_dispatch_ack);
+        if wire.cluster_version != expected_cluster_version {
+            return Err(format!(
+                "replicated entry cluster version {} does not match its latch flags \
+                 (expected {expected_cluster_version})",
+                wire.cluster_version
+            ));
+        }
         let nested_reference = legacy_command.nested_reference;
         let command = legacy_command.command;
         let expected = entry_version_for(&command);
         if wire.entry_version != expected {
             return Err(format!(
                 "replicated entry version {} does not match its `{}` command (expected {expected}; \
-                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_DEPLOYMENT_INSTALL})",
+                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_STAGED_INSTALL})",
                 wire.entry_version,
                 command.kind()
             ));
@@ -489,6 +597,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
+            start_dispatch_ack: wire.start_dispatch_ack,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -507,6 +616,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            start_dispatch_ack: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -2675,10 +2785,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // synchronous — no nested engine round-trip.
         let write_path = path.clone();
         let write_result = tokio::task::spawn_blocking(move || {
+            // A post-latch snapshot is written at the current format, which
+            // a pre-#2404 member refuses; before the latch an old member of
+            // the mixed cluster can still install it (#2404).
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
+                capture.control.state.start_dispatch_ack_latched,
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -2968,6 +3082,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
+                                start_dispatch_ack,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -2995,6 +3110,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // event-gateway runtime.
                                 journal.set_event_gateway_runtime(event_gateway_runtime);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
+                                // #2404: the leader's replicated decision
+                                // whether this command may latch the
+                                // start-dispatch acknowledgement protocol.
+                                journal.set_start_dispatch_ack(start_dispatch_ack);
                                 // Per-command actor profiling (off unless
                                 // NANOBPM_CMD_PROFILE): time + allocated-byte
                                 // delta by command kind, on the engine thread.
@@ -3766,6 +3885,15 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
     bytes
 }
 
+/// `true` iff `item` must be the only command in its Raft entry (#2387
+/// review): a STAGED install batch, whose `Commit` re-emits its whole staged
+/// unit (up to `MAX_STAGED_INSTALL_BYTES`) into one atomic journal frame. The
+/// unit bound reserves headroom only for the entry's own bookkeeping, not for
+/// arbitrary co-batched commands, so the batcher never coalesces it.
+fn needs_own_entry(item: &ReplicatedCommand) -> bool {
+    matches!(&item.command, Command::InstallDeployment { stage, .. } if !stage.is_publish())
+}
+
 /// Sound size of one replicated command for entry accounting: its exact
 /// serialized length, floored by the `approx_bytes` estimate.
 fn submission_bytes(item: &ReplicatedCommand) -> u64 {
@@ -3778,37 +3906,89 @@ pub fn replicated_command_limit_bytes() -> u64 {
     replication_bounds().command_limit_bytes
 }
 
+/// One [`Command::InstallDeployment`] batch built by
+/// [`chunk_install_deployment`]: its records and where it sits in its unit
+/// (#2387). Proposed in order; a staged unit publishes only on its `Commit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallBatch {
+    pub events: Vec<nanobpmn_engine_core::Event>,
+    pub stage: nanobpmn_engine_core::InstallStage,
+}
+
+impl InstallBatch {
+    /// The command proposing this batch.
+    pub fn command(&self) -> Command {
+        Command::InstallDeployment {
+            events: self.events.clone(),
+            stage: self.stage,
+        }
+    }
+}
+
 /// Splits ordered deployment records into consecutive
 /// [`Command::InstallDeployment`] batches whose replicated entry each fits
 /// `limit` as [`admit_submission`] measures it (#2284).
 ///
-/// **A deployment is not split across batches** (#2284 round 8) unless it
-/// interleaves with another in a unit too large for one batch: each
-/// batch applies — and publishes — atomically, so a deployment spread over
-/// two batches would let a create observe its process before the co-deployed
-/// form / resource / DRG of the same deployment arrives. Records are grouped
-/// by [`install_group`] (same deployment key, or for a key-less DMN seed the
+/// Each batch applies — and publishes — atomically. Records are grouped by
+/// [`install_group`] (same deployment key, or for a key-less DMN seed the
 /// same DRG), groups keep their first-appearance order and each group keeps
-/// its internal order (a DRG still precedes its decisions). The seed leads with
-/// suspension records, so they land no later than the versions they govern.
-/// Groups whose seed spans interleave
-/// are merged into one unit kept in seed order (#2284 round 10), so a batch
-/// boundary never publishes a record ahead of one the seed placed before it
-/// (e.g. a caller ahead of its callee); a merged unit too large for one batch
-/// is cut record by record in seed order (#2284 round 13), never reordered.
-/// Whole units are packed greedily.
-/// Only a group that ALONE exceeds the limit — which deploy admission
-/// ([`oversized_install_record`]) refuses for every new deployment, so only a
-/// legacy one can — is split per record, since it could otherwise never be
-/// installed at all. The bound is computed per record from the same two
-/// measures admission takes the max of — the exact serialized length and the
-/// `approx_bytes` estimate — plus the empty envelope, so a batch built here is
-/// never rejected for size.
+/// its internal order (a DRG still precedes its decisions). The seed leads
+/// with suspension records, so they land no later than the versions they
+/// govern. Groups whose seed spans interleave are merged into one unit kept
+/// in seed order (#2284 round 10). Whole units are packed greedily into
+/// [`InstallStage::Publish`](nanobpmn_engine_core::InstallStage::Publish)
+/// batches.
+///
+/// **A unit too large for one batch is STAGED, never published piecemeal**
+/// (#2387): an interleaved unit over the limit, or a (legacy) deployment that
+/// alone exceeds it — which deploy admission ([`oversized_install_record`])
+/// refuses for every new deployment — is cut record by record in seed order
+/// into a `Begin`, `Continue`…, `Commit` run. The receiving partition stages
+/// every batch but the last and publishes the whole unit when the `Commit`
+/// commits, so a create landing between two commits can observe neither a
+/// caller ahead of its callee nor a process ahead of its own deployment's
+/// records — whichever way the unit is cut. The bound is computed per
+/// record from the same two measures admission takes the max of — the exact
+/// serialized length and the `approx_bytes` estimate — plus the empty
+/// envelope at the batch's stage, so a batch built here is never rejected
+/// for size.
 pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
-) -> Vec<Vec<nanobpmn_engine_core::Event>> {
-    let (env_exact, env_approx) = install_envelope_bytes();
+) -> Vec<InstallBatch> {
+    chunk_install_deployment_for(events, limit, true)
+}
+
+/// [`chunk_install_deployment`] on either side of the staging upgrade
+/// boundary (#2387). `staging` is `true` only once every cluster member
+/// advertises
+/// [`FEATURE_STAGED_DEPLOYMENT_INSTALL`](nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL);
+/// below it the SAME cut is proposed in the previous format — every batch a
+/// [`Publish`](nanobpmn_engine_core::InstallStage::Publish) one, as a
+/// pre-#2387 replica understands — so a mixed-version cluster never sees a
+/// staged entry. A staged batch's envelope is never smaller than a
+/// `Publish` one's, so the downgraded batches still fit `limit`.
+pub fn chunk_install_deployment_for(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+    staging: bool,
+) -> Vec<InstallBatch> {
+    let mut batches = chunk_install_deployment_staged(events, limit);
+    if !staging {
+        for batch in &mut batches {
+            batch.stage = nanobpmn_engine_core::InstallStage::Publish;
+        }
+    }
+    batches
+}
+
+fn chunk_install_deployment_staged(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+) -> Vec<InstallBatch> {
+    use nanobpmn_engine_core::InstallStage;
+    let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
+    let staged_env = staged_install_envelope_bytes();
     // Group by deployment, in first-appearance order.
     let mut index: std::collections::HashMap<InstallGroup, usize> =
         std::collections::HashMap::new();
@@ -3844,98 +4024,172 @@ pub fn chunk_install_deployment(
         }
         unit_last = unit_last.max(last);
     }
-    let mut groups: Vec<Vec<(nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    // A unit is either packed whole, or (too large for one batch) staged.
+    type Sized = (nanobpmn_engine_core::Event, u64, u64);
+    let mut packables: Vec<(Vec<Sized>, bool)> = Vec::new();
     for unit in units {
         let (u_exact, u_approx) = unit.iter().flatten().fold((0u64, 0u64), |(x, a), r| {
             (x.saturating_add(r.2), a.saturating_add(r.3))
         });
         let strip = |g: Vec<Rec>| g.into_iter().map(|(_, e, x, a)| (e, x, a)).collect();
-        if unit.len() > 1
-            && env_exact.saturating_add(u_exact) <= limit
-            && env_approx.saturating_add(u_approx) <= limit
-        {
+        if unit.len() > 1 {
+            // Interleaved groups publish together, in seed order: whole when
+            // they fit one batch, else staged (#2387).
+            let fits = env_exact.saturating_add(u_exact) <= limit
+                && env_approx.saturating_add(u_approx) <= limit;
             let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
             merged.sort_by_key(|r| r.0);
-            groups.push(strip(merged));
-        } else if unit.len() > 1 {
-            // Too large for one batch (#2284 round 13): cut the unit in SEED
-            // order, record by record, so every batch boundary is still a
-            // prefix cut of the seed. Falling back to whole groups instead
-            // would publish e.g. a caller's deployment before its callee. The
-            // seed emits every form / resource / DRG before any process, so a
-            // seed-order cut never exposes a process ahead of the records of
-            // its own deployment either.
-            let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
-            merged.sort_by_key(|r| r.0);
-            groups.extend(merged.into_iter().map(|r| strip(vec![r])));
+            packables.push((strip(merged), !fits));
         } else {
-            groups.extend(unit.into_iter().map(strip));
+            packables.extend(unit.into_iter().map(|g| (strip(g), false)));
         }
     }
-    let mut batches = Vec::new();
+    let mut batches: Vec<InstallBatch> = Vec::new();
+    let publish = |events: Vec<nanobpmn_engine_core::Event>| InstallBatch {
+        events,
+        stage: InstallStage::Publish,
+    };
     let mut current = Vec::new();
     let (mut exact, mut approx) = (env_exact, env_approx);
-    for group in groups {
+    for (group, stage_it) in packables {
         let (g_exact, g_approx) = group.iter().fold((0u64, 0u64), |(x, a), (_, e, p)| {
             (x.saturating_add(*e), a.saturating_add(*p))
         });
-        // Conservative (per-record) accounting packs groups together.
-        if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit {
-            exact = exact.saturating_add(g_exact);
-            approx = approx.saturating_add(g_approx);
-            current.extend(group.into_iter().map(|(e, _, _)| e));
-            continue;
-        }
-        if !current.is_empty() {
-            batches.push(std::mem::take(&mut current));
-            (exact, approx) = (env_exact, env_approx);
-        }
-        if env_exact.saturating_add(g_exact) <= limit
-            && env_approx.saturating_add(g_approx) <= limit
-        {
-            exact = exact.saturating_add(g_exact);
-            approx = approx.saturating_add(g_approx);
-            current.extend(group.into_iter().map(|(e, _, _)| e));
-            continue;
-        }
-        // The group alone, measured EXACTLY as admission (and deploy-time
-        // [`oversized_install_record`]) measures it: its own batch.
-        let records: Vec<_> = group.iter().map(|(e, _, _)| e.clone()).collect();
-        let item = ReplicatedCommand::new(
-            Command::InstallDeployment {
-                events: records.clone(),
-            },
-            u64::MAX,
-        );
-        if submission_bytes(&item) <= limit {
-            batches.push(records);
-            continue;
-        }
-        // An oversized (legacy) group: split per record, on fresh batches so
-        // no other deployment shares a batch with its partial publication.
-        for (event, e_exact, e_approx) in group {
-            let over =
-                exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
-            if !current.is_empty() && over {
-                batches.push(std::mem::take(&mut current));
+        if !stage_it {
+            // Conservative (per-record) accounting packs groups together.
+            if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit {
+                exact = exact.saturating_add(g_exact);
+                approx = approx.saturating_add(g_approx);
+                current.extend(group.into_iter().map(|(e, _, _)| e));
+                continue;
+            }
+            if !current.is_empty() {
+                batches.push(publish(std::mem::take(&mut current)));
                 (exact, approx) = (env_exact, env_approx);
             }
-            exact = exact.saturating_add(e_exact);
-            approx = approx.saturating_add(e_approx);
+            if env_exact.saturating_add(g_exact) <= limit
+                && env_approx.saturating_add(g_approx) <= limit
+            {
+                exact = exact.saturating_add(g_exact);
+                approx = approx.saturating_add(g_approx);
+                current.extend(group.into_iter().map(|(e, _, _)| e));
+                continue;
+            }
+            // The group alone, measured EXACTLY as admission (and deploy-time
+            // [`oversized_install_record`]) measures it: its own batch.
+            let records: Vec<_> = group.iter().map(|(e, _, _)| e.clone()).collect();
+            let item = ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: records.clone(),
+                    stage: InstallStage::Publish,
+                },
+                u64::MAX,
+            );
+            if submission_bytes(&item) <= limit {
+                batches.push(publish(records));
+                continue;
+            }
+            // An oversized (legacy) group: staged like an over-limit unit.
+        }
+        // A staged unit (#2387): cut per record in seed order onto fresh
+        // batches (no other unit shares them), published only by the last.
+        if !current.is_empty() {
+            batches.push(publish(std::mem::take(&mut current)));
+        }
+        let first = batches.len();
+        let unit = install_unit_id(install_attempt_nonce(), &group);
+        let (mut sx, mut sa) = staged_env;
+        for (event, e_exact, e_approx) in group {
+            let over = sx.saturating_add(e_exact) > limit || sa.saturating_add(e_approx) > limit;
+            if !current.is_empty() && over {
+                batches.push(InstallBatch {
+                    events: std::mem::take(&mut current),
+                    // Renumbered below, once the run's length is known.
+                    stage: InstallStage::Continue { unit, seq: 0 },
+                });
+                (sx, sa) = staged_env;
+            }
+            sx = sx.saturating_add(e_exact);
+            sa = sa.saturating_add(e_approx);
             current.push(event);
         }
-        batches.push(std::mem::take(&mut current));
+        batches.push(InstallBatch {
+            events: std::mem::take(&mut current),
+            stage: InstallStage::Commit { unit, seq: 0 },
+        });
         (exact, approx) = (env_exact, env_approx);
+        let staged = batches.get_mut(first..).unwrap_or_default();
+        if let [only] = staged {
+            // One batch after all: nothing to stage.
+            only.stage = InstallStage::Publish;
+        } else {
+            // Each batch carries its position, so the partition accepts only
+            // the unit's next batch: a delayed or duplicated proposal never
+            // publishes a partial unit (#2387).
+            let last = staged.len().saturating_sub(1);
+            for (pos, batch) in staged.iter_mut().enumerate() {
+                let seq = pos as u64;
+                batch.stage = if pos == 0 {
+                    InstallStage::Begin { unit }
+                } else if pos == last {
+                    InstallStage::Commit { unit, seq }
+                } else {
+                    InstallStage::Continue { unit, seq }
+                };
+            }
+        }
     }
     if !current.is_empty() {
-        batches.push(current);
+        batches.push(publish(current));
     }
     batches
 }
 
-/// The unit [`chunk_install_deployment`] keeps whole (#2284 round 8), unless
-/// it interleaves with another group in a unit too large for one batch, which
-/// is then cut record by record in seed order (round 13).
+/// A fresh nonce for one staging ATTEMPT (#2387): two reconciler runs of an
+/// identical seed must not share a unit id, or `A.Begin, A.Continue,
+/// B.Begin, A.Commit` would publish A's tail over B's partial buffer. Unique
+/// per process (a counter) and across nodes/restarts (wall clock and pid
+/// mixed in). Only the proposer draws it; the id is replicated in the
+/// command, so apply stays deterministic.
+fn install_attempt_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    let mut z =
+        nanos ^ (u64::from(std::process::id()) << 32) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The id of a staged install unit (#2387): FNV-1a over the attempt `nonce`
+/// and the canonical JSON of every record, so every batch of one attempt
+/// carries the same id and the receiving partition refuses a batch of any
+/// other unit — or of another attempt at the same unit. Never `0` (no unit).
+fn install_unit_id(nonce: u64, records: &[(nanobpmn_engine_core::Event, u64, u64)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in nonce.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for (event, _, _) in records {
+        let bytes = serde_json::to_vec(event).unwrap_or_default();
+        for b in bytes.iter().chain(b"\n") {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h.max(1)
+}
+
+/// The unit [`chunk_install_deployment`] publishes atomically (#2284 round
+/// 8): in one batch, or — when it (or the interleaved unit it belongs to) is
+/// too large for one — staged across batches and published by the last
+/// (#2387).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum InstallGroup {
     /// Every record of one deployment (its non-zero deployment key).
@@ -3973,9 +4227,38 @@ fn install_group(event: &nanobpmn_engine_core::Event, position: usize) -> Instal
 
 /// The empty [`Command::InstallDeployment`] envelope, in both admission
 /// measures (exact serialized length, `approx_bytes`).
-fn install_envelope_bytes() -> (u64, u64) {
-    let empty = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, u64::MAX);
+fn install_envelope_bytes(stage: nanobpmn_engine_core::InstallStage) -> (u64, u64) {
+    let empty = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: Vec::new(),
+            stage,
+        },
+        u64::MAX,
+    );
     (serialized_len(&empty), empty.approx_bytes())
+}
+
+/// The widest empty envelope of a STAGED install batch (#2387), in both
+/// admission measures: a staged batch's envelope also carries its stage, so
+/// measure the widest (`u64::MAX` unit and position). The single source of
+/// truth for the chunker's staged bound and deploy admission's per-record
+/// check ([`oversized_install_record`]).
+fn staged_install_envelope_bytes() -> (u64, u64) {
+    use nanobpmn_engine_core::InstallStage;
+    [
+        InstallStage::Begin { unit: u64::MAX },
+        InstallStage::Continue {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
+        InstallStage::Commit {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
+    ]
+    .into_iter()
+    .map(install_envelope_bytes)
+    .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)))
 }
 
 /// One record's contribution to an install batch, in both admission measures.
@@ -3984,6 +4267,7 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     let exact = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64 + 1);
     let approx = Command::InstallDeployment {
         events: vec![event.clone()],
+        stage: nanobpmn_engine_core::InstallStage::Publish,
     }
     .approx_bytes();
     (exact, approx)
@@ -3992,10 +4276,9 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
 /// The bound of a deployment that could never be installed into another
 /// partition's log (#2284): its deployment records together in ONE
 /// [`Command::InstallDeployment`] envelope — the atomic unit
-/// [`chunk_install_deployment`] keeps whole (round 8; split only when it
-/// interleaves in an over-limit unit, round 13) — would exceed `limit`
-/// as [`admit_submission`] measures it, so every fan-out and reconcile would
-/// have to split (and partially publish) it. `headroom` is added per record to
+/// [`chunk_install_deployment`] keeps whole when it can (round 8) — would
+/// exceed `limit` as [`admit_submission`] measures it, so every fan-out and
+/// reconcile would have to stage it across batches (#2387). `headroom` is added per record to
 /// cover key/version digits differing between a dry run and the real deploy.
 /// Returns that bound in bytes. Deploy admission calls this BEFORE partition 0
 /// commits, so such a deployment is refused instead of being stranded on
@@ -4014,9 +4297,31 @@ pub fn oversized_install_record(
         return None;
     }
     let count = records.len() as u64;
+    let mut staged_need = 0u64;
+    // Each record must ALSO fit a staged batch on its own (#2387): a unit
+    // that is interleaved with another or re-cut by the chunker may stage any
+    // record alone, and a record that fits a `Publish` envelope but not the
+    // wider staged one would leave its unit stuck staged forever.
+    let (sx, sa) = staged_install_envelope_bytes();
+    for event in &records {
+        let (e_exact, e_approx) = install_record_bytes(event);
+        let one = sx
+            .saturating_add(e_exact)
+            .max(sa.saturating_add(e_approx))
+            .saturating_add(headroom);
+        staged_need = staged_need.max(one);
+    }
     // Measure exactly as admission does.
-    let item = ReplicatedCommand::new(Command::InstallDeployment { events: records }, u64::MAX);
-    let need = submission_bytes(&item).saturating_add(headroom.saturating_mul(count));
+    let item = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: records,
+            stage: nanobpmn_engine_core::InstallStage::Publish,
+        },
+        u64::MAX,
+    );
+    let need = submission_bytes(&item)
+        .saturating_add(headroom.saturating_mul(count))
+        .max(staged_need);
     (need > limit).then_some(need)
 }
 
@@ -4218,18 +4523,31 @@ impl Batcher {
             let mut metrics = raft.metrics();
             let my_id = metrics.borrow().id;
             let mut was_leader = false;
+            // A staged install batch dequeued while filling another entry,
+            // held back to be proposed alone as the next entry (#2387 review).
+            let mut carried: Option<Submission> = None;
             loop {
                 // Block until at least one submission is queued on either lane.
                 // `biased` polls the high-priority (drain) lane first, so when
                 // both lanes have work waiting, the batch starts with drain
                 // commands. `else` fires only once BOTH senders have dropped
                 // (partition teardown), ending the task.
-                let first = tokio::select! {
-                    biased;
-                    Some(s) = hi_rx.recv() => s,
-                    Some(s) = lo_rx.recv() => s,
-                    else => break,
+                let first = match carried.take() {
+                    Some(s) => s,
+                    None => tokio::select! {
+                        biased;
+                        Some(s) = hi_rx.recv() => s,
+                        Some(s) = lo_rx.recv() => s,
+                        else => break,
+                    },
                 };
+                // A staged install batch is proposed ALONE (#2387 review): its
+                // `Commit` re-emits the whole staged unit into one atomic
+                // journal frame, so sharing the Raft entry with other commands
+                // (e.g. a large `Publish` under enlarged batching limits) could
+                // push the entry's output past that frame's `u32` cap after
+                // Raft already committed it.
+                let solo = needs_own_entry(&first.item);
                 // Track the coalesced entry's payload size so a batch of large
                 // (e.g. 50 KB-variable) commands stays within `max_bytes` and the
                 // entry remains shippable in one AppendEntries within the RPC
@@ -4240,12 +4558,17 @@ impl Batcher {
                 if subs.is_empty() {
                     continue;
                 }
+                let mut open = !solo;
                 // Drain ALL pending high-priority (drain) commands into this
                 // batch first, bounded by the count and byte caps — so a
                 // completion never queues behind a backlog of creates in a later
                 // entry.
-                while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
+                while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match hi_rx.try_recv() {
+                        Ok(s) if needs_own_entry(&s.item) => {
+                            carried = Some(s);
+                            open = false;
+                        }
                         Ok(s) => {
                             batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
@@ -4257,8 +4580,12 @@ impl Batcher {
                 // (the intended backpressure); a completion can never outnumber
                 // the creates that produced its jobs, so this is self-limiting and
                 // does not permanently starve admission.
-                while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
+                while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match lo_rx.try_recv() {
+                        Ok(s) if needs_own_entry(&s.item) => {
+                            carried = Some(s);
+                            open = false;
+                        }
                         Ok(s) => {
                             batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
@@ -4349,6 +4676,23 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_message_correlation_ack_v2);
+                }
+                // Rolling-upgrade boundary of the durable start-dispatch
+                // acknowledgement protocol (#2404), committed through the log:
+                // the same cluster-wide decision, so a command records the
+                // `start-dispatch-ack-v1` latch only once every member can
+                // decode the acknowledgement commands it leads to. Until then
+                // every replica journals the previous release's events.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_start_dispatch_ack);
                 }
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
@@ -4481,6 +4825,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                start_dispatch_ack: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -6100,6 +6445,39 @@ mod tests {
 
     use super::*;
 
+    /// #2387 review: every STAGED install batch (Begin/Continue/Commit) gets
+    /// its own Raft entry, so a `Commit`'s re-emitted unit never shares an
+    /// atomic frame with co-batched commands; `Publish` and other commands
+    /// still coalesce.
+    #[test]
+    fn staged_install_batches_are_proposed_alone() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let install = |stage| {
+            ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage,
+                },
+                0,
+            )
+        };
+        for stage in [
+            S::Begin { unit: 1 },
+            S::Continue { unit: 1, seq: 1 },
+            S::Commit { unit: 1, seq: 2 },
+        ] {
+            assert!(needs_own_entry(&install(stage)), "{stage:?}");
+        }
+        assert!(!needs_own_entry(&install(S::Publish)));
+        assert!(!needs_own_entry(&ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+            0,
+        )));
+    }
+
     /// #2302 review: a command over the cap-derived limit is rejected to its
     /// caller instead of being appended into an entry no follower can decode;
     /// one within the limit is admitted.
@@ -6242,6 +6620,78 @@ mod tests {
     /// #2284: a reconciliation set larger than the replicated command limit
     /// is split into ordered install batches that EACH pass admission, so a
     /// deployment missed during fan-out can always be repaired.
+    fn flatten_batches(batches: &[InstallBatch]) -> Vec<nanobpmn_engine_core::Event> {
+        batches
+            .iter()
+            .flat_map(|b| b.events.iter().cloned())
+            .collect()
+    }
+
+    fn batch_bytes(batch: &InstallBatch) -> u64 {
+        submission_bytes(&ReplicatedCommand::new(batch.command(), u64::MAX))
+    }
+
+    /// #2387: applies `batches` in order to a fresh partition and checks that
+    /// the definitions in `unit` become visible all at once — none of them
+    /// after any earlier batch, all of them after the batch that commits —
+    /// and that the staged run is `Begin`, `Continue`…, `Commit`.
+    fn assert_staged_unit_publishes_atomically(
+        batches: &[InstallBatch],
+        unit: &[nanobpmn_engine_core::Event],
+    ) {
+        use nanobpmn_engine_core::{Event as E, InstallStage as S};
+        let keys: Vec<u64> = unit
+            .iter()
+            .filter_map(|e| match e {
+                E::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .collect();
+        assert!(!keys.is_empty());
+        let stages: Vec<S> = batches.iter().map(|b| b.stage).collect();
+        let begin = stages
+            .iter()
+            .position(|s| matches!(s, S::Begin { .. }))
+            .expect("an over-limit unit is staged");
+        let commit = stages
+            .iter()
+            .position(|s| matches!(s, S::Commit { .. }))
+            .expect("a staged unit commits");
+        assert!(begin < commit, "{stages:?}");
+        assert!(
+            stages[begin + 1..commit]
+                .iter()
+                .all(|s| matches!(s, S::Continue { .. }))
+        );
+        // Every batch of the unit carries one non-zero unit id (#2387).
+        let unit_id = stages[begin].unit();
+        assert_ne!(unit_id, 0);
+        assert!(stages[begin..=commit].iter().all(|s| s.unit() == unit_id));
+        // ...and its consecutive position, so the partition accepts only the
+        // unit's next batch (a delayed or duplicated proposal is refused).
+        for (pos, stage) in stages[begin..=commit].iter().enumerate() {
+            assert_eq!(stage.seq(), pos as u64, "{stages:?}");
+        }
+        let mut engine = nanobpmn_engine_core::Engine::with_partition(1);
+        for (i, batch) in batches.iter().enumerate() {
+            engine
+                .apply_command(batch.command())
+                .expect("an install is never rejected");
+            let visible = keys
+                .iter()
+                .filter(|k| engine.state().process_versions.contains_key(k))
+                .count();
+            if i < commit {
+                assert_eq!(visible, 0, "batch {i} published part of the staged unit");
+            } else {
+                assert_eq!(visible, keys.len(), "the commit publishes the whole unit");
+            }
+        }
+    }
+
     #[test]
     fn install_deployment_batches_each_fit_the_admission_limit() {
         let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
@@ -6262,6 +6712,7 @@ mod tests {
         let whole = ReplicatedCommand::new(
             Command::InstallDeployment {
                 events: events.clone(),
+                stage: Default::default(),
             },
             0,
         );
@@ -6269,12 +6720,7 @@ mod tests {
         let batches = chunk_install_deployment(events.clone(), limit);
         assert!(batches.len() >= 3, "{} batches", batches.len());
         for batch in &batches {
-            let item = ReplicatedCommand::new(
-                Command::InstallDeployment {
-                    events: batch.clone(),
-                },
-                u64::MAX,
-            );
+            let item = ReplicatedCommand::new(batch.command(), u64::MAX);
             let mut subs = Vec::new();
             let (tx, _rx) = tokio::sync::oneshot::channel();
             assert!(
@@ -6283,7 +6729,7 @@ mod tests {
             );
         }
         // Order is preserved exactly.
-        assert_eq!(batches.concat(), events);
+        assert_eq!(flatten_batches(&batches), events);
         // Under a generous limit it stays one batch; empty input yields none.
         assert_eq!(chunk_install_deployment(events.clone(), u64::MAX).len(), 1);
         assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
@@ -6348,7 +6794,10 @@ mod tests {
         ];
         let one = |evs: Vec<E>| {
             submission_bytes(&ReplicatedCommand::new(
-                Command::InstallDeployment { events: evs },
+                Command::InstallDeployment {
+                    events: evs,
+                    stage: Default::default(),
+                },
                 u64::MAX,
             ))
         };
@@ -6356,10 +6805,14 @@ mod tests {
         let limit = one(vec![process(1, "a"), form(1)]) + 2_000;
         let batches = chunk_install_deployment(events.clone(), limit);
         assert!(batches.len() >= 2, "{} batches", batches.len());
-        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        let flat: Vec<E> = flatten_batches(&batches);
         assert_eq!(flat, events, "seed order must be preserved");
-        let batch_of =
-            |pred: &dyn Fn(&E) -> bool| batches.iter().position(|b| b.iter().any(pred)).unwrap();
+        let batch_of = |pred: &dyn Fn(&E) -> bool| {
+            batches
+                .iter()
+                .position(|b| b.events.iter().any(pred))
+                .unwrap()
+        };
         for dk in [1u64, 2] {
             let p = batch_of(
                 &|e| matches!(e, E::ProcessDeployed { deployment_key, .. } if *deployment_key == dk),
@@ -6376,9 +6829,12 @@ mod tests {
         let c = batch_of(&|e| matches!(e, E::DecisionDeployed { .. }));
         assert!(d <= c, "a DRG lands no later than its decisions");
         // Nothing lost or duplicated, and every batch passes admission.
-        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), events.len());
+        assert_eq!(
+            batches.iter().map(|b| b.events.len()).sum::<usize>(),
+            events.len()
+        );
         for batch in &batches {
-            assert!(one(batch.clone()) <= limit);
+            assert!(batch_bytes(batch) <= limit);
         }
     }
 
@@ -6416,7 +6872,10 @@ mod tests {
         ];
         let one = |evs: Vec<E>| {
             submission_bytes(&ReplicatedCommand::new(
-                Command::InstallDeployment { events: evs },
+                Command::InstallDeployment {
+                    events: evs,
+                    stage: Default::default(),
+                },
                 u64::MAX,
             ))
         };
@@ -6425,10 +6884,10 @@ mod tests {
         let batches = chunk_install_deployment(events.clone(), limit);
         assert!(batches.len() >= 2, "{batches:?}");
         // Every batch boundary is a prefix cut of the seed.
-        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        let flat: Vec<E> = flatten_batches(&batches);
         assert_eq!(flat, events, "seed order must be preserved");
         for batch in &batches {
-            assert!(one(batch.clone()) <= limit);
+            assert!(batch_bytes(batch) <= limit);
         }
         // #2284 round 13: an interleaved unit too large for ONE batch must
         // still be cut in seed order — falling back to whole groups would
@@ -6436,10 +6895,129 @@ mod tests {
         let tight = one(events[..2].to_vec()) + 100;
         assert!(one(events[..3].to_vec()) > tight);
         let batches = chunk_install_deployment(events.clone(), tight);
-        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        let flat: Vec<E> = flatten_batches(&batches);
         assert_eq!(flat, events, "over-limit unit must keep seed order");
+        // #2387: the over-limit unit is STAGED, so no cut publishes part of
+        // it: a create between any two of its batches sees none of it.
+        assert_staged_unit_publishes_atomically(&batches, &events[..3]);
         for batch in &batches {
-            assert!(one(batch.clone()) <= tight);
+            assert!(batch_bytes(batch) <= tight);
+        }
+    }
+
+    #[test]
+    fn two_attempts_at_an_identical_seed_get_distinct_unit_ids() {
+        // #2387: overlapping reconciler runs of the same seed must be fenced
+        // from each other, so their staged ids must differ.
+        let records = vec![(Event::DeploymentInstallStagingCleared {}, 1, 1)];
+        let a = install_unit_id(install_attempt_nonce(), &records);
+        let b = install_unit_id(install_attempt_nonce(), &records);
+        assert_ne!(a, b);
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+    }
+
+    /// #2387 (the #2364 review shape): an interleaved seed
+    /// `[form(D2), caller(D1), callee(D1), other(D2)]` too large for one
+    /// batch used to be cut in seed order, publishing `[form, caller]`
+    /// before `[callee, other]`, so a create between the commits started a
+    /// caller whose callee was missing. It is now staged and published by
+    /// its last batch; so is a single legacy deployment that alone exceeds
+    /// the limit. Independent units still publish batch by batch.
+    #[test]
+    fn an_over_limit_install_unit_is_staged_and_published_by_its_last_batch() {
+        use nanobpmn_engine_core::{Event as E, InstallStage as S};
+        let process = |dk: u64, pdk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: dk,
+            process_definition_key: pdk,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(3_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let form = |dk: u64| E::FormDeployed {
+            deployment_key: dk,
+            form_key: dk * 10 + 1,
+            version: 1,
+            form_id: format!("f{dk}"),
+            resource_name: "f.form".to_string(),
+            schema: "y".repeat(3_000),
+            version_tag: None,
+        };
+        let one = |evs: Vec<E>| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: evs,
+                    stage: S::Publish,
+                },
+                u64::MAX,
+            ))
+        };
+        let seed = vec![
+            form(2),
+            process(1, 11, "caller"),
+            process(1, 12, "callee"),
+            process(2, 21, "other"),
+            process(3, 31, "independent"),
+        ];
+        let limit = one(seed[..2].to_vec()) + 200;
+        let batches = chunk_install_deployment(seed.clone(), limit);
+        assert_eq!(flatten_batches(&batches), seed, "seed order is kept");
+        for batch in &batches {
+            assert!(batch_bytes(batch) <= limit, "{:?}", batch.stage);
+        }
+        assert_staged_unit_publishes_atomically(&batches, &seed[..4]);
+        // The independent deployment after the unit publishes on its own.
+        let last = batches.last().expect("batches");
+        assert_eq!(last.stage, S::Publish);
+        assert_eq!(last.events, seed[4..].to_vec());
+        // Staged batches replicate under the staged entry version, which a
+        // pre-#2387 replica rejects instead of publishing them at once.
+        for batch in &batches {
+            let item = ReplicatedCommand::new(batch.command(), 1);
+            let want = if batch.stage == S::Publish {
+                ENTRY_VERSION_DEPLOYMENT_INSTALL
+            } else {
+                ENTRY_VERSION_STAGED_INSTALL
+            };
+            assert_eq!(item.entry_version, want);
+            let wire = serde_json::to_string(&item).unwrap();
+            let decoded: ReplicatedCommand = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded.command, batch.command());
+        }
+
+        // One legacy deployment that alone exceeds the limit: staged too.
+        let legacy = vec![form(4), process(4, 41, "big-a"), process(4, 42, "big-b")];
+        let limit = one(legacy[..2].to_vec()) + 200;
+        let batches = chunk_install_deployment(legacy.clone(), limit);
+        assert_eq!(flatten_batches(&batches), legacy);
+        for batch in &batches {
+            assert!(batch_bytes(batch) <= limit);
+        }
+        assert_staged_unit_publishes_atomically(&batches, &legacy);
+
+        // #2387 mixed-version: below the staging upgrade boundary (some
+        // member does not advertise `FEATURE_STAGED_DEPLOYMENT_INSTALL`) the
+        // SAME cut is proposed in the previous format — every batch a
+        // `Publish` under the pre-#2387 entry version, none of which a
+        // pre-staging replica would refuse or misread.
+        for input in [seed.clone(), legacy.clone()] {
+            let limit = one(input[..2].to_vec()) + 200;
+            let staged = chunk_install_deployment_for(input.clone(), limit, true);
+            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false);
+            assert!(staged.iter().any(|b| b.stage != S::Publish), "staged above");
+            assert_eq!(staged.len(), legacy_fmt.len());
+            for (a, b) in staged.iter().zip(&legacy_fmt) {
+                assert_eq!(a.events, b.events, "the same cut on both sides");
+                assert_eq!(b.stage, S::Publish, "no staged batch below the boundary");
+                assert!(batch_bytes(b) <= limit, "a downgraded batch still fits");
+                let item = ReplicatedCommand::new(b.command(), 1);
+                assert_eq!(item.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+            }
+            assert_eq!(flatten_batches(&legacy_fmt), input);
         }
     }
 
@@ -6463,12 +7041,86 @@ mod tests {
         let single = submission_bytes(&ReplicatedCommand::new(
             Command::InstallDeployment {
                 events: vec![def("a")],
+                stage: Default::default(),
             },
             u64::MAX,
         ));
         let limit = single + 100;
         assert!(oversized_install_record(&both[..1], limit, 0).is_none());
         assert!(oversized_install_record(&both, limit, 0).is_some());
+    }
+
+    /// #2387: a record that fits a `Publish` batch but not the wider staged
+    /// envelope could be cut alone into a staged batch that admission then
+    /// rejects, leaving its unit stuck staged forever. Deploy admission must
+    /// refuse it: the check's bound is the staged single-record batch, and
+    /// at that bound a staged batch carrying the record is admitted.
+    #[test]
+    fn oversized_install_record_refuses_a_record_that_fits_publish_but_not_staged() {
+        use nanobpmn_engine_core::InstallStage;
+        let ev = nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("p{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let item = |stage: InstallStage| {
+            ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: vec![ev.clone()],
+                    stage,
+                },
+                u64::MAX,
+            )
+        };
+        let admits = |stage: InstallStage, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            admit_submission(
+                Submission {
+                    item: item(stage),
+                    resp: tx,
+                },
+                limit,
+                &mut Vec::new(),
+            ) > 0
+        };
+        let widest = [
+            InstallStage::Begin { unit: u64::MAX },
+            InstallStage::Continue {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+            InstallStage::Commit {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+        ];
+        let publish_need = submission_bytes(&item(InstallStage::Publish));
+        let staged_need = widest
+            .iter()
+            .map(|s| submission_bytes(&item(*s)))
+            .max()
+            .unwrap();
+        assert!(staged_need > publish_need, "the staged envelope is wider");
+        // The gap: Publish admits it, a staged batch of it alone does not.
+        let limit = staged_need - 1;
+        assert!(admits(InstallStage::Publish, limit));
+        assert!(widest.iter().any(|s| !admits(*s, limit)));
+        let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0);
+        assert!(
+            flagged.is_some(),
+            "a record that fits Publish but not staged must be refused"
+        );
+        // Once it fits every staged envelope it is accepted, and every staged
+        // batch carrying it alone is admitted.
+        let bound = oversized_install_record(std::slice::from_ref(&ev), 0, 0).unwrap();
+        assert!(oversized_install_record(std::slice::from_ref(&ev), bound, 0).is_none());
+        assert!(widest.iter().all(|s| admits(*s, bound)));
     }
 
     /// #2284 (round 6): an indivisible deployment record whose install
@@ -6490,6 +7142,7 @@ mod tests {
         let item = ReplicatedCommand::new(
             Command::InstallDeployment {
                 events: vec![ev.clone()],
+                stage: Default::default(),
             },
             u64::MAX,
         );
@@ -6499,16 +7152,21 @@ mod tests {
             let item = ReplicatedCommand::new(
                 Command::InstallDeployment {
                     events: vec![ev.clone()],
+                    stage: Default::default(),
                 },
                 u64::MAX,
             );
             admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
         };
-        // Without headroom the check agrees with admission on both sides.
+        // Below the Publish bound the check agrees with admission; it is
+        // never laxer than admission anywhere.
         for limit in [need.saturating_sub(64), need - 1, need, need + 64] {
             let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0).is_some();
-            assert_eq!(flagged, !admits(limit), "limit {limit} (need {need})");
+            if !admits(limit) {
+                assert!(flagged, "limit {limit} (need {need})");
+            }
         }
+        assert!(oversized_install_record(std::slice::from_ref(&ev), need - 1, 0).is_some());
         // Headroom only makes the check stricter.
         assert!(oversized_install_record(std::slice::from_ref(&ev), need, 1).is_some());
         // Non-deployment records are ignored.
@@ -6538,7 +7196,13 @@ mod tests {
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         assert!(!legacy_json.contains("entry_version"), "{legacy_json}");
 
-        let install = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, 10);
+        let install = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: Vec::new(),
+                stage: Default::default(),
+            },
+            10,
+        );
         assert_eq!(install.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
         let install_json = serde_json::to_string(&install).unwrap();
         assert!(
@@ -6553,16 +7217,75 @@ mod tests {
         // install version, and an unknown future version are all rejected.
         let rejected = [
             r#"{"command":{"InstallDeployment":{"events":[]}},"now":1}"#.to_string(),
+            // #2387: a staged install claiming the unstaged version (what a
+            // pre-#2387 proposer could never write, and a stripped stage
+            // would silently publish).
+            r#"{"command":{"InstallDeployment":{"events":[],"stage":{"Begin":{"unit":1}}}},"now":1,"entry_version":2}"#
+                .to_string(),
+            r#"{"command":{"InstallDeployment":{"events":[]}},"now":1,"entry_version":3}"#
+                .to_string(),
             r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":2}"#
                 .to_string(),
-            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":3}"#
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":4}"#
                 .to_string(),
         ];
+        // The staged payload above is well-formed: under its own version it
+        // decodes, so its rejection at version 2 is the version guard (and
+        // not a payload decode error).
+        let staged_ok = r#"{"command":{"InstallDeployment":{"events":[],"stage":{"Begin":{"unit":1}}}},"now":1,"entry_version":3}"#;
+        let staged: ReplicatedCommand = serde_json::from_str(staged_ok).unwrap();
+        assert_eq!(staged.entry_version, ENTRY_VERSION_STAGED_INSTALL);
         for line in rejected {
             assert!(
                 serde_json::from_str::<ReplicatedCommand>(&line).is_err(),
                 "must fail closed: {line}"
             );
+        }
+    }
+
+    /// #2404: an entry enabling the `start-dispatch-ack-v1` latch is stamped
+    /// with its committed cluster version; an entry stamped with a version
+    /// past this build (a cluster upgraded beyond it, then rolled back) fails
+    /// closed with the downgrade error instead of being applied with its
+    /// unknown latch flags ignored. Decoding happens when a node reloads its
+    /// log, so such a node refuses to start.
+    #[test]
+    fn committed_cluster_version_past_this_build_fails_closed() {
+        let mut enabled = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        enabled.start_dispatch_ack = true;
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains(r#""cluster_version":1"#), "{json}");
+        assert!(enabled.approx_bytes() >= json.len() as u64);
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert!(decoded.start_dispatch_ack);
+
+        let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("cluster_version")
+        );
+
+        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":2,"some_future_latch":true}"#;
+        let err = serde_json::from_str::<ReplicatedCommand>(future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("committed cluster version 2")
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
+
+        for inconsistent in [
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true}"#,
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"cluster_version":1}"#,
+        ] {
+            let err = serde_json::from_str::<ReplicatedCommand>(inconsistent)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("does not match its latch flags"), "{err}");
         }
     }
 
@@ -7812,8 +8535,11 @@ mod tests {
             .await;
         let donor_body = journal_dir.join("leader-snapshot.bin");
         {
-            let header = nano_server_storage::seglog::snapshot_envelope_header_line(&journal_dir)
-                .expect("snapshot header");
+            let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+                &journal_dir,
+                capture.control.state.start_dispatch_ack_latched,
+            )
+            .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &donor_body,
                 &header,
@@ -13911,5 +14637,388 @@ mod tests {
         for p in parts.iter() {
             p.raft.shutdown().await.ok();
         }
+    }
+
+    // --- #2387: the multi-entry staging protocol across an RF=3 group ---
+    //
+    // Defect class: a staged install unit spans several Raft entries, so the
+    // staging buffer is replicated state that must survive every lifecycle
+    // event of a replica — a leader lost mid-stage, a follower rebuilt from a
+    // snapshot taken mid-stage, a node restarted mid-stage — and end
+    // byte-identical on every replica, the unit published whole or not at
+    // all.
+
+    /// A process-deployment record for the staged-unit tests.
+    fn staged_record(id: &str, key: u64) -> Event {
+        Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version: 1,
+            process: ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .expect("valid process"),
+        }
+    }
+
+    fn staged_install(id: &str, key: u64, stage: nanobpmn_engine_core::InstallStage) -> Command {
+        Command::InstallDeployment {
+            events: vec![staged_record(id, key)],
+            stage,
+        }
+    }
+
+    /// The replica's whole engine state, serialized: replicas are compared
+    /// byte for byte.
+    async fn state_bytes(engine: &DeepthiHandle) -> Vec<u8> {
+        engine
+            .with(|j| serde_json::to_vec(&j.engine().snapshot().state).expect("state encodes"))
+            .await
+    }
+
+    /// `(staged record count, published?)` per id, read from `engine`.
+    async fn staged_view(engine: &DeepthiHandle, ids: &[&'static str]) -> (usize, Vec<bool>) {
+        let ids = ids.to_vec();
+        engine
+            .with(move |j| {
+                let state = j.engine().state();
+                (
+                    state.staged_deployment_install.len(),
+                    ids.iter()
+                        .map(|id| state.latest_active_process(id).is_some())
+                        .collect(),
+                )
+            })
+            .await
+    }
+
+    /// Waits until `part` has applied at least `index`.
+    async fn applied_at_least(part: &RaftPartition, index: u64) -> bool {
+        wait_until(10_000, || {
+            part.raft
+                .metrics()
+                .borrow()
+                .last_applied
+                .is_some_and(|l| l.index >= index)
+        })
+        .await
+    }
+
+    fn last_log_index(part: &RaftPartition) -> u64 {
+        part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+    }
+
+    /// Boots `voters` in-process members of partition 0 over `cluster`
+    /// (node 0 elected leader); returns the partitions and their engines.
+    async fn boot_staging_group(
+        cluster: &crate::raft_net::LocalCluster,
+        voters: u64,
+    ) -> (Vec<RaftPartition>, Vec<DeepthiHandle>) {
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (mut parts, mut engines) = (Vec::new(), Vec::new());
+        for id in 0..voters {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0..voters {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "node 0 should win the initial election"
+        );
+        (parts, engines)
+    }
+
+    /// Stages `Begin` + `Continue` of unit `unit` (records `a`, `b`) through
+    /// `leader` and waits until every part applied them.
+    async fn stage_two_batches(leader: &RaftPartition, parts: &[&RaftPartition], unit: u64) {
+        use nanobpmn_engine_core::InstallStage as S;
+        leader
+            .propose(staged_install("a", 11, S::Begin { unit }), 1_000)
+            .await
+            .expect("begin");
+        leader
+            .propose(staged_install("b", 12, S::Continue { unit, seq: 1 }), 1_001)
+            .await
+            .expect("continue");
+        let idx = last_log_index(leader);
+        for (n, p) in parts.iter().enumerate() {
+            assert!(applied_at_least(p, idx).await, "part {n} applies the stage");
+        }
+    }
+
+    /// Asserts every engine holds byte-identical state.
+    async fn assert_byte_identical(engines: &[&DeepthiHandle], what: &str) {
+        let reference = state_bytes(engines[0]).await;
+        for (n, e) in engines.iter().enumerate().skip(1) {
+            assert!(
+                state_bytes(e).await == reference,
+                "{what}: replica {n} state differs byte-wise from replica 0"
+            );
+        }
+    }
+
+    /// #2387: the leader dies mid-stage (`Begin`, `Continue` committed, no
+    /// `Commit`). The new leader either COMPLETES the unit (the retried
+    /// `Commit`) or DISCARDS it (a fresh reconcile pass `Begin`s a new unit),
+    /// and both survivors end byte-identical, the unit published whole or
+    /// not at all.
+    async fn leader_killed_mid_stage(complete: bool) {
+        use nanobpmn_engine_core::InstallStage as S;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (parts, engines) = boot_staging_group(&cluster, 3).await;
+        stage_two_batches(&parts[0], &[&parts[0], &parts[1], &parts[2]], 7).await;
+        for e in &engines {
+            assert_eq!(staged_view(e, &["a", "b"]).await, (2, vec![false, false]));
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "mid-stage").await;
+
+        parts[0].raft.shutdown().await.ok();
+        assert!(
+            wait_until(10_000, || matches!(
+                parts[1].raft.metrics().borrow().current_leader,
+                Some(1) | Some(2)
+            ))
+            .await,
+            "the survivors elect a new leader"
+        );
+        let new_leader = parts[1]
+            .raft
+            .metrics()
+            .borrow()
+            .current_leader
+            .and_then(|id| usize::try_from(id).ok())
+            .expect("new leader");
+        let leader = &parts[new_leader];
+        if complete {
+            leader
+                .propose(
+                    staged_install("c", 13, S::Commit { unit: 7, seq: 2 }),
+                    1_002,
+                )
+                .await
+                .expect("commit");
+        } else {
+            leader
+                .propose(staged_install("d", 14, S::Begin { unit: 8 }), 1_002)
+                .await
+                .expect("fresh begin");
+            leader
+                .propose(
+                    staged_install("e", 15, S::Commit { unit: 8, seq: 1 }),
+                    1_003,
+                )
+                .await
+                .expect("fresh commit");
+            // The stale unit's late Commit publishes nothing.
+            leader
+                .propose(
+                    staged_install("c", 13, S::Commit { unit: 7, seq: 2 }),
+                    1_004,
+                )
+                .await
+                .expect("stale commit applies (as a no-op)");
+        }
+        let idx = last_log_index(leader);
+        for p in [&parts[1], &parts[2]] {
+            assert!(
+                applied_at_least(p, idx).await,
+                "survivor applies the outcome"
+            );
+        }
+        let ids = ["a", "b", "c", "d", "e"];
+        let want = if complete {
+            vec![true, true, true, false, false]
+        } else {
+            vec![false, false, false, true, true]
+        };
+        for e in [&engines[1], &engines[2]] {
+            assert_eq!(staged_view(e, &ids).await, (0, want.clone()));
+        }
+        assert_byte_identical(&[&engines[1], &engines[2]], "after failover").await;
+        for p in &parts[1..] {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_new_leader_completes_a_unit_staged_by_a_killed_leader() {
+        leader_killed_mid_stage(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_new_leader_discards_a_unit_staged_by_a_killed_leader() {
+        leader_killed_mid_stage(false).await;
+    }
+
+    /// #2387: a replica rebuilt from a snapshot taken MID-STAGE (the log
+    /// purged past the `Begin`) restores the staging buffer, so the unit's
+    /// `Commit` publishes the same whole unit on it as on the replicas that
+    /// applied every staged entry — byte-identical across the RF=3 group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (mut parts, mut engines) = boot_staging_group(&cluster, 2).await;
+        stage_two_batches(&parts[0], &[&parts[0], &parts[1]], 9).await;
+        let applied = parts[0].compact_to_applied(5_000).await.expect("compact");
+        assert!(
+            parts[0]
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= applied),
+            "the staged entries are purged: only the snapshot carries them"
+        );
+
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None, true)
+            .await
+            .expect("boot fresh replica");
+        cluster.register(0, 2, fresh.raft.clone());
+        parts[0]
+            .add_learner(2, BasicNode::new("local-2"))
+            .await
+            .expect("add learner");
+        assert!(
+            wait_until(10_000, || fresh
+                .raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .is_some_and(|s| s.index >= applied))
+            .await,
+            "the fresh replica installs the mid-stage snapshot"
+        );
+        parts.push(fresh);
+        engines.push(engine);
+        assert_eq!(
+            staged_view(&engines[2], &["a", "b"]).await,
+            (2, vec![false, false]),
+            "the snapshot carries the staging buffer, nothing published"
+        );
+        assert_byte_identical(
+            &[&engines[0], &engines[1], &engines[2]],
+            "mid-stage snapshot",
+        )
+        .await;
+
+        parts[0]
+            .propose(
+                staged_install("c", 13, S::Commit { unit: 9, seq: 2 }),
+                1_002,
+            )
+            .await
+            .expect("commit");
+        let idx = last_log_index(&parts[0]);
+        for (n, p) in parts.iter().enumerate() {
+            assert!(
+                applied_at_least(p, idx).await,
+                "part {n} applies the commit"
+            );
+        }
+        for e in &engines {
+            assert_eq!(
+                staged_view(e, &["a", "b", "c"]).await,
+                (0, vec![true, true, true])
+            );
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after commit").await;
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    /// #2387: a replica that RESTARTS mid-stage (durable journal, staged
+    /// entries applied, no `Commit` yet) recovers the staging buffer from its
+    /// journal, so the `Commit` publishes the whole unit on it exactly as on
+    /// its two peers that never restarted — byte-identical, all three.
+    #[tokio::test]
+    async fn rf3_replica_restarted_mid_stage_publishes_identically() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let dir = unique_log_dir("2387-restart");
+        let snaps = dir.join("snapshots");
+        let new_sm = |engine: &DeepthiHandle, tag: &str| {
+            Arc::new(
+                PartitionStateMachine::new(
+                    engine.clone(),
+                    0,
+                    snaps.join(tag),
+                    None,
+                    0,
+                    false,
+                    Arc::new(AtomicU64::new(u64::MAX)),
+                )
+                .expect("sm"),
+            )
+        };
+        let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
+        let begin = staged_install("a", 11, S::Begin { unit: 5 });
+        let cont = staged_install("b", 12, S::Continue { unit: 5, seq: 1 });
+        let commit = staged_install("c", 13, S::Commit { unit: 5, seq: 2 });
+        let mut engines = Vec::new();
+        let mut sms = Vec::new();
+        for n in 0..3 {
+            let engine = durable_engine(&dir.join(format!("node{n}")));
+            let sm = new_sm(&engine, &format!("node{n}"));
+            apply_entry(&sm, 1, one(begin.clone(), 1)).await.expect("1");
+            apply_entry(&sm, 2, one(cont.clone(), 2)).await.expect("2");
+            engines.push(engine);
+            sms.push(sm);
+        }
+        // Node 2 restarts mid-stage.
+        let restarted_sm = sms.pop().expect("node 2");
+        drop(restarted_sm);
+        let restarted = engines.pop().expect("node 2");
+        shutdown_engine(restarted).await;
+        let engine = durable_engine(&dir.join("node2"));
+        let sm = new_sm(&engine, "node2");
+        sm.restore_newest_boot_state().await.expect("boot state");
+        let (applied, _) = sm.clone().applied_state().await.expect("applied");
+        assert_eq!(applied.map(|l| l.index), Some(2), "seeded from the journal");
+        engines.push(engine);
+        sms.push(sm);
+        assert_eq!(
+            staged_view(&engines[2], &["a", "b"]).await,
+            (2, vec![false, false]),
+            "the staging buffer is recovered from the journal"
+        );
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after restart").await;
+        for sm in &sms {
+            apply_entry(sm, 3, one(commit.clone(), 3)).await.expect("3");
+        }
+        for e in &engines {
+            assert_eq!(
+                staged_view(e, &["a", "b", "c"]).await,
+                (0, vec![true, true, true])
+            );
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after commit").await;
+        drop(sms);
+        for e in engines {
+            shutdown_engine(e).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import yaml from "js-yaml";
 import {
   assertBranchProtection,
   assertLocalGates,
@@ -109,22 +111,106 @@ test("parity-coverage ratchet is a required merge gate (#1977)", () => {
   );
 });
 
-test("only Dependabot PRs are auto-queued, and only when green", () => {
-  const rules = config.mergify.pull_request_rules ?? [];
+test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
   assert.equal(
     config.mergify.merge_protections_settings?.auto_merge_conditions,
     undefined,
     "auto-merge must stay off for every other author",
   );
-  for (const rule of rules) {
-    if (!rule.actions?.queue) continue;
-    const conds = rule.conditions ?? [];
-    assert.ok(
-      conds.includes("author=dependabot[bot]"),
-      `${rule.name}: only Dependabot PRs may be auto-queued`,
-    );
-    for (const required of ["#check-failure=0", "#check-pending=0", "base=main"]) {
-      assert.ok(conds.includes(required), `${rule.name}: missing ${required}`);
-    }
+  // Mergify Workflow Automation is sunset: a `pull_request_rules` rule never
+  // fires (#2457 sat silent). Automation belongs in GitHub Actions.
+  assert.equal(
+    config.mergify.pull_request_rules,
+    undefined,
+    ".mergify.yml must not contain pull_request_rules (sunset, never fires)",
+  );
+});
+
+test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
+  const wf = yaml.load(
+    readFileSync(
+      new URL(
+        "../../.github/workflows/dependabot-auto-queue.yml",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  // Derived: every workflow that runs on pull_request must re-trigger the
+  // queue evaluation, or one finishing after CI leaves the PR unqueued.
+  const wfDir = new URL("../../.github/workflows/", import.meta.url);
+  const prWorkflows = readdirSync(wfDir)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((f) => yaml.load(readFileSync(new URL(f, wfDir), "utf8")))
+    .filter((w) => w?.on && typeof w.on === "object" && "pull_request" in w.on)
+    .map((w) => w.name)
+    .sort();
+  assert.ok(prWorkflows.includes(config.workflow.name));
+  const { queue, "rerun-ci": rerun } = wf.jobs;
+  const queue_group = (w) => String(w.jobs.queue.concurrency?.group);
+  const push = yaml.load(
+    readFileSync(new URL("dependabot-push.yml", wfDir), "utf8"),
+  );
+  assert.deepEqual(
+    [...wf.on.workflow_run.workflows].sort(),
+    [...new Set([...prWorkflows, push.name])].sort(),
+  );
+  assert.deepEqual(wf.on.workflow_run.types, ["completed"]);
+  // pull_request_target is restricted on public repos by default and ended
+  // in startup_failure on every run (#2505): the signal is a pull_request run.
+  assert.equal(wf.on.pull_request_target, undefined);
+  assert.equal(push.on.pull_request_target, undefined);
+  assert.deepEqual(push.on.pull_request, {
+    types: ["synchronize"],
+    branches: ["main"],
+  });
+  // Dependabot-actor runs get no secrets: the signal is secret-free and the
+  // privileged job follows it.
+  assert.deepEqual(push.permissions, {});
+  assert.ok(!JSON.stringify(push).includes("secrets."));
+  for (const job of Object.values(push.jobs)) {
+    assert.match(job.if, /pull_request\.user\.login == 'dependabot\[bot\]'/);
+    assert.match(job.if, /github\.actor == 'dependabot\[bot\]'/);
+    // No checkout, no action at all: nothing that could run PR code.
+    for (const step of job.steps) assert.equal(step.uses, undefined);
   }
+  // Serialize per PR branch, not per triggering SHA (duplicate queue race).
+  assert.match(queue_group(wf), /workflow_run\.head_branch/);
+  assert.match(queue.if, /workflow_run\.event == 'pull_request'/);
+  const run = queue.steps.map((s) => s.run ?? "").join("\n");
+  assert.match(run, /node scripts\/dependabot-auto-queue\.mjs/);
+  assert.match(
+    run,
+    /--json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments/,
+  );
+  assert.match(rerun.if, /workflow_run\.name == 'Dependabot push'/);
+  assert.match(rerun.if, /workflow_run\.event == 'pull_request'/);
+  assert.doesNotMatch(rerun.if, /pull_request_target/);
+  // For a pull_request run, workflow_run.head_sha is the pushed head.
+  const rerunRun = rerun.steps.map((s) => s.run ?? "").join("\n");
+  assert.match(JSON.stringify(rerun), /workflow_run\.head_sha/);
+  assert.match(rerunRun, /\.head\.sha == env\.PUSHED_SHA/);
+  assert.match(rerunRun, /dependabot\[bot\]/);
+  assert.match(rerunRun, /\.base\.ref == "main"/);
+  // Runs with secrets: never check out PR code there.
+  for (const step of rerun.steps)
+    assert.ok(!String(step.uses ?? "").startsWith("actions/checkout"));
+  for (const step of queue.steps.filter((s) =>
+    String(s.uses ?? "").startsWith("actions/checkout"),
+  ))
+    assert.equal(step.with?.ref, "main", "queue job must only check out main");
+  // mergeable is lazily computed (UNKNOWN); nothing re-triggers after the last
+  // check, so the queue step must poll past UNKNOWN rather than skip once.
+  assert.match(
+    queue.steps.map((s) => s.run ?? "").join("\n"),
+    /!= "UNKNOWN"/,
+    "queue job must poll while mergeable is UNKNOWN",
+  );
+  // Both jobs need an App token: GITHUB_TOKEN-caused events start no workflow.
+  for (const job of [queue, rerun])
+    assert.ok(
+      job.steps.some((s) =>
+        String(s.uses ?? "").startsWith("actions/create-github-app-token"),
+      ),
+    );
 });

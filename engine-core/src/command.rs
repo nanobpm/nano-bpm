@@ -149,6 +149,24 @@ pub enum Command {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+        /// The deletion attempt this deciding command belongs to (#2447), as
+        /// opened by [`Command::BeginResourceDeletion`]. The deciding command
+        /// is admitted only while that attempt's own fence is held on the
+        /// deployment partition, so a delayed deciding entry of an aborted
+        /// attempt is refused even after a newer attempt has begun. `0`
+        /// (absent on the wire) is the legacy, attempt-less form; copies
+        /// (`distributed: Some(_)`) carry `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
+        /// `deleteHistory: true` (#2280): recorded on the emitted
+        /// [`Event::ResourceDeleted`] as the durable history-cleanup intent
+        /// (only meaningful for a process definition). Additive: absent (and
+        /// omitted when `false`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -162,10 +180,53 @@ pub enum Command {
     /// the deletion's copy tombstones it or the fence is released. With
     /// `release: true` (the deletion was rejected) it lifts the fence. Both
     /// directions are idempotent, and a tombstoned partition emits nothing.
+    ///
+    /// A fence never lapses on its own (#2447): it is lifted only by a
+    /// release of its `attempt`, which the owner proposes only after the
+    /// attempt's abort is logged on the deployment partition, or by the
+    /// tombstone. `attempt` is the deletion attempt the deployment partition
+    /// opened ([`Command::BeginResourceDeletion`]); a fence copy of an attempt
+    /// already released here, or superseded by a newer one, changes nothing,
+    /// and a release never lifts another attempt's fence. On the deployment
+    /// partition itself, `release: true` is the attempt's logged ABORT: the
+    /// deciding `DeleteResource` is refused after it. `0` (absent on the
+    /// wire) is the legacy, attempt-less form.
     FenceResourceDeletion {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         release: bool,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
+    },
+    /// Opens a new resource-deletion attempt on the deployment partition
+    /// (#2447), before any other partition is fenced. Mints the attempt (one
+    /// above every attempt fenced or released for the resource here) and
+    /// fences the resource on the deployment partition under it, emitting
+    /// [`Event::ResourceDeletionFenceChanged`] with that `attempt`, which the
+    /// owner then fences every other partition with. Rejected with
+    /// [`crate::EngineError::ResourceHasLiveInstances`] while instances of the
+    /// definition are live on this partition; emits nothing once the
+    /// partition holds the tombstone. The attempt ends with the deciding
+    /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
+    /// `release: true` with the attempt, on this partition).
+    BeginResourceDeletion { resource_key: Key },
+    /// Lifts, on this partition, every deletion fence of `resource_key` up to
+    /// and including attempt `through`, and raises the released high-water
+    /// mark to it (#2447). The monotone release the deployment partition's
+    /// release outbox delivers: it recovers a lost release of an older
+    /// attempt and never lifts a newer attempt's fence. Idempotent; emits
+    /// nothing on a tombstoned partition or when it changes nothing.
+    ReleaseResourceDeletionFenceThrough { resource_key: Key, through: u64 },
+    /// Acknowledges, on the deployment partition, that `target` applied the
+    /// release through `through` (or, with `tombstone: true`, the deletion
+    /// copy) its release outbox owed it (#2447). Removes the entry it covers;
+    /// a duplicate or late acknowledgement emits nothing.
+    AckResourceDeletionRelease {
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        tombstone: bool,
     },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
@@ -840,7 +901,23 @@ pub enum Command {
     /// its revision). A late, OLDER deployment therefore installs in log order
     /// without regressing a newer one. Never rejected, so it can never wedge
     /// replay.
-    InstallDeployment { events: Vec<crate::event::Event> },
+    ///
+    /// `stage` (#2387) lets an install unit too large for one command publish
+    /// atomically: `Begin`/`Continue` batches stage their records (journaled
+    /// as [`crate::Event::DeploymentInstallStaged`], invisible to
+    /// resolution) and the `Commit` batch publishes every staged record and
+    /// its own in order. The staging buffer is itself log-derived state, so
+    /// the outcome is still identical on every replica at every index.
+    /// Additive: absent decodes as [`crate::InstallStage::Publish`] (the
+    /// pre-#2387 behaviour) and is omitted when `Publish`.
+    InstallDeployment {
+        events: Vec<crate::event::Event>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::InstallStage::is_publish")
+        )]
+        stage: crate::InstallStage,
+    },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -931,6 +1008,20 @@ pub enum Command {
         /// (legacy record).
         #[cfg_attr(feature = "serde", serde(default))]
         source_definition_key: Key,
+        /// The sender's [`crate::Event::StartInstanceDispatched::ack_protocol`]
+        /// marker (#2404): the sender re-drives this dispatch until it sees a
+        /// receipt, so the target must pin its dedup entry. A target whose own
+        /// `start-dispatch-ack-v1` latch is not active rejects it retryably
+        /// ([`crate::EngineError::StartDispatchAckPending`]) instead of recording
+        /// an unpinned (evictable) entry. `false` for legacy records, and
+        /// omitted on the wire when `false`, so a pre-latch entry a HEAD
+        /// leader replicates is byte-identical to the previous release's
+        /// (mixed-binary Raft logs agree entry for entry).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
+        ack_protocol: bool,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host
@@ -944,6 +1035,36 @@ pub enum Command {
         correlation_key: String,
         message_key: Key,
         instance_key: Key,
+    },
+    /// The target partition's receipt (#2404), applied on the **sender**
+    /// partition (routed from [`crate::Event::StartInstanceDispatchDelivered`]),
+    /// that it processed the keyed dispatch `delivery_key`: the sender drops
+    /// it from [`crate::State::pending_start_dispatches`] so no restart
+    /// re-drives it, and answers with
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (routed back to the
+    /// target `partition`) so the target can unpin its dedup entry. Every
+    /// receipt is answered, pending or not: the target re-drives its receipt
+    /// until it sees the answer.
+    AcknowledgeStartInstanceDispatch {
+        delivery_key: Key,
+        /// The target partition that processed the dispatch.
+        #[cfg_attr(feature = "serde", serde(default))]
+        partition: u64,
+    },
+    /// The sender's answer to a start-dispatch receipt (#2404), applied on
+    /// the **target** partition (routed from
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`]): the sender no
+    /// longer re-drives `delivery_key`, so its dedup entry is unpinned and
+    /// becomes an ordinary, cap-bounded ledger entry. Idempotent: a no-op
+    /// unless the entry is still pinned.
+    SettleStartInstanceDispatch {
+        delivery_key: Key,
+        /// The sender's low watermark (#2501) carried by
+        /// [`crate::Event::StartInstanceDispatchAcknowledged`]: every
+        /// acknowledgement-protocol dispatch key it minted below this value is
+        /// acknowledged. `0` from an older sender (no watermark).
+        #[cfg_attr(feature = "serde", serde(default))]
+        low_watermark: Key,
     },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
@@ -1118,6 +1239,15 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
+    /// the staged-deployment-install upgrade boundary (#2387). Proposed by
+    /// partition 0's leader the first time it stages an install unit, so the
+    /// sticky `staged-deployment-install-v1` requirement is Raft-committed and
+    /// every replica of partition 0 (including a leader that hosts no target
+    /// partition) recovers it identically after a restart. ONE-WAY and
+    /// idempotent: emits [`crate::Event::DeploymentInstallStagingActivated`]
+    /// only while the latch is unset. Additive brand-new variant.
+    ActivateDeploymentInstallStaging {},
     /// Replay lost completion steps (#2087): the stranded-completion safety
     /// net. The partition leader builds it with
     /// [`crate::Engine::stranded_completion_command`] at startup and
@@ -1387,6 +1517,31 @@ impl Command {
         }
     }
 
+    /// The definition whose live instances this command is gated on (#1954,
+    /// #2279, #2447): the deciding `DeleteResource`, `BeginResourceDeletion`
+    /// and an installing `FenceResourceDeletion` (`release: false`) all reject
+    /// while an instance of the definition is live at their log position. A
+    /// replica must judge that gate against the same instances whatever it
+    /// holds resident, so cold storage pages a witness in for exactly these
+    /// commands. The single source of truth for that routing: a new gated
+    /// command added here is routed everywhere at once.
+    pub fn live_instance_gate(&self) -> Option<Key> {
+        match self {
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+                ..
+            }
+            | Command::BeginResourceDeletion { resource_key }
+            | Command::FenceResourceDeletion {
+                resource_key,
+                release: false,
+                ..
+            } => Some(*resource_key),
+            _ => None,
+        }
+    }
+
     /// Whether an EVENTLESS success of this command restates an earlier write
     /// that may still be awaiting fsync, so its acknowledgement must wait on a
     /// writer durability barrier rather than resolve immediately: a job
@@ -1405,6 +1560,9 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::BeginResourceDeletion { .. }
+                | Command::ReleaseResourceDeletionFenceThrough { .. }
+                | Command::AckResourceDeletionRelease { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1469,8 +1627,14 @@ impl Command {
             Command::DeleteResource {
                 resource_key,
                 distributed,
+                attempt,
+                delete_history,
             } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#2280 command keeps its fingerprint.
+                if *delete_history {
+                    h.str("delete_history");
+                }
                 if let Some(kind) = distributed {
                     h.str(match kind {
                         crate::engine::resource_deletion::DeletedResourceKind::Process => "process",
@@ -1479,13 +1643,43 @@ impl Command {
                         crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
                     });
                 }
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
+                }
             }
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
+                }
+            }
+            Command::BeginResourceDeletion { resource_key } => {
+                h.key(*resource_key);
+            }
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through,
+            } => {
+                h.key(*resource_key);
+                h.key(*through);
+            }
+            Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through,
+                tombstone,
+            } => {
+                h.key(*resource_key);
+                h.key(*target);
+                h.key(*through);
+                h.str(if *tombstone { "tombstone" } else { "release" });
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1650,7 +1844,26 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
+                // #2387: only hashed when staged, so a pre-#2387 command
+                // keeps its identity.
+                match stage {
+                    crate::InstallStage::Publish => {}
+                    crate::InstallStage::Begin { unit } => {
+                        h.str("stage:begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::Continue { unit, seq } => {
+                        h.str("stage:continue");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                    crate::InstallStage::Commit { unit, seq } => {
+                        h.str("stage:commit");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                }
                 for event in events {
                     h.key(event.max_key());
                 }
@@ -1661,6 +1874,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
                 call_releases,
@@ -1703,6 +1917,20 @@ impl Command {
                 h.str(correlation_key);
                 h.key(*message_key);
                 h.key(*instance_key);
+            }
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                h.key(*delivery_key);
+                h.key(*partition);
+            }
+            Command::SettleStartInstanceDispatch {
+                delivery_key,
+                low_watermark,
+            } => {
+                h.key(*delivery_key);
+                h.key(*low_watermark);
             }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
@@ -1749,6 +1977,11 @@ impl Command {
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
             Command::DeleteResource { .. } => "delete_resource",
             Command::FenceResourceDeletion { .. } => "fence_resource_deletion",
+            Command::BeginResourceDeletion { .. } => "begin_resource_deletion",
+            Command::ReleaseResourceDeletionFenceThrough { .. } => {
+                "release_resource_deletion_fence_through"
+            }
+            Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
@@ -1790,6 +2023,10 @@ impl Command {
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
             Command::ReleaseMessageStartLock { .. } => "release_message_start_lock",
+            Command::AcknowledgeStartInstanceDispatch { .. } => {
+                "acknowledge_start_instance_dispatch"
+            }
+            Command::SettleStartInstanceDispatch { .. } => "settle_start_instance_dispatch",
             Command::ActivateAdHocActivities { .. } => "activate_ad_hoc_sub_process_activities",
             Command::CreateAgentInstance { .. } => "create_agent_instance",
             Command::UpdateAgentInstance { .. } => "update_agent_instance",
@@ -1797,6 +2034,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
     }
@@ -1896,18 +2134,9 @@ impl Command {
             }
             // A deployment install carries whole definitions (#2284): count
             // their verbatim sources so the batcher's byte budget sees them.
-            Command::InstallDeployment { events } => events
+            Command::InstallDeployment { events, .. } => events
                 .iter()
-                .map(|event| match event {
-                    crate::event::Event::ProcessDeployed { process, .. } => {
-                        process.xml.len() as u64
-                    }
-                    crate::event::Event::FormDeployed { schema, .. } => schema.len() as u64,
-                    crate::event::Event::GenericResourceDeployed { content, .. } => {
-                        content.len() as u64
-                    }
-                    _ => 64,
-                })
+                .map(crate::event::Event::install_record_approx_bytes)
                 .sum(),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees
@@ -2655,5 +2884,45 @@ mod kind_tests {
             update >= 100_000,
             "update tools+history payload must dominate: update={update}"
         );
+    }
+}
+
+/// #2404: before the `start-dispatch-ack-v1` latch commits, a HEAD leader
+/// replicates `DispatchStartInstance` with `ack_protocol: false` to replicas
+/// that may run the previous release. The entry must serialize byte-for-byte
+/// as the previous release wrote it, or the replicas' on-disk Raft logs differ
+/// (found by the mixed-binary upgrade harness, `server/tests/upgrade_e2e.rs`).
+#[cfg(all(test, feature = "serde"))]
+mod dispatch_start_wire_tests {
+    use super::*;
+
+    fn dispatch(ack_protocol: bool) -> Command {
+        Command::DispatchStartInstance {
+            process_id: "p".into(),
+            start_element_id: "s".into(),
+            variables: BTreeMap::new(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 7,
+            source_definition_key: 3,
+            ack_protocol,
+        }
+    }
+
+    #[test]
+    fn legacy_dispatch_omits_the_ack_protocol_marker() {
+        let json = serde_json::to_string(&dispatch(false)).unwrap();
+        assert!(!json.contains("ack_protocol"), "{json}");
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dispatch(false));
+    }
+
+    #[test]
+    fn acked_dispatch_carries_the_marker() {
+        let json = serde_json::to_string(&dispatch(true)).unwrap();
+        assert!(json.contains("\"ack_protocol\":true"), "{json}");
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dispatch(true));
     }
 }

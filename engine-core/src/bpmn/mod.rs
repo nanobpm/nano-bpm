@@ -160,6 +160,7 @@ pub use crate::validate::error::ParseError;
 use crate::xml::{attr, local_name, tokenize, Token};
 
 mod build;
+mod expr_depth;
 mod walk;
 /// Re-exported from [`walk`] so [`parse_bpmn`] and the parser tests keep
 /// calling the streaming parse entry unqualified after the split (#1207).
@@ -288,15 +289,19 @@ fn is_ignorable_tag(tag: &str) -> bool {
 /// ```
 pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
     let parsed = parse_with_captures(xml)?;
-    if let (Some((_, def)), Some(element_id)) = (parsed.first(), over_deep_expression(xml)) {
-        return Err(ParseError::InvalidProcess {
-            process_id: def.id.clone(),
-            reason: format!(
-                "element '{element_id}' has a FEEL expression nested deeper than the \
-                 maximum depth of {}",
-                crate::feel::MAX_NESTING_DEPTH
-            ),
-        });
+    // Judge only what the walker captured into the model: a field it ignores
+    // is never evaluated, so it is never rejected (#2377).
+    for (_, def) in &parsed {
+        if let Some(owner) = expr_depth::over_deep_expression(def) {
+            return Err(ParseError::InvalidProcess {
+                process_id: def.id.clone(),
+                reason: format!(
+                    "{owner} has a FEEL expression nested deeper than the \
+                     maximum depth of {}",
+                    crate::feel::MAX_NESTING_DEPTH
+                ),
+            });
+        }
     }
     // A literal repeating zero-period `timeCycle` would re-fire in a tight
     // loop (#2301): refuse it at deploy, naming the element.
@@ -344,46 +349,9 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
         .collect()
 }
 
-/// The id of the innermost element carrying a FEEL expression (an attribute
-/// value or element text with a leading `=`) that nests deeper than the FEEL
-/// parser's maximum depth, if any (#2301). Such an expression could never
-/// evaluate, so deploy rejects it instead of parking every instance on an
-/// incident.
-fn over_deep_expression(xml: &str) -> Option<String> {
-    let tokens = crate::xml::tokenize(xml).ok()?;
-    let mut owners: Vec<Option<String>> = Vec::new();
-    let is_over_deep = |v: &str| {
-        let v = crate::xml::unescape(v);
-        v.trim_start().starts_with('=') && crate::feel::exceeds_max_nesting_depth(&v)
-    };
-    let owner = |owners: &[Option<String>]| owners.iter().rev().flatten().next().cloned();
-    for token in tokens {
-        match token {
-            crate::xml::Token::Start {
-                attrs,
-                self_closing,
-                ..
-            } => {
-                let id = crate::xml::attr(&attrs, "id").map(str::to_string);
-                if attrs.iter().any(|(_, v)| is_over_deep(v)) {
-                    return Some(id.or_else(|| owner(&owners)).unwrap_or_default());
-                }
-                if !self_closing {
-                    owners.push(id);
-                }
-            }
-            crate::xml::Token::End { .. } => {
-                owners.pop();
-            }
-            crate::xml::Token::Text(text) => {
-                if is_over_deep(&text) {
-                    return Some(owner(&owners).unwrap_or_default());
-                }
-            }
-        }
-    }
-    None
-}
+/// The deepest element nesting a BPMN document may have (#2377). Deeper
+/// documents are rejected as malformed before any other scan.
+pub(crate) const MAX_ELEMENT_DEPTH: usize = 512;
 
 /// Returns a FEEL [`crate::model::TimerDef`] of `kind` when `trimmed` is a FEEL
 /// expression (a leading `=`), otherwise `None` (the caller treats it as a

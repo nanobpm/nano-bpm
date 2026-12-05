@@ -123,6 +123,9 @@ jobs:
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
+              # merge-gates.test.mjs reads every workflow file, so any
+              # workflow change is a guard input.
+              - '.github/workflows/**'
               # The console SPA imports spec-app's committed `dist/` (the Urban
               # App manifest types), so a spec-app change can alter the console
               # typecheck surface — re-run the console job to validate against it.
@@ -400,7 +403,7 @@ jobs:
         run: scripts/determinism-ci.sh cell "$RUNNER_TEMP/det" ${{ matrix.profile }}
       - name: Name the cell digest
         run: cp "$RUNNER_TEMP/det/digest.txt" "$RUNNER_TEMP/det/digest-${{ matrix.os }}-${{ matrix.profile }}.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-digest-${{ matrix.os }}-${{ matrix.profile }}
           path: ${{ runner.temp }}/det/digest-*.txt
@@ -525,6 +528,12 @@ jobs:
       - name: Aggregate server gate fails closed (#2422)
         # failure, cancelled and skipped members all fail `server (clippy + test)`.
         run: node --test scripts/ci-needs-gate.test.mjs
+      - name: Dependabot auto-queue decision (#2483)
+        run: node --test scripts/dependabot-auto-queue.test.mjs
+      - name: No workflow is rejected at startup (#2505)
+        # pull_request_target is restricted on public repos and ends in a
+        # silent startup_failure; the scheduled guard's logic is tested here.
+        run: node --test scripts/workflow-startup-guard.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
@@ -584,7 +593,10 @@ jobs:
         # Binary releases carry SHA256SUMS + build-provenance attestations, are
         # never overwritten (--clobber), use OIDC for S3 and a GitHub App token
         # (not a PAT) for the plugin repo; npm provenance is never disabled.
-        run: node --test scripts/release-supply-chain.test.mjs
+        # Workflows are decoded with the pinned `yaml` parser (scripts/package.json, #2462).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/release-supply-chain.test.mjs
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.0
@@ -708,7 +720,7 @@ jobs:
         run: npm install && npm test
         working-directory: engine-wasm/tests/test-studio-record-loop
       - name: Upload engine-wasm/pkg artifact (the output the probes above tested)
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg/
@@ -725,7 +737,7 @@ jobs:
       - name: Show manifest
         run: cat dist/engine-wasm-ffi/manifest.json
       - name: Upload dist artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -839,11 +851,30 @@ jobs:
         working-directory: clients/nano-bernd-jvm
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      # ~/.m2 is cached by hand, not with setup-java `cache: maven` (#2506):
+      # setup-java restores only an exact pom-hash key and saves only when the
+      # job succeeds, so a pom change, an eviction, or a job that failed cold
+      # leaves the next run fetching everything from Maven Central (which
+      # 429-rate-limits CI runners). restore-keys falls back to the newest
+      # earlier repository, and a failed verify still saves what it fetched.
+      # A failed run saves under a run-unique `-partial-` key, never the exact
+      # `-ok` key: cache keys are immutable, so a partial repository under the
+      # exact key would be a permanent exact hit that never heals.
+      # dependency:go-offline is not used: it misses plugin dependencies, so
+      # `mvn -o` would fail on a cold cache.
+      - name: Restore Maven repository
+        id: m2
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
+          restore-keys: |
+            m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-
       - name: Download engine-wasm-ffi artifact
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -853,6 +884,18 @@ jobs:
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
         run: mvn --batch-mode --no-transfer-progress verify
+      - name: Save Maven repository
+        if: success() && steps.m2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.m2.outputs.cache-primary-key }}
+      - name: Save partial Maven repository
+        if: failure() && steps.m2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
   ai-assert-npm:
     name: '@nanobpm/ai-assert (build + test)'
@@ -1015,7 +1058,7 @@ jobs:
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.formal == 'true' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
@@ -1340,7 +1383,7 @@ jobs:
         run: node formal/parity/coverage/report.mjs --nano "$RUNNER_TEMP/nano-llvm-cov.json" --out "$RUNNER_TEMP/nano-coverage-report.json" --check
       - name: Upload the tagged uncovered-site report
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parity-coverage-nano
           path: ${{ runner.temp }}/nano-coverage-report.json
@@ -1450,7 +1493,7 @@ jobs:
         run: |
           node --test scripts/vendor-spec.test.mjs
           node scripts/vendor-spec.mjs --check
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
@@ -1547,7 +1590,7 @@ jobs:
         run: |
           node --test scripts/vendor-spec.test.mjs
           node scripts/vendor-spec.mjs --check
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
@@ -1591,11 +1634,30 @@ jobs:
         # Build only (rustc and the linker legitimately need more memory than a
         # test); the archive carries every test binary plus the server binaries
         # the e2e tests spawn, so server-test needs no compiler.
-        run: >-
-          cargo nextest archive --workspace
-          --features nanobpm-gateway-rest-server/console
-          --archive-file "$RUNNER_TEMP/server-tests.tar.zst"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        #
+        # Root cause of the lost runners (#2425): compiling and linking every
+        # test binary is the only phase that needs gigabytes; the test run
+        # itself stays under ~1.3 GB. When that build shared a host with clippy
+        # and the test run, the runner was starved and lost (~47 min after the
+        # step began, no log). The build is now the phase to watch: monitor
+        # trail (uploaded below), watchdog floors, and a timeout below the
+        # ~50 min loss point. Guarded by tests/nextest_timeout_guard.rs.
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          ../scripts/ci-resource-monitor.sh 30 "$RUNNER_TEMP/resource-monitor.log" &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest archive --workspace --features nanobpm-gateway-rest-server/console --archive-file "$RUNNER_TEMP/server-tests.tar.zst"
+      - name: Upload the build resource-monitor log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-build-resource-monitor
+          path: ${{ runner.temp }}/resource-monitor.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-tests-archive
           path: ${{ runner.temp }}/server-tests.tar.zst
@@ -1605,7 +1667,7 @@ jobs:
         # Gitignored build/spec/ (written by `make generate`) is read at runtime
         # by optional_body_guard / request_field_guard, so the archive alone is
         # not enough: server-test restores it to build/spec/ (#2422).
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-tests-build-spec
           path: build/spec
@@ -1695,7 +1757,7 @@ jobs:
           node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
       - name: Upload the resource-monitor log
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-test-resource-monitor
           path: ${{ runner.temp }}/resource-monitor.log
@@ -1842,7 +1904,7 @@ jobs:
         run: npm run test:e2e
       - name: Upload trace on failure
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-traces
           path: console/test-results/

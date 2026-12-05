@@ -888,6 +888,13 @@ async fn cluster_ws_handler(
         .server
         .advertise_cluster_features
         .load(std::sync::atomic::Ordering::Relaxed);
+    let features_header = cluster_join::features_header_without(
+        &state
+            .server
+            .withheld_cluster_features
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     let advertise_version = state
         .server
         .advertise_cluster_version
@@ -900,9 +907,7 @@ async fn cluster_ws_handler(
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
-    if advertise_features
-        && let Ok(value) = axum::http::HeaderValue::from_str(&cluster_join::local_features_header())
-    {
+    if advertise_features && let Ok(value) = axum::http::HeaderValue::from_str(&features_header) {
         response_headers.insert(cluster_join::CLUSTER_FEATURES_HEADER, value);
     }
     // The version header has its OWN advertisement gate (#1702): a test clears
@@ -1108,10 +1113,16 @@ fn should_spawn_fire_and_forget(awaiting: bool, raft_active: bool, has_permit: b
 /// The 400 detail for an `InstallDeploymentIntoPartition` frame whose format
 /// version this build does not speak (#2284): rejected, never applied with its
 /// semantics guessed.
-fn install_into_partition_version_error(version: u32) -> String {
+fn install_into_partition_version_error(
+    version: u32,
+    stage: nanobpmn_engine_core::InstallStage,
+) -> String {
     format!(
-        "unsupported installDeploymentIntoPartition version {version} (this build speaks {})",
-        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION
+        "unsupported installDeploymentIntoPartition version {version} for a {stage:?} batch \
+         (this build speaks {} for it; versions {}..={})",
+        nano_falcon_protocol::install_into_partition_version_for(stage),
+        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED
     )
 }
 
@@ -1847,7 +1858,30 @@ async fn handle_client_frame(
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         } => {
+            if ended {
+                // A gateway collecting a `deleteHistory` batch (#2281): this
+                // node's ended instances, live and archived, after its own
+                // projection barrier — or a non-200, never a partial list.
+                let frame = match server
+                    .local_definition_history_keys(&process_definition_keys)
+                    .await
+                {
+                    Ok(keys) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(Value::from(keys)),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+                return;
+            }
             // A gateway collecting a definition suspend/resume batch (#2205)
             // or a resource deletion's live check (#1954): answer from this
             // node's own read model only, never fan out again.
@@ -1896,14 +1930,19 @@ async fn handle_client_frame(
             version,
             partition: p,
             events,
+            stage,
         } => {
             // Under Raft (#2284): into partition `p`'s own log, never out of
-            // it. An unknown frame version fails closed (the upgrade boundary).
-            let outcome = if version == nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION {
-                server.propose_deployment_install_local(p, events).await
-            } else {
-                Err((400, install_into_partition_version_error(version)))
-            };
+            // it. A frame version that is unknown or disagrees with its stage
+            // (#2387) fails closed (the upgrade boundary).
+            let outcome =
+                if version == nano_falcon_protocol::install_into_partition_version_for(stage) {
+                    server
+                        .propose_deployment_install_local(p, events, stage)
+                        .await
+                } else {
+                    Err((400, install_into_partition_version_error(version, stage)))
+                };
             let (status, body) = match outcome {
                 Ok(()) => (200, None),
                 Err((status, detail)) => (status, Some(Value::from(detail))),
@@ -1915,14 +1954,15 @@ async fn handle_client_frame(
             events,
             operation_reference,
         } => {
-            server
+            // #2447 review: a fenced or non-durable install is a non-2xx.
+            let (status, body) = match server
                 .install_replicated_deployment(events, operation_reference)
-                .await;
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: 200,
-                body: None,
-            });
+                .await
+            {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
         }
         ClientFrame::PublishMessage {
             corr,
@@ -2303,12 +2343,14 @@ async fn handle_client_frame(
             resource_key,
             release,
             operation_reference,
+            attempt,
         } => {
             let reply = match server
                 .apply_resource_deletion_fence_local(
                     partition,
                     resource_key,
                     release,
+                    attempt,
                     operation_reference,
                 )
                 .await
@@ -5025,11 +5067,24 @@ mod asyncapi_spec_guard {
     /// upgrade-boundary mismatch from any other install failure.
     #[test]
     fn install_into_partition_version_error_names_both_versions() {
-        let got = super::install_into_partition_version_error(7);
+        let got = super::install_into_partition_version_error(
+            7,
+            nanobpmn_engine_core::InstallStage::Publish,
+        );
         assert!(got.contains("version 7"), "{got}");
         assert!(
             got.contains(&nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION.to_string()),
             "{got}"
+        );
+        // #2387: a staged batch under the unstaged version is refused too.
+        let staged = super::install_into_partition_version_error(
+            nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+            nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+        );
+        assert!(
+            staged
+                .contains(&nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED.to_string()),
+            "{staged}"
         );
     }
 
@@ -5074,6 +5129,7 @@ mod asyncapi_spec_guard {
                 version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
                 partition: 1,
                 events: vec![],
+                stage: Default::default(),
             },
         ];
         for frame in &peer_frames {

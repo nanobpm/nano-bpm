@@ -219,7 +219,10 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
     // Replicate the deployment as production does (same definition key), so
     // the pinned message start resolves on the instance partition.
     inst_p
-        .apply_command(Command::InstallDeployment { events: deployed })
+        .apply_command(Command::InstallDeployment {
+            events: deployed,
+            stage: Default::default(),
+        })
         .unwrap();
 
     // Round-robin: find a publish that dispatches to partition 1.
@@ -267,6 +270,7 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
             message_start,
             delivery_key,
             source_definition_key: 0,
+            ack_protocol: false,
         })
         .unwrap();
     let completed = complete_one(&mut inst_p, 3_000);
@@ -479,7 +483,10 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
     // Replicate the deployment as production does (same definition key), so
     // the pinned message start resolves on the instance partition.
     inst_p
-        .apply_command(Command::InstallDeployment { events: deployed })
+        .apply_command(Command::InstallDeployment {
+            events: deployed,
+            stage: Default::default(),
+        })
         .unwrap();
 
     let mut dispatched = None;
@@ -521,6 +528,7 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
                 message_start,
                 delivery_key,
                 source_definition_key: 0,
+                ack_protocol: false,
             },
             2_000,
         )

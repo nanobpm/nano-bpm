@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
+use crate::command::Command;
 use crate::event::Event;
 use crate::state::{self, Key, State};
 
@@ -65,6 +66,7 @@ impl Engine {
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
+            defer_gate_follow_ons: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -73,6 +75,7 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            start_dispatch_ack_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied: None,
@@ -85,6 +88,50 @@ impl Engine {
     /// prepare the owner's call-activity chain before apply (#2104).
     pub fn variable_scope_owner(&self, scope_key: Key) -> Option<Key> {
         self.resolve_scope(scope_key)
+    }
+
+    /// The resource whose live instances this command's decision actually
+    /// reads at this log position (#2447 review), or `None` when it reads
+    /// none. Refines [`Command::live_instance_gate`]: a stale or tombstoned
+    /// fence (or begin) is a no-op whatever is live, and an inadmissible
+    /// deciding `DeleteResource` is rejected before reading it, so the storage layer
+    /// must not page in a cold witness for it, or an unreadable witness row
+    /// would reject (and, under Raft apply, halt the replica on) a command
+    /// that never looks at it.
+    pub fn consulted_live_instance_gate(&self, command: &Command) -> Option<Key> {
+        let resource_key = command.live_instance_gate()?;
+        let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+        let held = self.state.deletion_fence_held_attempt(resource_key);
+        let released = self.state.deletion_fence_released_attempt(resource_key);
+        let attempt = match command {
+            Command::FenceResourceDeletion { attempt, .. } => *attempt,
+            Command::BeginResourceDeletion { .. } => {
+                // An unknown, untombstoned key is rejected with
+                // `ResourceNotFound` before the count is read (#2447 review).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return None;
+                }
+                super::resource_deletion::next_attempt(held, released)
+            }
+            // An inadmissible deciding entry (its attempt aborted or never
+            // fenced here) is rejected before the live count is read, so it
+            // consults no witness either (#2447 review).
+            Command::DeleteResource { attempt, .. } => {
+                return if tombstoned
+                    || super::resource_deletion::decide_admitted(held, released, *attempt)
+                {
+                    Some(resource_key)
+                } else {
+                    None
+                };
+            }
+            _ => return Some(resource_key),
+        };
+        if super::resource_deletion::fence_consults_live(tombstoned, held, released, attempt) {
+            Some(resource_key)
+        } else {
+            None
+        }
     }
 
     /// Read-only access to the full engine state (useful for queries and tests).
@@ -281,6 +328,54 @@ impl Engine {
         }
     }
 
+    /// Sets the replicated envelope's `start-dispatch-ack-v1` bit (#2404):
+    /// `true` only once EVERY cluster member advertises
+    /// the start-dispatch acknowledgement protocol. A replicated host MUST set
+    /// it from the replicated command envelope before every apply, never from
+    /// local knowledge.
+    ///
+    /// One-way latch (the rolling-upgrade boundary, committed through the
+    /// Raft log): the first command that applies under an enabling envelope
+    /// records [`Event::StartDispatchAckActivated`]. Only from then on does a
+    /// sender retain its keyed start dispatches until acknowledged and a
+    /// target answer each delivery with
+    /// [`Event::StartInstanceDispatchDelivered`]. Before the latch the
+    /// previous release's events are emitted unchanged, so a mixed-version
+    /// cluster journals identical events for the same command. A later
+    /// `false` is ignored.
+    pub fn set_start_dispatch_ack(&mut self, enabled: bool) {
+        self.start_dispatch_ack_envelope = enabled;
+    }
+
+    /// Records the one-time `start-dispatch-ack-v1` latch (#2404) when the
+    /// current envelope enables it, and returns whether the acknowledgement
+    /// protocol is in effect. Called at every decision point that depends on
+    /// the protocol (so the very command that first runs under an enabling
+    /// envelope already uses it) and once per drained command.
+    pub(super) fn start_dispatch_ack_active(&mut self, log: &mut Vec<Event>) -> bool {
+        let step = super::start_dispatch::latch_step(
+            self.start_dispatch_ack_envelope,
+            self.state.start_dispatch_ack_latched,
+        );
+        self.record_start_dispatch_latch(log, step.record_activation);
+        step.active
+    }
+
+    /// Journals the `start-dispatch-ack-v1` activation when a
+    /// [`super::start_dispatch`] kernel decided it is due.
+    pub(super) fn record_start_dispatch_latch(&mut self, log: &mut Vec<Event>, record: bool) {
+        if record {
+            let partition = self.partition_id;
+            self.emit(log, Event::StartDispatchAckActivated { partition });
+        }
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `start-dispatch-ack-v1` (#2404): the latch is recorded. One-way.
+    pub fn start_dispatch_ack_required(&self) -> bool {
+        self.state.start_dispatch_ack_latched
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
@@ -324,6 +419,26 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// Whether this partition holds a staged, not-yet-committed deployment
+    /// install unit (#2387). Its snapshot then carries the staging buffer,
+    /// which a pre-staging binary would silently drop (and so could never
+    /// apply the pending `Commit` identically), so the retained state depends
+    /// on `staged-deployment-install-v1`. The peer-side requirement this
+    /// feeds is sticky once recorded.
+    pub fn deployment_install_staging_pending(&self) -> bool {
+        !self.state.staged_deployment_install.is_empty()
+            || self.state.staged_deployment_install_unit != 0
+    }
+
+    /// Whether this partition has EVER staged a deployment install unit
+    /// (#2387). One-way and snapshot-persisted: it stays `true` after the
+    /// unit commits and across restarts, so a recovered leader keeps the
+    /// `staged-deployment-install-v1` requirement (and keeps staging
+    /// oversized installs) even while a peer is unreachable.
+    pub fn deployment_install_staging_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_ever_used || self.deployment_install_staging_pending()
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the
@@ -339,6 +454,14 @@ impl Engine {
     /// requirement after a restart while its log may still carry the record.
     pub fn resource_deletion_fence_ever_used(&self) -> bool {
         self.state.resource_deletion_fence_used
+    }
+
+    /// Whether this partition has EVER recorded a `deleteHistory` cleanup
+    /// intent on a resource deletion (#2280). One-way (the intent set is
+    /// sticky) and survives snapshot recovery, so the server re-derives the
+    /// `resource-deletion-history-intent-v1` peer requirement after a restart.
+    pub fn resource_deletion_history_intent_ever_used(&self) -> bool {
+        !self.state.history_cleanup_intents.is_empty()
     }
 
     /// Whether this partition has EVER buffered a message (#1874). One-way:
@@ -450,6 +573,7 @@ impl Engine {
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
+            defer_gate_follow_ons: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -458,6 +582,7 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            start_dispatch_ack_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied,

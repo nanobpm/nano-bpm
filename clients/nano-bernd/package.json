@@ -31,9 +31,9 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "tsup": "^8.3.0",
+    "tsup": "^9.0.0",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "vitest": "^5.1.2"
   },
   "keywords": ["nano", "nanobpm", "bernd", "bpmn", "wasm", "embedded", "ffi", "engine"],
   "license": "Apache-2.0",

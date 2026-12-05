@@ -110,6 +110,9 @@ impl Gen {
     pub fn with_runtime(runtime: Runtime) -> Self {
         let mut engine = Engine::new();
         engine.set_event_gateway_runtime(runtime.event_gateway_runtime());
+        // #2404: the post-latch corpus also latches the start-dispatch
+        // acknowledgement protocol, exactly as the runner replays it.
+        engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,
@@ -790,6 +793,11 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "process_id": "starters", "correlation_key": "k", "message_key": 1,
         "instance_key": 1
     }}));
+    // A routed start-dispatch receipt (#2404) for a dispatch this partition
+    // does not hold pending: the idempotent no-op path of the sender.
+    g.push_json(json!({"AcknowledgeStartInstanceDispatch": { "delivery_key": 1, "partition": 1 }}));
+    // Its settlement on a target holding no pinned entry: the no-op path.
+    g.push_json(json!({"SettleStartInstanceDispatch": { "delivery_key": 1 }}));
 
     // ---- Scalar-list routing (#1755) ---------------------------------------
     // `list contains` coerces a non-null scalar to a singleton list (DMN: a
@@ -874,7 +882,17 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // definition suspension records) as an idempotent, never-rejected install.
     let late_install = g.engine.state().definition_suspension_seed();
     g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::Publish,
+    });
+    // #2387: an over-limit unit stages its batches and publishes on commit.
+    g.push(Command::InstallDeployment {
         events: late_install,
+        stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
     });
     let to_cancel = g.push(create(
         "messaging",
@@ -1279,6 +1297,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #2387: the staged-install upgrade latch (one-way, idempotent).
+    g.push(Command::ActivateDeploymentInstallStaging {});
+    g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(create("order", vars(&[("amount", Value::Int(42))])));
     // #1954: deploy a throwaway generic resource and delete it (the
     // live-instance rejection is covered by the engine unit tests).
@@ -1288,6 +1309,8 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::DeleteResource {
         resource_key: find(&doomed, "GenericResourceDeployed", "resource_key").unwrap_or(0),
         distributed: None,
+        attempt: 0,
+        delete_history: false,
     });
     // #2279: fence a resource deletion, then release the fence (the deletion
     // was rejected elsewhere), so both fence records are exercised.
@@ -1298,10 +1321,55 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: false,
+        attempt: 0,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
+        attempt: 0,
+    });
+    // #2447: an attempt opened on the deployment partition, aborted, then a
+    // delayed fence copy of the aborted attempt (stale: installs nothing).
+    g.push(Command::BeginResourceDeletion {
+        resource_key: fenced_key,
+    });
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: true,
+        attempt: 1,
+    });
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: false,
+        attempt: 1,
+    });
+    // #2447 review: an attempt-bound deciding DeleteResource (nonzero
+    // `attempt`), so the command-shape golden pins the persisted attempt
+    // binding of a deciding entry.
+    let bound = g.push_json(json!({"DeployGenericResources": [{
+        "resource_id": "det-bound", "resource_name": "det-bound.md", "content": "# bound"
+    }]}));
+    let bound_key = find(&bound, "GenericResourceDeployed", "resource_key").unwrap_or(0);
+    let begun = g.push(Command::BeginResourceDeletion {
+        resource_key: bound_key,
+    });
+    g.push(Command::DeleteResource {
+        resource_key: bound_key,
+        distributed: None,
+        attempt: find(&begun, "ResourceDeletionFenceChanged", "attempt").unwrap_or(1),
+        delete_history: false,
+    });
+    // #2447: the monotone release through a watermark, and an outbox
+    // acknowledgement (a no-op on a single partition: nothing was queued).
+    g.push(Command::ReleaseResourceDeletionFenceThrough {
+        resource_key: fenced_key,
+        through: 2,
+    });
+    g.push(Command::AckResourceDeletionRelease {
+        resource_key: fenced_key,
+        target: 1,
+        through: 1,
+        tombstone: false,
     });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
@@ -1473,6 +1541,40 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             "a propagating child journals its retained call-release output"
         );
     }
+
+    // ---- Keyed start dispatch (#2404) ----------------------------------------
+    // A KEYED cross-partition start (minted on partition 1, as a real sender
+    // does), its lost-ack re-delivery, and the settlement of its dedup entry.
+    // The acknowledgement protocol is feature-gated behind the replicated
+    // `start-dispatch-ack-v1` latch: in the pre-latch corpus (the
+    // previous-release comparison) head journals exactly the previous
+    // release's events, and the post-latch corpus additionally pins the entry
+    // and answers each delivery with `StartInstanceDispatchDelivered`, checked
+    // by the same-release cells. The re-delivery is deduplicated either way:
+    // no second instance.
+    g.scenario("keyed-start-dispatch");
+    let keyed_dispatch = json!({"DispatchStartInstance": {
+        "process_id": "starters", "start_element_id": "ms", "variables": {},
+        "tags": [], "business_id": null,
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }});
+    let mut keyed_starts = 0;
+    for _ in 0..2 {
+        keyed_starts += g
+            .push_json(keyed_dispatch.clone())
+            .iter()
+            .filter(|e| e.get("ProcessInstanceCreated").is_some())
+            .count();
+    }
+    if g.exclude.is_empty() {
+        assert_eq!(
+            keyed_starts, 1,
+            "a keyed re-delivery mints no second instance"
+        );
+    }
+    g.push_json(json!({"SettleStartInstanceDispatch": {
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }}));
 
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
