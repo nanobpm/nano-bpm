@@ -36,4 +36,5 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: echo "Dependabot pushed $HEAD_SHA to PR #$PR_NUMBER"
+        run: |
+          echo "Dependabot pushed $HEAD_SHA to PR #$PR_NUMBER"

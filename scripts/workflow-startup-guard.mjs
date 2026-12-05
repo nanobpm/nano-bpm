@@ -35,3 +35,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (bad.length) process.exit(1);
   console.log(`no startup_failure among ${runs.length} recent run(s)`);
 }
+
+// True when the workflow source names the `pull_request_target` trigger in any
+// spelling (bare, quoted key, flow list/mapping). Comments are stripped first;
+// the token is matched anywhere else, so it fails closed on unusual syntax.
+export function usesForbiddenTrigger(src) {
+  const code = src
+    .split("\n")
+    .map((line) => line.replace(/(^|\s)#.*$/, ""))
+    .join("\n");
+  return /\bpull_request_target\b/.test(code);
+}
