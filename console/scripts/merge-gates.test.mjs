@@ -153,30 +153,26 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   );
   assert.deepEqual(
     [...wf.on.workflow_run.workflows].sort(),
-    [...prWorkflows, push.name].sort(),
+    [...new Set([...prWorkflows, push.name])].sort(),
   );
   assert.deepEqual(wf.on.workflow_run.types, ["completed"]);
-  // Dependabot-actor pull_request_target runs get no secrets: the trigger
-  // lives in a secret-free workflow and the privileged job follows it.
+  // pull_request_target is restricted on public repos by default and ended
+  // in startup_failure on every run (#2505): the signal is a pull_request run.
   assert.equal(wf.on.pull_request_target, undefined);
-  assert.deepEqual(push.on.pull_request_target, {
+  assert.equal(push.on.pull_request_target, undefined);
+  assert.deepEqual(push.on.pull_request, {
     types: ["synchronize"],
     branches: ["main"],
   });
+  // Dependabot-actor runs get no secrets: the signal is secret-free and the
+  // privileged job follows it.
   assert.deepEqual(push.permissions, {});
   assert.ok(!JSON.stringify(push).includes("secrets."));
   for (const job of Object.values(push.jobs)) {
     assert.match(job.if, /pull_request\.user\.login == 'dependabot\[bot\]'/);
     assert.match(job.if, /github\.actor == 'dependabot\[bot\]'/);
-    // Only the signal artifact upload; no checkout, no token-bearing action.
-    for (const step of job.steps)
-      if (step.uses !== undefined)
-        assert.match(step.uses, /^actions\/upload-artifact@[0-9a-f]{40}\b/);
-    const upload = job.steps.find((s) => s.uses);
-    assert.equal(upload?.with?.name, "dependabot-push-signal");
-    const rec = job.steps.map((s) => JSON.stringify(s.env ?? {})).join();
-    assert.match(rec, /github\.event\.pull_request\.number/);
-    assert.match(rec, /github\.event\.pull_request\.head\.sha/);
+    // No checkout, no action at all: nothing that could run PR code.
+    for (const step of job.steps) assert.equal(step.uses, undefined);
   }
   // Serialize per PR branch, not per triggering SHA (duplicate queue race).
   assert.match(queue_group(wf), /workflow_run\.head_branch/);
@@ -188,24 +184,14 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     /--json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments/,
   );
   assert.match(rerun.if, /workflow_run\.name == 'Dependabot push'/);
-  assert.match(rerun.if, /workflow_run\.event == 'pull_request_target'/);
-  // For a pull_request_target run, workflow_run.head_sha/head_branch name
-  // main, not the Dependabot head: the PR must come from the signal artifact.
-  assert.ok(!JSON.stringify(rerun).includes("workflow_run.head_sha"));
-  assert.ok(!JSON.stringify(rerun).includes("workflow_run.head_branch"));
-  const dl = rerun.steps.find((s) =>
-    String(s.uses ?? "").startsWith("actions/download-artifact@"),
-  );
-  assert.equal(dl?.with?.name, "dependabot-push-signal");
-  assert.match(String(dl?.with?.["run-id"]), /workflow_run\.id/);
-  assert.match(
-    rerun.steps.map((s) => s.run ?? "").join("\n"),
-    /\.head\.sha == env\.PUSHED_SHA/,
-  );
-  assert.match(
-    rerun.steps.map((s) => s.run ?? "").join("\n"),
-    /dependabot\[bot\]/,
-  );
+  assert.match(rerun.if, /workflow_run\.event == 'pull_request'/);
+  assert.doesNotMatch(rerun.if, /pull_request_target/);
+  // For a pull_request run, workflow_run.head_sha is the pushed head.
+  const rerunRun = rerun.steps.map((s) => s.run ?? "").join("\n");
+  assert.match(JSON.stringify(rerun), /workflow_run\.head_sha/);
+  assert.match(rerunRun, /\.head\.sha == env\.PUSHED_SHA/);
+  assert.match(rerunRun, /dependabot\[bot\]/);
+  assert.match(rerunRun, /\.base\.ref == "main"/);
   // Runs with secrets: never check out PR code there.
   for (const step of rerun.steps)
     assert.ok(!String(step.uses ?? "").startsWith("actions/checkout"));
