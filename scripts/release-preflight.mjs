@@ -318,6 +318,17 @@ export function workflowCredentials(yml) {
       hasDoubleQuotedEscape(lines[i])) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "escaped double-quoted scalar with ${{ }}" });
     }
+    // A plain (unquoted, non-block) `if:` scalar continues onto any following
+    // line indented deeper than its key: YAML folds those into one implicit
+    // expression the per-line scan cannot read — fail closed.
+    const plainIf = !inBlock[i] && line.match(/^(\s*(?:-\s+)?)(["']?)if\2\s*:\s*([^\s|>"'].*)?$/i);
+    if (plainIf && plainIf[3]) {
+      let k = i + 1;
+      while (k < lines.length && (lines[k].trim() === "" || /^\s*#/.test(lines[k]))) k++;
+      if (k < lines.length && indentOf(lines[k]) > plainIf[1].length) {
+        unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line plain if: scalar" });
+      }
+    }
     if (optOut[i]) continue;
     // Contexts and credential names are case-insensitive in GitHub Actions
     // (names are stored upper-case): normalise both so `SECRETS.key` matches.

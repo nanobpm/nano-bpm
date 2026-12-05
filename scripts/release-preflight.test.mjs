@@ -409,3 +409,15 @@ test("a double-quoted scalar with a backslash escape next to ${{ }} fails closed
     assert.equal(workflowCredentials(`jobs:\n  a:\n    steps:\n      - ${ok}\n`).unresolvable.length, 0, ok);
   }
 });
+
+// A plain (unquoted, non-block) `if:` scalar folds indented continuation lines
+// into one expression; the per-line scan cannot read it, so it fails closed.
+test("multi-line plain if: condition is unresolvable (fails closed)", () => {
+  const job = workflowCredentials("jobs:\n  a:\n    if: contains(\n      toJSON(vars), 'RELEASE_ENABLED')\n    runs-on: x\n");
+  assert.ok(job.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(job));
+  const step = workflowCredentials("jobs:\n  a:\n    steps:\n      - if: contains(\n\n          toJSON(secrets), 'X')\n        run: echo\n");
+  assert.ok(step.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(step));
+  // A single-line plain condition followed by a sibling key is fine.
+  const ok = workflowCredentials("jobs:\n  a:\n    if: github.ref == 'x'\n    runs-on: x\n");
+  assert.deepEqual(ok.unresolvable, []);
+});
