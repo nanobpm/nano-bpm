@@ -146,13 +146,32 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     .map((w) => w.name)
     .sort();
   assert.ok(prWorkflows.includes(config.workflow.name));
-  assert.deepEqual([...wf.on.workflow_run.workflows].sort(), prWorkflows);
+  const { queue, "rerun-ci": rerun } = wf.jobs;
+  const queue_group = (w) => String(w.jobs.queue.concurrency?.group);
+  const push = yaml.load(
+    readFileSync(new URL("dependabot-push.yml", wfDir), "utf8"),
+  );
+  assert.deepEqual(
+    [...wf.on.workflow_run.workflows].sort(),
+    [...prWorkflows, push.name].sort(),
+  );
   assert.deepEqual(wf.on.workflow_run.types, ["completed"]);
-  assert.deepEqual(wf.on.pull_request_target, {
+  // Dependabot-actor pull_request_target runs get no secrets: the trigger
+  // lives in a secret-free workflow and the privileged job follows it.
+  assert.equal(wf.on.pull_request_target, undefined);
+  assert.deepEqual(push.on.pull_request_target, {
     types: ["synchronize"],
     branches: ["main"],
   });
-  const { queue, "rerun-ci": rerun } = wf.jobs;
+  assert.deepEqual(push.permissions, {});
+  assert.ok(!JSON.stringify(push).includes("secrets."));
+  for (const job of Object.values(push.jobs)) {
+    assert.match(job.if, /pull_request\.user\.login == 'dependabot\[bot\]'/);
+    assert.match(job.if, /github\.actor == 'dependabot\[bot\]'/);
+    for (const step of job.steps) assert.equal(step.uses, undefined);
+  }
+  // Serialize per PR branch, not per triggering SHA (duplicate queue race).
+  assert.match(queue_group(wf), /workflow_run\.head_branch/);
   assert.match(queue.if, /workflow_run\.event == 'pull_request'/);
   const run = queue.steps.map((s) => s.run ?? "").join("\n");
   assert.match(run, /node scripts\/dependabot-auto-queue\.mjs/);
@@ -160,9 +179,17 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     run,
     /--json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments/,
   );
-  assert.match(rerun.if, /pull_request\.user\.login == 'dependabot\[bot\]'/);
-  assert.match(rerun.if, /github\.actor == 'dependabot\[bot\]'/);
-  // pull_request_target has secrets: never check out PR code there.
+  assert.match(rerun.if, /workflow_run\.name == 'Dependabot push'/);
+  assert.match(rerun.if, /workflow_run\.event == 'pull_request_target'/);
+  assert.match(
+    rerun.if,
+    /startsWith\(github\.event\.workflow_run\.head_branch, 'dependabot\/'\)/,
+  );
+  assert.match(
+    rerun.steps.map((s) => s.run ?? "").join("\n"),
+    /dependabot\[bot\]/,
+  );
+  // Runs with secrets: never check out PR code there.
   for (const step of rerun.steps)
     assert.ok(!String(step.uses ?? "").startsWith("actions/checkout"));
   for (const step of queue.steps.filter((s) =>

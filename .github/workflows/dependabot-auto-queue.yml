@@ -14,7 +14,8 @@
 #    per-head-SHA marker in the comment prevents double-queueing. The queue
 #    still rebases the PR on `main` and the `merge_protections` gate applies.
 #
-# 2. `rerun-ci` (on a Dependabot push): CI runs on pull_request only for
+# 2. `rerun-ci` (after the secret-free "Dependabot push" workflow): CI runs on
+#    pull_request only for
 #    opened/reopened/ready_for_review (see ci.yml), so a Dependabot rebase or
 #    recreate (`synchronize`) left the PR without checks. This job closes and
 #    reopens the PR, which fires a `reopened` CI run on the new head. Why not
@@ -24,9 +25,12 @@
 #    as `skipped`, which the merge gate accepts. That either costs the CI
 #    minutes ci.yml avoids or opens a bypass. Reopening costs nothing for other
 #    authors. The App token is required: events caused by GITHUB_TOKEN do not
-#    trigger workflows, so a GITHUB_TOKEN reopen would not start CI.
+#    trigger workflows, so a GITHUB_TOKEN reopen would not start CI. The push
+#    itself is observed by dependabot-push.yml (pull_request_target), which
+#    gets no secrets when Dependabot is the actor, so the privileged reopen
+#    runs here as its `workflow_run` follow-up.
 #
-# Both jobs run in the base-branch context (workflow_run / pull_request_target)
+# Both jobs run in the base-branch context (workflow_run)
 # and never check out or execute PR code. Guarded by
 # console/scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
 
@@ -50,10 +54,9 @@ on:
       - Upgrade harness (mixed-binary capability latches, nightly)
       - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
       - Zeebe fuzz (generative differential, nightly)
+      # Not a pull_request workflow: the secret-free signal for `rerun-ci`.
+      - Dependabot push
     types: [completed]
-  pull_request_target:
-    types: [synchronize]
-    branches: [main]
 
 permissions:
   contents: read
@@ -68,7 +71,10 @@ jobs:
       startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-24.04
     concurrency:
-      group: dependabot-auto-queue-${{ github.event.workflow_run.head_sha }}
+      # Per PR branch, not per triggering SHA: a late completion for an older
+      # commit reads the same current head as a newer one, and both must not
+      # race past the marker check and post duplicate queue comments.
+      group: dependabot-auto-queue-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -108,9 +114,11 @@ jobs:
   rerun-ci:
     name: rerun CI after Dependabot push
     if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.actor == 'dependabot[bot]'
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'Dependabot push' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-24.04
     steps:
       - name: Mint App token
@@ -123,8 +131,13 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          gh pr close "$PR" -R "$REPO"
-          gh pr reopen "$PR" -R "$REPO"
+          # Only open Dependabot PRs whose head is still the pushed SHA.
+          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+            --jq '.[] | select(.state == "open" and .user.login == "dependabot[bot]" and .head.sha == env.HEAD_SHA) | .number')
+          for pr in $prs; do
+            gh pr close "$pr" -R "$REPO"
+            gh pr reopen "$pr" -R "$REPO"
+          done

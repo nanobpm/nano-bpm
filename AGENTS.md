@@ -595,7 +595,9 @@ and publish of a shared npm package.
 `.github/workflows/dependabot-auto-queue.yml` once CI completes with every
 required check green and nothing failing or pending: it posts `@mergifyio queue`
 (once per head SHA). After a Dependabot rebase or recreate, the same workflow
-closes and reopens the PR so CI runs on the new head. It still goes through the
+closes and reopens the PR so CI runs on the new head (a secret-free
+`.github/workflows/dependabot-push.yml` records the push, since Dependabot-actor
+`pull_request_target` runs get no secrets). It still goes through the
 queue and the required gates. A red Dependabot PR stays open for triage: fix it
 on its branch, or close it and add an `ignore` to `.github/dependabot.yml` if the
 bump is not wanted. Mergify `pull_request_rules` are sunset and never fire, so

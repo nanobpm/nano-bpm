@@ -120,6 +120,7 @@ jobs:
               - 'AGENTS.md'
               - '.mergify.yml'
               - '.github/workflows/dependabot-auto-queue.yml'
+              - '.github/workflows/dependabot-push.yml'
               # The console SPA imports spec-app's committed `dist/` (the Urban
               # App manifest types), so a spec-app change can alter the console
               # typecheck surface — re-run the console job to validate against it.
