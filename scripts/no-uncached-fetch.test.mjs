@@ -7,8 +7,12 @@
 //   * curl/wget only with --retry N + --retry-all-errors + --fail/-f (curl; without
 //     --fail an HTTP 403 is a successful exit, never retried) / --tries=N + --retry-on-http-error (wget),
 //     so a 403/5xx is retried rather than fatal;
-//   * Maven jobs restore ~/.m2 (setup-java `cache: maven`) and the JVM client
-//     configures resolver retries in .mvn/maven.config.
+//   * Maven jobs restore ~/.m2/repository with actions/cache/restore plus a
+//     `restore-keys` fallback and save it with an `always()` actions/cache/save
+//     step (#2506) — setup-java `cache: maven` restores only an exact pom-hash
+//     key and saves only on success, so a cold run hit Maven Central's 429
+//     rate limit — and the JVM client configures resolver retries in
+//     .mvn/maven.config.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -82,7 +86,11 @@ export function unpinnedCargoTool(text) {
   });
 }
 
-/** Jobs that run mvn without their own setup-java `cache: maven`. */
+/**
+ * Jobs that run mvn without a warm-able ~/.m2 cache (#2506): an
+ * actions/cache/restore of ~/.m2/repository with `restore-keys`, and an
+ * actions/cache/save of it gated on `always()`.
+ */
 export function uncachedMavenJobs(text) {
   const lines = text.split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
   const jobsAt = lines.findIndex((l) => /^jobs:\s*$/.test(l));
@@ -94,9 +102,19 @@ export function uncachedMavenJobs(text) {
     if (m) jobs.push({ name: m[1], body: [] });
     else if (jobs.length) jobs[jobs.length - 1].body.push(lines[i]);
   }
+  const m2 = (step) => step.some((s) => /^\s*path:\s*~\/\.m2\/repository\s*$/.test(s));
+  const steps = (body, re) => body.flatMap((l, i) => (re.test(l) ? [stepAt(body, i)] : []));
   return jobs
     .filter(({ body }) => body.some((l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l)))
-    .filter(({ body }) => !body.some((l, i) => /uses:\s*actions\/setup-java@/.test(l) && stepAt(body, i).some((s) => /^\s*cache:\s*maven\s*$/.test(s))))
+    .filter(({ body }) => {
+      const restored = steps(body, /uses:\s*actions\/cache\/restore@/).some(
+        (s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)),
+      );
+      const saved = steps(body, /uses:\s*actions\/cache\/save@/).some(
+        (s) => m2(s) && s.some((l) => /^\s*(-\s*)?if:.*\balways\(\)/.test(l)),
+      );
+      return !(restored && saved);
+    })
     .map(({ name }) => name);
 }
 
@@ -152,11 +170,21 @@ test('unpinnedCargoTool checks only the step\'s own version', () => {
   assert.deepEqual(unpinnedCargoTool(`${step('')}\n${step('          version: 0.24.2')}`), ['line 1'], 'neighbour version must not count');
 });
 
-test('uncachedMavenJobs requires cache per Maven job', () => {
-  const job = (n, cache) =>
-    `  ${n}:\n    steps:\n      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n${cache ? '          cache: maven\n' : ''}      - run: mvn -B verify\n`;
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', true)}${job('b', true)}`), []);
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', true)}${job('b', false)}`), ['b']);
+test('uncachedMavenJobs requires a fallback-restored, always-saved ~/.m2 per Maven job', () => {
+  const restore = (keys) =>
+    `      - uses: actions/cache/restore@v4\n        with:\n          path: ~/.m2/repository\n          key: m2-x\n${keys ? '          restore-keys: m2-\n' : ''}`;
+  const save = (cond) =>
+    `      - if: ${cond}\n        uses: actions/cache/save@v4\n        with:\n          path: ~/.m2/repository\n          key: m2-x\n`;
+  const job = (n, body) => `  ${n}:\n    steps:\n${body}      - run: mvn -B verify\n`;
+  const good = restore(true) + save("always() && steps.m2.outputs.cache-hit != 'true'");
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', good)}`), []);
+  // setup-java `cache: maven` alone is the #2506 defect: exact key, success-only save.
+  const setupJava = `      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n          cache: maven\n`;
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', setupJava)}`), ['b']);
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('c', restore(false) + save('always()'))}`), ['c'], 'no restore-keys');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('d', restore(true) + save('success()'))}`), ['d'], 'save not always()');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('e', restore(true))}`), ['e'], 'no save');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n  f:\n    steps:\n      - run: npm test\n`), [], 'non-Maven job');
 });
 
 test('no workflow or action downloads with an unretried curl/wget', () => {
@@ -187,7 +215,7 @@ test('Maven jobs cache ~/.m2 and retry transfers', () => {
   // cache main-branch CI can write (#2286, guarded by workflow-hardening.test.mjs).
   const release = (f) => /^(release|publish)-/.test(f.split(/[\\/]/).pop());
   for (const p of ciFiles().filter((f) => f.startsWith(join('.github', 'workflows')) && !release(f))) {
-    assert.deepEqual(uncachedMavenJobs(readFileSync(join(root, p), 'utf8')), [], `${p}: every Maven job needs setup-java cache: maven`);
+    assert.deepEqual(uncachedMavenJobs(readFileSync(join(root, p), 'utf8')), [], `${p}: every Maven job needs an actions/cache/restore of ~/.m2/repository with restore-keys and an always() actions/cache/save (#2506)`);
   }
   const cfg = readFileSync(join(root, 'clients', 'nano-bernd-jvm', '.mvn', 'maven.config'), 'utf8');
   assert.match(cfg, /maven\.wagon\.http\.retryHandler\.count=\d/);
