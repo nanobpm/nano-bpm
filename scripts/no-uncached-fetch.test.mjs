@@ -98,7 +98,10 @@ export function saveCoverage(step) {
   const ifLine = step.find((l) => /^\s*(-\s*)?if:/.test(l));
   const cond = ifLine ? ifLine.replace(/^\s*(-\s*)?if:\s*/, '').replace(/^\$\{\{\s*|\s*\}\}\s*$/g, '').trim() : '';
   const none = { success: false, failure: false };
-  if (/\|\|/.test(cond)) return none;
+  // A block scalar, quoted or parenthesised condition is not parsed: fail closed
+  // rather than read it as the implicit success() (a `failure()` hidden there
+  // would otherwise count as a successful-run save).
+  if (/\|\||^[|>"'(]/.test(cond)) return none;
   let cov = { success: true, failure: true };
   let status = false;
   for (const t of cond === '' ? [] : cond.split('&&').map((x) => x.trim())) {
@@ -193,7 +196,9 @@ export function uncachedMavenJobs(text) {
       const saves = steps(body, /uses:\s*actions\/cache\/save@/, lastMvn + 1)
         .filter(m2)
         .filter((s) => restores.some((r) => retrievable(r, keyOf(s))));
-      const unique = (s) => s.some((l) => /^\s*key:.*\bgithub\.run_id\b/.test(l));
+      // Run-unique only through a real `${{ github.run_id }}` expression in the
+      // (comment-stripped) key; the literal text `github.run_id` is constant.
+      const unique = (s) => /\$\{\{\s*github\.run_id\s*\}\}/.test(keyOf(s));
       const covers = saves.map(saveCoverage);
       const onSuccess = covers.some((c) => c.success);
       const onFailure = saves.filter((_, k) => covers[k].failure);
@@ -284,6 +289,9 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('l', restore(true) + '@@' + save('success()', 'm2-x') + save('failure() || always()'))}`), ['l'], '|| is not understood: fail closed');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('m', restore(true) + '@@' + save('success()', 'm2-x') + save('!failure()'))}`), ['m'], 'negated status check: fail closed');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('n', restore(true) + '@@' + save("steps.m2.outputs.cache-hit != 'true'", 'm2-x') + save("failure() && steps.m2.outputs.cache-hit != 'true'"))}`), [], 'no status check is implicit success()');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('p', restore(true) + '@@' + save('success()', 'm2-x') + save('failure()', 'm2-x-partial-github.run_id'))}`), ['p'], 'literal github.run_id text is a constant key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('q', restore(true) + '@@' + save('|', 'm2-x') + save('failure()'))}`), ['q'], 'block-scalar if: is not an implicit success()');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('v', restore(true) + '@@' + save("'failure()'", 'm2-x') + save('failure()'))}`), ['v'], 'quoted if: fails closed');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('o', restore(true) + '@@' + save('!cancelled()'))}`), [], '!cancelled() covers both under a run-unique key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('r', '@@' + restore(true) + save('success()', 'm2-x') + save('failure()'))}`), ['r'], 'restore after the mvn step leaves it cold');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('p', restore(true) + save('success()', 'm2-x') + save('failure()'))}`), ['p'], 'saves before mvn cannot hold its downloads');
