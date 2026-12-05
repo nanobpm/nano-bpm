@@ -7,6 +7,7 @@ import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  optOutLines,
   workflowCredentials,
   requiredCredentials,
   missingCredentials,
@@ -154,8 +155,9 @@ test("every release workflow's credentials are statically derivable", () => {
     let raw = 0;
     const raws = yml.split("\n");
     const codes = codeLines(yml);
+    const optOut = optOutLines(yml);
     for (let i = 0; i < raws.length; i++) {
-      if (/#\s*release-preflight:\s*optional\b/.test(raws[i])) continue;
+      if (optOut[i]) continue;
       const code = codes[i];
       raw += [...code.matchAll(/(?<![\w.-])(vars|secrets)\s*\.\s*(?!GITHUB_TOKEN\b)[A-Za-z_]/gi)].length;
     }
@@ -267,4 +269,35 @@ test("every pre-environment job key (runs-on, strategy, concurrency, ...) needs 
     RUNNER: null, M: null, GROUP: null, TMO: null, IMG: null,
     ENV_OK: "production", OUT_OK: "production", STEP_OK: "production",
   });
+});
+
+test("quoted YAML keys are the same keys (environment, job, name)", () => {
+  for (const k of ['"environment"', "'environment'"]) {
+    const yml = `jobs:\n  "a":\n    ${k}: \${{ inputs.environment }}\n    steps:\n      - run: x\n`;
+    assert.equal(workflowCredentials(yml).unresolvable.length, 1, k);
+  }
+  const yml = `jobs:\n  "a":\n    "environment":\n      "name": prod\n    "runs-on": \${{ vars.R }}\n    steps:\n      - run: \${{ secrets.K }}\n`;
+  const { refs } = workflowCredentials(yml);
+  assert.deepEqual(refs.map((r) => `${r.name}@${r.environment}`), ["R@null", "K@prod"]);
+});
+
+test("wildcard object filters on vars/secrets are unresolvable", () => {
+  for (const e of ["toJSON(secrets.*)", "toJSON(vars.*)", "secrets . *"]) {
+    const yml = `jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`;
+    assert.equal(workflowCredentials(yml).unresolvable.length, 1, e);
+  }
+});
+
+test("opt-out marker only counts in a real trailing comment", () => {
+  const cases = [
+    'jobs:\n  a:\n    env:\n      T: "${{ secrets.REQ }} # release-preflight: optional"\n',
+    "jobs:\n  a:\n    env:\n      T: '${{ secrets.REQ }} # release-preflight: optional'\n",
+    "jobs:\n  a:\n    steps:\n      - run: |\n          echo ${{ secrets.REQ }} # release-preflight: optional\n",
+  ];
+  for (const yml of cases) {
+    assert.deepEqual(workflowCredentials(yml).refs.map((r) => r.name), ["REQ"], yml);
+    assert.ok(!optOutLines(yml).some(Boolean), yml);
+  }
+  const ok = "jobs:\n  a:\n    env:\n      T: ${{ secrets.OPT }} # release-preflight: optional\n";
+  assert.deepEqual(workflowCredentials(ok).refs, []);
 });

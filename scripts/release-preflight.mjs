@@ -121,6 +121,17 @@ export function blockBodyMask(lines) {
 }
 
 /** Each line's YAML-significant text: comments stripped, except in block-scalar bodies. */
+/**
+ * Per line: does it carry the opt-out marker in an actual trailing YAML
+ * comment? Marker text inside a quoted or block scalar is content, not a
+ * comment, so it never opts out. Single source for the derivation and the CI guard.
+ */
+export function optOutLines(yml) {
+  const lines = yml.split("\n");
+  const mask = blockBodyMask(lines);
+  return lines.map((l, i) => !mask[i] && OPTIONAL_MARKER.test(l.slice(stripComment(l).length)));
+}
+
 export function codeLines(yml) {
   const lines = yml.split("\n");
   const mask = blockBodyMask(lines);
@@ -153,6 +164,7 @@ export function workflowCredentials(yml) {
   const preRun = new Array(lines.length).fill(false);
   let inPreEnvKey = false;
   const inBlock = blockBodyMask(lines);
+  const optOut = optOutLines(yml);
   for (let i = 0; i < lines.length; i++) {
     if (inBlock[i]) {
       // Inside a block scalar body: its text is never YAML structure.
@@ -174,27 +186,28 @@ export function workflowCredentials(yml) {
     } else if (inJobs) {
       if (jobIndent === null) jobIndent = ind;
       if (ind === jobIndent) {
-        const m = line.match(/^\s*([A-Za-z0-9_-]+):\s*$/);
-        job = m ? m[1] : null;
+        const m = line.match(/^\s*(["']?)([A-Za-z0-9_-]+)\1:\s*$/);
+        job = m ? m[2] : null;
         propIndent = null;
       } else if (job && ind > jobIndent) {
         if (propIndent === null) propIndent = ind;
         if (ind === propIndent) {
-          const k = line.match(/^\s*([A-Za-z0-9_-]+)\s*:/);
-          inPreEnvKey = !(k && POST_ENV_KEYS.has(k[1]));
+          const k = line.match(/^\s*(["']?)([A-Za-z0-9_-]+)\1\s*:/);
+          inPreEnvKey = !(k && POST_ENV_KEYS.has(k[2]));
         }
-        const m = line.match(/^(\s*)environment:\s*(.*)$/);
+        // Quoted keys (`"environment":`) are the same YAML key.
+        const m = line.match(/^(\s*)(["']?)environment\2\s*:\s*(.*)$/);
         if (m && m[1].length === propIndent && !envOfJob.has(job)) {
           // Only the job-level key: nested `env:`/`with:`/step mappings are deeper.
-          let value = m[2].trim();
+          let value = m[3].trim();
           if (value === "") {
             for (let j = i + 1; j < lines.length; j++) {
               const l = stripComment(lines[j]);
               if (l.trim() === "") continue;
               if (indentOf(l) <= m[1].length) break;
-              const n = l.match(/^\s*name:\s*(.+)$/);
+              const n = l.match(/^\s*(["']?)name\1\s*:\s*(.+)$/);
               if (n) {
-                value = n[1].trim();
+                value = n[2].trim();
                 break;
               }
             }
@@ -222,7 +235,9 @@ export function workflowCredentials(yml) {
   const refs = [];
   for (let i = 0; i < lines.length; i++) {
     const line = inBlock[i] ? lines[i] : stripComment(lines[i]);
-    if (/\b(vars|secrets)\s*\[/i.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line)) {
+    if (/\b(vars|secrets)\s*\[/i.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line) ||
+      // Object filters (`secrets.*`) expose names that cannot be derived statically.
+      /(?<![\w.-])(vars|secrets)\s*\.\s*\*/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });
     }
     // Quoted `"inherit"` / `'inherit'` are the same YAML scalar.
@@ -239,7 +254,7 @@ export function workflowCredentials(yml) {
     if (!inBlock[i] && opensMultilineQuote(lines[i])) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line quoted scalar" });
     }
-    if (OPTIONAL_MARKER.test(lines[i])) continue;
+    if (optOut[i]) continue;
     // Contexts and credential names are case-insensitive in GitHub Actions
     // (names are stored upper-case): normalise both so `SECRETS.key` matches.
     for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/gi)) {
