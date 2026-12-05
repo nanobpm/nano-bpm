@@ -141,3 +141,14 @@ test("a same-named failing job in another workflow is not hidden by a success", 
     status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-01-01T00:00:00Z" });
   assert.equal(decide(pr, required, BOT).queue, false);
 });
+
+test("rerun-ci only runs for a Dependabot-actor push, matching the signal job's gate", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  const job = wf.slice(wf.indexOf("\n  rerun-ci:"));
+  const guard = job.slice(job.indexOf("if:"), job.indexOf("runs-on:"));
+  // A non-Dependabot push to a Dependabot PR runs `Dependabot push` successfully with the
+  // signal job skipped, so no artifact exists; rerun-ci must not start for it.
+  assert.match(guard, /github\.event\.workflow_run\.actor\.login == 'dependabot\[bot\]'/);
+  const signal = readFileSync(new URL("../.github/workflows/dependabot-push.yml", import.meta.url), "utf8");
+  assert.match(signal, /github\.actor == 'dependabot\[bot\]'/);
+});
