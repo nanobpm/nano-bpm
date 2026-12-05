@@ -1,0 +1,98 @@
+# Intermittent-test watcher (#2528).
+#
+# A test that fails 1 time in N disappears on the next push: the branch goes
+# green on a later commit and the red run is never looked at again, so a new
+# push works like a test retry (AGENTS.md: "No Test Retries", "No Such Thing as
+# Flaky Tests"). On every failed run of a test workflow, on ANY branch and
+# event, this parses the failing tests (nextest / node:test logs, JUnit
+# artifacts named `junit*`), skips failures whose change touches the test or the
+# code it tests, and opens or appends to one `intermittent-test` issue per test.
+# Issues are never closed automatically. The logic is scripts/intermittent-tests.mjs
+# (tested by scripts/intermittent-tests.test.mjs).
+#
+# ONE implementation, adopted by reference — never copy this file or the script.
+# Another repository (jwulf/c8ctl-plugin-nano, nano-coder, nwf, the SDKs) adds:
+#
+#   on:
+#     workflow_run:
+#       workflows: [CI]
+#       types: [completed]
+#   permissions:
+#     contents: read
+#   jobs:
+#     track:
+#       if: github.event.workflow_run.conclusion == 'failure'
+#       permissions: { actions: read, contents: read, issues: write }
+#       uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main
+#       with:
+#         run-id: ${{ github.event.workflow_run.id }}
+#
+# Backfill (one-off, from a checkout of this repo):
+#   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since 2026-11-15 [--dry-run]
+# Open issues, for the nwf operator and the stalled-PR check:
+#   node scripts/intermittent-tests.mjs list --repo OWNER/NAME
+
+name: Intermittent-test watcher
+
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        description: The failed workflow run to inspect (in the calling repository).
+        required: true
+        type: string
+      watcher-ref:
+        description: The nanobpm/nano-bpm ref that provides scripts/intermittent-tests.mjs.
+        required: false
+        type: string
+        default: main
+  workflow_run:
+    # This repository's test-running workflows.
+    workflows:
+      - CI
+      - Kani (engine-core proofs, nightly)
+      - Parity (bounded-exhaustive, nightly)
+      - Parity (differential fuzz, nightly)
+      - Parity (live Camunda 8, daily)
+      - Parity (mutation, nightly)
+      - Upgrade harness (mixed-binary capability latches, nightly)
+      - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
+      - Zeebe fuzz (generative differential, nightly)
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  track:
+    name: track failing tests
+    if: github.event_name == 'workflow_call' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    concurrency:
+      # Serialise per repository: two failed runs of the same test must not
+      # both create an issue for it.
+      group: intermittent-test-watcher-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      # Base-branch script only; the run's own (possibly untrusted) code is
+      # never checked out or executed.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: nanobpm/nano-bpm
+          ref: ${{ inputs.watcher-ref || 'main' }}
+          sparse-checkout: scripts/intermittent-tests.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Open or update intermittent-test issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run-id || github.event.workflow_run.id }}
+        run: node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID"

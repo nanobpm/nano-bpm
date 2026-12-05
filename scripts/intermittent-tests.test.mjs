@@ -1,0 +1,187 @@
+// Tests for the intermittent-test watcher (#2528): log/JUnit parsing, the
+// classification, and the idempotent issue upsert.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  classify,
+  issueBody,
+  LABEL,
+  markerFor,
+  parseArgs,
+  parseJunit,
+  parseLog,
+  parseNextestLog,
+  parseNodeTapLog,
+  planUpsert,
+  trackedName,
+} from "./intermittent-tests.mjs";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const P = "Lint & Test (Node 22.x)\tUNKNOWN STEP\t2026-12-05T18:14:25.1227760Z ";
+
+// Excerpt of https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/47552417581 (--log-failed).
+const TAP = [
+  "# Subtest: createIdleLivenessMonitor with a coarse (ps) sampler still defers while CPU advances",
+  "ok 603 - createIdleLivenessMonitor with a coarse (ps) sampler still defers while CPU advances",
+  "  ---",
+  "  duration_ms: 1500.673622",
+  "  type: 'test'",
+  "  ...",
+  "# Subtest: createIdleLivenessMonitor defers while an activity hold (in-flight tool call) is set, kills once it clears",
+  "not ok 604 - createIdleLivenessMonitor defers while an activity hold (in-flight tool call) is set, kills once it clears",
+  "  ---",
+  "  duration_ms: 61.723867",
+  "  type: 'test'",
+  "  location: '/home/runner/work/c8ctl-plugin-nano/c8ctl-plugin-nano/agent-workers.test.mjs:5714:1'",
+  "  failureType: 'testCodeFailure'",
+  "  error: |-",
+  "    1 !== 0",
+  "  ...",
+  "# Subtest: suite",
+  "    # Subtest: leaf passes",
+  "    ok 1 - leaf passes",
+  "      ---",
+  "      ...",
+  "    # Subtest: leaf \\#309 fails",
+  "    not ok 2 - leaf \\#309 fails",
+  "      ---",
+  "      location: '/home/runner/work/c8ctl-plugin-nano/c8ctl-plugin-nano/git.test.mjs:10:3'",
+  "      failureType: 'testCodeFailure'",
+  "      ...",
+  "not ok 605 - suite",
+  "  ---",
+  "  location: '/home/runner/work/c8ctl-plugin-nano/c8ctl-plugin-nano/git.test.mjs:1:1'",
+  "  failureType: 'subtestsFailed'",
+  "  ...",
+  "# Subtest: /home/runner/work/c8ctl-plugin-nano/c8ctl-plugin-nano/agentic-ws-auth.test.mjs",
+  "not ok 606 - /home/runner/work/c8ctl-plugin-nano/c8ctl-plugin-nano/agentic-ws-auth.test.mjs",
+  "  ---",
+  "  failureType: 'testCodeFailure'",
+  "  ...",
+  "# fail 3",
+]
+  .map((l) => P + l)
+  .join("\n");
+
+test("node:test TAP: leaf failures with file, ancestry, unescaped names; subtestsFailed parents dropped", () => {
+  assert.deepEqual(parseNodeTapLog(TAP), [
+    {
+      name: "createIdleLivenessMonitor defers while an activity hold (in-flight tool call) is set, kills once it clears",
+      framework: "node",
+      file: "agent-workers.test.mjs",
+    },
+    { name: "suite > leaf #309 fails", framework: "node", file: "git.test.mjs" },
+    { name: "agentic-ws-auth.test.mjs", framework: "node", file: "agentic-ws-auth.test.mjs" },
+  ]);
+});
+
+const NEXTEST = [
+  "server (test)\tTest\t2026-12-05T05:58:14.2718839Z         PASS [   0.010s] (1772/2549) nano-server-storage seglog::tests::ok",
+  "server (test)\tTest\t2026-12-05T05:58:14.2718839Z         FAIL [   3.850s] (1773/2549) nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server clustered_startup_tests::idle_tick_activates_capability_latches_once_the_gate_opens",
+  "     TIMEOUT [  60.001s] nanobpmn-engine-core::golden_replay replay::whole_journal",
+  "server (test)\tTest\t2026-12-05T05:58:15.9600436Z         FAIL [   3.850s] (1773/2549) nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server clustered_startup_tests::idle_tick_activates_capability_latches_once_the_gate_opens",
+].join("\n");
+
+test("nextest log: FAIL/TIMEOUT lines, de-duplicated against the summary", () => {
+  assert.deepEqual(
+    parseNextestLog(NEXTEST).map((t) => t.name),
+    [
+      "nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server clustered_startup_tests::idle_tick_activates_capability_latches_once_the_gate_opens",
+      "nanobpmn-engine-core::golden_replay replay::whole_journal",
+    ],
+  );
+  assert.equal(parseLog(NEXTEST).length, 2);
+});
+
+test("JUnit: nextest and node:test reports, only failed/errored cases", () => {
+  const nextest = `<?xml version="1.0"?><testsuites><testsuite name="nanobpmn-engine-core::golden_replay">
+    <testcase name="replay::ok" classname="nanobpmn-engine-core::golden_replay" time="0.1"/>
+    <testcase name="replay::whole_journal" classname="nanobpmn-engine-core::golden_replay" time="1"><failure type="test failure">boom &amp; more</failure></testcase>
+  </testsuite></testsuites>`;
+  assert.deepEqual(parseJunit(nextest), [
+    {
+      name: "nanobpmn-engine-core::golden_replay replay::whole_journal",
+      framework: "nextest",
+      binary: "nanobpmn-engine-core::golden_replay",
+      test: "replay::whole_journal",
+      file: null,
+    },
+  ]);
+  const node = `<testsuites><testcase name="a &quot;x&quot; passes" file="/home/runner/work/r/r/a.test.mjs"/>
+    <testcase name="createGitRunner abort race" classname="test" file="/home/runner/work/r/r/git.test.mjs" time="1"><error message="x"/></testcase></testsuites>`;
+  assert.deepEqual(parseJunit(node), [{ name: "createGitRunner abort race", framework: "junit", file: "git.test.mjs" }]);
+});
+
+test("classify: a change to the test file or its subject is not intermittent", () => {
+  const node = { name: "x", framework: "node", file: "agent-workers.test.mjs" };
+  assert.equal(classify(node, ["agent-workers.test.mjs"]).intermittent, false);
+  assert.equal(classify(node, ["agent-workers.mjs"]).intermittent, false);
+  assert.equal(classify(node, ["README.md", "git.mjs"]).intermittent, true);
+  assert.equal(classify(node, []).intermittent, true);
+
+  const unit = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core engine::join_guard::tests::ready")[0];
+  assert.equal(classify(unit, ["engine-core/src/engine/join_guard.rs"]).intermittent, false);
+  assert.equal(classify(unit, ["engine-core/src/engine/join_guard/mod.rs"]).intermittent, false);
+  assert.equal(classify(unit, ["engine-core/src/bpmn.rs", "engine-core/src/tests.rs"]).intermittent, true, "generic `tests` stem never matches");
+
+  const integ = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core::golden_replay replay::whole_journal")[0];
+  assert.equal(classify(integ, ["engine-core/tests/golden_replay.rs"]).intermittent, false);
+  assert.equal(classify(integ, ["server/src/main.rs"]).intermittent, true);
+
+  const bin = parseNextestLog(
+    "FAIL [ 1.0s] nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server clustered_startup_tests::idle_tick",
+  )[0];
+  assert.equal(classify(bin, ["server/src/clustered_startup_tests.rs"]).intermittent, false);
+  assert.equal(classify(bin, ["docs/x.md"]).intermittent, true);
+});
+
+const T = { name: "createGitRunner abort race", framework: "node", file: "git.test.mjs" };
+const run = (n) => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch: `b${n}`, sha: `${n}`.padEnd(40, "a"), event: "pull_request", date: "2026-12-05" });
+
+test("upsert: create, then a second failure appends to the same issue, and a repeat is a no-op", () => {
+  const issues = [];
+  const first = planUpsert(issues, T, run(1));
+  assert.equal(first.action, "create");
+  assert.match(first.title, /^Intermittent test: createGitRunner abort race$/);
+  assert.ok(first.body.startsWith(markerFor(T.name)));
+  issues.push({ number: 7, state: "OPEN", body: first.body });
+  assert.equal(trackedName(issues[0]), T.name);
+
+  const second = planUpsert(issues, T, run(2));
+  assert.equal(second.action, "update");
+  assert.equal(second.number, 7);
+  assert.equal(second.reopen, false);
+  assert.ok(second.body.includes(run(1).url) && second.body.includes(run(2).url));
+  assert.ok(second.body.indexOf(run(1).url) < second.body.indexOf(run(2).url), "runs are appended in order");
+  issues[0].body = second.body;
+
+  assert.deepEqual(planUpsert(issues, T, run(2)), { action: "noop", number: 7, reason: "run already listed" });
+  // A different test never matches this issue.
+  assert.equal(planUpsert(issues, { ...T, name: "createGitRunner abort" }, run(3)).action, "create");
+});
+
+test("upsert: a recurrence on a closed issue reopens it (the fix did not hold)", () => {
+  const issues = [{ number: 9, state: "CLOSED", body: issueBody(T, [run(1)]) }];
+  const p = planUpsert(issues, T, run(2));
+  assert.equal(p.action, "update");
+  assert.equal(p.reopen, true);
+});
+
+test("CLI argument parsing", () => {
+  assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--dry-run"]), { cmd: "run", repo: "o/r", runId: "5", dryRun: true });
+  assert.throws(() => parseArgs(["run", "stray"]));
+});
+
+test("the watcher workflow is reusable by reference and runs on this repo's failed CI", () => {
+  const wf = readFileSync(join(root, ".github/workflows/intermittent-test-watcher.yml"), "utf8");
+  assert.match(wf, /^\s+workflow_call:/m, "other repos adopt it with `uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main`");
+  assert.match(wf, /^\s+workflow_run:/m);
+  assert.match(wf, /conclusion == 'failure'/);
+  assert.match(wf, /issues: write/);
+  assert.match(wf, /scripts\/intermittent-tests\.mjs run/);
+  assert.ok(wf.includes(LABEL) || wf.includes("intermittent-tests.mjs"));
+});
