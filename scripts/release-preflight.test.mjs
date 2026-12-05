@@ -301,3 +301,23 @@ test("opt-out marker only counts in a real trailing comment", () => {
   const ok = "jobs:\n  a:\n    env:\n      T: ${{ secrets.OPT }} # release-preflight: optional\n";
   assert.deepEqual(workflowCredentials(ok).refs, []);
 });
+
+test("quoted YAML keys are the same keys (block scalar, jobs, secrets: inherit)", () => {
+  for (const q of ['"', "'"]) {
+    const block = workflowCredentials(`jobs:\n  a:\n    steps:\n      - name: x\n        ${q}run${q}: |\n          echo "prefix # \${{ secrets.REQUIRED }}"\n`);
+    assert.ok(block.refs.some((r) => r.name === "REQUIRED"), `block ${q}`);
+    const jobs = workflowCredentials(`${q}jobs${q}:\n  a:\n    environment: \${{ inputs.env }}\n`);
+    assert.ok(jobs.unresolvable.some((u) => /dynamic environment/.test(u.reason)), `jobs ${q}`);
+    const inh = workflowCredentials(`jobs:\n  a:\n    uses: o/r/.github/workflows/x.yml@main\n    ${q}secrets${q}: inherit\n`);
+    assert.ok(inh.unresolvable.some((u) => /inherit/.test(u.reason)), `inherit ${q}`);
+  }
+});
+
+test("whole-context use with any function spelling fails closed", () => {
+  for (const e of ["toJSON (secrets)", "toJSON (vars)", "toJSON( secrets )", "format('{0}', secrets)", "secrets"]) {
+    const { unresolvable } = workflowCredentials(`jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`);
+    assert.ok(unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), e);
+  }
+  const ok = workflowCredentials("jobs:\n  a:\n    env:\n      K: ${{ secrets.K }}\n      V: ${{ vars . X }}\n");
+  assert.equal(ok.unresolvable.length, 0);
+});

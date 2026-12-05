@@ -93,8 +93,22 @@ function scanLine(line) {
   return { text: line, open: q !== null };
 }
 
+/**
+ * True when an expression uses the whole `vars`/`secrets` context rather than
+ * a named member (`toJSON(secrets)`, `toJSON (vars)`, `fromJSON(x) || secrets`):
+ * any context token inside `${{ }}` not followed by `.name` exposes names that
+ * cannot be derived statically. Covers every function, with any whitespace.
+ */
+function wholeContextUse(line) {
+  for (const m of line.matchAll(/\$\{\{([\s\S]*?)(?:\}\}|$)/g)) {
+    if (/(?<![\w.-])(vars|secrets)\b(?!\s*\.\s*[A-Za-z_])(?!\s*\[)/i.test(m[1])) return true;
+  }
+  return false;
+}
+
 /** A mapping value that opens a block scalar (`key: |`, `key: >-`, `- run: |2`). */
-const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?[^\s#'"][^:]*:\s*[|>][-+0-9]*\s*$/;
+// The key may be plain (`run:`) or quoted (`"run":`, `'run':`) — same YAML key.
+const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?(?:"[^"]*"|'[^']*'|[^\s#'"][^:]*):\s*[|>][-+0-9]*\s*$/;
 
 const indentOf = (line) => line.match(/^ */)[0].length;
 
@@ -180,7 +194,7 @@ export function workflowCredentials(yml) {
     const ind = indentOf(line);
     if (inPreEnvKey && (propIndent === null || ind <= propIndent)) inPreEnvKey = false;
     if (ind === 0) {
-      inJobs = /^jobs:\s*$/.test(line);
+      inJobs = /^(["']?)jobs\1:\s*$/.test(line);
       job = null;
       jobIndent = null;
     } else if (inJobs) {
@@ -235,13 +249,13 @@ export function workflowCredentials(yml) {
   const refs = [];
   for (let i = 0; i < lines.length; i++) {
     const line = inBlock[i] ? lines[i] : stripComment(lines[i]);
-    if (/\b(vars|secrets)\s*\[/i.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line) ||
+    if (/\b(vars|secrets)\s*\[/i.test(line) || wholeContextUse(line) ||
       // Object filters (`secrets.*`) expose names that cannot be derived statically.
       /(?<![\w.-])(vars|secrets)\s*\.\s*\*/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });
     }
     // Quoted `"inherit"` / `'inherit'` are the same YAML scalar.
-    if (/^\s*secrets:\s*(["']?)inherit\1\s*$/i.test(line)) {
+    if (/^\s*(["']?)secrets\1\s*:\s*(["']?)inherit\2\s*$/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "secrets: inherit (names not visible)" });
     }
     // An expression split across lines (folded scalar) cannot be read per
