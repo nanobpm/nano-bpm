@@ -4211,6 +4211,10 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// When each owed resource-deletion fence release was first seen durably
+    /// committed in partition 0's outbox (#2486), for the release-delay
+    /// metric. Leader-local and advisory only: it never gates delivery.
+    release_owed_since: Arc<std::sync::Mutex<ReleaseDelayTracker>>,
     /// The partition-0 leader term whose release watermarks were last swept
     /// to partitions this node does not host (#2447 review).
     /// The deployment-log reconciler's state (#2284).
@@ -5274,6 +5278,7 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            release_owed_since: Arc::new(std::sync::Mutex::new(ReleaseDelayTracker::default())),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
@@ -5894,6 +5899,36 @@ impl ResourceDeletionCopy {
             ResourceDeletionCopy::ReleaseThrough(attempt) => Some((true, attempt)),
             ResourceDeletionCopy::Delete(_) => None,
         }
+    }
+}
+
+/// Tracks, per `(resource_key, target partition)`, when a durably committed
+/// fence release was first seen owed in partition 0's outbox (#2486), so the
+/// drain can report how long creation stayed fenced after quorum returned.
+#[derive(Debug, Default)]
+struct ReleaseDelayTracker {
+    since: std::collections::HashMap<(Key, u64), std::time::Instant>,
+}
+
+impl ReleaseDelayTracker {
+    /// Records the records owed in this pass: new ones start their clock now,
+    /// and records no longer owed (acknowledged elsewhere, e.g. by a previous
+    /// leader) are forgotten. Returns the age of the oldest owed record.
+    fn observe(&mut self, owed: &[(Key, u64)], now: std::time::Instant) -> std::time::Duration {
+        self.since.retain(|k, _| owed.contains(k));
+        let mut oldest = std::time::Duration::ZERO;
+        for k in owed {
+            let first = *self.since.entry(*k).or_insert(now);
+            oldest = oldest.max(now.saturating_duration_since(first));
+        }
+        oldest
+    }
+
+    /// The record was acknowledged: returns how long it was owed.
+    fn acked(&mut self, key: (Key, u64), now: std::time::Instant) -> Option<std::time::Duration> {
+        self.since
+            .remove(&key)
+            .map(|first| now.saturating_duration_since(first))
     }
 }
 
@@ -22748,6 +22783,12 @@ impl ServerImpl {
         if !self.leads_deployment_partition() {
             return 0;
         }
+        // Committed releases are delivered first and regardless of the
+        // deploy pipeline (#2486): the drain is gated on partition 0's
+        // durability barrier, not on the pipeline, so a saturated pipeline
+        // (a stream of deployments or deletions) must not keep creation
+        // fenced after quorum returns.
+        self.drain_resource_deletion_release_outbox().await;
         let Ok(_serial) = self.deploy_pipeline.clone().try_lock_owned() else {
             // A deletion (or deployment) is in flight: it settles its own
             // attempt; the next tick re-checks.
@@ -22910,7 +22951,15 @@ impl ServerImpl {
             return 0;
         };
         let owed: Vec<Owed> = match barrier {
-            None => return 0,
+            None => {
+                // Nothing owed: the outbox is drained.
+                self.release_owed_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(&[], std::time::Instant::now());
+                metrics::set_resource_deletion_release_oldest_owed(std::time::Duration::ZERO);
+                return 0;
+            }
             Some(barrier) => {
                 let durable =
                     tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
@@ -22922,6 +22971,13 @@ impl ServerImpl {
                 owed
             }
         };
+        let keys: Vec<(Key, u64)> = owed.iter().map(|(k, t, _, _)| (*k, *t)).collect();
+        let oldest = self
+            .release_owed_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(&keys, std::time::Instant::now());
+        metrics::set_resource_deletion_release_oldest_owed(oldest);
         let mut down: Vec<u64> = Vec::new();
         let mut acked = 0;
         for (resource_key, target, entry, kind) in owed {
@@ -22961,7 +23017,17 @@ impl ServerImpl {
                 tombstone: entry.tombstone,
             };
             match self.apply_on_deploy_partition(ack, None).await {
-                Ok(_) => acked += 1,
+                Ok(_) => {
+                    acked += 1;
+                    let delay = self
+                        .release_owed_since
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .acked((resource_key, target), std::time::Instant::now());
+                    if let Some(delay) = delay {
+                        metrics::record_resource_deletion_release_delay(delay);
+                    }
+                }
                 Err((status, detail)) => {
                     tracing::warn!(
                         resource_key,
@@ -42098,6 +42164,84 @@ mod clustered_startup_tests {
         assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
         // Drained: a repeat pass delivers and acknowledges nothing.
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2486: under a saturated deploy pipeline (a deployment or deletion
+    /// always in flight, so the recovery pass never gets the pipeline), a
+    /// committed release must still be delivered: the reconciler tick drains
+    /// the outbox first, and the fence lifts within one bounded pass.
+    #[tokio::test]
+    async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let mut log = Vec::new();
+        let k = deploy_logged(&server, "contended", &mut log).await;
+        apply_logged(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: k },
+            &mut log,
+        )
+        .await;
+        apply_on_partition(
+            &server,
+            1,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: false,
+                attempt: 1,
+            },
+        )
+        .await;
+        apply_logged(
+            &server,
+            0,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: true,
+                attempt: 1,
+            },
+            &mut log,
+        )
+        .await;
+        assert_eq!(fenced_on(&server, 1, k).await, Some(1));
+
+        // Saturate the pipeline for the whole pass.
+        let _busy = server.deploy_pipeline.clone().lock_owned().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.reconcile_resource_deletion_attempts(),
+        )
+        .await
+        .expect("one reconcile pass is bounded");
+        assert_eq!(
+            fenced_on(&server, 1, k).await,
+            None,
+            "a committed release must not wait for a free deploy pipeline"
+        );
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2486: the release-delay tracker starts a record's clock when it is
+    /// first seen owed, keeps it across passes, reports the oldest owed age,
+    /// forgets records acknowledged elsewhere and reports the delay on ack.
+    #[test]
+    fn release_delay_tracker_measures_owed_time() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut tracker = ReleaseDelayTracker::default();
+        assert_eq!(tracker.observe(&[(7, 1)], t0), s(0));
+        assert_eq!(tracker.observe(&[(7, 1), (8, 2)], t0 + s(3)), s(3));
+        assert_eq!(tracker.acked((7, 1), t0 + s(4)), Some(s(4)));
+        assert_eq!(tracker.acked((7, 1), t0 + s(5)), None, "acked once");
+        // (8, 2) acknowledged by another leader: forgotten.
+        assert_eq!(tracker.observe(&[], t0 + s(6)), s(0));
+        assert_eq!(tracker.acked((8, 2), t0 + s(7)), None);
     }
 
     /// #2447 review regression: the journal applies an entry to engine
