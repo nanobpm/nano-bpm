@@ -23,7 +23,7 @@ path = "src/diffgen.rs"
 #   - loadgen (src/loadgen.rs): instance creation + job completion,
 #   - worker-unit (src/main.rs): job activation + completion for the node-scaling
 #     harness, gated on the SDK's on_ready subscription signal (>= 0.2.2).
-camunda-orchestration-sdk = "0.2.2"
+camunda-orchestration-sdk = "10.1.0"
 # Default `Authorization: Bearer` header for token-protected nodes (src/gateway_auth.rs).
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
