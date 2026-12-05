@@ -39,6 +39,8 @@ const DOMAIN = "nanobpm.io";
 const ORIGIN = `https://${DOMAIN}`;
 
 const here = dirname(fileURLToPath(import.meta.url));
+// The Nano server's repo: the home page's "Post-quantum encrypted" callout links to its README.
+const NANO_SERVER_REPO = "https://github.com/nanobpm/nano-bpm";
 const repoRoot = join(here, "..");
 // `SITE_OUT_DIR` lets tests build into a private directory: the default
 // `_site` is wiped first (rmSync below), so concurrent builds sharing it race.
@@ -612,6 +614,12 @@ ${flowExamples()}
     up. Nano Workforce runs on it and adds PR review loops, time limits and escalations. The server
     speaks the Camunda 8 REST API, so Camunda's SDKs and tools work unchanged. It takes more setup than
     the plugin, so start here when one laptop isn't enough.</p>
+    <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
+    Every TLS connection the Nano server makes or serves itself (cluster peers, the Raft uplink,
+    outbound HTTPS) negotiates hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
+    recorded today can't be decrypted by a quantum computer later. Set
+    <code>NANOBPMN_TLS_PQ=require</code> to refuse anything else.
+    <a href="${NANO_SERVER_REPO}#tls-and-post-quantum-key-exchange">How it works →</a></p>
     ${installCommand("Install a Nano Workforce")}
     <p class="install-note center">Installs the CLI, hires your coding agents, and brings up a Nano
     engine, a workforce and the app. Prefer to do it by hand?
@@ -1991,6 +1999,9 @@ function homePage(title, body) {
   .how-sub { color: var(--muted); max-width: 46rem; margin: 0 0 1.2rem; }
   .how .install.multi { margin: 0 0 1.8rem; }
   .band.backbone .raad-sub { color: var(--muted); max-width: 40rem; margin: 0 auto 1.4rem; font-size: 1.05rem; }
+  .pq-callout { color: var(--muted); max-width: 40rem; margin: 0 auto 1.6rem; font-size: .95rem; text-align: center; }
+  .pq-callout code { background: rgba(255,255,255,.05); padding: .08em .35em; border-radius: 5px; font-size: .85em; color: var(--sky); }
+  .pq-badge { display: table; margin: 0 auto .5rem; padding: .25em .8em; border-radius: 999px; font-weight: 700; font-size: .85rem; color: var(--ink); background: linear-gradient(135deg, rgba(16,185,129,.25), rgba(56,189,248,.25)); border: 1px solid rgba(56,189,248,.45); }
   .band.backbone .install.multi { margin-bottom: 1.6rem; }
 
   figure.code { margin: 2.8rem auto 0; max-width: 52rem; text-align: left; }
