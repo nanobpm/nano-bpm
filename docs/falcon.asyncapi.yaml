@@ -550,16 +550,28 @@ components:
           nullable: true
           description: >
             Camunda `JobResult` for an ad-hoc sub-process (agentic) job: the
-            activities to activate and the completion flags. Same shape as the
-            REST `JobResultAdHocSubProcess`. Omit for ordinary jobs.
+            activities to activate and the completion flags. This is the
+            engine's `AdHocJobResult` wire shape, NOT the REST
+            `JobResultAdHocSubProcess` (camelCase REST names such as
+            `activateElements` are silently ignored). Fields (snake_case, all
+            optional): `activate_elements` (array of `{element_id, variables}`,
+            where `variables` maps names to the engine's externally-tagged
+            `Value` encoding: `"Null"`, `{"Bool":true}`, `{"Int":1}`,
+            `{"Double":1.5}`, `{"Str":"x"}`, `{"List":[...]}`,
+            `{"Map":{...}}`), `completion_condition_fulfilled` (bool),
+            `cancel_remaining_instances` (bool). Omit for ordinary jobs.
         taskResult:
           type: object
           additionalProperties: true
           nullable: true
           description: >
             Camunda `JobResult` for a user-task-listener job: a denial and/or
-            corrections. Same shape as the REST `JobResultUserTask`. Omit for
-            ordinary jobs.
+            corrections. This is the engine's `TaskListenerJobResult` wire
+            shape, NOT the REST `JobResultUserTask` (camelCase REST names such
+            as `deniedReason` are silently ignored). Fields (snake_case, all
+            optional): `denied` (bool), `denied_reason` (string), `corrections`
+            (object with `assignee`, `candidate_groups`, `candidate_users`,
+            `due_date`, `follow_up_date`, `priority`). Omit for ordinary jobs.
 
     FailJob:
       type: object

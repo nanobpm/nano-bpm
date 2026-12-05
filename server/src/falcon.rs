@@ -5445,9 +5445,14 @@ mod asyncapi_spec_guard {
         assert_eq!(scheme["type"], "http");
         assert_eq!(scheme["scheme"], "bearer");
         for op in ["sendCommand", "receiveEvent"] {
-            assert!(
-                spec["operations"][op]["security"].is_array(),
-                "operation {op} must declare the bearer security requirement"
+            let refs: Vec<&str> = spec["operations"][op]["security"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|r| r["$ref"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                refs,
+                ["#/components/securitySchemes/bearerToken"],
+                "operation {op} must require exactly the bearer security scheme"
             );
         }
         assert!(
@@ -5504,6 +5509,50 @@ mod asyncapi_spec_guard {
         out
     }
 
+    /// The complete set of string literals a field's TypeScript type admits,
+    /// resolving a same-file `export type Alias = ...;`. `None` when the type
+    /// is not a pure union of string literals (e.g. `string`), which can never
+    /// equal a Rust enum's value set.
+    fn ts_literal_set_in(src: &str, ty: &str) -> Option<BTreeSet<String>> {
+        let ty = ty.trim();
+        let resolved = src
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(&format!("export type {ty} = "))
+                    .map(|rest| rest.trim_end_matches(';').to_string())
+            })
+            .unwrap_or_else(|| ty.to_string());
+        let mut set = BTreeSet::new();
+        for part in resolved.split('|') {
+            let lit = part.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+            set.insert(lit.to_string());
+        }
+        Some(set)
+    }
+
+    fn ts_literal_set(ty: &str) -> Option<BTreeSet<String>> {
+        ts_literal_set_in(FRAMES_TS, ty)
+    }
+
+    #[test]
+    fn ts_literal_set_rejects_unconstrained_narrowed_and_widened_types() {
+        let src =
+            "export type Level = 'red' | 'green';\nexport type Wide = 'red' | 'green' | 'blue';\n";
+        let want: BTreeSet<String> = ["red", "green"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(ts_literal_set_in(src, "Level"), Some(want.clone()));
+        assert_eq!(
+            ts_literal_set_in(src, "'green' | 'red'"),
+            Some(want.clone())
+        );
+        assert_eq!(ts_literal_set_in(src, "string"), None);
+        assert_ne!(ts_literal_set_in(src, "'red'"), Some(want.clone()));
+        assert_ne!(ts_literal_set_in(src, "Wide"), Some(want.clone()));
+        assert_ne!(
+            ts_literal_set_in(src, "'red' | 'green' | 'blue'"),
+            Some(want)
+        );
+    }
+
     #[test]
     fn typescript_frames_match_the_derived_schema() {
         let ts = ts_frames();
@@ -5530,15 +5579,15 @@ mod asyncapi_spec_guard {
                             "{tag}.{name}: optional={optional} in frames.ts, required={required} in Rust"
                         ));
                     }
-                    if name != "type" {
-                        for v in shape.values.iter().flatten() {
-                            if !ty.contains(&format!("'{v}'"))
-                                && !FRAMES_TS.contains(&format!("'{v}'"))
-                            {
-                                drift.push(format!(
-                                    "{tag}.{name}: value {v:?} missing from frames.ts"
-                                ));
-                            }
+                    if name != "type"
+                        && let Some(values) = &shape.values
+                    {
+                        let want: BTreeSet<String> = values.iter().cloned().collect();
+                        let got = ts_literal_set(ty);
+                        if got.as_ref() != Some(&want) {
+                            drift.push(format!(
+                                "{tag}.{name}: frames.ts type `{ty}` has literals {got:?}, Rust enum has {want:?}"
+                            ));
                         }
                     }
                 }
