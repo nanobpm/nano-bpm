@@ -5924,6 +5924,13 @@ impl ReleaseDelayTracker {
         oldest
     }
 
+    /// This node stopped draining (lost partition-0 leadership): forget
+    /// every first-seen instant, so a later leadership term restarts the
+    /// clocks instead of counting the time away as owed time.
+    fn reset(&mut self) {
+        self.since.clear();
+    }
+
     /// The record was acknowledged: returns how long it was owed.
     fn acked(&mut self, key: (Key, u64), now: std::time::Instant) -> Option<std::time::Duration> {
         self.since
@@ -22909,10 +22916,20 @@ impl ServerImpl {
     /// proposal per tick and is retried on the next one until it is back.
     /// Returns the number of records acknowledged.
     async fn drain_resource_deletion_release_outbox(&self) -> usize {
-        if !self.leads_deployment_partition() {
-            return 0;
-        }
-        let Some(handle) = self.engine_handle_for(0) else {
+        let handle = if self.leads_deployment_partition() {
+            self.engine_handle_for(0)
+        } else {
+            None
+        };
+        let Some(handle) = handle else {
+            // Not draining here (not partition 0's leader): the owed-age
+            // gauge and clocks belong to the leader, so clear them rather
+            // than leave a frozen "release stuck" signal on an ex-leader.
+            self.release_owed_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+            metrics::set_resource_deletion_release_oldest_owed(std::time::Duration::ZERO);
             return 0;
         };
         type Owed = (
@@ -42242,6 +42259,11 @@ mod clustered_startup_tests {
         // (8, 2) acknowledged by another leader: forgotten.
         assert_eq!(tracker.observe(&[], t0 + s(6)), s(0));
         assert_eq!(tracker.acked((8, 2), t0 + s(7)), None);
+        // Leadership lost and regained: the time away is not owed time.
+        assert_eq!(tracker.observe(&[(9, 1)], t0 + s(8)), s(0));
+        tracker.reset();
+        assert_eq!(tracker.observe(&[(9, 1)], t0 + s(100)), s(0));
+        assert_eq!(tracker.acked((9, 1), t0 + s(101)), Some(s(1)));
     }
 
     /// #2447 review regression: the journal applies an entry to engine
