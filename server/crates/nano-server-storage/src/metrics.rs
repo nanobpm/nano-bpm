@@ -90,6 +90,13 @@ struct Metrics {
     /// with the retention pruner / WAL checkpoint; sustained growth is the signal
     /// to widen `busy_timeout` or the exporter-queue budget.
     read_model_export_retries_total: IntCounter,
+    /// How long a committed resource-deletion fence release (#2486) stayed
+    /// owed to a target partition after partition 0 had durably committed it
+    /// (i.e. after quorum returned), until it was delivered and acknowledged.
+    resource_deletion_release_delay_seconds: Histogram,
+    /// Age of the oldest committed fence release still owed (#2486); 0 when
+    /// the release outbox is drained.
+    resource_deletion_release_oldest_owed_seconds: prometheus::Gauge,
     /// How many read-model export batches the remote transport dropped after a
     /// PERMANENT delivery failure (a 4xx such as `413 Payload Too Large` or
     /// `400 Bad Request`), where retrying the identical bytes can never succeed
@@ -568,6 +575,25 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         "Streaming clients stalled waiting for submission credits.",
     )
     .expect("valid counter");
+
+    let resource_deletion_release_delay_seconds = Histogram::with_opts(
+        HistogramOpts::new(
+            "nanobpm_resource_deletion_release_delay_seconds",
+            "Time a durably committed resource-deletion fence release stayed owed to a \
+             target partition (resource creation fenced there after quorum returned) \
+             until it was delivered and acknowledged (#2486).",
+        )
+        .buckets(vec![
+            0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0,
+        ]),
+    )
+    .expect("valid histogram opts");
+    let resource_deletion_release_oldest_owed_seconds = prometheus::Gauge::new(
+        "nanobpm_resource_deletion_release_oldest_owed_seconds",
+        "Age of the oldest durably committed resource-deletion fence release still \
+         owed to a target partition; 0 when the release outbox is drained (#2486).",
+    )
+    .expect("valid gauge");
 
     let read_model_export_retries_total = IntCounter::new(
         "nanobpm_read_model_export_retries_total",
@@ -1111,6 +1137,10 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_frames_total.clone())))
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
+        .and(registry.register(Box::new(resource_deletion_release_delay_seconds.clone())))
+        .and(registry.register(Box::new(
+            resource_deletion_release_oldest_owed_seconds.clone(),
+        )))
         .and(registry.register(Box::new(read_model_export_drops_total.clone())))
         .and(registry.register(Box::new(history_evicted_instances_total.clone())))
         .and(registry.register(Box::new(history_archive_failures_total.clone())))
@@ -1200,6 +1230,8 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_frames_total,
         stream_credit_stalls_total,
         read_model_export_retries_total,
+        resource_deletion_release_delay_seconds,
+        resource_deletion_release_oldest_owed_seconds,
         read_model_export_drops_total,
         history_evicted_instances_total,
         history_archive_failures_total,
@@ -1292,6 +1324,22 @@ pub fn record_fsync(writes: usize, fsync: Duration) {
     m.commit_batch_size.observe(writes as f64);
     m.fsync_seconds.observe(fsync.as_secs_f64());
     m.commits_total.inc();
+}
+
+/// Records how long a committed resource-deletion fence release stayed owed
+/// to one target partition before it was acknowledged (#2486).
+pub fn record_resource_deletion_release_delay(delay: Duration) {
+    METRICS
+        .resource_deletion_release_delay_seconds
+        .observe(delay.as_secs_f64());
+}
+
+/// Sets the age of the oldest still-owed resource-deletion fence release
+/// (#2486); `Duration::ZERO` when nothing is owed.
+pub fn set_resource_deletion_release_oldest_owed(age: Duration) {
+    METRICS
+        .resource_deletion_release_oldest_owed_seconds
+        .set(age.as_secs_f64());
 }
 
 /// Records how long a caller waited for its commit to become durable.
