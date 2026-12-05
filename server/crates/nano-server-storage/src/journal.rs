@@ -14186,6 +14186,19 @@ mod tests {
                 .is_err(),
             "a retry after a refused batch must be rejected"
         );
+        // The non-Raft timer tick's internal expiry is rejected too, so its
+        // caller must handle the error rather than `expect` it (#2447 review).
+        assert!(
+            j.apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 4,
+                    durable: true
+                },
+                4
+            )
+            .is_err(),
+            "a fenced journal must reject the timer-driven expiry too"
+        );
         assert!(
             !rt.block_on(j.persist(&Arc::new(Vec::new())).wait_durable()),
             "an eventless write after a refused batch must not report durable"

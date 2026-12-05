@@ -29050,17 +29050,23 @@ impl ServerImpl {
                     // Fire-and-forget tick: nothing reads disk after it and
                     // follow-ups are re-derived from engine state (#1855).
                     commit.detach();
-                    #[allow(
-                        clippy::expect_used,
-                        reason = "invariant by construction: ExpireJobsByDurability is an internal timer-driven command that cannot be rejected"
-                    )]
-                    let (leased_expired, lease_commit) = journal
-                        .apply_command_at(
-                            Command::ExpireJobsByDurability { now, durable: true },
-                            now,
-                        )
-                        .expect("expiry cannot reject");
-                    lease_commit.detach();
+                    // #2447: a fenced standalone journal (a refused
+                    // oversized batch) rejects every apply, this expiry
+                    // included — fail the expiry closed for this tick
+                    // instead of panicking the tick task.
+                    let leased_expired: Arc<Vec<Event>> = match journal.apply_command_at(
+                        Command::ExpireJobsByDurability { now, durable: true },
+                        now,
+                    ) {
+                        Ok((events, lease_commit)) => {
+                            lease_commit.detach();
+                            events
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "durable lease expiry skipped: journal refused the command");
+                            Arc::new(Vec::new())
+                        }
+                    };
                     // #2087 stranded-completion safety net: at startup and
                     // then periodically, replay any lost completion step.
                     // #2087 review: keep the recovery events — they feed
