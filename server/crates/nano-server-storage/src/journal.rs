@@ -8983,6 +8983,33 @@ mod tests {
         );
     }
 
+    /// #2447 review: a `BeginResourceDeletion` of an unknown (never deployed,
+    /// not tombstoned) key is rejected with `ResourceNotFound` before the live
+    /// count is read, so it must page in no cold witness: for key 0 the cold
+    /// index can select a legacy unpinned instance, and an unreadable row
+    /// would turn the rejection into `InstanceUnavailable`.
+    #[test]
+    fn unknown_resource_begin_never_reads_an_unreadable_cold_witness() {
+        let mut lost = cold_journal();
+        let key = deploy_and_create(&mut lost);
+        assert_eq!(lost.force_cold_spill_all(), 1);
+        lost.cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+        for resource_key in [0, 0x7fff_ffff_ffff] {
+            let command = Command::BeginResourceDeletion { resource_key };
+            assert_eq!(lost.engine.consulted_live_instance_gate(&command), None);
+            let err = lost.apply_synced(command).unwrap_err();
+            assert!(
+                matches!(err, EngineError::ResourceNotFound { .. }),
+                "{resource_key}: {err:?}"
+            );
+        }
+    }
+
     /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must
     /// not request ancestor-chain preparation — the deletion takes no
     /// completion cascade, so an unreadable ancestor must not turn the

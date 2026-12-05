@@ -105,6 +105,11 @@ impl Engine {
         let attempt = match command {
             Command::FenceResourceDeletion { attempt, .. } => *attempt,
             Command::BeginResourceDeletion { .. } => {
+                // An unknown, untombstoned key is rejected with
+                // `ResourceNotFound` before the count is read (#2447 review).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return None;
+                }
                 super::resource_deletion::next_attempt(held, released)
             }
             // An inadmissible deciding entry (its attempt aborted or never
