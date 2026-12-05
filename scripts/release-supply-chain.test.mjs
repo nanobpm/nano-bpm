@@ -915,7 +915,7 @@ case "$1 $2" in
     printf ']}\\n';;
   "release create") mkdir -p "$rel"; [[ " $* " == *" --draft "* ]] && touch "$rel/.draft"; echo "$*" > "$rel/.create";;
   "release upload") cp "$4" "$rel/"; [ -f "$rel/.corrupt" ] && echo corrupt >> "$rel/$(basename "$4")"; :;;
-  "release edit") [[ " $* " == *" --draft=false "* ]] && rm -f "$rel/.draft";;
+  "release edit") [[ " $* " == *" --draft=false "* ]] && rm -f "$rel/.draft"; echo "$*" > "$rel/.edit";;
   "release download")
     d="" p=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; [ "$1" = --pattern ] && p="$2"; shift; done
     mkdir -p "$d"; cp "$rel/$p" "$d/";;
@@ -931,8 +931,9 @@ esac
   const files = existsSync(rel) ? readdirSync(rel).filter((f) => !f.startsWith('.')).sort() : [];
   const draft = existsSync(join(rel, '.draft'));
   const created = existsSync(join(rel, '.create')) ? readFileSync(join(rel, '.create'), 'utf8') : '';
+  const edited = existsSync(join(rel, '.edit')) ? readFileSync(join(rel, '.edit'), 'utf8') : '';
   rmSync(root, { recursive: true, force: true });
-  return { status: r.status, files, draft, created, stderr: r.stderr };
+  return { status: r.status, files, draft, created, edited, stderr: r.stderr };
 }
 
 /** Seed the fake release with `files` ({name: content}) plus a SHA256SUMS over `sums` names. */
@@ -959,6 +960,9 @@ test('publish-release-assets: an identical re-run is idempotent and publishes a 
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
   assert.equal(r.draft, false);
+  // The leftover draft's body is replaced with this run's notes as it publishes.
+  assert.match(r.edited, /--notes n /);
+  assert.match(r.edited, /--draft=false/);
 });
 
 test('publish-release-assets: identical re-run verifies by download when GitHub reports no digest', () => {

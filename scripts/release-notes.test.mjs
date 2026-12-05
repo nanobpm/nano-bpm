@@ -2,7 +2,8 @@
 // derived from docs/releases/v<version>.md plus the upgrade-boundary ledger.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -14,6 +15,7 @@ import {
   isBreakingCommit,
   checkDraft,
   draftPath,
+  checkRepoDraft,
 } from "./release-notes.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,4 +98,22 @@ test("the publish workflow derives the release body from this script", () => {
 test("release-tags guards the gateway train with the draft check", () => {
   const src = readFileSync(join(root, "scripts/release-tags.mjs"), "utf8");
   assert.match(src, /checkRepoDraft/);
+});
+
+test("guard: a local candidate tag at HEAD is not its own baseline (release-tags and standalone check)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rn-"));
+  try {
+    const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...a], { cwd: dir, stdio: "pipe" });
+    git("init", "-q");
+    mkdirSync(join(dir, "engine-core/examples/determinism"), { recursive: true });
+    writeFileSync(join(dir, "engine-core/examples/determinism/upgrade-boundaries.json"), JSON.stringify({ boundaries: [] }));
+    git("add", "-A"); git("commit", "-qm", "chore: base"); git("tag", "v1.0.0");
+    git("commit", "-q", "--allow-empty", "-m", "feat!: drop the old API");
+    git("tag", "v1.1.0"); // the unpushed candidate, at HEAD
+    // release-tags passes the tag; the standalone CLI may pass a bare version.
+    assert.throws(() => checkRepoDraft("v1.1.0", { repoRoot: dir }), /breaking/);
+    assert.throws(() => checkRepoDraft("1.1.0", { repoRoot: dir }), /breaking/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

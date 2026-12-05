@@ -128,10 +128,15 @@ export function commitsSince(since, cwd = root) {
   return out.split("\0").map((s) => s.trim()).filter(Boolean);
 }
 
-/** The latest `v*` release tag reachable from HEAD, or null. */
-export function latestReleaseTag(cwd = root) {
+/**
+ * The latest `v*` release tag reachable from HEAD, or null. `exclude` is the
+ * candidate being released: a local (unpushed) candidate tag at HEAD must not
+ * become its own baseline, or the breaking-commit scan would be empty.
+ */
+export function latestReleaseTag(cwd = root, exclude = null) {
+  const ex = exclude ? ["--exclude", exclude] : [];
   try {
-    return execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"], {
+    return execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", ...ex, "HEAD"], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }).trim() || null;
   } catch {
@@ -140,7 +145,7 @@ export function latestReleaseTag(cwd = root) {
 }
 
 /** Check the draft against the repo at `repoRoot` (used by release-tags.mjs). */
-export function checkRepoDraft(version, { repoRoot = root, since = latestReleaseTag(repoRoot) } = {}) {
+export function checkRepoDraft(version, { repoRoot = root, since = latestReleaseTag(repoRoot, `v${bareVersion(version)}`) } = {}) {
   const ledger = JSON.parse(readFileSync(join(repoRoot, "engine-core/examples/determinism/upgrade-boundaries.json"), "utf8"));
   checkDraft({
     version,
