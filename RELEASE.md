@@ -57,9 +57,11 @@ must **not** be rolled across a cluster (Raft members re-execute committed
 commands, so a mixed-version window leaves replicas permanently divergent).
 List them — the `prev-release` determinism gate prints each as an
 `UPGRADE BOUNDARY` line (`scripts/determinism-ci.sh prev-release OUTDIR`) —
-and paste the operator-facing warning from the "Release-note line" in
+and put the operator-facing warning from the "Release-note line" in
 `engine-core/examples/determinism/README.md` into the release PR description
-**and** the published GitHub release notes for the gateway. The console
+**and** the release-notes draft `docs/releases/v<version>.md` (§1f). The
+publish workflow appends the ledger's `UPGRADE BOUNDARY` lines to the release
+body itself. The console
 changelog is generated from commit subjects and does not carry it. A release
 with an unpublished boundary warning must not be distributed.
 
@@ -168,11 +170,17 @@ with a `distributed` kind), never by an out-of-log install.
 
 ### 1f. Release notes draft
 
-Gateway release bodies are written by hand: the publish workflows create the
-release with a fixed one-line body. Draft the notes in
-`docs/releases/<tag>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
-in the release PR, with a "Breaking changes / Upgrade notes" section first,
-and paste that file into the GitHub release after the tag workflow creates it.
+Gateway release bodies are derived, never pasted (#2520). Draft the notes in
+`docs/releases/v<version>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
+in the release PR, with a "Breaking changes / Upgrade notes" section first.
+`publish-processos-binaries.yml` creates the `v*` release with the body
+`node scripts/release-notes.mjs body v<version>` renders: the draft (its `# `
+title line and HTML comments stripped), then one `UPGRADE BOUNDARY` line per
+entry the ledger `engine-core/examples/determinism/upgrade-boundaries.json`
+records for the version. `make release-tags` refuses to tag a gateway version
+whose draft is missing when the ledger records boundaries for it or a commit
+since the last `v*` tag is breaking (`type!:` or a `BREAKING CHANGE:` footer);
+check it ahead with `node scripts/release-notes.mjs check v<version>`.
 User-facing upgrade steps go in [`docs/upgrading.md`](docs/upgrading.md).
 `scripts/docs-env-drift.test.mjs` (CI) fails if these documents name an
 environment variable the code does not read.

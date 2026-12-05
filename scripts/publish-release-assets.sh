@@ -113,5 +113,8 @@ verify_remote
   || fail "release $tag assets after upload do not match SHA256SUMS exactly; not publishing"
 
 if [ "$draft" = true ]; then
-  gh release edit "$tag" --repo "$repo" --draft=false
+  # A leftover draft (an earlier cancelled run, or one prepared by hand) keeps
+  # whatever body it was created with; set THIS run's notes as it is published,
+  # so a stale or empty body never ships (#2520).
+  gh release edit "$tag" --repo "$repo" --notes "$notes" --draft=false
 fi
