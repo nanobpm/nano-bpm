@@ -131,15 +131,16 @@ export function uncachedMavenJobs(text) {
     else if (jobs.length) jobs[jobs.length - 1].body.push(lines[i]);
   }
   const m2 = (step) => step.some((s) => /^\s*path:\s*~\/\.m2\/repository\s*$/.test(s));
-  const steps = (body, re, from = 0) =>
-    body.flatMap((l, i) => (re.test(l) && i >= from ? [stepAt(body, i)] : []));
+  const steps = (body, re, from = 0, to = body.length) =>
+    body.flatMap((l, i) => (re.test(l) && i >= from && i < to ? [stepAt(body, i)] : []));
   const isMvn = (l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l);
   return jobs
     .filter(({ body }) => body.some(isMvn))
     .filter(({ body }) => {
-      const restored = steps(body, /uses:\s*actions\/cache\/restore@/).some(
-        (s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)),
-      );
+      // Only restores before the first mvn step count: a later restore leaves
+      // that mvn on a cold cache.
+      const firstMvn = body.findIndex(isMvn);
+      const restored = steps(body, /uses:\s*actions\/cache\/restore@/, 0, firstMvn).some((s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)));
       // Only saves after the last mvn step count: an earlier save cannot hold
       // Maven's downloads or observe its failure.
       const lastMvn = body.reduce((acc, l, i) => (isMvn(l) ? i : acc), -1);
@@ -231,6 +232,7 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('m', restore(true) + '@@' + save('success()', 'm2-x') + save('!failure()'))}`), ['m'], 'negated status check: fail closed');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('n', restore(true) + '@@' + save("steps.m2.outputs.cache-hit != 'true'", 'm2-x') + save("failure() && steps.m2.outputs.cache-hit != 'true'"))}`), [], 'no status check is implicit success()');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('o', restore(true) + '@@' + save('!cancelled()'))}`), [], '!cancelled() covers both under a run-unique key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('r', '@@' + restore(true) + save('success()', 'm2-x') + save('failure()'))}`), ['r'], 'restore after the mvn step leaves it cold');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('p', restore(true) + save('success()', 'm2-x') + save('failure()'))}`), ['p'], 'saves before mvn cannot hold its downloads');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('q', restore(true) + save('success()', 'm2-x') + '@@' + save('failure()'))}`), ['q'], 'success save before mvn');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n  f:\n    steps:\n      - run: npm test\n`), [], 'non-Maven job');
