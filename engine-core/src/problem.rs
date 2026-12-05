@@ -104,6 +104,7 @@ impl EngineError {
             // A creation held back by a cross-partition deletion fence
             // (#2279): retryable once the deletion resolves.
             E::InstanceUnavailable { .. }
+            | E::PartitionFenced { .. }
             | E::DefinitionNotYetInstalled { .. }
             | E::ResourceDeletionInProgress { .. }
             | E::StartDispatchAckPending { .. } => K::Unavailable,
@@ -461,11 +462,12 @@ mod tests {
             [
                 "DefinitionNotYetInstalled",
                 "InstanceUnavailable",
+                "PartitionFenced",
                 "ResourceDeletionInProgress",
                 "StartDispatchAckPending"
             ]
         );
-        assert_eq!(environmental, ["InstanceUnavailable"]);
+        assert_eq!(environmental, ["InstanceUnavailable", "PartitionFenced"]);
         assert!(environmental.iter().all(|e| unavailable.contains(e)));
     }
 }

@@ -624,5 +624,23 @@
       "name": "region",
       "tenant_id": "t1"
     }
+  },
+  {
+    "ResourceDeletionReleaseQueued": {
+      "partition": 1,
+      "resource_key": 28,
+      "target": 2,
+      "through": 29,
+      "tombstone": true
+    }
+  },
+  {
+    "ResourceDeletionReleaseAcked": {
+      "partition": 1,
+      "resource_key": 28,
+      "target": 2,
+      "through": 29,
+      "tombstone": true
+    }
   }
 ]

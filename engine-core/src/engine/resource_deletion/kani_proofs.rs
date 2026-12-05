@@ -105,23 +105,132 @@ fn resource_deletion_dispatched_start_exact() {
     kani::cover!(step == DispatchedStartStep::DeletionInProgress);
 }
 
-/// The cross-partition start fence (#2279): a tombstoned partition is never
-/// fenced, live instances always reject (the fence is never installed over a
-/// live instance), and a held fence is idempotent.
+/// The cross-partition start fence (#2279, #2447): a tombstoned partition is
+/// never fenced, live instances always reject (the fence is never installed
+/// over a live instance), a held fence of the same attempt is idempotent, and
+/// a copy of a released or superseded attempt never (re-)installs a fence.
 #[kani::proof]
 fn resource_deletion_fence_step_exact() {
     let tombstoned: bool = kani::any();
-    let fenced: bool = kani::any();
+    let has_held: bool = kani::any();
+    let held_attempt: u64 = kani::any();
+    let held = if has_held { Some(held_attempt) } else { None };
+    let released: u64 = kani::any();
+    let attempt: u64 = kani::any();
     let live: usize = kani::any();
-    let step = fence_step(tombstoned, fenced, live);
+    let step = fence_step(tombstoned, held, released, attempt, live);
+    let stale = attempt != 0 && (attempt <= released || (has_held && attempt < held_attempt));
     assert!((step == FenceStep::AlreadyDeleted) == tombstoned);
-    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && live > 0));
-    assert!((step == FenceStep::Fence) == (!tombstoned && live == 0 && !fenced));
-    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && live == 0 && fenced));
+    assert!((step == FenceStep::Stale) == (!tombstoned && stale));
+    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && !stale && live > 0));
+    let same = has_held && (held_attempt == attempt || attempt == 0);
+    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && !stale && live == 0 && same));
+    assert!((step == FenceStep::Fence) == (!tombstoned && !stale && live == 0 && !same));
     kani::cover!(step == FenceStep::AlreadyDeleted);
+    kani::cover!(step == FenceStep::Stale);
     kani::cover!(step == FenceStep::RejectLiveInstances);
     kani::cover!(step == FenceStep::AlreadyFenced);
     kani::cover!(step == FenceStep::Fence);
+}
+
+/// #2447: an attempt-scoped release never lifts another attempt's fence, a
+/// newer release always records itself (so a delayed fence copy of it is
+/// stale), a fresh attempt is above everything fenced or released (so it is
+/// never stale), and an aborted attempt refuses the deciding command.
+#[kani::proof]
+fn resource_deletion_fence_attempts_exact() {
+    let has_held: bool = kani::any();
+    let held_attempt: u64 = kani::any();
+    let held = if has_held { Some(held_attempt) } else { None };
+    let released: u64 = kani::any();
+    let attempt: u64 = kani::any();
+    let lifts = release_lifts(held, attempt);
+    assert!(lifts == (has_held && (attempt == 0 || held_attempt == 0 || held_attempt == attempt)));
+    if attempt != 0 && attempt > released {
+        assert!(release_emits(held, released, attempt));
+    }
+    // A release that lifts the held fence always emits, even below the
+    // released watermark (fence(1), release(2), release(1)).
+    if lifts {
+        assert!(release_emits(held, released, attempt));
+    }
+    if attempt != 0 && attempt <= released && !lifts {
+        assert!(!release_emits(held, released, attempt));
+    }
+    if attempt != 0 && attempt <= released {
+        assert!(fence_step(false, held, released, attempt, 0) == FenceStep::Stale);
+    }
+    kani::assume(released < u64::MAX && held_attempt < u64::MAX);
+    let next = next_attempt(held, released);
+    assert!(next > released);
+    assert!(!has_held || next > held_attempt);
+    assert!(fence_step(false, held, released, next, 0) == FenceStep::Fence);
+    let decide_attempt: u64 = kani::any();
+    let admitted = decide_admitted(held, released, decide_attempt);
+    if decide_attempt != 0 {
+        // An attempt-bound deciding entry needs its own fence held.
+        assert!(admitted == (held == Some(decide_attempt)));
+    } else {
+        assert!(admitted == (held.is_some() || released == 0));
+    }
+    kani::cover!(decide_attempt != 0 && !admitted && held.is_some());
+    kani::cover!(has_held && attempt != 0 && !lifts);
+    kani::cover!(lifts && attempt != 0 && attempt <= released);
+    kani::cover!(has_held && lifts);
+}
+
+/// #2447: the release outbox and the monotone release. A release through a
+/// watermark lifts exactly the fences at or below it (never a newer
+/// attempt's) and emits only when it changes something; queued entries only
+/// strengthen (watermark rises, tombstone sticky); an acknowledgement clears
+/// an entry exactly when it covers it, so a late lower or release-only
+/// acknowledgement never drops an owed deletion copy or a higher release.
+#[kani::proof]
+fn resource_deletion_release_outbox_exact() {
+    let held: Option<u64> = kani::any();
+    let released: u64 = kani::any();
+    let through: u64 = kani::any();
+    let lifts = release_through_lifts(held, through);
+    assert!(lifts == matches!(held, Some(h) if h <= through));
+    let emits = release_through_emits(held, released, through);
+    if emits {
+        assert!(through != 0 && (through > released || lifts));
+    }
+    // Idempotent: after applying, a repeat emits nothing.
+    let held_after = if lifts { None } else { held };
+    let released_after = if through > released {
+        through
+    } else {
+        released
+    };
+    assert!(!release_through_emits(held_after, released_after, through));
+
+    let existing: Option<ReleaseOutboxEntry> = if kani::any() {
+        Some(ReleaseOutboxEntry {
+            through: kani::any(),
+            tombstone: kani::any(),
+        })
+    } else {
+        None
+    };
+    let q_through: u64 = kani::any();
+    let q_tomb: bool = kani::any();
+    let merged = outbox_merge(existing, q_through, q_tomb);
+    assert!(merged.through >= q_through);
+    assert!(merged.tombstone || !q_tomb);
+    if let Some(e) = existing {
+        assert!(merged.through >= e.through);
+        assert!(merged.tombstone || !e.tombstone);
+    }
+    let a_through: u64 = kani::any();
+    let a_tomb: bool = kani::any();
+    let clears = outbox_ack_clears(Some(merged), a_through, a_tomb);
+    assert!(clears == (a_tomb || (!merged.tombstone && merged.through <= a_through)));
+    assert!(!outbox_ack_clears(None, a_through, a_tomb));
+    kani::cover!(lifts && emits);
+    kani::cover!(!lifts && emits);
+    kani::cover!(clears);
+    kani::cover!(!clears && merged.tombstone);
 }
 
 /// The durable `deleteHistory` cleanup intent (#2280, #2306, #2487), over all

@@ -149,6 +149,15 @@ pub enum Command {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+        /// The deletion attempt this deciding command belongs to (#2447), as
+        /// opened by [`Command::BeginResourceDeletion`]. The deciding command
+        /// is admitted only while that attempt's own fence is held on the
+        /// deployment partition, so a delayed deciding entry of an aborted
+        /// attempt is refused even after a newer attempt has begun. `0`
+        /// (absent on the wire) is the legacy, attempt-less form; copies
+        /// (`distributed: Some(_)`) carry `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
         /// `deleteHistory: true` (#2280): recorded on the emitted
         /// [`Event::ResourceDeleted`] as the durable history-cleanup intent
         /// (only meaningful for a process definition). Additive: absent (and
@@ -171,10 +180,53 @@ pub enum Command {
     /// the deletion's copy tombstones it or the fence is released. With
     /// `release: true` (the deletion was rejected) it lifts the fence. Both
     /// directions are idempotent, and a tombstoned partition emits nothing.
+    ///
+    /// A fence never lapses on its own (#2447): it is lifted only by a
+    /// release of its `attempt`, which the owner proposes only after the
+    /// attempt's abort is logged on the deployment partition, or by the
+    /// tombstone. `attempt` is the deletion attempt the deployment partition
+    /// opened ([`Command::BeginResourceDeletion`]); a fence copy of an attempt
+    /// already released here, or superseded by a newer one, changes nothing,
+    /// and a release never lifts another attempt's fence. On the deployment
+    /// partition itself, `release: true` is the attempt's logged ABORT: the
+    /// deciding `DeleteResource` is refused after it. `0` (absent on the
+    /// wire) is the legacy, attempt-less form.
     FenceResourceDeletion {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         release: bool,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
+    },
+    /// Opens a new resource-deletion attempt on the deployment partition
+    /// (#2447), before any other partition is fenced. Mints the attempt (one
+    /// above every attempt fenced or released for the resource here) and
+    /// fences the resource on the deployment partition under it, emitting
+    /// [`Event::ResourceDeletionFenceChanged`] with that `attempt`, which the
+    /// owner then fences every other partition with. Rejected with
+    /// [`crate::EngineError::ResourceHasLiveInstances`] while instances of the
+    /// definition are live on this partition; emits nothing once the
+    /// partition holds the tombstone. The attempt ends with the deciding
+    /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
+    /// `release: true` with the attempt, on this partition).
+    BeginResourceDeletion { resource_key: Key },
+    /// Lifts, on this partition, every deletion fence of `resource_key` up to
+    /// and including attempt `through`, and raises the released high-water
+    /// mark to it (#2447). The monotone release the deployment partition's
+    /// release outbox delivers: it recovers a lost release of an older
+    /// attempt and never lifts a newer attempt's fence. Idempotent; emits
+    /// nothing on a tombstoned partition or when it changes nothing.
+    ReleaseResourceDeletionFenceThrough { resource_key: Key, through: u64 },
+    /// Acknowledges, on the deployment partition, that `target` applied the
+    /// release through `through` (or, with `tombstone: true`, the deletion
+    /// copy) its release outbox owed it (#2447). Removes the entry it covers;
+    /// a duplicate or late acknowledgement emits nothing.
+    AckResourceDeletionRelease {
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        tombstone: bool,
     },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
@@ -1465,6 +1517,31 @@ impl Command {
         }
     }
 
+    /// The definition whose live instances this command is gated on (#1954,
+    /// #2279, #2447): the deciding `DeleteResource`, `BeginResourceDeletion`
+    /// and an installing `FenceResourceDeletion` (`release: false`) all reject
+    /// while an instance of the definition is live at their log position. A
+    /// replica must judge that gate against the same instances whatever it
+    /// holds resident, so cold storage pages a witness in for exactly these
+    /// commands. The single source of truth for that routing: a new gated
+    /// command added here is routed everywhere at once.
+    pub fn live_instance_gate(&self) -> Option<Key> {
+        match self {
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+                ..
+            }
+            | Command::BeginResourceDeletion { resource_key }
+            | Command::FenceResourceDeletion {
+                resource_key,
+                release: false,
+                ..
+            } => Some(*resource_key),
+            _ => None,
+        }
+    }
+
     /// Whether an EVENTLESS success of this command restates an earlier write
     /// that may still be awaiting fsync, so its acknowledgement must wait on a
     /// writer durability barrier rather than resolve immediately: a job
@@ -1483,6 +1560,9 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::BeginResourceDeletion { .. }
+                | Command::ReleaseResourceDeletionFenceThrough { .. }
+                | Command::AckResourceDeletionRelease { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1547,6 +1627,7 @@ impl Command {
             Command::DeleteResource {
                 resource_key,
                 distributed,
+                attempt,
                 delete_history,
             } => {
                 h.key(*resource_key);
@@ -1562,13 +1643,43 @@ impl Command {
                         crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
                     });
                 }
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
+                }
             }
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
+                }
+            }
+            Command::BeginResourceDeletion { resource_key } => {
+                h.key(*resource_key);
+            }
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through,
+            } => {
+                h.key(*resource_key);
+                h.key(*through);
+            }
+            Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through,
+                tombstone,
+            } => {
+                h.key(*resource_key);
+                h.key(*target);
+                h.key(*through);
+                h.str(if *tombstone { "tombstone" } else { "release" });
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1866,6 +1977,11 @@ impl Command {
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
             Command::DeleteResource { .. } => "delete_resource",
             Command::FenceResourceDeletion { .. } => "fence_resource_deletion",
+            Command::BeginResourceDeletion { .. } => "begin_resource_deletion",
+            Command::ReleaseResourceDeletionFenceThrough { .. } => {
+                "release_resource_deletion_fence_through"
+            }
+            Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

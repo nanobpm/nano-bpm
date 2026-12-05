@@ -952,7 +952,15 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
                 Command::ActivateDeploymentInstallStaging {} => FEATURE_STAGED_DEPLOYMENT_INSTALL,
-                Command::FenceResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_FENCE,
+                // #2447: the deletion attempt (opened on partition 0, carried
+                // by every fence and release) is part of the unreleased fence
+                // capability and ships inside the v0.16.0 upgrade boundary.
+                // The release outbox (#2447) rides the same unreleased
+                // capability, so an older member never sees its records.
+                Command::FenceResourceDeletion { .. }
+                | Command::BeginResourceDeletion { .. }
+                | Command::ReleaseResourceDeletionFenceThrough { .. }
+                | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1255,6 +1263,7 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::DeleteResource {
                 resource_key: 1,
                 distributed: None,
+                attempt: 0,
                 delete_history: false,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
@@ -1295,6 +1304,7 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::DeleteResource {
                 resource_key: 1,
                 distributed: None,
+                attempt: 0,
                 delete_history: true,
             })])),
             vec![
@@ -1308,7 +1318,34 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
                     resource_key: 1,
                     release,
+                    attempt: 2,
                 })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+            );
+        }
+        // #2447: nor does the attempt that opens a deletion on partition 0.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
+                resource_key: 1,
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+        );
+        // #2447: nor does the release outbox (the monotone release and its
+        // acknowledgement), so an older member never sees its records.
+        for command in [
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key: 1,
+                through: 2,
+            },
+            Command::AckResourceDeletionRelease {
+                resource_key: 1,
+                target: 1,
+                through: 2,
+                tombstone: true,
+            },
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(command)])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
             );
         }

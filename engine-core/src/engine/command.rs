@@ -3828,6 +3828,7 @@ impl Engine {
                 resource_key,
                 distributed: Some(kind),
                 delete_history,
+                ..
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
@@ -3850,27 +3851,51 @@ impl Engine {
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             } => {
-                // Gather (#2279): the tombstone, the held fence and the live
-                // instances of the definition resident on this partition at
-                // this log position.
+                // Gather (#2279, #2447): the tombstone, the held fence and its
+                // attempt, the released high-water mark and the live instances
+                // of the definition resident on this partition at this log
+                // position.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-                let fenced = self.state.deletion_fenced_resources.contains(&resource_key);
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
                 if release {
-                    if resource_deletion::release_emits(fenced) {
+                    if !tombstoned && resource_deletion::release_emits(held, released, attempt) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
                                 partition: self.partition_id,
                                 resource_key,
                                 fenced: false,
+                                attempt,
                             },
                         );
+                        // On the deployment partition this release is the
+                        // attempt's logged abort: the releases it owes every
+                        // other partition are queued in the same command, so
+                        // they are durable the moment the abort is (#2447).
+                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                            let mut target = 1;
+                            while target < self.num_partitions {
+                                self.emit(
+                                    &mut log,
+                                    Event::ResourceDeletionReleaseQueued {
+                                        partition: self.partition_id,
+                                        resource_key,
+                                        target,
+                                        through: attempt,
+                                        tombstone: false,
+                                    },
+                                );
+                                target += 1;
+                            }
+                        }
                     }
                 } else {
                     let live = self.state.live_instances_of_definition(resource_key);
                     // Decide: the pure kernel.
-                    match resource_deletion::fence_step(tombstoned, fenced, live) {
+                    match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
                         resource_deletion::FenceStep::RejectLiveInstances => {
                             return Err(EngineError::ResourceHasLiveInstances {
                                 resource_key,
@@ -3884,12 +3909,98 @@ impl Engine {
                                     partition: self.partition_id,
                                     resource_key,
                                     fenced: true,
+                                    attempt,
                                 },
                             );
                         }
                         resource_deletion::FenceStep::AlreadyFenced
+                        | resource_deletion::FenceStep::Stale
                         | resource_deletion::FenceStep::AlreadyDeleted => {}
                     }
+                }
+            }
+
+            Command::BeginResourceDeletion { resource_key } => {
+                // Gather (#2447): as for a fence, on the deployment partition.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                // An unknown key opens no attempt (#2447 review): its abort
+                // would leave released-attempt entries that only a tombstone
+                // clears, so distinct unknown keys would grow state forever.
+                // A tombstoned key still begins (retries re-drive the copies).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return Err(EngineError::ResourceNotFound { resource_key });
+                }
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                let attempt = resource_deletion::next_attempt(held, released);
+                let live = self.state.live_instances_of_definition(resource_key);
+                // Decide: the pure kernel. A fresh attempt is never stale.
+                match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
+                    resource_deletion::FenceStep::RejectLiveInstances => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
+                    }
+                    resource_deletion::FenceStep::Fence => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionFenceChanged {
+                                partition: self.partition_id,
+                                resource_key,
+                                fenced: true,
+                                attempt,
+                            },
+                        );
+                    }
+                    resource_deletion::FenceStep::AlreadyFenced
+                    | resource_deletion::FenceStep::Stale
+                    | resource_deletion::FenceStep::AlreadyDeleted => {}
+                }
+            }
+
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through,
+            } => {
+                // Gather (#2447): the tombstone, the held fence and the
+                // released high-water mark at this log position.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                // Decide: the pure kernel.
+                if !tombstoned && resource_deletion::release_through_emits(held, released, through)
+                {
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeletionFenceReleasedThrough {
+                            partition: self.partition_id,
+                            resource_key,
+                            through,
+                        },
+                    );
+                }
+            }
+
+            Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through,
+                tombstone,
+            } => {
+                // Gather (#2447): the owed outbox entry; decide: the kernel.
+                let owed = self.state.deletion_release_owed(resource_key, target);
+                if resource_deletion::outbox_ack_clears(owed, through, tombstone) {
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeletionReleaseAcked {
+                            partition: self.partition_id,
+                            resource_key,
+                            target,
+                            through,
+                            tombstone,
+                        },
+                    );
                 }
             }
 
@@ -3897,7 +4008,19 @@ impl Engine {
                 resource_key,
                 distributed: None,
                 delete_history,
+                attempt,
             } => {
+                // An attempt aborted on this (the deployment) partition
+                // refuses its deciding entry (#2447): the other partitions'
+                // fences are being released, so it must never delete.
+                if !resource_deletion::decide_admitted(
+                    self.state.deletion_fence_held_attempt(resource_key),
+                    self.state.deletion_fence_released_attempt(resource_key),
+                    attempt,
+                ) && !self.state.deleted_resources.contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                }
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
                 let kind = self.state.deployed_resource_kind(resource_key);
@@ -3918,6 +4041,25 @@ impl Engine {
                                 delete_history,
                             },
                         );
+                        // The deletion copies every other partition is owed
+                        // are queued with the decision itself (#2447), so a
+                        // crash before the fan-out never strands a fence.
+                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                            let mut target = 1;
+                            while target < self.num_partitions {
+                                self.emit(
+                                    &mut log,
+                                    Event::ResourceDeletionReleaseQueued {
+                                        partition: self.partition_id,
+                                        resource_key,
+                                        target,
+                                        through: attempt,
+                                        tombstone: true,
+                                    },
+                                );
+                                target += 1;
+                            }
+                        }
                     }
                     (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
                         return Err(EngineError::ResourceHasLiveInstances {

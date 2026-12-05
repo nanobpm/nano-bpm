@@ -308,9 +308,25 @@ mod lease_contract_tests {
                 resource_key: 42,
                 release: true,
                 operation_reference: None,
+                attempt: 0,
             }
         ));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #2447: an attempt-scoped fence carries its attempt on the wire.
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletionFence", "corr": 7, "partition": 2,
+            "resourceKey": 42, "release": false, "attempt": 3
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletionFence {
+                attempt: 3,
+                release: false,
+                ..
+            }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -1605,6 +1621,8 @@ pub enum ClientFrame {
     /// [`cluster_join::FEATURE_RESOURCE_DELETION_FENCE`]. Answered by a
     /// `CommandResult`: 200 (no body), 409 when instances of the definition
     /// are still live on the partition, or 503/5xx with the detail string.
+    /// `attempt` (#2447) is the deletion attempt minted on the deployment
+    /// partition; `0` (absent) is the legacy, attempt-less fence.
     #[serde(rename_all = "camelCase")]
     ApplyResourceDeletionFence {
         corr: u64,
@@ -1613,7 +1631,15 @@ pub enum ClientFrame {
         release: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_zero_attempt")]
+        attempt: u64,
     },
+}
+
+/// `skip_serializing_if` for an additive attempt number whose zero is the
+/// legacy/absent sentinel (#2447).
+fn is_zero_attempt(v: &u64) -> bool {
+    *v == 0
 }
 
 impl ClientFrame {

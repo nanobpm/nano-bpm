@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
+use crate::command::Command;
 use crate::event::Event;
 use crate::state::{self, Key, State};
 
@@ -87,6 +88,50 @@ impl Engine {
     /// prepare the owner's call-activity chain before apply (#2104).
     pub fn variable_scope_owner(&self, scope_key: Key) -> Option<Key> {
         self.resolve_scope(scope_key)
+    }
+
+    /// The resource whose live instances this command's decision actually
+    /// reads at this log position (#2447 review), or `None` when it reads
+    /// none. Refines [`Command::live_instance_gate`]: a stale or tombstoned
+    /// fence (or begin) is a no-op whatever is live, and an inadmissible
+    /// deciding `DeleteResource` is rejected before reading it, so the storage layer
+    /// must not page in a cold witness for it, or an unreadable witness row
+    /// would reject (and, under Raft apply, halt the replica on) a command
+    /// that never looks at it.
+    pub fn consulted_live_instance_gate(&self, command: &Command) -> Option<Key> {
+        let resource_key = command.live_instance_gate()?;
+        let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+        let held = self.state.deletion_fence_held_attempt(resource_key);
+        let released = self.state.deletion_fence_released_attempt(resource_key);
+        let attempt = match command {
+            Command::FenceResourceDeletion { attempt, .. } => *attempt,
+            Command::BeginResourceDeletion { .. } => {
+                // An unknown, untombstoned key is rejected with
+                // `ResourceNotFound` before the count is read (#2447 review).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return None;
+                }
+                super::resource_deletion::next_attempt(held, released)
+            }
+            // An inadmissible deciding entry (its attempt aborted or never
+            // fenced here) is rejected before the live count is read, so it
+            // consults no witness either (#2447 review).
+            Command::DeleteResource { attempt, .. } => {
+                return if tombstoned
+                    || super::resource_deletion::decide_admitted(held, released, *attempt)
+                {
+                    Some(resource_key)
+                } else {
+                    None
+                };
+            }
+            _ => return Some(resource_key),
+        };
+        if super::resource_deletion::fence_consults_live(tombstoned, held, released, attempt) {
+            Some(resource_key)
+        } else {
+            None
+        }
     }
 
     /// Read-only access to the full engine state (useful for queries and tests).
