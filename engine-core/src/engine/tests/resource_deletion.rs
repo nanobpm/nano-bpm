@@ -1365,3 +1365,39 @@ fn resource_deleted_without_intent_keeps_the_legacy_wire_shape() {
         }
     ));
 }
+
+/// #2487: through the command path, for all four kinds, a committed
+/// `deleteHistory` deletion records the intent exactly for the history kinds,
+/// and a process definition with a live instance is rejected without one.
+#[test]
+fn delete_history_intent_through_the_command_for_every_kind() {
+    let mut engine = Engine::new();
+    let (_, keys) = deploy_every_kind(&mut engine);
+    let (process, _) = keys[0];
+    let live = instance_key(&create(&mut engine, Some(process)).unwrap());
+    assert!(matches!(
+        engine.apply_command(Command::DeleteResource {
+            resource_key: process,
+            distributed: None,
+            delete_history: true,
+        }),
+        Err(EngineError::ResourceHasLiveInstances { .. })
+    ));
+    assert!(!engine.state().has_history_cleanup_intent(process));
+    assert!(engine.state().instances.contains_key(&live));
+    for (key, kind) in keys.iter().copied().skip(1) {
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: key,
+                distributed: None,
+                delete_history: true,
+            })
+            .unwrap();
+        let expected = matches!(kind, DeletedResourceKind::DecisionRequirements);
+        assert_eq!(
+            engine.state().has_history_cleanup_intent(key),
+            expected,
+            "{kind:?}"
+        );
+    }
+}
