@@ -396,7 +396,7 @@ jobs:
         run: scripts/determinism-ci.sh cell "$RUNNER_TEMP/det" ${{ matrix.profile }}
       - name: Name the cell digest
         run: cp "$RUNNER_TEMP/det/digest.txt" "$RUNNER_TEMP/det/digest-${{ matrix.os }}-${{ matrix.profile }}.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: determinism-digest-${{ matrix.os }}-${{ matrix.profile }}
           path: ${{ runner.temp }}/det/digest-*.txt
@@ -707,7 +707,7 @@ jobs:
         run: npm install && npm test
         working-directory: engine-wasm/tests/test-studio-record-loop
       - name: Upload engine-wasm/pkg artifact (the output the probes above tested)
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg/
@@ -724,7 +724,7 @@ jobs:
       - name: Show manifest
         run: cat dist/engine-wasm-ffi/manifest.json
       - name: Upload dist artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -1339,7 +1339,7 @@ jobs:
         run: node formal/parity/coverage/report.mjs --nano "$RUNNER_TEMP/nano-llvm-cov.json" --out "$RUNNER_TEMP/nano-coverage-report.json" --check
       - name: Upload the tagged uncovered-site report
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parity-coverage-nano
           path: ${{ runner.temp }}/nano-coverage-report.json
@@ -1594,7 +1594,7 @@ jobs:
           cargo nextest archive --workspace
           --features nanobpm-gateway-rest-server/console
           --archive-file "$RUNNER_TEMP/server-tests.tar.zst"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-tests-archive
           path: ${{ runner.temp }}/server-tests.tar.zst
@@ -1604,7 +1604,7 @@ jobs:
         # Gitignored build/spec/ (written by `make generate`) is read at runtime
         # by optional_body_guard / request_field_guard, so the archive alone is
         # not enough: server-test restores it to build/spec/ (#2422).
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-tests-build-spec
           path: build/spec
@@ -1694,7 +1694,7 @@ jobs:
           node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
       - name: Upload the resource-monitor log
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-test-resource-monitor
           path: ${{ runner.temp }}/resource-monitor.log
@@ -1841,7 +1841,7 @@ jobs:
         run: npm run test:e2e
       - name: Upload trace on failure
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-traces
           path: console/test-results/
