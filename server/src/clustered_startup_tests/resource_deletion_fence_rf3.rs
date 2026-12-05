@@ -705,17 +705,21 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
     // pause is pinned by
     // `rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort`;
     // this test sweeps whatever step the real pipeline reached after begin.
-    let mut original = None;
-    for _ in 0..20_000 {
-        if let Some(a) = held_attempt(owner, 0, fast).await {
-            original = Some(a);
-            break;
+    // Bounded by time, not by a yield count: a slow runner fails loudly here
+    // instead of falling through to an unsynchronised cut.
+    let original = tokio::time::timeout(REPLY_BOUND, async {
+        loop {
+            if let Some(a) = held_attempt(owner, 0, fast).await {
+                return Some(a);
+            }
+            if running.is_finished() {
+                return None;
+            }
+            tokio::task::yield_now().await;
         }
-        if running.is_finished() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("partition 0 shows the attempt's begin, or the deletion finishes, in bounded time");
     cut(nodes, dead).await;
     let answered = tokio::time::timeout(REPLY_BOUND * 2, running)
         .await
@@ -748,6 +752,18 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
             resolved,
             "the interrupted attempt {original} is resolved after the rejoin: {}",
             fence_view(leader_node(nodes, 0), 0).await
+        );
+    } else {
+        // The deletion finished before partition 0 showed its begin, so it
+        // must have decided: the tombstone is logged. Never a silent pass.
+        assert!(
+            answered.is_ok(),
+            "a deletion that finished before its begin was observed must have succeeded: {answered:?}"
+        );
+        let view = fence_view(leader_node(nodes, 0), 0).await;
+        assert!(
+            view.contains(&format!("{fast}: Process")),
+            "the decided deletion's tombstone is logged: {view}"
         );
     }
     if answered.is_err() {
