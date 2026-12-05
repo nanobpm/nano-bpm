@@ -1,0 +1,269 @@
+#!/usr/bin/env node
+// Release pre-flight: every GitHub Actions variable and secret the release
+// workflows need must exist BEFORE a release tag is pushed (#2522).
+//
+// Failure mode this exists to kill: v0.16.0's `publish` job in
+// publish-c8ctl-binaries.yml stopped 70 minutes after tagging because the
+// `gateway-release` environment had no PLUGIN_RELEASE_APP_CLIENT_ID variable /
+// PLUGIN_RELEASE_APP_PRIVATE_KEY secret — by then the tag, the npm publish and
+// the ProcessOS release were already out. A release prerequisite was only
+// checked by the late job that needed it.
+//
+// Single source of truth: the required names are DERIVED from the workflow
+// files themselves (every `vars.X` / `secrets.X` reference, attributed to the
+// `environment:` of the job it appears in). There is no hand-maintained list.
+// A reference the derivation cannot resolve statically (`secrets[...]`,
+// `toJSON(secrets)`, `secrets: inherit`, a dynamic `environment:`) is reported
+// as unresolvable, and the CI guard (release-preflight.test.mjs) fails on it.
+//
+// A reference the workflow deliberately tolerates being unset (it skips the
+// step) carries a trailing `# release-preflight: optional` comment and is not
+// required.
+//
+// Names only: this never reads a value (the GitHub API never returns secret
+// values; for variables only `.name` is used).
+//
+// Usage:
+//   node scripts/release-preflight.mjs                       # every release workflow
+//   node scripts/release-preflight.mjs --workflow publish-c8ctl-binaries.yml
+// `make release-tags` runs it automatically for the trains it is about to tag.
+
+import { readFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { resolve, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** Provided by the Actions runtime; never configured by a human. */
+export const BUILTIN_SECRETS = new Set(["GITHUB_TOKEN"]);
+
+/** Trailing comment marking a reference whose absence the workflow tolerates. */
+export const OPTIONAL_MARKER = /#\s*release-preflight:\s*optional\b/;
+
+/** Release workflows: the files the derivation covers. */
+export const RELEASE_WORKFLOW_RE = /^(release|publish)-.*\.ya?ml$/;
+
+/** Strip YAML comments: whole comment lines and ` # …` trailers. */
+function stripComment(line) {
+  if (/^\s*#/.test(line)) return "";
+  return line.replace(/\s+#.*$/, "");
+}
+
+const indentOf = (line) => line.match(/^ */)[0].length;
+
+/**
+ * Derive the credentials a workflow needs.
+ * Returns { refs: [{ kind: "vars"|"secrets", name, environment|null, job|null, line }],
+ *           unresolvable: [{ line, text, reason }] }.
+ * `environment` is the static environment name of the job the reference sits in
+ * (null outside a job or in a job without one).
+ */
+export function workflowCredentials(yml) {
+  const lines = yml.split("\n");
+  // Pass 1: map each line to its job and that job's environment.
+  const jobOfLine = new Array(lines.length).fill(null);
+  const envOfJob = new Map();
+  const unresolvable = [];
+  let inJobs = false;
+  let job = null;
+  let jobIndent = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripComment(lines[i]);
+    if (line.trim() === "") {
+      jobOfLine[i] = job;
+      continue;
+    }
+    const ind = indentOf(line);
+    if (ind === 0) {
+      inJobs = /^jobs:\s*$/.test(line);
+      job = null;
+      jobIndent = null;
+    } else if (inJobs) {
+      if (jobIndent === null) jobIndent = ind;
+      if (ind === jobIndent) {
+        const m = line.match(/^\s*([A-Za-z0-9_-]+):\s*$/);
+        job = m ? m[1] : null;
+      } else if (job && ind > jobIndent) {
+        const m = line.match(/^(\s*)environment:\s*(.*)$/);
+        if (m && m[1].length > jobIndent && !envOfJob.has(job)) {
+          // Only the job-level key (the first indent level below the job id).
+          let value = m[2].trim();
+          if (value === "") {
+            for (let j = i + 1; j < lines.length; j++) {
+              const l = stripComment(lines[j]);
+              if (l.trim() === "") continue;
+              if (indentOf(l) <= m[1].length) break;
+              const n = l.match(/^\s*name:\s*(.+)$/);
+              if (n) {
+                value = n[1].trim();
+                break;
+              }
+            }
+          }
+          value = value.replace(/^(['"])(.*)\1$/, "$2");
+          if (!value || value.includes("${{")) {
+            unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: `dynamic environment for job ${job}` });
+            envOfJob.set(job, null);
+          } else {
+            envOfJob.set(job, value);
+          }
+        }
+      }
+    }
+    jobOfLine[i] = job;
+  }
+  // Pass 2: collect references.
+  const refs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripComment(lines[i]);
+    if (/\b(vars|secrets)\s*\[/.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line)) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });
+    }
+    if (/^\s*secrets:\s*inherit\s*$/.test(line)) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "secrets: inherit (names not visible)" });
+    }
+    // A reference the workflow deliberately tolerates being unset (it guards
+    // on it) opts out with a trailing `# release-preflight: optional` marker.
+    if (OPTIONAL_MARKER.test(lines[i])) continue;
+    for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      if (m[1] === "secrets" && BUILTIN_SECRETS.has(m[2])) continue;
+      const j = jobOfLine[i];
+      refs.push({ kind: m[1], name: m[2], job: j, environment: j ? (envOfJob.get(j) ?? null) : null, line: i + 1 });
+    }
+  }
+  return { refs, unresolvable };
+}
+
+/** Deduplicated requirements across workflows: [{ kind, name, environment, workflows: [...] }]. */
+export function requiredCredentials(workflows) {
+  const byKey = new Map();
+  for (const [file, yml] of Object.entries(workflows)) {
+    for (const r of workflowCredentials(yml).refs) {
+      const key = `${r.kind}\0${r.name}\0${r.environment ?? ""}`;
+      if (!byKey.has(key)) byKey.set(key, { kind: r.kind, name: r.name, environment: r.environment, workflows: [] });
+      const e = byKey.get(key);
+      if (!e.workflows.includes(file)) e.workflows.push(file);
+    }
+  }
+  return [...byKey.values()].sort((a, b) =>
+    `${a.environment ?? ""}${a.kind}${a.name}`.localeCompare(`${b.environment ?? ""}${b.kind}${b.name}`),
+  );
+}
+
+/**
+ * Which requirements are not satisfied. `available` is
+ * { repo: { vars: Set, secrets: Set }, org: { vars, secrets }, env: Map<name, { vars, secrets }> }.
+ * A job with an environment sees that environment's, the repo's and the org's
+ * names; a job without one sees the repo's and the org's.
+ */
+export function missingCredentials(required, available) {
+  const has = (scope, kind, name) => Boolean(scope && scope[kind] && scope[kind].has(name));
+  return required.filter((r) => {
+    if (has(available.repo, r.kind, r.name) || has(available.org, r.kind, r.name)) return false;
+    if (r.environment && has(available.env.get(r.environment), r.kind, r.name)) return false;
+    return true;
+  });
+}
+
+/** Human-readable report of what is missing and where to set it. */
+export function formatMissing(missing, repo) {
+  const lines = missing.map((m) => {
+    const what = m.kind === "vars" ? "variable" : "secret";
+    const where = m.environment
+      ? `environment "${m.environment}" (https://github.com/${repo}/settings/environments)`
+      : `repository Actions ${what}s (https://github.com/${repo}/settings/${m.kind === "vars" ? "variables" : "secrets"}/actions)`;
+    return `  - ${what} ${m.name} -> set it on ${where}; used by ${m.workflows.join(", ")}`;
+  });
+  return `release pre-flight: ${missing.length} required credential(s) missing:\n${lines.join("\n")}`;
+}
+
+// --- gh ---------------------------------------------------------------------
+
+function ghNames(path, field) {
+  let out;
+  try {
+    out = execFileSync("gh", ["api", "--paginate", path, "--jq", `.${field}[].name`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (e) {
+    const err = (e.stderr || e.message || "").toString().trim();
+    if (/HTTP 404/.test(err)) return new Set();
+    throw new Error(`gh api ${path} failed (need repo admin to list secrets/variables): ${err}`);
+  }
+  return new Set(out.split("\n").map((s) => s.trim()).filter(Boolean));
+}
+
+function scopeNames(base) {
+  return { vars: ghNames(`${base}/variables`, "variables"), secrets: ghNames(`${base}/secrets`, "secrets") };
+}
+
+/** Fetch the configured names (never values) for the environments `required` uses. */
+export function fetchAvailable(repo, required) {
+  const env = new Map();
+  for (const e of new Set(required.map((r) => r.environment).filter(Boolean))) {
+    env.set(e, scopeNames(`repos/${repo}/environments/${encodeURIComponent(e)}`));
+  }
+  const org = {
+    vars: ghNames(`repos/${repo}/actions/organization-variables`, "variables"),
+    secrets: ghNames(`repos/${repo}/actions/organization-secrets`, "secrets"),
+  };
+  return { repo: scopeNames(`repos/${repo}/actions`), org, env };
+}
+
+function currentRepo() {
+  return execFileSync("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+/** Read the named workflow files (default: every release workflow). */
+export function readReleaseWorkflows(root, files = null) {
+  const dir = join(root, ".github/workflows");
+  const names = files ?? readdirSync(dir).filter((f) => RELEASE_WORKFLOW_RE.test(f));
+  return Object.fromEntries(names.map((f) => [f, readFileSync(join(dir, f), "utf8")]));
+}
+
+/**
+ * Run the pre-flight for `files` (workflow file names). Throws with the list
+ * of missing names; returns the satisfied requirements.
+ */
+export function preflight({ root, files = null, repo = null, log = console.log }) {
+  const workflows = readReleaseWorkflows(root, files);
+  for (const [f, yml] of Object.entries(workflows)) {
+    const { unresolvable } = workflowCredentials(yml);
+    if (unresolvable.length) {
+      throw new Error(
+        `release pre-flight cannot derive ${f}'s credentials: ` +
+          unresolvable.map((u) => `line ${u.line} (${u.reason})`).join("; "),
+      );
+    }
+  }
+  const required = requiredCredentials(workflows);
+  if (required.length === 0) return required;
+  const r = repo ?? currentRepo();
+  const missing = missingCredentials(required, fetchAvailable(r, required));
+  if (missing.length) throw new Error(formatMissing(missing, r));
+  log(`release pre-flight: all ${required.length} required variable(s)/secret(s) exist`);
+  return required;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const files = [];
+  let repo = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--workflow") files.push(args[++i]);
+    else if (args[i] === "--repo") repo = args[++i];
+    else {
+      console.error(`release-preflight: unknown argument ${args[i]}`);
+      process.exit(2);
+    }
+  }
+  try {
+    preflight({ root: resolve(dirname(fileURLToPath(import.meta.url)), ".."), files: files.length ? files : null, repo });
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
+}

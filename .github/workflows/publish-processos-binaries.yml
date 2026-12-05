@@ -183,7 +183,7 @@ jobs:
     # No static cloud key (#2288): the job assumes an IAM role through GitHub
     # OIDC; the role's trust policy restricts `sub` to the `release` environment.
     env:
-      AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+      AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }} # release-preflight: optional (S3 steps skip when unset)
       S3_BUCKET: sitapati-storage
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

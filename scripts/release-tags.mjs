@@ -27,6 +27,8 @@ import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkRepoDraft } from "./release-notes.mjs";
 
+import { preflight } from "./release-preflight.mjs";
+
 /** GitHub drops tag push events when more than this many tags share a push. */
 export const GITHUB_MAX_TAGS_PER_PUSH = 3;
 
@@ -241,6 +243,9 @@ async function main() {
   // The gateway release body is derived from docs/releases/v<version>.md
   // (#2520): refuse to tag a boundary / breaking release without its notes.
   for (const p of todo.filter((t) => t.train === "gateway")) checkRepoDraft(p.tag, { repoRoot: root });
+  // Every variable/secret the about-to-run workflows need must exist BEFORE
+  // the tag goes out (#2522); derived from the workflow files, names only.
+  preflight({ root, files: [...new Set(todo.flatMap((p) => p.workflows))] });
   if (!opts.push) {
     console.log("\nDry run. Re-run with --push to tag HEAD and push each tag separately.");
     return;
