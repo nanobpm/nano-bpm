@@ -120,7 +120,6 @@ export function blockBodyMask(lines) {
   return mask;
 }
 
-/** Each line's YAML-significant text: comments stripped, except in block-scalar bodies. */
 /**
  * Per line: does it carry the opt-out marker in an actual trailing YAML
  * comment? Marker text inside a quoted or block scalar is content, not a
@@ -132,6 +131,7 @@ export function optOutLines(yml) {
   return lines.map((l, i) => !mask[i] && OPTIONAL_MARKER.test(l.slice(stripComment(l).length)));
 }
 
+/** Each line's YAML-significant text: comments stripped, except in block-scalar bodies. */
 export function codeLines(yml) {
   const lines = yml.split("\n");
   const mask = blockBodyMask(lines);
