@@ -186,7 +186,21 @@ pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize =
 /// `buf` exceeds [`MAX_ATOMIC_FRAME_BYTES`] — the caller must fail closed
 /// rather than split the entry across non-atomic writes.
 pub(crate) fn frame_atomic(buf: &[u8], events: u64, compress: bool) -> io::Result<Vec<u8>> {
-    frame_atomic_capped(buf, events, compress, MAX_ATOMIC_FRAME_BYTES)
+    #[cfg(test)]
+    let cap = TEST_FRAME_CAP
+        .with(|c| c.get())
+        .unwrap_or(MAX_ATOMIC_FRAME_BYTES);
+    #[cfg(not(test))]
+    let cap = MAX_ATOMIC_FRAME_BYTES;
+    frame_atomic_capped(buf, events, compress, cap)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`frame_atomic`]'s cap on the current thread, so a
+    /// caller's oversized-batch refusal path is testable without a 4 GiB buffer.
+    pub(crate) static TEST_FRAME_CAP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// [`frame_atomic`] with an explicit size cap (testable without a 4 GiB buffer).

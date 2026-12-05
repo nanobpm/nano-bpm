@@ -4050,6 +4050,48 @@ impl Journal {
             return Commit::ready();
         }
 
+        // Build (and atomically frame) the durable bytes BEFORE exporting: an
+        // oversized batch is refused below, and a refused write must never be
+        // projected into the read model (#2447 review) — the same order
+        // `commit_raft_entry` uses (frame first, then export).
+        let framed = if self.writer.is_some() {
+            // The shared multi-partition segmented writer records each event line
+            // with its GLOBAL write-partition tag (`<partition>\t<json>`), so
+            // recovery can demultiplex by the partition that actually produced the
+            // write rather than by the event's key. This matters for a clustered
+            // node's durable replicated `ProcessDeployed`: it is journaled under the
+            // node's first-owned partition but keyed to the deployment partition (0),
+            // which a node not owning partition 0 could not otherwise route back. The
+            // single-partition / legacy / in-memory paths keep the bare `<json>` line
+            // format (their reader does not expect a tag).
+            let refs = match operation_reference {
+                Some(_) => vec![operation_reference; events.len()],
+                None => Vec::new(),
+            };
+            let bytes = self.serialize_events(events, &refs);
+            // On the segmented log a multi-event batch is ONE atomic frame
+            // (#2447 review, as `commit_raft_entry` does for a Raft entry): a
+            // torn tail then drops the command's records whole, so recovery never
+            // keeps a decision while losing the records that follow it (e.g. a
+            // deletion abort without its queued fence releases). An oversized
+            // batch fails closed rather than splitting into non-atomic writes.
+            let bytes = if self.seg.is_some() && events.len() > 1 {
+                let compress = self.seg.as_ref().is_some_and(|s| s.compress);
+                match crate::seglog::frame_atomic(&bytes, events.len() as u64, compress) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        tracing::error!("refusing a non-atomic journal batch write: {e}");
+                        return Commit::failed();
+                    }
+                }
+            } else {
+                bytes
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+
         // Forward to the read-model exporter in command order (the actor applies
         // commands serially). Independent of disk persistence, so the in-memory
         // journal still feeds an in-memory read store. `Arc::clone` is cheap.
@@ -4066,7 +4108,7 @@ impl Journal {
             let _ = exporter.send(ExportBatch::events(Arc::clone(events), 0));
         }
 
-        if self.writer.is_none() {
+        let Some(bytes) = framed else {
             // No writer: trivially durable only for a journal that never
             // persisted (in-memory); a durable journal whose writer is gone
             // must not report the write it never enqueued as durable (#1582).
@@ -4075,39 +4117,6 @@ impl Journal {
             } else {
                 Commit::ready()
             };
-        }
-
-        // The shared multi-partition segmented writer records each event line
-        // with its GLOBAL write-partition tag (`<partition>\t<json>`), so
-        // recovery can demultiplex by the partition that actually produced the
-        // write rather than by the event's key. This matters for a clustered
-        // node's durable replicated `ProcessDeployed`: it is journaled under the
-        // node's first-owned partition but keyed to the deployment partition (0),
-        // which a node not owning partition 0 could not otherwise route back. The
-        // single-partition / legacy / in-memory paths keep the bare `<json>` line
-        // format (their reader does not expect a tag).
-        let refs = match operation_reference {
-            Some(_) => vec![operation_reference; events.len()],
-            None => Vec::new(),
-        };
-        let bytes = self.serialize_events(events, &refs);
-        // On the segmented log a multi-event batch is ONE atomic frame
-        // (#2447 review, as `commit_raft_entry` does for a Raft entry): a
-        // torn tail then drops the command's records whole, so recovery never
-        // keeps a decision while losing the records that follow it (e.g. a
-        // deletion abort without its queued fence releases). An oversized
-        // batch fails closed rather than splitting into non-atomic writes.
-        let bytes = if self.seg.is_some() && events.len() > 1 {
-            let compress = self.seg.as_ref().is_some_and(|s| s.compress);
-            match crate::seglog::frame_atomic(&bytes, events.len() as u64, compress) {
-                Ok(frame) => frame,
-                Err(e) => {
-                    tracing::error!("refusing a non-atomic journal batch write: {e}");
-                    return Commit::failed();
-                }
-            }
-        } else {
-            bytes
         };
         self.send_write(bytes, events, shared_backed)
     }
@@ -14061,6 +14070,40 @@ mod tests {
             deployed,
             "a torn batch must be dropped whole, not kept as a prefix"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2447 review: an oversized non-Raft batch is refused (fail closed) and
+    /// must NOT be projected into the read model — framing happens before the
+    /// non-shared exporter send, mirroring `commit_raft_entry`.
+    #[test]
+    fn refused_oversized_batch_is_not_exported() {
+        let dir = temp_dir_1556("refused-batch");
+        let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+        let (deploy, c) = j
+            .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+            .unwrap();
+        c.blocking_wait();
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(Some(1)));
+        let result = j.apply_command_ref_at(Command::create_instance("demo"), 2, None);
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(None));
+        let (created, c) = result.unwrap();
+        assert!(created.len() > 1, "need a multi-event batch");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(
+            !rt.block_on(c.wait_durable()),
+            "an oversized batch must fail closed"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused write must not reach the read-model exporter"
+        );
+        assert!(!deploy.is_empty());
+        drop(j);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
