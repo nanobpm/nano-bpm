@@ -200,7 +200,16 @@ export function parseJunit(xml) {
     } else {
       const name = a.classname && a.classname !== a.name ? `${a.classname} > ${a.name}` : a.name;
       // Playwright's junit reporter names the spec file in `classname`.
-      const file = a.classname && /\.(spec|test)\.[cm]?[jt]sx?$/.test(a.classname) ? relativeTestFile(a.classname) : null;
+      // Maven Surefire names the Java class (`io.x.FooTest`, `io.x.FooTest$Inner`):
+      // its source path, matched by suffix against `src/test/java/...`.
+      const java = a.classname && /^[a-z_][\w]*(\.[a-z_][\w]*)*\.[A-Z][\w$]*$/.test(a.classname);
+      const file = !a.classname
+        ? null
+        : /\.(spec|test)\.[cm]?[jt]sx?$/.test(a.classname)
+          ? relativeTestFile(a.classname)
+          : java
+            ? `${a.classname.replace(/\$.*$/, "").replace(/\./g, "/")}.java`
+            : null;
       t = { name, framework: "junit", file };
     }
     if (!out.has(t.name)) out.set(t.name, t);
@@ -228,12 +237,26 @@ const stripAnsi = (s) => s.replace(/\u001b\[[0-9;]*m/g, "");
 export function parseNodeSpecLog(log, { repoRoot } = {}) {
   const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
   const out = new Map();
+  // The closing section names only the leaf, so recover each failure's suite
+  // ancestry from the indented tree above it (`▶ suite` / `  ✖ leaf (1.2ms)`),
+  // keyed by the exact `leaf (duration)` text, to match the TAP/JUnit identity.
+  const ancestry = new Map();
+  const stack = [];
+  const end = lines.findIndex((l) => /^\s*\u2716 failing tests:\s*$/.test(l));
+  for (const l of end < 0 ? lines : lines.slice(0, end)) {
+    const m = l.match(/^(\s*)([\u25b6\u2716]) (.*?)\s*$/);
+    if (!m) continue;
+    const depth = Math.floor(m[1].length / 2);
+    stack.length = depth;
+    if (m[2] === "\u25b6") stack[depth] = m[3].replace(/ \([\d.]+m?s\)$/, "");
+    else if (!ancestry.has(m[3])) ancestry.set(m[3], stack.slice(0, depth));
+  }
   for (let i = 0; i < lines.length; i++) {
     const at = lines[i].match(/^\s*test at (.+?):\d+:\d+\s*$/);
     if (!at) continue;
-    const n = (lines[i + 1] ?? "").match(/^\s*\u2716 (.*?)(?: \([\d.]+m?s\))?\s*$/);
+    const n = (lines[i + 1] ?? "").match(/^\s*\u2716 ((.*?)(?: \([\d.]+m?s\))?)\s*$/);
     if (!n) continue;
-    const name = n[1];
+    const name = [...(ancestry.get(n[1]) ?? []), n[2]].join(" > ");
     if (!out.has(name)) out.set(name, { name, framework: "node", file: relativeTestFile(at[1], repoRoot) });
   }
   return [...out.values()];
@@ -276,6 +299,8 @@ const stem = (path) => basename(path).replace(/\.(test|spec)(?=\.)/, "").replace
 export function subjectStems(t) {
   const stems = new Set();
   if (t.file) stems.add(stem(t.file));
+  // A Java test class `FooTest` / `FooTests` / `FooIT` is tied to `Foo`.
+  if (t.file?.endsWith(".java")) stems.add(stem(t.file).replace(/(Tests?|IT)$/, ""));
   if (t.framework === "nextest" || t.framework === "cargo") {
     const kind = t.binary?.split("::")[1];
     if (kind) {
@@ -341,6 +366,11 @@ export function classify(t, changedFiles) {
     // Playwright names the spec relative to its testDir, so match a path suffix.
     if (t.file && (f === t.file || f.endsWith(`/${t.file}`))) return { intermittent: false, reason: `change touches the test file ${f}` };
     const s = stem(f).replace(/-/g, "_");
+    // Stem and module-directory ties only hold inside the test's own crate.
+    if (crate !== null) {
+      const at = f.split("/").findIndex((seg, i, a) => i < a.length - 1 && ["src", "tests", "benches", "examples"].includes(seg));
+      if (at >= 0 && !crateDirMatches(f.split("/").slice(0, at).join("/"), crate)) continue;
+    }
     for (const x of stems) {
       if (s === x.replace(/-/g, "_")) return { intermittent: false, reason: `change touches ${f}, tied to the test` };
     }
@@ -456,14 +486,17 @@ function junitFromArtifacts(repo, id) {
   }
 }
 
+// A rename changes both paths: a test still importing the old name breaks.
+export const FILES_JQ = "[.files[] | .filename, (.previous_filename // empty)]";
+
 function changedFiles(repo, run) {
   // No try/catch: an unavailable diff is not evidence that the change is
   // unrelated, so the run fails loudly instead of classifying everything.
   const pr = run.pull_requests?.[0];
   if (pr?.base?.sha) {
-    return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", "[.files[].filename]"]);
+    return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", FILES_JQ]);
   }
-  return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", "[.files[].filename]"]);
+  return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", FILES_JQ]);
 }
 
 function trackedIssues(repo) {
@@ -476,6 +509,18 @@ function ensureLabel(repo) {
   } catch {
     /* exists */
   }
+}
+
+/**
+ * The gh writes for an `update` plan, in order. Reopen comes BEFORE recording
+ * the run: once the body lists the run, planUpsert no-ops it, so an edit that
+ * landed before a failed reopen would leave the recurrence closed forever.
+ */
+export function updateCommands(repo, plan) {
+  const cmds = [];
+  if (plan.reopen) cmds.push([["issue", "reopen", String(plan.number), "-R", repo], undefined]);
+  cmds.push([["issue", "edit", String(plan.number), "-R", repo, "--body-file", "-"], plan.body]);
+  return cmds;
 }
 
 /** Process one failed run. Returns the planned/applied actions. */
@@ -512,8 +557,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
       known.push({ number, state: "OPEN", body: plan.body });
     } else if (plan.action === "update") {
       if (!dryRun) {
-        gh(["issue", "edit", String(plan.number), "-R", repo, "--body-file", "-"], { input: plan.body });
-        if (plan.reopen) gh(["issue", "reopen", String(plan.number), "-R", repo]);
+        for (const [args, input] of updateCommands(repo, plan)) gh(args, { input });
       }
       const i = known.find((x) => x.number === plan.number);
       i.body = plan.body;

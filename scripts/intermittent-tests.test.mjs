@@ -17,6 +17,8 @@ import {
   markerFor,
   parseArgs,
   parseJunit,
+  FILES_JQ,
+  updateCommands,
   parseLog,
   parseNextestLog,
   parseNodeTapLog,
@@ -366,4 +368,63 @@ test("drainWorkflows: caller list splits on newlines only, so names with commas 
     drainWorkflows({ trigger: "CI", list: "Kani (engine-core proofs, nightly)\r\nCI\n" }),
     ["Kani (engine-core proofs, nightly)", "CI"],
   );
+});
+
+test("node spec reporter: nested failures keep their `suite > leaf` identity (same as TAP/JUnit)", () => {
+  const spec = [
+    "\u25b6 S1",
+    "  \u2716 leaf (1.15898ms)",
+    "\u2716 S1 (2.847ms)",
+    "\u25b6 S2",
+    "  \u25b6 in",
+    "    \u2716 leaf (5.59551ms)",
+    "  \u2716 in (5.89855ms)",
+    "\u2716 S2 (6.25364ms)",
+    "\u2716 top (0.28122ms)",
+    "\u2716 failing tests:",
+    "",
+    "test at scripts/a.test.mjs:2:24",
+    "\u2716 leaf (1.15898ms)",
+    "",
+    "test at scripts/a.test.mjs:3:47",
+    "\u2716 leaf (5.59551ms)",
+    "",
+    "test at scripts/a.test.mjs:4:1",
+    "\u2716 top (0.28122ms)",
+  ]
+    .map((l) => P + l)
+    .join("\n");
+  assert.deepEqual(
+    parseLog(spec).map((t) => t.name),
+    ["S1 > leaf", "S2 > in > leaf", "top"],
+  );
+});
+
+test("classify: Rust stem and module ties do not cross crates", () => {
+  const t = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core::memory engine::group_owned_reads_each_owner_a_constant_number_of_times")[0];
+  assert.equal(classify(t, ["server/crates/nano-server-storage/src/memory.rs"]).intermittent, true);
+  assert.equal(classify(t, ["server/crates/nano-server-storage/src/engine/x.rs"]).intermittent, true);
+  assert.equal(classify(t, ["engine-core/src/engine/memory.rs"]).intermittent, false);
+  assert.equal(classify(t, ["engine-core/tests/memory.rs"]).intermittent, false);
+});
+
+test("changed files: a rename lists both the old and new path", () => {
+  assert.match(FILES_JQ, /previous_filename/);
+});
+
+test("updateCommands: a recurrence reopens BEFORE recording the run, so a failed reopen stays retryable", () => {
+  const cmds = updateCommands("o/r", { action: "update", number: 7, body: "b", reopen: true });
+  assert.deepEqual(cmds.map(([a]) => a[1]), ["reopen", "edit"]);
+  assert.deepEqual(updateCommands("o/r", { action: "update", number: 7, body: "b", reopen: false }).map(([a]) => a[1]), ["edit"]);
+});
+
+test("parseJunit: Maven Surefire failures map to their Java source; CI uploads the reports", () => {
+  const xml = `<testsuite name="io.nano.FooTest"><testcase name="works" classname="io.nano.FooTest"><failure/></testcase></testsuite>`;
+  const [t] = parseJunit(xml);
+  assert.equal(t.file, "io/nano/FooTest.java");
+  assert.equal(classify(t, ["clients/nano-bernd-jvm/src/test/java/io/nano/FooTest.java"]).intermittent, false);
+  assert.equal(classify(t, ["clients/nano-bernd-jvm/src/main/java/io/nano/Foo.java"]).intermittent, false);
+  assert.equal(classify(t, ["clients/nano-bernd-jvm/src/main/java/io/nano/Bar.java"]).intermittent, true);
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  assert.match(ci, /name: junit-jvm\n\s+path: clients\/nano-bernd-jvm\/target\/surefire-reports\//);
 });
