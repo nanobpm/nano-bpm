@@ -42150,6 +42150,15 @@ mod clustered_startup_tests {
             .await
     }
 
+    /// Whether partition 0's release outbox still owes any record.
+    async fn release_owed(server: &ServerImpl) -> bool {
+        server
+            .engine_handle_for(0)
+            .expect("partition hosted")
+            .with(|journal| !journal.engine().state().deletion_release_outbox.is_empty())
+            .await
+    }
+
     fn single_node(num_partitions: u64) -> cluster::Topology {
         cluster::Topology {
             node_id: 0,
@@ -42324,7 +42333,10 @@ mod clustered_startup_tests {
         // reconcile tick, turns this red.
         let loops = server.spawn_background_reconcilers(std::time::Duration::from_millis(10), true);
         let lifted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while fenced_on(&server, 1, k).await.is_some() {
+            // Wait for the acknowledgement too, not just the lifted fence:
+            // aborting a pass between delivery and its ack would leave the
+            // record owed and make the final assertion scheduling-dependent.
+            while fenced_on(&server, 1, k).await.is_some() || release_owed(&server).await {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
