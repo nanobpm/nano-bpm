@@ -851,7 +851,26 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      # ~/.m2 is cached by hand, not with setup-java `cache: maven` (#2506):
+      # setup-java restores only an exact pom-hash key and saves only when the
+      # job succeeds, so a pom change, an eviction, or a job that failed cold
+      # leaves the next run fetching everything from Maven Central (which
+      # 429-rate-limits CI runners). restore-keys falls back to the newest
+      # earlier repository, and a failed verify still saves what it fetched.
+      # A failed run saves under a run-unique `-partial-` key, never the exact
+      # `-ok` key: cache keys are immutable, so a partial repository under the
+      # exact key would be a permanent exact hit that never heals.
+      # dependency:go-offline is not used: it misses plugin dependencies, so
+      # `mvn -o` would fail on a cold cache.
+      - name: Restore Maven repository
+        id: m2
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
+          restore-keys: |
+            m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-
       - name: Download engine-wasm-ffi artifact
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -861,6 +880,18 @@ jobs:
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
         run: mvn --batch-mode --no-transfer-progress verify
+      - name: Save Maven repository
+        if: success() && steps.m2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.m2.outputs.cache-primary-key }}
+      - name: Save partial Maven repository
+        if: failure() && steps.m2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
   ai-assert-npm:
     name: '@nanobpm/ai-assert (build + test)'
