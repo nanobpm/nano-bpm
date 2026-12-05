@@ -287,7 +287,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     // history a deletion cleans up: process definitions (process instances)
     // and DRDs (decision instances, #2306). Sticky: a re-applied record
     // without the flag never clears it.
-    if *delete_history && kind.has_deletable_history() {
+    if crate::engine::resource_deletion::records_cleanup_intent(*kind, *delete_history) {
         state.history_cleanup_intents.insert(key);
     }
     // The deletion completes the fence (#2279): the tombstone now refuses
