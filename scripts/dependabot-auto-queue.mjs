@@ -41,6 +41,7 @@ function checkState(entry) {
   const done = String(entry.status ?? "").toUpperCase() === "COMPLETED";
   return {
     name: entry.name,
+    workflow: entry.workflowName ?? "",
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
@@ -70,10 +71,15 @@ export function decide(pr, requiredChecks, queueBot) {
 
   // Keep only the latest run of each check name: a superseded (e.g. cancelled
   // by `cancel-in-progress`) run must not block once its replacement reports.
+  // Keyed per workflow + name, so a same-named job in another workflow cannot
+  // hide a failure. A not-yet-finished run is always newest (a queued re-run
+  // has no real startedAt: null or "0001-01-01T00:00:00Z").
   const latest = new Map();
+  const newer = (a, b) => (a.done !== b.done ? !a.done : a.startedAt >= b.startedAt);
   for (const c of (pr.statusCheckRollup ?? []).map(checkState)) {
-    const prev = latest.get(c.name);
-    if (!prev || c.startedAt >= prev.startedAt) latest.set(c.name, c);
+    const key = `${c.workflow ?? ""}\u0000${c.name}`;
+    const prev = latest.get(key);
+    if (!prev || newer(c, prev)) latest.set(key, c);
   }
   const checks = [...latest.values()];
   // Any finished check that failed (required or not) blocks: a red PR is triaged.
@@ -83,10 +89,10 @@ export function decide(pr, requiredChecks, queueBot) {
   if (pending.length) return skip(`pending: ${pending.map((c) => c.name).join(", ")}`);
 
   for (const { name, acceptedConclusions } of requiredChecks) {
-    const last = latest.get(name);
-    if (!last) return skip(`required check missing: ${name}`);
-    if (!acceptedConclusions.includes(last.conclusion))
-      return skip(`required check ${name} is ${last.conclusion}`);
+    const runs = checks.filter((c) => c.name === name);
+    if (!runs.length) return skip(`required check missing: ${name}`);
+    const bad = runs.find((c) => !acceptedConclusions.includes(c.conclusion));
+    if (bad) return skip(`required check ${name} is ${bad.conclusion}`);
   }
   return { queue: true, reason: "all required checks green" };
 }

@@ -121,3 +121,23 @@ test("a newer pending run of a check still blocks after an older success", () =>
     startedAt: "2026-01-01T01:00:00Z" });
   assert.equal(decide(pr, required, BOT).queue, false);
 });
+
+for (const startedAt of ["0001-01-01T00:00:00Z", null, undefined]) {
+  test(`a queued re-run with startedAt=${startedAt} blocks after an older success`, () => {
+    const pr = green();
+    const name = required[0].name;
+    pr.statusCheckRollup[0].startedAt = "2026-01-01T00:00:00Z";
+    pr.statusCheckRollup.push({ __typename: "CheckRun", name, status: "QUEUED", startedAt });
+    assert.equal(decide(pr, required, BOT).queue, false);
+  });
+}
+
+test("a same-named failing job in another workflow is not hidden by a success", () => {
+  const pr = green();
+  const name = required[0].name;
+  pr.statusCheckRollup[0].workflowName = "CI";
+  pr.statusCheckRollup[0].startedAt = "2026-01-01T01:00:00Z";
+  pr.statusCheckRollup.push({ __typename: "CheckRun", name, workflowName: "Other",
+    status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-01-01T00:00:00Z" });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
