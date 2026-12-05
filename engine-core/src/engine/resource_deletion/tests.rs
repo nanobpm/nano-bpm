@@ -151,3 +151,41 @@ fn fence_step_is_exact_over_every_input() {
     assert!(creation_fenced(true));
     assert!(!creation_fenced(false));
 }
+
+/// #2487: the cleanup intent over every kind, live count and flag, against
+/// explicit per-kind expectations (not derived from `has_deletable_history`).
+#[test]
+fn cleanup_intent_is_exact_for_every_kind() {
+    for kind in KINDS {
+        for live in 0..4usize {
+            for delete_history in [false, true] {
+                let expected = delete_history
+                    && match kind {
+                        None => false,
+                        Some(DeletedResourceKind::Process) => live == 0,
+                        Some(DeletedResourceKind::DecisionRequirements) => true,
+                        Some(DeletedResourceKind::Form) | Some(DeletedResourceKind::Resource) => {
+                            false
+                        }
+                    };
+                assert_eq!(
+                    deletion_records_cleanup_intent(kind, live, delete_history),
+                    expected,
+                    "{kind:?} {live} {delete_history}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn records_cleanup_intent_per_kind() {
+    use DeletedResourceKind::*;
+    assert!(records_cleanup_intent(Process, true));
+    assert!(records_cleanup_intent(DecisionRequirements, true));
+    assert!(!records_cleanup_intent(Form, true));
+    assert!(!records_cleanup_intent(Resource, true));
+    for k in [Process, DecisionRequirements, Form, Resource] {
+        assert!(!records_cleanup_intent(k, false), "{k:?}");
+    }
+}
