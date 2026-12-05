@@ -311,8 +311,11 @@ export function workflowCredentials(yml) {
     }
     // A backslash escape in a double-quoted scalar next to an expression: the
     // escape is decoded before the expression is read, which this scanner does
-    // not model — fail closed rather than misread the reference.
-    if (!inBlock[i] && line.includes("${{") && hasDoubleQuotedEscape(lines[i])) {
+    // not model — fail closed rather than misread the reference. Key on `{{`,
+    // or an escaped `$`/`{`, not `${{`: the escape can spell the expression's
+    // own delimiters (`\u0024{{`, `\x24{{`, `$\x7b{`).
+    if (!inBlock[i] && (line.includes("{{") || /\\(?:x(?:24|7[bB])|u00(?:24|7[bB])|U000000(?:24|7[bB]))/.test(line)) &&
+      hasDoubleQuotedEscape(lines[i])) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "escaped double-quoted scalar with ${{ }}" });
     }
     if (optOut[i]) continue;

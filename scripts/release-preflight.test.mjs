@@ -383,6 +383,12 @@ test("a double-quoted scalar with a backslash escape next to ${{ }} fails closed
     'run: "echo \\" ${{ secrets.A }}"',
     'run: "a\\\\b ${{ vars.B }}"',
     'env:\n          X: "\\x41${{ secrets.C }}"',
+    // The escape spells the `$` itself: no literal `${{` on the line.
+    'run: "\\u0024{{ secrets.RELEASE_TOKEN }}"',
+    'run: "\\x24{{ secrets.RELEASE_TOKEN }}"',
+    'run: "\\U00000024{{ vars.D }}"',
+    'run: "$\\x7b{ secrets.E }}"',
+    'run: "$\\u007B\\u007b secrets.F }}"',
   ];
   for (const b of bad) {
     const yml = `jobs:\n  a:\n    steps:\n      - ${b}\n`;
