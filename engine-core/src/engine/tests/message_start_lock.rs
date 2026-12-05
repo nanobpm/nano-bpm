@@ -270,6 +270,7 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
             message_start,
             delivery_key,
             source_definition_key: 0,
+            ack_protocol: false,
         })
         .unwrap();
     let completed = complete_one(&mut inst_p, 3_000);
@@ -527,6 +528,7 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
                 message_start,
                 delivery_key,
                 source_definition_key: 0,
+                ack_protocol: false,
             },
             2_000,
         )

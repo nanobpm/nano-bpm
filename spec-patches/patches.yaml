@@ -381,8 +381,8 @@
 # --- deleteResource: nano's resource-deletion semantics (#1954) ------------
 #
 # nano rejects deleting a process definition that still has running instances
-# (409) and does not yet support deleteHistory on a decision requirements
-# definition (400, follow-up https://github.com/nanobpm/nano-bpm/issues/2306).
+# (409) instead of draining it, and returns the history batch immediately for
+# both process definitions and decision requirements definitions (#2306).
 # The vendored spec/ stays byte-identical to upstream, so the documentation of
 # that behaviour lives here.
 - file: deployments.yaml
@@ -398,7 +398,8 @@
 
       By default, only the resource itself is deleted from the runtime state. To also delete the
       historic data associated with a resource, set the `deleteHistory` flag in the request body
-      to `true`. History deletion is supported for process definitions only.
+      to `true`. History deletion is supported for process definitions and decision requirements
+      definitions.
 
       A process definition that still has running instances anywhere in the
       cluster cannot be deleted: the request is rejected with `409` and nothing is deleted.
@@ -407,11 +408,10 @@
       (completed or terminated) instances; the batch operation is returned in the
       `batchOperation` field of the response.
 
-      Deleting the history of a decision requirements definition is not supported yet: a request
-      with `deleteHistory` set to `true` on a decision requirements definition is rejected with
-      `400` and nothing is deleted (follow-up: https://github.com/nanobpm/nano-bpm/issues/2306).
-      Delete it without `deleteHistory` instead. For forms and generic resources the flag is
-      ignored and no history is deleted.
+      For a decision requirements definition with `deleteHistory` set to `true`, a
+      `DELETE_DECISION_INSTANCE` batch operation asynchronously deletes every decision instance
+      evaluated from it; the batch operation is returned in the `batchOperation` field of the
+      response. For forms and generic resources the flag is ignored and no history is deleted.
     responses:
       "200":
         description: The resource is deleted.
@@ -428,15 +428,15 @@
 
       This flag is effective for process definitions: a `DELETE_PROCESS_INSTANCE` batch
       operation deletes the history of the definition's ended instances and is returned in the
-      `batchOperation` field of the response. On a decision requirements definition it is not
-      supported yet and the request is rejected with `400` without deleting anything
-      (follow-up: https://github.com/nanobpm/nano-bpm/issues/2306). For other resource types
-      (forms, generic resources) it is ignored and no history is deleted.
+      `batchOperation` field of the response. On a decision requirements definition a
+      `DELETE_DECISION_INSTANCE` batch operation deletes every decision instance evaluated from
+      it and is likewise returned in `batchOperation`. For other resource types (forms, generic
+      resources) it is ignored and no history is deleted.
 - file: deployments.yaml
   target: components.schemas.DeleteResourceResponse.properties.batchOperation
   merge:
     description: |
       The batch operation created for asynchronously deleting the historic data.
 
-      Populated when `deleteHistory` is `true` and the resource is a process definition.
-      It is `null` otherwise.
+      Populated when `deleteHistory` is `true` and the resource is a process definition or a
+      decision requirements definition. It is `null` otherwise.

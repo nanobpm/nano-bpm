@@ -1220,14 +1220,20 @@ fn allowlist_entries_declare_upgrade_mode() {
     let err = checked(&head, &prev, allow, &[]).unwrap_err();
     assert!(err.contains("rationale does not say so"), "{err}");
 
-    // The checked-in allowlist: every current entry is an upgrade boundary
-    // (none is feature-gated yet) — what the release notes must call out.
-    let real = compare::parse_allowlist(include_str!(
-        "../examples/determinism/divergence-allowlist.json"
-    ))
-    .unwrap();
+    // The checked-in allowlist: every entry is either an upgrade boundary
+    // (what the release notes must call out) or feature-gated (safe for a
+    // rolling upgrade, e.g. the #2404 keyed start dispatch), and nothing else.
+    const ALLOWLIST: &str = include_str!("../examples/determinism/divergence-allowlist.json");
+    let real = compare::parse_allowlist(ALLOWLIST).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(ALLOWLIST).unwrap();
+    let feature_gated = ["observational_variants", "divergences"]
+        .iter()
+        .filter_map(|k| raw.get(*k).and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter(|e| e.get("upgrade").and_then(serde_json::Value::as_str) == Some("feature-gated"))
+        .count();
     assert_eq!(
-        real.upgrade_boundaries().len(),
+        real.upgrade_boundaries().len() + feature_gated,
         real.observational_variants.len() + real.divergences.len()
     );
 }

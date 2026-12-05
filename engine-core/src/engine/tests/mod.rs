@@ -56,6 +56,7 @@ mod resource_deletion;
 mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;
+mod start_dispatch_redelivery;
 mod step_budget;
 mod terminal_timing;
 mod timer_cycle_bounds;
