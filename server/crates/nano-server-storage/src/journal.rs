@@ -14202,10 +14202,11 @@ mod tests {
     fn fence_state_2509(j: &Journal) -> String {
         let s = j.engine().state();
         format!(
-            "fenced={:?} attempts={:?} released={:?} deleted={:?}",
+            "fenced={:?} attempts={:?} released={:?} outbox={:?} deleted={:?}",
             s.deletion_fenced_resources,
             s.deletion_fence_attempt,
             s.deletion_fence_released,
+            s.deletion_release_outbox,
             s.deleted_resources
         )
     }
@@ -14216,6 +14217,10 @@ mod tests {
     /// Returns the step commands, built against the deployed definition.
     fn fence_steps_2509(dir: &std::path::Path) -> (Vec<Command>, Vec<String>, Vec<u64>) {
         let (mut j, _) = Journal::open_segmented(dir).unwrap();
+        // Several partitions, so the abort and the decision each queue fence
+        // releases for the other partitions and emit a MULTI-event batch —
+        // persisted as one atomic frame (`persist_with`), not plaintext lines.
+        j.set_num_partitions(3);
         let (deployed, c) = j
             .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
             .unwrap();
@@ -14256,6 +14261,12 @@ mod tests {
                 .unwrap();
             c.blocking_wait();
             assert!(!events.is_empty(), "step {step} emitted nothing");
+            if *step != "begin" {
+                assert!(
+                    events.len() > 1,
+                    "step {step} must be a multi-event (framed) batch: {events:?}"
+                );
+            }
             if *step == "begin" {
                 attempt = j
                     .engine()
@@ -14313,9 +14324,10 @@ mod tests {
     }
 
     /// #2509: a torn WRITE inside the last fenced deletion batch (bytes of the
-    /// frame overwritten, the length intact) is detected and the frame is
-    /// dropped whole: recovery lands on the state before that batch, never a
-    /// partially applied fence transition.
+    /// atomic frame overwritten, the length intact) either is detected and the
+    /// frame dropped whole — recovery lands on the state before that batch —
+    /// or, for a damaged frame header, fails closed; never a partially applied
+    /// fence transition.
     #[test]
     fn torn_write_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
         let dir = temp_dir_1556("torn-fence-write");
@@ -14325,19 +14337,33 @@ mod tests {
         let scratch = temp_dir_1556("torn-fence-write-scratch");
         let step = lens.len() - 1;
         let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
+        let (mut recovered, mut failed_closed) = (0usize, 0usize);
         for at in start..end {
             let mut torn = full.clone();
             torn[at] ^= 0xFF;
             let _ = std::fs::remove_dir_all(&scratch);
             std::fs::create_dir_all(&scratch).unwrap();
             std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &torn).unwrap();
-            let (j, _) = Journal::open_segmented(&scratch).unwrap();
-            assert_eq!(
-                &fence_state_2509(&j),
-                &states[step - 1],
-                "byte {at} of [{start}, {end}] torn"
-            );
+            // Damage to the frame PAYLOAD is detected (checksum) and the frame
+            // dropped whole; damage to the frame HEADER is unrecoverable and
+            // must fail closed (an error), never open on a partial batch.
+            match Journal::open_segmented(&scratch) {
+                Ok((j, _)) => {
+                    recovered += 1;
+                    assert_eq!(
+                        &fence_state_2509(&j),
+                        &states[step - 1],
+                        "byte {at} of [{start}, {end}] torn"
+                    );
+                }
+                Err(_) => failed_closed += 1,
+            }
         }
+        assert!(
+            recovered > 0 && failed_closed > 0,
+            "both payload damage ({recovered} recovered) and header damage \
+             ({failed_closed} failed closed) were exercised"
+        );
         let _ = std::fs::remove_dir_all(&scratch);
         let _ = std::fs::remove_dir_all(&dir);
     }

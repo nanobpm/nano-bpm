@@ -699,8 +699,23 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
         let owner = owner.clone();
         tokio::spawn(async move { owner.delete_resource_local(fast, None, false).await })
     };
-    // Let the deletion get under way, then kill its owner.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Synchronise the cut with the deletion's COMMITTED attempt (not a
+    // sleep): wait until partition 0 has applied the attempt's begin, then
+    // kill the owner. The deterministic "fences committed, decision not"
+    // pause is pinned by
+    // `rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort`;
+    // this test sweeps whatever step the real pipeline reached after begin.
+    let mut original = None;
+    for _ in 0..20_000 {
+        if let Some(a) = held_attempt(owner, 0, fast).await {
+            original = Some(a);
+            break;
+        }
+        if running.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     cut(nodes, dead).await;
     let answered = tokio::time::timeout(REPLY_BOUND * 2, running)
         .await
@@ -711,6 +726,30 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
 
     rejoin(nodes, dead).await;
     await_agreed_leaders(&nodes).await;
+    // The ORIGINAL attempt is resolved through the log before any fresh
+    // deletion is issued: either it decided (tombstone) or partition 0's
+    // leader logs its abort (the fence no longer holds that attempt).
+    if let Some(original) = original {
+        let mut resolved = false;
+        for _ in 0..200 {
+            let p0 = leader_node(nodes, 0);
+            p0.reconcile_resource_deletion_attempts().await;
+            if fence_view(p0, 0)
+                .await
+                .contains(&format!("{fast}: Process"))
+                || held_attempt(p0, 0, fast).await != Some(original)
+            {
+                resolved = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            resolved,
+            "the interrupted attempt {original} is resolved after the rejoin: {}",
+            fence_view(leader_node(nodes, 0), 0).await
+        );
+    }
     if answered.is_err() {
         // Not known to be decided: retry until the tombstone is logged (the
         // cut may have landed after the decision committed).
