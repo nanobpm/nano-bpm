@@ -1437,7 +1437,10 @@ fn begin_deletion_of_unknown_key_is_rejected_without_fence_state() {
         }
     );
     assert_eq!(engine.state().deletion_fence_released_attempt(999_999), 0);
-    assert!(engine.state().deletion_fence_held_attempt(999_999).is_none());
+    assert!(engine
+        .state()
+        .deletion_fence_held_attempt(999_999)
+        .is_none());
 }
 
 /// #2280: a `deleteHistory` deletion records its cleanup intent durably on

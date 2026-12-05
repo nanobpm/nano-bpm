@@ -23070,8 +23070,7 @@ impl ServerImpl {
         // An attempt-bound release is the monotone release through the
         // attempt (#2447 review), which recovers a fence whose own release
         // was lost; a legacy attempt-less release stays the legacy release.
-        let command =
-            nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt);
+        let command = nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt);
         self.apply_partition_command_ref(key, command, operation_reference)
             .await
             .map(|_| ())
