@@ -133,6 +133,23 @@ export function uncachedMavenJobs(text) {
   const m2 = (step) => step.some((s) => /^\s*path:\s*~\/\.m2\/repository\s*$/.test(s));
   const steps = (body, re, from = 0, to = body.length) =>
     body.flatMap((l, i) => (re.test(l) && i >= from && i < to ? [stepAt(body, i)] : []));
+  // restore-keys must carry at least one non-empty prefix: an empty inline value
+  // or an empty block scalar is no fallback at all.
+  const hasFallback = (step) =>
+    step.some((l, i) => {
+      const m = l.match(/^(\s*)restore-keys:\s*(.*?)\s*$/);
+      if (!m) return false;
+      const v = m[2].replace(/^["']|["']$/g, '').trim();
+      if (v && !/^[|>][-+]?\d*$/.test(v)) return true;
+      if (!/^[|>]/.test(v) && v !== '') return false;
+      for (let j = i + 1; j < step.length; j++) {
+        const n = step[j].match(/^(\s*)(\S.*)?$/);
+        if (!n[2]) continue;
+        if (n[1].length <= m[1].length) return false;
+        return true;
+      }
+      return false;
+    });
   const isMvn = (l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l);
   return jobs
     .filter(({ body }) => body.some(isMvn))
@@ -140,7 +157,7 @@ export function uncachedMavenJobs(text) {
       // Only restores before the first mvn step count: a later restore leaves
       // that mvn on a cold cache.
       const firstMvn = body.findIndex(isMvn);
-      const restored = steps(body, /uses:\s*actions\/cache\/restore@/, 0, firstMvn).some((s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)));
+      const restored = steps(body, /uses:\s*actions\/cache\/restore@/, 0, firstMvn).some((s) => m2(s) && hasFallback(s));
       // Only saves after the last mvn step count: an earlier save cannot hold
       // Maven's downloads or observe its failure.
       const lastMvn = body.reduce((acc, l, i) => (isMvn(l) ? i : acc), -1);
@@ -221,6 +238,10 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   const setupJava = `      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n          cache: maven\n`;
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', setupJava)}`), ['b']);
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('c', restore(false) + '@@' + save('always()'))}`), ['c'], 'no restore-keys');
+  const emptyKeys = (v) => `      - uses: actions/cache/restore@v4\n        with:\n          path: ~/.m2/repository\n          key: m2-x\n          restore-keys: ${v}\n`;
+  for (const v of ['', '""', "''", '|', '>-'])
+    assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('s', emptyKeys(v) + '@@' + save('success()', 'm2-x') + save('failure()'))}`), ['s'], `empty restore-keys ${JSON.stringify(v)}`);
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('t', emptyKeys('|\n            m2-') + '@@' + save('success()', 'm2-x') + save('failure()'))}`), [], 'block-scalar restore-keys');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('d', restore(true) + '@@' + save('success()', 'm2-x'))}`), ['d'], 'no save on failure');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('g', restore(true) + '@@' + save('always()', 'm2-x'))}`), ['g'], 'failed run may occupy the exact key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('h', restore(true) + '@@' + save('failure()', 'm2-x'))}`), ['h'], 'failure save under the exact key');
