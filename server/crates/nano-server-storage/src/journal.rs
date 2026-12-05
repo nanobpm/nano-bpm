@@ -14337,32 +14337,57 @@ mod tests {
         let scratch = temp_dir_1556("torn-fence-write-scratch");
         let step = lens.len() - 1;
         let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
-        let (mut recovered, mut failed_closed) = (0usize, 0usize);
+        // Classify every offset by the shared frame layout (#2509 review):
+        // the per-offset contract, not aggregate counters, is what is checked.
+        assert_eq!(
+            full[start],
+            crate::seglog::FRAME_MAGIC,
+            "the last fenced batch is written as one atomic frame"
+        );
+        assert!(
+            crate::seglog::codec_has_crc(full[start + 1]),
+            "this build writes checksummed frames only"
+        );
+        let header_end = start + crate::seglog::FRAME_HEADER_LEN;
+        let (mut payload_checked, mut header_failed_closed) = (0usize, 0usize);
         for at in start..end {
             let mut torn = full.clone();
             torn[at] ^= 0xFF;
             let _ = std::fs::remove_dir_all(&scratch);
             std::fs::create_dir_all(&scratch).unwrap();
             std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &torn).unwrap();
-            // Damage to the frame PAYLOAD is detected (checksum) and the frame
-            // dropped whole; damage to the frame HEADER is unrecoverable and
-            // must fail closed (an error), never open on a partial batch.
-            match Journal::open_segmented(&scratch) {
-                Ok((j, _)) => {
-                    recovered += 1;
-                    assert_eq!(
+            let opened = Journal::open_segmented(&scratch);
+            if at >= header_end {
+                // Checksum or payload damage: the CRC detects it and the frame
+                // is dropped whole — recovery MUST succeed, on the state
+                // before the batch.
+                let (j, _) = opened.unwrap_or_else(|e| {
+                    panic!("checksum/payload byte {at} of [{start}, {end}] torn must recover: {e}")
+                });
+                assert_eq!(
+                    &fence_state_2509(&j),
+                    &states[step - 1],
+                    "checksum/payload byte {at} of [{start}, {end}] torn"
+                );
+                payload_checked += 1;
+            } else {
+                // Header damage (magic, codec, lengths) may be unrecoverable
+                // and fail closed; if it opens, it must still be pre-batch —
+                // never a partially applied fence transition.
+                match opened {
+                    Ok((j, _)) => assert_eq!(
                         &fence_state_2509(&j),
                         &states[step - 1],
-                        "byte {at} of [{start}, {end}] torn"
-                    );
+                        "header byte {at} of [{start}, {end}] torn"
+                    ),
+                    Err(_) => header_failed_closed += 1,
                 }
-                Err(_) => failed_closed += 1,
             }
         }
+        assert_eq!(payload_checked, end - header_end, "every payload byte torn");
         assert!(
-            recovered > 0 && failed_closed > 0,
-            "both payload damage ({recovered} recovered) and header damage \
-             ({failed_closed} failed closed) were exercised"
+            header_failed_closed > 0,
+            "header damage that fails closed was exercised"
         );
         let _ = std::fs::remove_dir_all(&scratch);
         let _ = std::fs::remove_dir_all(&dir);
