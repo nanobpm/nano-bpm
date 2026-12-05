@@ -72,8 +72,18 @@ export function opensMultilineQuote(line) {
   return scanLine(line).open;
 }
 
+/**
+ * True when a double-quoted scalar on `line` uses a backslash escape: YAML
+ * decodes `\\`, `\"`, `\x..` etc. before GitHub sees any `${{ }}` in it, and
+ * the per-line scan does not model that decoding.
+ */
+export function hasDoubleQuotedEscape(line) {
+  return scanLine(line).dqEscape;
+}
+
 function scanLine(line) {
   let q = null;
+  let dqEscape = false;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (q === "'") {
@@ -82,15 +92,17 @@ function scanLine(line) {
         else q = null;
       }
     } else if (q === '"') {
-      if (c === "\\") i++;
-      else if (c === '"') q = null;
+      if (c === "\\") {
+        dqEscape = true;
+        i++;
+      } else if (c === '"') q = null;
     } else if ((c === "'" || c === '"') && valueStart(line, i)) {
       q = c;
     } else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
-      return { text: line.slice(0, i).replace(/\s+$/, ""), open: false };
+      return { text: line.slice(0, i).replace(/\s+$/, ""), open: false, dqEscape };
     }
   }
-  return { text: line, open: q !== null };
+  return { text: line, open: q !== null, dqEscape };
 }
 
 /**
@@ -296,6 +308,12 @@ export function workflowCredentials(yml) {
     // on it) opts out with a trailing `# release-preflight: optional` marker.
     if (!inBlock[i] && opensMultilineQuote(lines[i])) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line quoted scalar" });
+    }
+    // A backslash escape in a double-quoted scalar next to an expression: the
+    // escape is decoded before the expression is read, which this scanner does
+    // not model — fail closed rather than misread the reference.
+    if (!inBlock[i] && line.includes("${{") && hasDoubleQuotedEscape(lines[i])) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "escaped double-quoted scalar with ${{ }}" });
     }
     if (optOut[i]) continue;
     // Contexts and credential names are case-insensitive in GitHub Actions

@@ -2,7 +2,8 @@
 // Run: node --test scripts/release-preflight.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,6 +17,7 @@ import {
   stripComment,
   codeLines,
   blockBodyMask,
+  preflight,
 } from "./release-preflight.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -373,5 +375,31 @@ test("anchored job and jobs headers are rejected explicitly", () => {
     "jobs:\n  other: *release_job\n",
   ]) {
     assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
+  }
+});
+
+test("a double-quoted scalar with a backslash escape next to ${{ }} fails closed (both gates)", () => {
+  const bad = [
+    'run: "echo \\" ${{ secrets.A }}"',
+    'run: "a\\\\b ${{ vars.B }}"',
+    'env:\n          X: "\\x41${{ secrets.C }}"',
+  ];
+  for (const b of bad) {
+    const yml = `jobs:\n  a:\n    steps:\n      - ${b}\n`;
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.some((u) => /escaped double-quoted/.test(u.reason)), b);
+    // The pre-flight gate refuses the workflow too.
+    const dir = mkdtempSync(join(tmpdir(), "rpf-"));
+    try {
+      mkdirSync(join(dir, ".github/workflows"), { recursive: true });
+      writeFileSync(join(dir, ".github/workflows/release-x.yml"), yml);
+      assert.throws(() => preflight({ root: dir, repo: "o/r", log: () => {} }), /cannot derive/, b);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // No escape, or an escape without an expression, stays resolvable.
+  for (const ok of ['run: "echo ${{ secrets.A }}"', 'run: "a\\\\b"', "run: 'a\\b ${{ secrets.A }}'"]) {
+    assert.equal(workflowCredentials(`jobs:\n  a:\n    steps:\n      - ${ok}\n`).unresolvable.length, 0, ok);
   }
 });
