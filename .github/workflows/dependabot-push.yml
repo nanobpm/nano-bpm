@@ -1,21 +1,24 @@
-# Dependabot push signal (#2483). Secret-free on purpose.
+# Dependabot push signal (#2483, #2505). Secret-free on purpose.
 #
-# A `pull_request_target` run whose actor is dependabot[bot] gets no Actions
-# secrets (https://docs.github.com/code-security/reference/supply-chain-security/dependabot-on-actions),
+# A run whose actor is dependabot[bot] gets no Actions secrets
+# (https://docs.github.com/code-security/reference/supply-chain-security/dependabot-on-actions),
 # so it cannot mint the App token needed to close/reopen the PR. This workflow
 # only records that Dependabot pushed; dependabot-auto-queue.yml's `rerun-ci`
 # job follows it via `workflow_run` (which runs with secrets, in the base
 # context) and does the privileged reopen. No checkout, no PR code, no token.
 #
-# The PR number and pushed head SHA travel as an artifact: for a
-# `pull_request_target` run, `workflow_run.head_sha`/`head_branch` name the
-# BASE commit (main), not the Dependabot head, so the follower cannot derive
-# the PR from them.
+# Trigger is `pull_request`, NOT `pull_request_target` (#2505): GitHub restricts
+# `pull_request_target` on public repositories by default, so the previous
+# version ended in startup_failure on every run and never signalled. For a
+# `pull_request` run, `workflow_run.head_sha` / `head_branch` in the follower
+# are the Dependabot head itself, so no artifact hand-off is needed.
+#
+# Non-Dependabot pushes skip the job (no CI minutes; not a required check).
 
 name: Dependabot push
 
 on:
-  pull_request_target:
+  pull_request:
     types: [synchronize]
     branches: [main]
 
@@ -29,17 +32,9 @@ jobs:
       github.actor == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
-      - name: Record PR number and pushed head SHA
+      - name: Record pushed head
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -euo pipefail
-          mkdir -p signal
-          printf '%s\n' "$PR_NUMBER" > signal/pr-number
-          printf '%s\n' "$HEAD_SHA" > signal/head-sha
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: dependabot-push-signal
-          path: signal/
-          retention-days: 1
+          echo "Dependabot pushed $HEAD_SHA to PR #$PR_NUMBER"
