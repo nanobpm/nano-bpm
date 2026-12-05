@@ -53,7 +53,18 @@ export const RELEASE_WORKFLOW_RE = /^(release|publish)-.*\.ya?ml$/;
  * `,`. Inside a plain scalar (`run: echo don't`) a quote is literal content.
  */
 function valueStart(line, i) {
-  const before = line.slice(0, i).replace(/\s+$/, "");
+  let before = line.slice(0, i).replace(/\s+$/, "");
+  // Node properties (an `&anchor` and/or a `!tag`) may precede the quote:
+  // `KEY: &a !!str "…"` still opens a quoted scalar. Strip them first.
+  if (i > 0 && /\s/.test(line[i - 1])) {
+    let prev;
+    do {
+      prev = before;
+      before = before.replace(/(^|\s)[&!]\S*$/, "$1").replace(/\s+$/, "");
+    } while (before !== prev);
+    if (before === "") return true;
+    return /(?:^|\s)-$|:$|[[{,]$/.test(before);
+  }
   if (before === "") return true;
   if (i > 0 && !/\s/.test(line[i - 1]) && !/[[{,]$/.test(before)) return false;
   return /(?:^|\s)-$|:$|[[{,]$/.test(before);
@@ -314,8 +325,11 @@ export function workflowCredentials(yml) {
     // not model — fail closed rather than misread the reference. Key on `{{`,
     // or an escaped `$`/`{`, not `${{`: the escape can spell the expression's
     // own delimiters (`\u0024{{`, `\x24{{`, `$\x7b{`).
-    if (!inBlock[i] && (line.includes("{{") || /\\(?:x(?:24|7[bB])|u00(?:24|7[bB])|U000000(?:24|7[bB]))/.test(line)) &&
-      hasDoubleQuotedEscape(lines[i])) {
+    if ((!inBlock[i] && (line.includes("{{") || /\\(?:x(?:24|7[bB])|u00(?:24|7[bB])|U000000(?:24|7[bB]))/.test(line)) &&
+      hasDoubleQuotedEscape(lines[i])) ||
+      // An `if:` value is an implicit expression even without `{{`: any escape
+      // can spell `vars`/`secrets` (`\u0076ars`), so fail closed on all of them.
+      (!inBlock[i] && /^\s*(?:-\s+)?(["']?)if\1\s*:/i.test(line) && hasDoubleQuotedEscape(lines[i]))) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "escaped double-quoted scalar with ${{ }}" });
     }
     // A plain (unquoted, non-block) `if:` scalar continues onto any following

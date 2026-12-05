@@ -437,3 +437,21 @@ test("empty-valued if: continued on the next line is unresolvable", () => {
   const step = workflowCredentials("jobs:\n  a:\n    steps:\n      - if:\n          contains(toJSON(secrets), 'X')\n        run: echo\n");
   assert.ok(step.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(step));
 });
+
+test("anchored/tagged quoted scalars keep the reference after an in-quote #", () => {
+  for (const v of ['&token "prefix # ${{ secrets.REQUIRED }}"', '!!str "p # ${{ secrets.REQUIRED }}"',
+    '&a !!str \'p # ${{ secrets.REQUIRED }}\'']) {
+    const yml = `jobs:\n  a:\n    runs-on: x\n    env:\n      TOKEN: ${v}\n`;
+    const { refs } = workflowCredentials(yml);
+    assert.ok(refs.some((r) => r.name === "REQUIRED"), v);
+  }
+});
+
+test("any double-quoted escape in an if: value fails closed", () => {
+  for (const v of ['"toJSON(\\u0076ars) != \'{}\'"', '"\\x73ecrets.X != \'\'"']) {
+    for (const yml of [`jobs:\n  a:\n    if: ${v}\n    runs-on: x\n`,
+      `jobs:\n  a:\n    runs-on: x\n    steps:\n      - if: ${v}\n        run: echo\n`]) {
+      assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
+    }
+  }
+});
