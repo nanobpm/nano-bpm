@@ -495,6 +495,29 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   return actions;
 }
 
+/**
+ * Re-process drained runs oldest first. Skips the triggering run, runs of any
+ * other workflow, and runs already recorded in a tracked issue. One run that
+ * throws (expired logs, unfetchable compare) is logged and skipped so it cannot
+ * wedge the rest; the ids that failed are returned for a non-zero exit.
+ */
+export function drainRuns({ runs, triggerId, workflow, issues, process, log = console.error }) {
+  const failed = [];
+  for (const r of [...runs].reverse()) {
+    const id = r.databaseId;
+    if (String(id) === String(triggerId)) continue;
+    if (workflow && r.workflowName && r.workflowName !== workflow) continue;
+    if (issues.some((i) => String(i.body ?? "").includes(`/actions/runs/${id}`))) continue;
+    try {
+      process(id);
+    } catch (e) {
+      log(`drain: run ${id} failed: ${String(e?.stderr || e?.message || e)}`);
+      failed.push(id);
+    }
+  }
+  return failed;
+}
+
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   const opts = { cmd };
@@ -516,14 +539,14 @@ function main(argv) {
     processRun(o.repo, o.runId, { dryRun: o.dryRun, issues });
     // Drain: the per-repo concurrency group keeps only one pending watcher, so
     // a burst of failures can cancel some. Each watcher re-processes recent
-    // failed runs; the upsert is idempotent (a listed run is a no-op).
+    // failed runs OF THE TRIGGERING WORKFLOW only (so unwatched workflows, the
+    // watcher itself included, are never downloaded); see drainRuns.
     if (o.drainDays) {
       const since = new Date(Date.now() - Number(o.drainDays) * 86400000).toISOString().slice(0, 10);
-      const ids = ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--json", "databaseId"]).map((r) => r.databaseId).reverse();
-      for (const id of ids) {
-        if (String(id) === String(o.runId) || issues.some((i) => String(i.body ?? "").includes(`/actions/runs/${id}`))) continue;
-        processRun(o.repo, id, { dryRun: o.dryRun, issues });
-      }
+      const workflow = ghJson(["api", `repos/${o.repo}/actions/runs/${o.runId}`]).name;
+      const runs = ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--workflow", workflow, "--json", "databaseId,workflowName"]);
+      const failed = drainRuns({ runs, triggerId: o.runId, workflow, issues, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+      if (failed.length) throw new Error(`drain: ${failed.length} run(s) failed: ${failed.join(", ")}`);
     }
   } else if (o.cmd === "backfill") {
     if (!o.since) throw new Error("--since YYYY-MM-DD is required");

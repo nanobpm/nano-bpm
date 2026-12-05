@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   classify,
+  drainRuns,
   issueBody,
   LABEL,
   markerFor,
@@ -288,4 +289,18 @@ test("watcher: an explicit run-id input runs the job whatever the caller's event
   assert.match(wf, /inputs\.run-id != ''/);
   assert.match(wf, /--drain-days/);
   assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--drain-days", "2"]).drainDays, "2");
+});
+
+test("drainRuns: oldest first, skips trigger/other workflows/recorded runs, isolates errors", () => {
+  const runs = [5, 4, 3, 2, 1].map((databaseId) => ({ databaseId, workflowName: databaseId === 2 ? "Other" : "CI" }));
+  const issues = [{ body: "- https://github.com/o/r/actions/runs/3 — x" }];
+  const seen = [];
+  const logs = [];
+  const failed = drainRuns({
+    runs, triggerId: "5", workflow: "CI", issues, log: (m) => logs.push(m),
+    process: (id) => { seen.push(id); if (id === 1) throw new Error("compare unavailable"); },
+  });
+  assert.deepEqual(seen, [1, 4]);
+  assert.deepEqual(failed, [1]);
+  assert.match(logs[0], /run 1 failed: compare unavailable/);
 });
