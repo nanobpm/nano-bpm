@@ -4001,6 +4001,11 @@ impl Journal {
     /// whose writer is GONE fails closed — the barrier never enqueued, so it
     /// reports [`Commit::failed`] (never durable, #1582).
     pub fn barrier(&self) -> Commit {
+        if self.fenced {
+            // A fenced journal's live state may hold non-durable effects
+            // (#1405, #2447): a barrier must not report them settled.
+            return Commit::failed();
+        }
         let Some(writer) = self.writer.as_ref() else {
             // No writer: trivially durable only when this journal never
             // persisted (in-memory); a durable journal whose writer was killed
@@ -4039,13 +4044,22 @@ impl Journal {
     /// refcount bump rather than a deep copy of the (up to 50 KB) payloads — the
     /// single command thread never clones them. Empty batches and in-memory
     /// journals are already durable, so they return a ready commit.
-    fn persist(&self, events: &Arc<Vec<Event>>) -> Commit {
+    fn persist(&mut self, events: &Arc<Vec<Event>>) -> Commit {
         self.persist_with(events, None)
     }
 
     /// [`persist`](Self::persist) for one command's events carrying its
     /// `operationReference` (#1556), journaled on every record.
-    fn persist_with(&self, events: &Arc<Vec<Event>>, operation_reference: Option<i64>) -> Commit {
+    fn persist_with(
+        &mut self,
+        events: &Arc<Vec<Event>>,
+        operation_reference: Option<i64>,
+    ) -> Commit {
+        if self.fenced {
+            // A fenced journal (#1405, or a refused batch below) holds live
+            // state the log never saw: no further write may report durable.
+            return Commit::failed();
+        }
         if events.is_empty() {
             return Commit::ready();
         }
@@ -4081,6 +4095,14 @@ impl Journal {
                     Ok(frame) => frame,
                     Err(e) => {
                         tracing::error!("refusing a non-atomic journal batch write: {e}");
+                        // The engine already applied these events, so live state
+                        // now holds effects the log never saw. FENCE the journal
+                        // (as `abort_raft_entry` does, #1405): every later
+                        // command, write, barrier and snapshot fails closed until
+                        // it is rebuilt from disk, so an eventless retry or the
+                        // outbox drainer can never report the refused batch
+                        // durable (#2447 review).
+                        self.fenced = true;
                         return Commit::failed();
                     }
                 }
@@ -14102,6 +14124,23 @@ mod tests {
             rx.try_recv().is_err(),
             "a refused write must not reach the read-model exporter"
         );
+        // The refusal fences the journal: no later command, barrier or eventless
+        // write may report durability over the never-logged batch (#2447 review).
+        assert!(j.is_fenced(), "a refused batch must fence the journal");
+        assert!(
+            !rt.block_on(j.barrier().wait_durable()),
+            "a barrier after a refused batch must not report durable"
+        );
+        assert!(
+            j.apply_command_ref_at(Command::create_instance("demo"), 3, None)
+                .is_err(),
+            "a retry after a refused batch must be rejected"
+        );
+        assert!(
+            !rt.block_on(j.persist(&Arc::new(Vec::new())).wait_durable()),
+            "an eventless write after a refused batch must not report durable"
+        );
+        assert!(rx.try_recv().is_err(), "nothing exported after the fence");
         assert!(!deploy.is_empty());
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
