@@ -326,3 +326,14 @@ test("whole-context use with any function spelling fails closed", () => {
     assert.equal(lit.unresolvable.length, 0, e);
   }
 });
+
+test("whole-context use in implicit if: conditions fails closed (job and step)", () => {
+  for (const c of ["contains(toJSON(vars), 'RELEASE_ENABLED')", "\"toJSON(secrets) != '{}'\"", "'toJSON(vars) != ''{}'''"]) {
+    const job = workflowCredentials(`jobs:\n  a:\n    if: ${c}\n    runs-on: x\n`);
+    assert.ok(job.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), `job ${c}`);
+    const step = workflowCredentials(`jobs:\n  a:\n    steps:\n      - if: ${c}\n        run: echo\n`);
+    assert.ok(step.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), `step ${c}`);
+  }
+  const ok = workflowCredentials("jobs:\n  a:\n    if: vars.X == 'secrets'\n    steps:\n      - if: github.ref == 'vars'\n        run: echo\n");
+  assert.equal(ok.unresolvable.length, 0);
+});

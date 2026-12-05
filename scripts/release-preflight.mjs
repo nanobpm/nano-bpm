@@ -100,9 +100,19 @@ function scanLine(line) {
  * cannot be derived statically. Covers every function, with any whitespace.
  */
 function wholeContextUse(line) {
-  for (const m of line.matchAll(/\$\{\{([\s\S]*?)(?:\}\}|$)/g)) {
+  const exprs = [...line.matchAll(/\$\{\{([\s\S]*?)(?:\}\}|$)/g)].map((m) => m[1]);
+  // An `if:` without `${{ }}` is still an expression (implicit condition).
+  const cond = line.match(/^\s*(?:-\s+)?(["']?)if\1\s*:\s*(.*)$/i);
+  if (cond && !cond[2].includes("${{")) {
+    let v = cond[2].trim();
+    // A quoted YAML scalar wraps the expression; unwrap it.
+    if (/^".*"$/.test(v)) v = v.slice(1, -1);
+    else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
+    exprs.push(v);
+  }
+  for (const e of exprs) {
     // String literals ('...' with '' escapes) are data, not context references.
-    const expr = m[1].replace(/'(?:[^']|'')*'/g, "''");
+    const expr = e.replace(/'(?:[^']|'')*'/g, "''");
     if (/(?<![\w.-])(vars|secrets)\b(?!\s*\.\s*[A-Za-z_])(?!\s*\[)/i.test(expr)) return true;
   }
   return false;
