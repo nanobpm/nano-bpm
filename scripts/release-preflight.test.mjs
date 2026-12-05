@@ -13,6 +13,7 @@ import {
   formatMissing,
   readReleaseWorkflows,
   stripComment,
+  codeLines,
 } from "./release-preflight.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -133,9 +134,11 @@ test("every release workflow's credentials are statically derivable", () => {
     assert.deepEqual(unresolvable, [], `${file}: make the reference static so the pre-flight can see it`);
     // Raw count of non-comment mentions == derived + builtin + opted-out.
     let raw = 0;
-    for (const line of yml.split("\n")) {
-      if (/^\s*#/.test(line) || /#\s*release-preflight:\s*optional\b/.test(line)) continue;
-      const code = stripComment(line);
+    const raws = yml.split("\n");
+    const codes = codeLines(yml);
+    for (let i = 0; i < raws.length; i++) {
+      if (/#\s*release-preflight:\s*optional\b/.test(raws[i])) continue;
+      const code = codes[i];
       raw += [...code.matchAll(/\b(vars|secrets)\.(?!GITHUB_TOKEN\b)[A-Za-z_]/g)].length;
     }
     assert.equal(refs.length, raw, `${file}: a vars./secrets. reference escaped the derivation`);
@@ -155,4 +158,38 @@ test("stripComment: an apostrophe in a plain scalar does not open a quote", () =
   assert.equal(stripComment("run: 'a # b' # c"), "run: 'a # b'");
   assert.equal(stripComment("- 'x # y'"), "- 'x # y'");
   assert.equal(stripComment('key: "v # w"'), 'key: "v # w"');
+});
+
+test("a nested env/with `environment:` key does not become the job environment", () => {
+  const yml = `jobs:
+  pub:
+    env:
+      environment: staging
+    steps:
+      - uses: x/y@v1
+        with:
+          environment: staging
+    environment: production
+    runs-on: ubuntu-latest
+    steps2:
+      - run: echo \${{ secrets.PROD_KEY }}
+`;
+  const { refs, unresolvable } = workflowCredentials(yml);
+  assert.deepEqual(unresolvable, []);
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].environment, "production");
+});
+
+test("a # inside a block-scalar body does not hide a reference", () => {
+  const yml = `jobs:
+  pub:
+    environment: production
+    steps:
+      - run: |
+          echo "prefix # \${{ secrets.REQUIRED }}"
+          # \${{ vars.IN_SHELL_COMMENT }}
+`;
+  const names = workflowCredentials(yml).refs.map((r) => `${r.kind}.${r.name}@${r.environment}`);
+  assert.deepEqual(names, ["secrets.REQUIRED@production", "vars.IN_SHELL_COMMENT@production"]);
+  assert.match(codeLines(yml)[5], /secrets\.REQUIRED/);
 });

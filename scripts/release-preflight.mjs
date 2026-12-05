@@ -86,6 +86,35 @@ const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?[^\s#'"][^:]*:\s*[|>][-+0-9]*\s*$/;
 const indentOf = (line) => line.match(/^ */)[0].length;
 
 /**
+ * Which lines are block-scalar BODY text (`run: |` contents). Such text is
+ * scalar content, never YAML structure, and a `#` in it is not a YAML comment
+ * (GitHub still evaluates `${{ }}` there), so it must not be comment-stripped.
+ */
+export function blockBodyMask(lines) {
+  const mask = new Array(lines.length).fill(false);
+  let blockIndent = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (blockIndent !== null) {
+      if (lines[i].trim() === "" || indentOf(lines[i]) > blockIndent) {
+        mask[i] = true;
+        continue;
+      }
+      blockIndent = null;
+    }
+    const line = stripComment(lines[i]);
+    if (BLOCK_SCALAR_RE.test(line)) blockIndent = indentOf(line);
+  }
+  return mask;
+}
+
+/** Each line's YAML-significant text: comments stripped, except in block-scalar bodies. */
+export function codeLines(yml) {
+  const lines = yml.split("\n");
+  const mask = blockBodyMask(lines);
+  return lines.map((l, i) => (mask[i] ? l : stripComment(l)));
+}
+
+/**
  * Derive the credentials a workflow needs.
  * Returns { refs: [{ kind: "vars"|"secrets", name, environment|null, job|null, line }],
  *           unresolvable: [{ line, text, reason }] }.
@@ -101,15 +130,13 @@ export function workflowCredentials(yml) {
   let inJobs = false;
   let job = null;
   let jobIndent = null;
-  let blockIndent = null; // indent of the key owning the block scalar we are inside
+  let propIndent = null; // indent of the current job's own properties
+  const inBlock = blockBodyMask(lines);
   for (let i = 0; i < lines.length; i++) {
-    if (blockIndent !== null) {
+    if (inBlock[i]) {
       // Inside a block scalar body: its text is never YAML structure.
-      if (lines[i].trim() === "" || indentOf(lines[i]) > blockIndent) {
-        jobOfLine[i] = job;
-        continue;
-      }
-      blockIndent = null;
+      jobOfLine[i] = job;
+      continue;
     }
     const line = stripComment(lines[i]);
     if (line.trim() === "") {
@@ -117,7 +144,6 @@ export function workflowCredentials(yml) {
       continue;
     }
     const ind = indentOf(line);
-    const opensBlock = BLOCK_SCALAR_RE.test(line);
     if (ind === 0) {
       inJobs = /^jobs:\s*$/.test(line);
       job = null;
@@ -127,10 +153,12 @@ export function workflowCredentials(yml) {
       if (ind === jobIndent) {
         const m = line.match(/^\s*([A-Za-z0-9_-]+):\s*$/);
         job = m ? m[1] : null;
+        propIndent = null;
       } else if (job && ind > jobIndent) {
+        if (propIndent === null) propIndent = ind;
         const m = line.match(/^(\s*)environment:\s*(.*)$/);
-        if (m && m[1].length > jobIndent && !envOfJob.has(job)) {
-          // Only the job-level key (the first indent level below the job id).
+        if (m && m[1].length === propIndent && !envOfJob.has(job)) {
+          // Only the job-level key: nested `env:`/`with:`/step mappings are deeper.
           let value = m[2].trim();
           if (value === "") {
             for (let j = i + 1; j < lines.length; j++) {
@@ -148,7 +176,6 @@ export function workflowCredentials(yml) {
             unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: `block-scalar environment for job ${job}` });
             envOfJob.set(job, null);
             jobOfLine[i] = job;
-            if (opensBlock) blockIndent = ind;
             continue;
           }
           value = value.replace(/^(['"])(.*)\1$/, "$2");
@@ -162,12 +189,11 @@ export function workflowCredentials(yml) {
       }
     }
     jobOfLine[i] = job;
-    if (opensBlock) blockIndent = ind;
   }
   // Pass 2: collect references.
   const refs = [];
   for (let i = 0; i < lines.length; i++) {
-    const line = stripComment(lines[i]);
+    const line = inBlock[i] ? lines[i] : stripComment(lines[i]);
     if (/\b(vars|secrets)\s*\[/.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });
     }
