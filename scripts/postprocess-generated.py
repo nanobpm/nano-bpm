@@ -160,6 +160,40 @@ def fix_html_escaped_regex_patterns(models: str) -> tuple[str, int]:
     return models, count
 
 
+def allow_infallible_query_parse(models: str) -> tuple[str, int]:
+    """Scope-allow `unreachable_code` on every generated `FromStr` impl.
+
+    The rust-axum query-string parsers call
+    `<T as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?` for
+    every field type. Since Rust 1.100 `Infallible` is an alias for `!`, so for
+    any `T` whose `FromStr::Err` is `Infallible` (`String`, and generated
+    newtype models) the `x.to_string()` call is provably unreachable and rustc
+    emits one `unreachable call` warning per site, which `-D warnings` turns
+    into a build failure (#2540). The pattern is a template artefact, not a
+    defect, and it recurs for every new field of such a type, so the allow is
+    applied per impl rather than per call site: it covers the whole class
+    without silencing `unreachable_code` anywhere else in the crate.
+
+    Idempotent; fails closed if the generator stops emitting these impls, so a
+    template change cannot silently turn the pass into a no-op.
+    """
+    marker = "impl std::str::FromStr for "
+    attr = (
+        '#[allow(unreachable_code, reason = "generated query-string parser: '
+        'FromStr::Err is Infallible (= !) for some field types, #2540")]\n'
+    )
+    if marker not in models:
+        raise SystemExit("postprocess: no `impl std::str::FromStr for` found in models.rs")
+    count = 0
+    out: list[str] = []
+    for line in models.splitlines(keepends=True):
+        if line.startswith(marker) and not (out and out[-1] == attr):
+            out.append(attr)
+            count += 1
+        out.append(line)
+    return "".join(out), count
+
+
 def fix_default_tenant_xss_false_positive(models: str) -> tuple[str, int]:
     """Allow the `<default>` tenant sentinel past the generated XSS guard.
 
@@ -697,6 +731,7 @@ def main(argv: list[str]) -> int:
     models, creation_strict = fix_creation_instruction_strict_decode(models)
     models, regex_count = fix_html_escaped_regex_patterns(models)
     models, xss_count = fix_default_tenant_xss_false_positive(models)
+    models, infallible_count = allow_infallible_query_parse(models)
 
     models_path.write_text(models, encoding="utf-8")
 
@@ -736,6 +771,7 @@ def main(argv: list[str]) -> int:
     print(f"  creation instruction strict version-tag decode: {'yes' if creation_strict else 'no'}")
     print(f"  HTML-escaped regex patterns unescaped: {regex_count}")
     print(f"  default-tenant XSS false positive fixed: {xss_count}")
+    print(f"  FromStr impls scoped-allowed for Infallible (= !) errors: {infallible_count}")
     print(f"  optional JSON bodies made bodyless-tolerant: {optional_json_count}")
     print(f"  strictly-decoded request bodies: {strict_count}")
     print("  models-only build gated behind the `server` feature: yes")
