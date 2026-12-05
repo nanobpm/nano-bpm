@@ -1914,6 +1914,14 @@ jobs:
           name: playwright-traces
           path: console/test-results/
           retention-days: 7
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-journeys
+          path: console/junit-results/
+          retention-days: 7
 
   console-ts:
     name: console-ts (server TS typecheck + test)

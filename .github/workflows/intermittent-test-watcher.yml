@@ -26,6 +26,7 @@
 #       uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main
 #       with:
 #         run-id: ${{ github.event.workflow_run.id }}
+#         watched-workflows: CI   # the same list as workflows: above
 #
 # Backfill (one-off, from a checkout of this repo):
 #   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since 2026-11-15 [--dry-run]
@@ -46,6 +47,14 @@ on:
         required: false
         type: string
         default: main
+      watched-workflows:
+        description: >-
+          Newline-separated names of every workflow the caller watches (its
+          workflow_run.workflows list), so each watcher drains missed failures
+          of all of them. Empty drains only the triggering workflow.
+        required: false
+        type: string
+        default: ''
   workflow_run:
     # This repository's test-running workflows. Guarded against drift by
     # scripts/intermittent-tests.test.mjs (every workflow that runs a test
@@ -90,7 +99,9 @@ jobs:
         with:
           repository: nanobpm/nano-bpm
           ref: ${{ inputs.watcher-ref || 'main' }}
-          sparse-checkout: scripts/intermittent-tests.mjs
+          sparse-checkout: |
+            scripts/intermittent-tests.mjs
+            .github/workflows/intermittent-test-watcher.yml
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -101,4 +112,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ inputs.run-id || github.event.workflow_run.id }}
-        run: node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID" --drain-days 2
+          # A call (explicit run-id) drains the caller's own list; this repo's
+          # workflow_run trigger drains its own workflow_run.workflows list.
+          IS_CALL: ${{ inputs.run-id != '' }}
+          WATCHED: ${{ inputs.watched-workflows }}
+        run: |
+          if [ "$IS_CALL" = "true" ]; then
+            node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID" --drain-days 2 --workflows "$WATCHED"
+          else
+            node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID" --drain-days 2 --watch-file .github/workflows/intermittent-test-watcher.yml
+          fi

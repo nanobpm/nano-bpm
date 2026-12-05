@@ -199,7 +199,9 @@ export function parseJunit(xml) {
       t = { name, framework: "junit", file: relativeTestFile(a.file) };
     } else {
       const name = a.classname && a.classname !== a.name ? `${a.classname} > ${a.name}` : a.name;
-      t = { name, framework: "junit", file: null };
+      // Playwright's junit reporter names the spec file in `classname`.
+      const file = a.classname && /\.(spec|test)\.[cm]?[jt]sx?$/.test(a.classname) ? relativeTestFile(a.classname) : null;
+      t = { name, framework: "junit", file };
     }
     if (!out.has(t.name)) out.set(t.name, t);
   }
@@ -291,6 +293,20 @@ export function subjectStems(t) {
 }
 
 /**
+ * Whether the crate directory `dir` (repo-relative, "" for the root) can hold
+ * the crate `crate`. The package name is not on disk here, so a directory
+ * matches when its name equals the crate name or is its `-`-separated suffix
+ * (`engine-core` holds `nanobpmn-engine-core`; `server` holds
+ * `nanobpm-gateway-rest-server`), with `-`/`_` treated alike.
+ */
+export function crateDirMatches(dir, crate) {
+  const d = basename(dir || ".").replace(/_/g, "-");
+  const c = crate.replace(/_/g, "-");
+  if (d === "." || d === "") return true;
+  return c === d || c.endsWith(`-${d}`);
+}
+
+/**
  * Decide whether a failure is a suspected intermittent failure.
  * `changedFiles` are the paths changed by the run's change (PR diff, else the
  * head commit). Returns { intermittent, reason }.
@@ -300,17 +316,28 @@ export function classify(t, changedFiles) {
   const stems = subjectStems(t);
   const rust = t.framework === "nextest" || t.framework === "cargo";
   // A unit test (lib or bin target, or plain `cargo test` with no binary id)
-  // may live in an inline `mod tests` of the crate root; tie it to that root.
-  const kind = t.binary?.includes("::") ? t.binary.split("::")[1] : null;
+  // may live in an inline `mod tests` of the crate root; tie it to that root OF
+  // THE TEST'S OWN CRATE (nextest binary id `crate[::kind]`). Plain `cargo test`
+  // output names no crate, so any crate root counts (fail toward "not intermittent").
+  const crate = rust && t.binary ? t.binary.split("::")[0] : null;
+  const kind = t.binary?.includes("::") ? t.binary.split("::")[1] : t.binary ? "lib" : null;
   const roots = !rust
     ? []
     : kind === null
       ? ["src/main.rs", "src/lib.rs"]
-      : kind.startsWith("bin/")
-        ? ["src/main.rs", `src/bin/${kind.slice(4)}.rs`]
-        : [];
+      : kind === "lib"
+        ? ["src/lib.rs"]
+        : kind.startsWith("bin/")
+          ? ["src/main.rs", `src/bin/${kind.slice(4)}.rs`]
+          : [];
+  const isRoot = (f) =>
+    roots.some((r) => {
+      if (f !== r && !f.endsWith(`/${r}`)) return false;
+      if (crate === null) return true;
+      return crateDirMatches(f.slice(0, f.length - r.length).replace(/\/$/, ""), crate);
+    });
   for (const f of changedFiles) {
-    if (roots.some((r) => f === r || f.endsWith(`/${r}`))) return { intermittent: false, reason: `change touches ${f}, the crate root of an inline test module` };
+    if (isRoot(f)) return { intermittent: false, reason: `change touches ${f}, the crate root of an inline test module` };
     if (t.file && f === t.file) return { intermittent: false, reason: `change touches the test file ${f}` };
     const s = stem(f).replace(/-/g, "_");
     for (const x of stems) {
@@ -496,18 +523,19 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
 }
 
 /**
- * Re-process drained runs oldest first. Skips the triggering run, runs of any
- * other workflow, and runs already recorded in a tracked issue. One run that
+ * Re-process drained runs oldest first. Skips the triggering run and runs of
+ * unwatched workflows. A run already listed in some issue is still reprocessed:
+ * one issue write may have failed mid-run, and planUpsert is a no-op for every
+ * test whose issue already lists the run. One run that
  * throws (expired logs, unfetchable compare) is logged and skipped so it cannot
  * wedge the rest; the ids that failed are returned for a non-zero exit.
  */
-export function drainRuns({ runs, triggerId, workflow, issues, process, log = console.error }) {
+export function drainRuns({ runs, triggerId, workflows, process, log = console.error }) {
   const failed = [];
   for (const r of [...runs].reverse()) {
     const id = r.databaseId;
     if (String(id) === String(triggerId)) continue;
-    if (workflow && r.workflowName && r.workflowName !== workflow) continue;
-    if (issues.some((i) => String(i.body ?? "").includes(`/actions/runs/${id}`))) continue;
+    if (!workflows.includes(r.workflowName)) continue;
     try {
       process(id);
     } catch (e) {
@@ -516,6 +544,26 @@ export function drainRuns({ runs, triggerId, workflow, issues, process, log = co
     }
   }
   return failed;
+}
+
+/**
+ * The `workflow_run.workflows` list of a watcher workflow file: the ONE list of
+ * watched workflows (the drift-guard test reads it through this too).
+ */
+export function watchedWorkflows(yml) {
+  const block = yml.match(/workflow_run:\n(?:\s*#.*\n)*\s*workflows:\n((?:\s+- .*\n)+)/);
+  if (!block) return [];
+  return block[1].split("\n").map((l) => l.replace(/^\s+- /, "").trim()).filter(Boolean);
+}
+
+/**
+ * The workflows a drain covers: the watch file's list (this repository), else
+ * an explicit newline/comma-separated list (a caller's `watched-workflows`),
+ * else only the triggering workflow. The trigger is always included.
+ */
+export function drainWorkflows({ trigger, watchFile, list }) {
+  const ws = watchFile ? watchedWorkflows(watchFile) : String(list ?? "").split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+  return ws.includes(trigger) ? ws : [trigger, ...ws];
 }
 
 export function parseArgs(argv) {
@@ -538,14 +586,18 @@ function main(argv) {
     const issues = trackedIssues(o.repo);
     processRun(o.repo, o.runId, { dryRun: o.dryRun, issues });
     // Drain: the per-repo concurrency group keeps only one pending watcher, so
-    // a burst of failures can cancel some. Each watcher re-processes recent
-    // failed runs OF THE TRIGGERING WORKFLOW only (so unwatched workflows, the
-    // watcher itself included, are never downloaded); see drainRuns.
+    // a burst of failures (of ANY watched workflow) can cancel some. Each
+    // watcher re-processes recent failed runs of every watched workflow (the
+    // watcher itself is never watched); see drainRuns.
     if (o.drainDays) {
       const since = new Date(Date.now() - Number(o.drainDays) * 86400000).toISOString().slice(0, 10);
-      const workflow = ghJson(["api", `repos/${o.repo}/actions/runs/${o.runId}`]).name;
-      const runs = ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--workflow", workflow, "--json", "databaseId,workflowName"]);
-      const failed = drainRuns({ runs, triggerId: o.runId, workflow, issues, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+      const trigger = ghJson(["api", `repos/${o.repo}/actions/runs/${o.runId}`]).name;
+      const workflows = drainWorkflows({ trigger, watchFile: o.watchFile && readFileSync(o.watchFile, "utf8"), list: o.workflows });
+      const runs = workflows.flatMap((w) =>
+        ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--workflow", w, "--json", "databaseId,workflowName"]),
+      );
+      runs.sort((a, b) => b.databaseId - a.databaseId);
+      const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
       if (failed.length) throw new Error(`drain: ${failed.length} run(s) failed: ${failed.join(", ")}`);
     }
   } else if (o.cmd === "backfill") {

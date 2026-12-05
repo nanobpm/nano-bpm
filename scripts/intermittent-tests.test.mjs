@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 import {
   classify,
   drainRuns,
+  drainWorkflows,
+  watchedWorkflows,
+  crateDirMatches,
   issueBody,
   LABEL,
   markerFor,
@@ -202,9 +205,8 @@ const UNWATCHED_TEST_WORKFLOWS = new Map([
 test("every test-running workflow is watched (or explicitly excluded)", () => {
   const dir = join(root, ".github/workflows");
   const wf = readFileSync(join(dir, "intermittent-test-watcher.yml"), "utf8");
-  const block = wf.match(/^\s+workflow_run:\n(?:\s*#.*\n)*\s+workflows:\n((?:\s+- .+\n)+)/m);
-  assert.ok(block, "watcher must list workflow_run.workflows");
-  const watched = new Set(block[1].split("\n").map((l) => l.replace(/^\s+- /, "").trim()).filter(Boolean));
+  const watched = new Set(watchedWorkflows(wf));
+  assert.ok(watched.size > 0, "watcher must list workflow_run.workflows");
   const runner = /^[^#\n]*\b(cargo nextest|nextest run|cargo test|node --test|npm test|npm run test|vitest|mvn )/m;
   const missing = [];
   for (const f of readdirSync(dir).filter((n) => /\.ya?ml$/.test(n)).sort()) {
@@ -291,16 +293,61 @@ test("watcher: an explicit run-id input runs the job whatever the caller's event
   assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--drain-days", "2"]).drainDays, "2");
 });
 
-test("drainRuns: oldest first, skips trigger/other workflows/recorded runs, isolates errors", () => {
-  const runs = [5, 4, 3, 2, 1].map((databaseId) => ({ databaseId, workflowName: databaseId === 2 ? "Other" : "CI" }));
-  const issues = [{ body: "- https://github.com/o/r/actions/runs/3 — x" }];
+test("drainRuns: oldest first, skips trigger/unwatched workflows, reprocesses recorded runs, isolates errors", () => {
+  const runs = [5, 4, 3, 2, 1].map((databaseId) => ({ databaseId, workflowName: databaseId === 2 ? "Other" : databaseId === 4 ? "RF=3" : "CI" }));
   const seen = [];
   const logs = [];
   const failed = drainRuns({
-    runs, triggerId: "5", workflow: "CI", issues, log: (m) => logs.push(m),
+    runs, triggerId: "5", workflows: ["CI", "RF=3"], log: (m) => logs.push(m),
     process: (id) => { seen.push(id); if (id === 1) throw new Error("compare unavailable"); },
   });
-  assert.deepEqual(seen, [1, 4]);
+  // Run 3 may already be listed in one issue after a partial write; it is
+  // reprocessed (planUpsert no-ops what is already listed).
+  assert.deepEqual(seen, [1, 3, 4]);
   assert.deepEqual(failed, [1]);
   assert.match(logs[0], /run 1 failed: compare unavailable/);
+});
+
+test("planUpsert: reprocessing a partially recorded run fills only the missing test", () => {
+  const run = { url: "https://github.com/o/r/actions/runs/3", branch: "b", sha: "s", event: "push", date: "d" };
+  const a = { name: "A", framework: "node", file: null };
+  const issues = [{ number: 1, state: "OPEN", body: `${markerFor("A")}\n- ${run.url}` }];
+  assert.equal(planUpsert(issues, a, run).action, "noop");
+  assert.equal(planUpsert(issues, { ...a, name: "B" }, run).action, "create");
+});
+
+test("drainWorkflows: this repo drains every watched workflow; callers pass a list; trigger always included", () => {
+  const wf = readFileSync(join(root, ".github/workflows/intermittent-test-watcher.yml"), "utf8");
+  const ws = drainWorkflows({ trigger: "CI", watchFile: wf });
+  assert.ok(ws.includes("RF=3 cluster tests (nightly)") && ws.includes("CI"));
+  assert.ok(!ws.includes("Intermittent-test watcher"));
+  assert.deepEqual(drainWorkflows({ trigger: "CI", list: "CI\nNightly" }), ["CI", "Nightly"]);
+  assert.deepEqual(drainWorkflows({ trigger: "CI" }), ["CI"]);
+  assert.match(wf, /--watch-file/);
+  assert.match(wf, /watched-workflows/);
+});
+
+test("classify: a crate root only ties tests of its own crate", () => {
+  const lib = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core engine::x::tests::y")[0];
+  assert.equal(classify(lib, ["server/src/main.rs"]).intermittent, true);
+  assert.equal(classify(lib, ["server/src/lib.rs"]).intermittent, true);
+  assert.equal(classify(lib, ["engine-core/src/main.rs"]).intermittent, true);
+  const bin = parseNextestLog("FAIL [ 1.0s] nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server a::b")[0];
+  assert.equal(classify(bin, ["engine-core/src/main.rs"]).intermittent, true);
+  assert.equal(classify(bin, ["engine-core/src/lib.rs"]).intermittent, true);
+  assert.equal(crateDirMatches("", "anything"), true);
+  assert.equal(crateDirMatches("read-model", "nanobpmn_read_model"), true);
+  assert.equal(crateDirMatches("model", "nanobpmn-read-model"), true);
+  assert.equal(crateDirMatches("core", "nanobpmn-engine-core-x"), false);
+});
+
+test("parseJunit: Playwright journey failures carry their spec file; CI emits and uploads the report", () => {
+  const xml = `<testsuites><testsuite name="journeys/a.spec.ts"><testcase name="does it" classname="journeys/a.spec.ts"><failure message="x"/></testcase></testsuite></testsuites>`;
+  const [t] = parseJunit(xml);
+  assert.deepEqual(t, { name: "journeys/a.spec.ts > does it", framework: "junit", file: "journeys/a.spec.ts" });
+  assert.equal(classify(t, ["console/e2e/journeys/a.spec.ts"]).intermittent, false);
+  const cfg = readFileSync(join(root, "console/playwright.config.ts"), "utf8");
+  assert.match(cfg, /"junit"/);
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  assert.match(ci, /name: junit-journeys/);
 });
