@@ -161,6 +161,9 @@ impl Engine {
             | Command::DeleteProcessInstanceHistory { .. }
             | Command::DeleteResource { .. }
             | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }

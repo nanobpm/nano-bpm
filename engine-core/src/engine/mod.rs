@@ -1291,6 +1291,12 @@ pub enum EngineError {
     /// read back right now, so the command was not applied (#1388). Transient
     /// and retryable (503) — distinct from [`EngineError::InstanceNotFound`].
     InstanceUnavailable { instance_key: Key },
+    /// The partition's journal is FENCED (#2447): a write it could not journal
+    /// left live state ahead of the durable log, so the partition is out of
+    /// service until it is rebuilt from disk. Nothing was applied. Environmental
+    /// and retryable (503): a healthy replica, or this one once rebuilt, takes
+    /// the command.
+    PartitionFenced { partition: u64 },
     /// A routed start named a process this partition has no installed
     /// definition for and no deletion tombstone of: the deployment has not
     /// reached this partition yet (#1954). Retryable (503) and deterministic
@@ -1503,6 +1509,13 @@ impl std::fmt::Display for EngineError {
             }
             EngineError::InstanceNotFound { instance_key } => {
                 write!(f, "no active process instance with key {instance_key}")
+            }
+            EngineError::PartitionFenced { partition } => {
+                write!(
+                    f,
+                    "partition {partition} is fenced: its journal refused a write, so it \
+                     is out of service until rebuilt from disk; retry"
+                )
             }
             EngineError::InstanceUnavailable { instance_key } => {
                 write!(
@@ -1875,6 +1888,8 @@ impl EngineError {
             // recovers; a peer with a healthy store applies the same command
             // fine.
             EngineError::InstanceUnavailable { .. } => true,
+            // A fenced journal (#2447) is local to THIS replica's storage.
+            EngineError::PartitionFenced { .. } => true,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is

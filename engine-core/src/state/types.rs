@@ -3128,6 +3128,30 @@ pub struct State {
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fenced_resources: BTreeSet<Key>,
+    /// #2447: the deletion attempt of each held fence in
+    /// `deletion_fenced_resources` that carries one (a key without an entry
+    /// holds a legacy, attempt-less fence). Read through
+    /// [`State::deletion_fence_held_attempt`]. `serde(default)` so older
+    /// snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_attempt: BTreeMap<Key, u64>,
+    /// #2447: the highest deletion attempt released on this partition, per
+    /// resource. A fence copy of an attempt at or below it is stale and never
+    /// re-installs the fence; on the deployment partition a released (aborted)
+    /// attempt refuses the deciding `DeleteResource`. Cleared by the
+    /// tombstone. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_released: BTreeMap<Key, u64>,
+    /// #2447: the deployment partition's durable release outbox: per
+    /// resource, per target partition, the release (or deletion copy) still
+    /// owed there. Appended by `ResourceDeletionReleaseQueued` in the same
+    /// command as the abort or the deciding deletion, drained by
+    /// `ResourceDeletionReleaseAcked`. Survives the tombstone (the deletion
+    /// copies are owed then). Only ever populated on the deployment
+    /// partition. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_release_outbox:
+        BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -4994,6 +5018,35 @@ impl State {
         } else {
             None
         }
+    }
+
+    /// The attempt of the deletion fence held on `key` (#2447): `None` when
+    /// no fence is held, `Some(0)` for a legacy, attempt-less fence.
+    pub fn deletion_fence_held_attempt(&self, key: Key) -> Option<u64> {
+        if self.deletion_fenced_resources.contains(&key) {
+            Some(self.deletion_fence_attempt.get(&key).copied().unwrap_or(0))
+        } else {
+            None
+        }
+    }
+
+    /// The highest deletion attempt released on `key` here (#2447), `0` when
+    /// none was.
+    /// #2447: the outbox entry the deployment partition still owes `target`
+    /// for `key`, if any.
+    pub fn deletion_release_owed(
+        &self,
+        key: Key,
+        target: u64,
+    ) -> Option<crate::engine::resource_deletion::ReleaseOutboxEntry> {
+        self.deletion_release_outbox
+            .get(&key)
+            .and_then(|m| m.get(&target))
+            .copied()
+    }
+
+    pub fn deletion_fence_released_attempt(&self, key: Key) -> u64 {
+        self.deletion_fence_released.get(&key).copied().unwrap_or(0)
     }
 
     /// The number of resident live (active, suspended or terminating)

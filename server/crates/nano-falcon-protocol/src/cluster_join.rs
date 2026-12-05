@@ -181,7 +181,9 @@ pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v
 /// The cross-partition start fence of resource deletion (#2279): this binary
 /// decodes and applies `Command::FenceResourceDeletion` /
 /// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
-/// `ApplyResourceDeletionFence` frame. A gateway deletes a resource only while
+/// `ApplyResourceDeletionFence` frame, including the deletion attempt that
+/// `Command::BeginResourceDeletion` opens on partition 0 and every fence and
+/// release carries (#2447; inside the v0.16.0 upgrade boundary). A gateway deletes a resource only while
 /// every peer advertises this too, and an entry carrying the command never
 /// ships to a peer that does not.
 pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
