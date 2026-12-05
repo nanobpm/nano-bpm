@@ -116,7 +116,8 @@ export function saveCoverage(step) {
  * actions/cache/save of it that also runs on failure (`always()`/`failure()`).
  * A save that can run on failure must use a run-unique key (`github.run_id`):
  * cache keys are immutable, so a partial repository saved under the exact key
- * would be a permanent exact hit that never heals.
+ * would be a permanent exact hit that never heals. Saves must come after the
+ * last mvn step, so they capture its downloads and see its outcome.
  */
 export function uncachedMavenJobs(text) {
   const lines = text.split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
@@ -130,14 +131,19 @@ export function uncachedMavenJobs(text) {
     else if (jobs.length) jobs[jobs.length - 1].body.push(lines[i]);
   }
   const m2 = (step) => step.some((s) => /^\s*path:\s*~\/\.m2\/repository\s*$/.test(s));
-  const steps = (body, re) => body.flatMap((l, i) => (re.test(l) ? [stepAt(body, i)] : []));
+  const steps = (body, re, from = 0) =>
+    body.flatMap((l, i) => (re.test(l) && i >= from ? [stepAt(body, i)] : []));
+  const isMvn = (l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l);
   return jobs
-    .filter(({ body }) => body.some((l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l)))
+    .filter(({ body }) => body.some(isMvn))
     .filter(({ body }) => {
       const restored = steps(body, /uses:\s*actions\/cache\/restore@/).some(
         (s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)),
       );
-      const saves = steps(body, /uses:\s*actions\/cache\/save@/).filter(m2);
+      // Only saves after the last mvn step count: an earlier save cannot hold
+      // Maven's downloads or observe its failure.
+      const lastMvn = body.reduce((acc, l, i) => (isMvn(l) ? i : acc), -1);
+      const saves = steps(body, /uses:\s*actions\/cache\/save@/, lastMvn + 1).filter(m2);
       const unique = (s) => s.some((l) => /^\s*key:.*\bgithub\.run_id\b/.test(l));
       const covers = saves.map(saveCoverage);
       const onSuccess = covers.some((c) => c.success);
@@ -204,24 +210,29 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
     `      - uses: actions/cache/restore@v4\n        with:\n          path: ~/.m2/repository\n          key: m2-x\n${keys ? '          restore-keys: m2-\n' : ''}`;
   const save = (cond, key = 'm2-x-partial-${{ github.run_id }}') =>
     `      - if: ${cond}\n        uses: actions/cache/save@v4\n        with:\n          path: ~/.m2/repository\n          key: ${key}\n`;
-  const job = (n, body) => `  ${n}:\n    steps:\n${body}      - run: mvn -B verify\n`;
-  const good = restore(true) + save('success()', 'm2-x') + save('failure()');
+  const job = (n, body) => {
+    const [pre, post] = body.split('@@');
+    return `  ${n}:\n    steps:\n${pre}      - run: mvn -B verify\n${post ?? ''}`;
+  };
+  const good = restore(true) + '@@' + save('success()', 'm2-x') + save('failure()');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', good)}`), []);
   // setup-java `cache: maven` alone is the #2506 defect: exact key, success-only save.
   const setupJava = `      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n          cache: maven\n`;
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', setupJava)}`), ['b']);
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('c', restore(false) + save('always()'))}`), ['c'], 'no restore-keys');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('d', restore(true) + save('success()', 'm2-x'))}`), ['d'], 'no save on failure');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('g', restore(true) + save('always()', 'm2-x'))}`), ['g'], 'failed run may occupy the exact key');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('h', restore(true) + save('failure()', 'm2-x'))}`), ['h'], 'failure save under the exact key');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('i', restore(true) + save('always()'))}`), [], 'always() save under a run-unique key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('c', restore(false) + '@@' + save('always()'))}`), ['c'], 'no restore-keys');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('d', restore(true) + '@@' + save('success()', 'm2-x'))}`), ['d'], 'no save on failure');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('g', restore(true) + '@@' + save('always()', 'm2-x'))}`), ['g'], 'failed run may occupy the exact key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('h', restore(true) + '@@' + save('failure()', 'm2-x'))}`), ['h'], 'failure save under the exact key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('i', restore(true) + '@@' + save('always()'))}`), [], 'always() save under a run-unique key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('e', restore(true))}`), ['e'], 'no save');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('j', restore(true) + save('failure()'))}`), ['j'], 'failure-only save: a successful cold run discards its downloads');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('k', restore(true) + save('success()', 'm2-x') + save('success() && always()'))}`), ['k'], 'success() && always() runs on success only');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('l', restore(true) + save('success()', 'm2-x') + save('failure() || always()'))}`), ['l'], '|| is not understood: fail closed');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('m', restore(true) + save('success()', 'm2-x') + save('!failure()'))}`), ['m'], 'negated status check: fail closed');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('n', restore(true) + save("steps.m2.outputs.cache-hit != 'true'", 'm2-x') + save("failure() && steps.m2.outputs.cache-hit != 'true'"))}`), [], 'no status check is implicit success()');
-  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('o', restore(true) + save('!cancelled()'))}`), [], '!cancelled() covers both under a run-unique key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('j', restore(true) + '@@' + save('failure()'))}`), ['j'], 'failure-only save: a successful cold run discards its downloads');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('k', restore(true) + '@@' + save('success()', 'm2-x') + save('success() && always()'))}`), ['k'], 'success() && always() runs on success only');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('l', restore(true) + '@@' + save('success()', 'm2-x') + save('failure() || always()'))}`), ['l'], '|| is not understood: fail closed');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('m', restore(true) + '@@' + save('success()', 'm2-x') + save('!failure()'))}`), ['m'], 'negated status check: fail closed');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('n', restore(true) + '@@' + save("steps.m2.outputs.cache-hit != 'true'", 'm2-x') + save("failure() && steps.m2.outputs.cache-hit != 'true'"))}`), [], 'no status check is implicit success()');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('o', restore(true) + '@@' + save('!cancelled()'))}`), [], '!cancelled() covers both under a run-unique key');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('p', restore(true) + save('success()', 'm2-x') + save('failure()'))}`), ['p'], 'saves before mvn cannot hold its downloads');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('q', restore(true) + save('success()', 'm2-x') + '@@' + save('failure()'))}`), ['q'], 'success save before mvn');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n  f:\n    steps:\n      - run: npm test\n`), [], 'non-Maven job');
 });
 
