@@ -28702,13 +28702,23 @@ impl ServerImpl {
         // #2486 review: committed fence releases are retried on their own
         // loop, so a reconcile pass waiting on the deploy pipeline can never
         // hold back a retry after a target recovers.
+        self.spawn_release_retry_loop(DEPLOYMENT_LOG_RECONCILE_INTERVAL);
+    }
+
+    /// The independent committed-fence-release retry loop (#2486): drains the
+    /// release outbox every `interval`, never awaiting the deploy pipeline or
+    /// a reconcile pass. Factored out so tests drive the real loop.
+    fn spawn_release_retry_loop(
+        &self,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let server = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
+                tokio::time::sleep(interval).await;
                 server.drain_resource_deletion_release_outbox().await;
             }
-        });
+        })
     }
 
     /// One pass of the background reconciler: the deployment-log reconcile
@@ -42292,15 +42302,18 @@ mod clustered_startup_tests {
             tokio::spawn(async move { server.reconciler_tick(true).await })
         };
         tokio::task::yield_now().await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            server.drain_resource_deletion_release_outbox(),
-        )
-        .await
-        .expect("a release pass is bounded");
-        assert_eq!(
-            fenced_on(&server, 1, k).await,
-            None,
+        // Drive the production retry loop (no direct drain call), so removing
+        // the spawn or re-coupling it to the reconcile pass turns this red.
+        let retry = server.spawn_release_retry_loop(std::time::Duration::from_millis(10));
+        let lifted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while fenced_on(&server, 1, k).await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        retry.abort();
+        assert!(
+            lifted.is_ok(),
             "a committed release must not wait for a free deploy pipeline"
         );
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
