@@ -105,6 +105,9 @@ function wholeContextUse(line) {
   const cond = line.match(/^\s*(?:-\s+)?(["']?)if\1\s*:\s*(.*)$/i);
   if (cond && !cond[2].includes("${{")) {
     let v = cond[2].trim();
+    // A block-scalar condition (`if: >-`) continues on later lines this
+    // line-based scan cannot see: fail closed.
+    if (/^[|>]/.test(v)) return true;
     // A quoted YAML scalar wraps the expression; unwrap it.
     if (/^".*"$/.test(v)) v = v.slice(1, -1);
     else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
