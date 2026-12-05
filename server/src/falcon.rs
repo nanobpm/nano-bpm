@@ -5241,9 +5241,21 @@ mod asyncapi_spec_guard {
     }
 
     fn compare(at: &str, d: &Shape, c: &Shape, out: &mut Vec<String>) {
-        // A derived "any value" field (opaque JSON, `null` included) constrains
-        // nothing further.
+        // A derived "any value" field (opaque JSON, `null` included) accepts
+        // every wire value, so the spec must not document a narrower one: any
+        // type, format, minimum, enum or items constraint would reject valid
+        // payloads.
         if c.types.is_empty() {
+            if !d.types.is_empty()
+                || d.format.is_some()
+                || d.unsigned
+                || d.values.is_some()
+                || d.items.is_some()
+            {
+                out.push(format!(
+                    "{at}: documented with constraints {d:?}, but any JSON value is valid in code"
+                ));
+            }
             return;
         }
         if d.nullable != c.nullable {
@@ -5328,6 +5340,83 @@ mod asyncapi_spec_guard {
         );
     }
 
+    /// A derived "any value" field accepts every JSON value, so documenting a
+    /// type, format, minimum, enum or items constraint on it is drift.
+    #[test]
+    fn constraints_on_an_unrestricted_field_are_drift() {
+        let any = Shape {
+            types: BTreeSet::new(),
+            nullable: true,
+            format: None,
+            unsigned: false,
+            values: None,
+            items: None,
+        };
+        let with = |f: fn(&mut Shape)| {
+            let mut d = any.clone();
+            f(&mut d);
+            d
+        };
+        let cases = [
+            with(|d| {
+                d.types.insert("string".into());
+            }),
+            with(|d| d.format = Some("int64".into())),
+            with(|d| d.unsigned = true),
+            with(|d| d.values = Some(BTreeSet::from(["A".to_string()]))),
+            with(|d| {
+                d.items = Some(Box::new(Shape {
+                    types: BTreeSet::new(),
+                    nullable: false,
+                    format: None,
+                    unsigned: false,
+                    values: None,
+                    items: None,
+                }))
+            }),
+        ];
+        for d in &cases {
+            let mut out = Vec::new();
+            compare("f", d, &any, &mut out);
+            assert!(!out.is_empty(), "{d:?} on an unrestricted field passed");
+        }
+        let mut out = Vec::new();
+        compare("f", &any, &any, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// Hand-written frames for the variants whose required payloads (engine
+    /// commands, events) a type placeholder cannot satisfy.
+    fn undecodable_fixture(tag: &str) -> Option<Value> {
+        let frame = match tag {
+            "applyClusterVariable" => json!({
+                "type": tag, "corr": 1, "partition": 1,
+                "command": {"DeleteProcessInstanceHistory": {"instance_key": 1}}
+            }),
+            "applyResourceDeletion" => json!({
+                "type": tag, "corr": 1, "partition": 1, "resourceKey": 1, "kind": "Process"
+            }),
+            "installDeployment" => json!({"type": tag, "corr": 1, "events": []}),
+            "installDeploymentIntoPartition" => json!({
+                "type": tag, "corr": 1, "partition": 1, "version": 1, "events": []
+            }),
+            "routeSubscription" => json!({
+                "type": tag, "corr": 1,
+                "event": {"MessageSubscriptionClosing": {
+                    "subscription_key": 1, "instance_key": 2, "element_instance_key": 3,
+                    "element_id": "e", "message_name": "m", "correlation_key": "k",
+                    "delivery_key": 0
+                }}
+            }),
+            "setProcessDefinitionSuspension" => json!({
+                "type": tag, "corr": 1, "suspended": false,
+                "selection": {"by": "key", "processDefinitionKey": 1}
+            }),
+            _ => return None,
+        };
+        Some(frame)
+    }
+
     /// `is_public` (the trust-boundary allowlist) and the documented client
     /// frames are the same set, derived from the enum's own schema.
     #[test]
@@ -5355,15 +5444,16 @@ mod asyncapi_spec_guard {
                     _ => Value::Null,
                 };
             }
-            let Ok(decoded) = serde_json::from_value::<ClientFrame>(frame.clone()) else {
-                // Opaque engine payloads (events, commands) cannot be synthesised
-                // from the schema; those are all cluster-only frames.
-                assert!(
-                    !documented,
-                    "documented client frame {tag} does not decode from {frame}"
-                );
-                continue;
-            };
+            // Opaque engine payloads (events, commands) cannot be synthesised
+            // from the schema: those variants take a hand-written fixture. Every
+            // variant must decode, so none escapes the `is_public` check.
+            if let Some(fixture) = undecodable_fixture(tag) {
+                frame = fixture;
+            }
+            let decoded = serde_json::from_value::<ClientFrame>(frame.clone())
+                .unwrap_or_else(|e| {
+                    panic!("client frame {tag} does not decode from {frame}: {e}; add a fixture to undecodable_fixture")
+                });
             assert_eq!(
                 decoded.is_public(),
                 documented,
