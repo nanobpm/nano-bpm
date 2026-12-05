@@ -4048,6 +4048,18 @@ impl Journal {
         self.persist_with(events, None)
     }
 
+    /// Fails a command whose own write just fenced the journal (a refused
+    /// oversized batch, #2447 review) as an apply ERROR, not a `Failed` commit:
+    /// callers that only `wait()` on the commit (which resolves either way)
+    /// would otherwise report success and run routing side effects for events
+    /// that were never journaled. Same retryable error as the entry fence.
+    fn fail_if_fenced(&self) -> Result<(), EngineError> {
+        if self.fenced {
+            return Err(EngineError::InstanceUnavailable { instance_key: 0 });
+        }
+        Ok(())
+    }
+
     /// [`persist`](Self::persist) for one command's events carrying its
     /// `operationReference` (#1556), journaled on every record.
     fn persist_with(
@@ -4083,13 +4095,16 @@ impl Journal {
                 None => Vec::new(),
             };
             let bytes = self.serialize_events(events, &refs);
-            // On the segmented log a multi-event batch is ONE atomic frame
-            // (#2447 review, as `commit_raft_entry` does for a Raft entry): a
-            // torn tail then drops the command's records whole, so recovery never
-            // keeps a decision while losing the records that follow it (e.g. a
-            // deletion abort without its queued fence releases). An oversized
-            // batch fails closed rather than splitting into non-atomic writes.
-            let bytes = if self.seg.is_some() && events.len() > 1 {
+            // On EVERY durable writer — the segmented log and the legacy
+            // single-file journal alike (`NANOBPMN_JOURNAL_SEGMENTED=0`), whose
+            // reader is frame-aware too — a multi-event batch is ONE atomic
+            // frame (#2447 review, as `commit_raft_entry` does for a Raft
+            // entry): a torn tail then drops the command's records whole, so
+            // recovery never keeps a decision while losing the records that
+            // follow it (e.g. a deletion abort without its queued fence
+            // releases). An oversized batch fails closed rather than splitting
+            // into non-atomic writes.
+            let bytes = if events.len() > 1 {
                 let compress = self.seg.as_ref().is_some_and(|s| s.compress);
                 match crate::seglog::frame_atomic(&bytes, events.len() as u64, compress) {
                     Ok(frame) => frame,
@@ -4351,6 +4366,7 @@ impl Journal {
         } else {
             self.persist_with(&events, operation_reference)
         };
+        self.fail_if_fenced()?;
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4381,7 +4397,7 @@ impl Journal {
         if self.fenced {
             self.raft_entry = None;
             return Err(io::Error::other(
-                "journal fenced after an aborted Raft entry; rebuild from disk (#1405)",
+                "journal fenced (aborted Raft entry or refused batch write); rebuild from disk (#1405)",
             ));
         }
         let (mut events, refs) = self.raft_entry.take().unwrap_or_default();
@@ -4485,8 +4501,9 @@ impl Journal {
         self.fenced = true;
     }
 
-    /// Whether this journal is fenced after an aborted Raft entry (#1405, see
-    /// the `fenced` field).
+    /// Whether this journal is fenced after an aborted Raft entry (#1405) or a
+    /// refused non-Raft batch write (#2447); see the
+    /// `fenced` field.
     pub fn is_fenced(&self) -> bool {
         self.fenced
     }
@@ -4529,6 +4546,7 @@ impl Journal {
         self.ensure_resident_for_command(&command)?;
         let events = Arc::new(self.engine.apply_command(command)?);
         let commit = self.persist(&events);
+        self.fail_if_fenced()?;
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -6089,7 +6107,7 @@ impl Journal {
     ) -> std::io::Result<()> {
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts().ok_or_else(|| {
             std::io::Error::other(
-                "journal fenced after an aborted Raft entry; refusing to snapshot (#1405)",
+                "journal fenced (aborted Raft entry or refused batch write); refusing to snapshot (#1405)",
             )
         })?;
         crate::snapstream::write_streaming_snapshot_from_stores(
@@ -14095,6 +14113,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2447 review: the legacy single-file journal
+    /// (`NANOBPMN_JOURNAL_SEGMENTED=0`) frames a multi-event batch atomically
+    /// too, so a torn tail drops it whole there as well.
+    #[test]
+    fn legacy_non_raft_multi_event_batch_is_dropped_whole_when_torn() {
+        let dir = temp_dir_1556("torn-batch-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.log");
+        let deployed = {
+            let mut j = Journal::open(&path).unwrap();
+            let (deploy, c) = j
+                .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+                .unwrap();
+            c.blocking_wait();
+            let (created, c) = j
+                .apply_command_ref_at(Command::create_instance("demo"), 2, None)
+                .unwrap();
+            c.blocking_wait();
+            assert!(created.len() > 1, "need a multi-event batch");
+            deploy.len()
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        assert_eq!(
+            Journal::read_events(&path).unwrap().len(),
+            deployed,
+            "a torn legacy batch must be dropped whole, not kept as a prefix"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2447 review: an oversized non-Raft batch is refused (fail closed) and
     /// must NOT be projected into the read model — framing happens before the
     /// non-shared exporter send, mirroring `commit_raft_entry`.
@@ -14111,15 +14160,16 @@ mod tests {
         crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(Some(1)));
         let result = j.apply_command_ref_at(Command::create_instance("demo"), 2, None);
         crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(None));
-        let (created, c) = result.unwrap();
-        assert!(created.len() > 1, "need a multi-event batch");
+        // The refusal surfaces as an apply ERROR, so a caller that only
+        // `wait()`s its commit can never report success or run side effects
+        // for the never-journaled batch (#2447 review).
+        assert!(
+            matches!(result, Err(EngineError::InstanceUnavailable { .. })),
+            "an oversized batch must fail the command closed"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        assert!(
-            !rt.block_on(c.wait_durable()),
-            "an oversized batch must fail closed"
-        );
         assert!(
             rx.try_recv().is_err(),
             "a refused write must not reach the read-model exporter"
