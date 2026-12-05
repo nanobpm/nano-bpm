@@ -204,6 +204,14 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
             reason: "internal cross-partition resume confirmation; \
                  single-partition test engine never paces",
         },
+        Command::AcknowledgeStartInstanceDispatch { .. } => Surface::NotSurfaced {
+            reason: "internal cross-partition receipt of a routed start dispatch; \
+                 single-partition test engine never dispatches starts",
+        },
+        Command::SettleStartInstanceDispatch { .. } => Surface::NotSurfaced {
+            reason: "internal cross-partition settlement of a routed start dispatch's \
+                 dedup entry; single-partition test engine never dispatches starts",
+        },
         Command::SettleMessageCorrelationReceipt { .. } => Surface::NotSurfaced {
             reason: "internal cross-partition settlement of a paced delivery's receipt; \
                  single-partition test engine never paces",

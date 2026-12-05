@@ -164,6 +164,38 @@ test("old-ref yields nothing for a straddling candidate; run skips, build-old fa
   } finally { f.cleanup(); }
 });
 
+test("NANO_UPGRADE_ALLOW_UNRELEASED falls back to the newest base commit lacking the feature (#2404)", () => {
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    // Commit A: records a 0.3.0 boundary while Cargo still says 0.2.0, and
+    // lacks feat-y. Commit B: adds feat-y. Tag v0.2.0 lacks feat-y but
+    // straddles 0.3.0, so only the unreleased commit A can roll onto HEAD.
+    writeFileSync(resolve(f.dir, "engine-core/examples/determinism/upgrade-boundaries.json"),
+      JSON.stringify({ boundaries: [{ version: "0.2.0" }, { version: "0.3.0" }] }));
+    mkdirSync(resolve(f.dir, "server"), { recursive: true });
+    writeFileSync(resolve(f.dir, "server/Cargo.toml"), '[package]\nversion = "0.2.0"\n');
+    git("add", "-A");
+    git("commit", "-qm", "boundary");
+    const a = git("rev-parse", "HEAD").trim();
+    writeFileSync(resolve(f.dir, "server/crates/nano-falcon-protocol/src/cluster_join.rs"),
+      'const F: &[&str] = &["feat-x", "feat-y"];\n');
+    git("commit", "-qam", "feat-y");
+    const sh = resolve(f.dir, "scripts/upgrade-harness.sh");
+    const run = (extra) => spawnSync("bash", [sh, "old-ref"], {
+      env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "0.3.0", NANO_UPGRADE_FEATURE: "feat-y", ...extra },
+      encoding: "utf8",
+    });
+    const off = run({});
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(off.stdout, "");
+    const on = run({ NANO_UPGRADE_ALLOW_UNRELEASED: "1" });
+    assert.equal(on.status, 0, on.stderr);
+    assert.equal(on.stdout.trim(), a);
+    assert.match(on.stderr, /using unreleased commit/);
+  } finally { f.cleanup(); }
+});
+
 test("a crashing boundary helper fails closed (never reads as 'no boundary')", () => {
   const f = harnessFixture();
   try {

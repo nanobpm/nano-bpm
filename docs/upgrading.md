@@ -1,5 +1,23 @@
 # Upgrading Nano BPM
 
+## Downgrades are not supported
+
+Upgrades are one-way. A cluster upgrade can include a one-way protocol
+transition (a *cluster-version transition*, such as the durable
+start-dispatch acknowledgement, `start-dispatch-ack-v1`). Each member
+advertises it, and the cluster commits it through its replicated log once
+every member supports it. After that commit, going back to an older binary
+is a downgrade, and Nano BPM does not support downgrades.
+
+- **Before the transition commits** (some members still run the old release),
+  you can roll back to the previous release as usual.
+- **After it commits**, do not roll back. A binary that finds a committed
+  cluster version newer than it supports, in its Raft log or in a snapshot,
+  refuses to start with an error that says so. It does not run on and ignore
+  state it does not understand. Start a binary at least as new as the one
+  that committed the transition, or restore a backup taken before the
+  upgrade.
+
 ## v0.15.x → v0.16.0
 
 v0.16.0 changes several defaults so that a node is closed to the network

@@ -155,6 +155,7 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            start_dispatch_ack_envelope: false,
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
             raft_applied: snapshot.raft_applied,
@@ -1231,7 +1232,36 @@ impl Engine {
 /// active instance (a candidate) lacks the evidence, so the loader refuses it
 /// with a typed, *migratable* `SnapshotLoadError` and the replay migrator
 /// (#1071) rebuilds it from the journal, keeping replicas convergent.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+/// Version `6` is written once the `start-dispatch-ack-v1` latch is recorded
+/// (#2404): the snapshot then carries acknowledgement-protocol state
+/// (`State::start_dispatch_ack_latched`, pending start dispatches) that a
+/// pre-#2404 build would silently drop, serde ignoring the unknown fields.
+/// Writing v6 makes such a build fail it closed as `FormatMismatch` and fall
+/// back to replay, which rejects the latch event (one-way latch, rollback
+/// refused). Before the latch the payload holds none of that state, so it is
+/// still written as [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`]: an old
+/// member of a mixed-version cluster can install a new leader's snapshot at
+/// every step of a rolling upgrade. Pick the version to write with
+/// [`snapshot_format_version`].
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+
+/// The snapshot format version written while the `start-dispatch-ack-v1` latch
+/// is not recorded (#2404): the newest format a pre-#2404 build reads. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
+
+/// The snapshot format version to WRITE for a snapshot whose state has
+/// `start_dispatch_ack_latched` (#2404): [`SNAPSHOT_FORMAT_VERSION`] once the
+/// latch is recorded, else [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`],
+/// so a mixed-version cluster stays readable by its old members until every
+/// member has upgraded, and a rolled-back binary refuses post-latch data.
+pub const fn snapshot_format_version(start_dispatch_ack_latched: bool) -> u32 {
+    if start_dispatch_ack_latched {
+        SNAPSHOT_FORMAT_VERSION
+    } else {
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
+    }
+}
 
 /// A compact, serializable capture of an [`Engine`]: its materialized [`State`]
 /// plus the scalar generator and clock metadata required to resume operation

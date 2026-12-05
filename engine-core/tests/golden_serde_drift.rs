@@ -1264,6 +1264,20 @@ fn build_event_witnesses() -> Vec<Event> {
             }),
             delivery_key: 25,
             source_definition_key: 21,
+            ack_protocol: true,
+        },
+        // The #2404 start-dispatch receipt frames (additive variants).
+        Event::StartInstanceDispatchDelivered {
+            delivery_key: 25,
+            partition: 1,
+        },
+        Event::StartInstanceDispatchAcknowledged {
+            delivery_key: 25,
+            partition: 1,
+        },
+        Event::StartInstanceDispatchSettled {
+            delivery_key: 25,
+            partition: 1,
         },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).
@@ -1421,6 +1435,8 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::MessageCorrelationAckV2Activated { partition: 1 },
         // #2387 staged-deployment-install latch record (additive variant).
         Event::DeploymentInstallStagingActivated { partition: 0 },
+        // #2404 start-dispatch-ack-v1 latch record (additive variant).
+        Event::StartDispatchAckActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,
@@ -1447,6 +1463,15 @@ fn build_event_witnesses() -> Vec<Event> {
             recipient_partition: 2,
             subscription_key: Some(6),
             close_tombstone: true,
+            awaiting_ack: false,
+        },
+        // The #2404 pinned start-dispatch entry (additive field).
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 25,
+            recipient_partition: 1,
+            subscription_key: None,
+            close_tombstone: false,
+            awaiting_ack: true,
         },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
