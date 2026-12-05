@@ -1005,7 +1005,15 @@ pub enum Command {
     /// longer re-drives `delivery_key`, so its dedup entry is unpinned and
     /// becomes an ordinary, cap-bounded ledger entry. Idempotent: a no-op
     /// unless the entry is still pinned.
-    SettleStartInstanceDispatch { delivery_key: Key },
+    SettleStartInstanceDispatch {
+        delivery_key: Key,
+        /// The sender's low watermark (#2501) carried by
+        /// [`crate::Event::StartInstanceDispatchAcknowledged`]: every
+        /// acknowledgement-protocol dispatch key it minted below this value is
+        /// acknowledged. `0` from an older sender (no watermark).
+        #[cfg_attr(feature = "serde", serde(default))]
+        low_watermark: Key,
+    },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
     /// `POST /element-instances/ad-hoc-activities/{key}/activation`): activate
@@ -1806,7 +1814,13 @@ impl Command {
                 h.key(*delivery_key);
                 h.key(*partition);
             }
-            Command::SettleStartInstanceDispatch { delivery_key } => h.key(*delivery_key),
+            Command::SettleStartInstanceDispatch {
+                delivery_key,
+                low_watermark,
+            } => {
+                h.key(*delivery_key);
+                h.key(*low_watermark);
+            }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..

@@ -1234,7 +1234,8 @@ impl Engine {
 /// (#1071) rebuilds it from the journal, keeping replicas convergent.
 /// Version `6` is written once the `start-dispatch-ack-v1` latch is recorded
 /// (#2404): the snapshot then carries acknowledgement-protocol state
-/// (`State::start_dispatch_ack_latched`, pending start dispatches) that a
+/// (`State::start_dispatch_ack_latched`, pending start dispatches, and the
+/// per-sender low watermarks `State::start_dispatch_watermarks`, #2501) that a
 /// pre-#2404 build would silently drop, serde ignoring the unknown fields.
 /// Writing v6 makes such a build fail it closed as `FormatMismatch` and fall
 /// back to replay, which rejects the latch event (one-way latch, rollback

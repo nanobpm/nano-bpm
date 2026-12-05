@@ -278,6 +278,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("event_gateway_runtime_latched", FieldRule::Exact),
     ("message_correlation_ack_v2_latched", FieldRule::Exact),
     ("start_dispatch_ack_latched", FieldRule::Exact),
+    ("start_dispatch_watermarks", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),

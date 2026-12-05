@@ -185,6 +185,7 @@ fn undelivered_dispatch_survives_a_sender_restart_and_is_redelivered() {
         vec![Event::StartInstanceDispatchAcknowledged {
             delivery_key: dk,
             partition: 1,
+            low_watermark: sender.peek_next_key(),
         }]
     );
     assert!(sender.pending_start_dispatches().is_empty());
@@ -232,11 +233,14 @@ fn unkeyed_dispatch_is_not_retained() {
 /// server's `route_event`).
 fn settle(event: &Event) -> Command {
     match event {
-        Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
-            Command::SettleStartInstanceDispatch {
-                delivery_key: *delivery_key,
-            }
-        }
+        Event::StartInstanceDispatchAcknowledged {
+            delivery_key,
+            low_watermark,
+            ..
+        } => Command::SettleStartInstanceDispatch {
+            delivery_key: *delivery_key,
+            low_watermark: *low_watermark,
+        },
         other => panic!("not a start-dispatch acknowledgement: {other:?}"),
     }
 }
@@ -282,6 +286,7 @@ fn sender_acknowledgement_settles_the_targets_dedup_entry() {
         vec![Event::StartInstanceDispatchAcknowledged {
             delivery_key: dk,
             partition: 1,
+            low_watermark: sender.peek_next_key(),
         }]
     );
     assert!(lost[0].is_routable());
@@ -299,6 +304,7 @@ fn sender_acknowledgement_settles_the_targets_dedup_entry() {
         vec![Event::StartInstanceDispatchSettled {
             delivery_key: dk,
             partition: 1,
+            low_watermark: sender.peek_next_key(),
         }]
     );
     assert_eq!(settled[0].owning_partition(), 1);
@@ -379,6 +385,7 @@ fn acknowledgement_is_owned_by_a_nonzero_sender() {
     let ack = Event::StartInstanceDispatchAcknowledged {
         delivery_key,
         partition: 0,
+        low_watermark: 0,
     };
     assert_eq!(ack.owning_partition(), 1);
 }
@@ -636,4 +643,259 @@ fn a_rejected_ack_protocol_dispatch_does_not_set_the_latch() {
         replayed.start_dispatch_ack_required(),
         target.start_dispatch_ack_required()
     );
+}
+
+/// The sender, the target, and the first `n` keyed dispatches the sender
+/// routed to partition 1, in minting order.
+fn dispatched_n(n: usize) -> (Engine, Engine, Vec<Event>) {
+    let (mut sender, target, _, first) = dispatched();
+    let mut out = vec![first];
+    let mut i = 100;
+    while out.len() < n {
+        assert!(i < 200, "not enough dispatches to partition 1");
+        let events = sender
+            .apply_command_at(publish(&format!("k{i}")), 1_000)
+            .unwrap();
+        out.extend(events.into_iter().filter(|e| {
+            matches!(e, Event::StartInstanceDispatched { target_partition: 1, delivery_key, .. } if *delivery_key != 0)
+        }));
+        i += 1;
+    }
+    (sender, target, out)
+}
+
+/// Runs the full handshake for `dispatch`: the target applies it, the sender
+/// acknowledges the receipt, the target applies the settlement.
+fn deliver_and_settle(sender: &mut Engine, target: &mut Engine, dispatch: &Event) {
+    let delivered = target.apply_command(routed(dispatch)).unwrap();
+    let receipt = delivered
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .unwrap()
+        .clone();
+    let ack = sender.apply_command(routed(&receipt)).unwrap();
+    target.apply_command(settle(&ack[0])).unwrap();
+}
+
+/// #2501 (the TOCTOU of #2404): a copy of the dispatch is still in flight in
+/// the host (its "already acknowledged?" check passed before another copy
+/// completed the handshake). Delivery → receipt → ack → settlement → the
+/// settled dedup entry is evicted → the late copy lands. It must be rejected
+/// as a duplicate, not mint a second process instance.
+#[test]
+fn delayed_duplicate_after_settlement_and_eviction_is_rejected() {
+    let (mut sender, mut target, _, dispatch) = dispatched();
+    deliver_and_settle(&mut sender, &mut target, &dispatch);
+    assert_eq!(instances(&target), 1);
+    target.state.routed_deliveries.set_cap(0);
+    assert!(!target
+        .state
+        .routed_deliveries
+        .contains(delivery_key_of(&dispatch)));
+    let late = target.apply_command(routed(&dispatch)).unwrap();
+    assert_eq!(instances(&target), 1, "late duplicate minted: {late:?}");
+}
+
+/// #2501: the dedup entry of a settled dispatch must stay pinned while an
+/// OLDER dispatch of the same sender is still pending, because the
+/// tombstone (the sender's low watermark) cannot cover it yet. Once the older
+/// one is acknowledged, the re-driven receipt settles it under the raised
+/// watermark, and a late duplicate of either is still rejected.
+#[test]
+fn settled_dispatch_stays_pinned_until_the_watermark_covers_it() {
+    let (mut sender, mut target, d) = dispatched_n(2);
+    let (older, newer) = (&d[0], &d[1]);
+    // The older dispatch is stuck in flight; the newer completes.
+    deliver_and_settle(&mut sender, &mut target, newer);
+    target.state.routed_deliveries.set_cap(0);
+    assert!(
+        target
+            .state
+            .routed_deliveries
+            .contains(delivery_key_of(newer)),
+        "evicted while an older dispatch is pending"
+    );
+    let late = target.apply_command(routed(newer)).unwrap();
+    assert_eq!(instances(&target), 1, "late duplicate minted: {late:?}");
+
+    // The older one lands and is acknowledged.
+    deliver_and_settle(&mut sender, &mut target, older);
+    assert_eq!(instances(&target), 2);
+    // The newer one's receipt is still re-driven; its answer now covers it.
+    for receipt in target.pending_start_dispatch_receipts() {
+        let ack = sender.apply_command(routed(&receipt)).unwrap();
+        target.apply_command(settle(&ack[0])).unwrap();
+    }
+    assert!(target.pending_start_dispatch_receipts().is_empty());
+    assert_eq!(target.state.routed_deliveries.len(), 0, "all evicted");
+    for d in [older, newer] {
+        target.apply_command(routed(d)).unwrap();
+    }
+    assert_eq!(instances(&target), 2, "no late duplicate minted");
+}
+
+/// #2501: ties the Kani protocol model (`start_dispatch_dedup::model`) to the
+/// production reducers. Every op sequence up to the bound is driven through
+/// both the model and a real sender/target pair (target ledger cap 0, the
+/// model's adversarial eviction), comparing every observable after each
+/// step: instances minted per dispatch, the target's ledger and pin, the
+/// sender's pending set, op enablement, and which keys the target's
+/// watermark covers.
+#[test]
+fn protocol_model_refines_the_engine() {
+    use crate::state::start_dispatch_dedup::model::{key, Model, Op, N};
+
+    struct Prod {
+        sender: Engine,
+        target: Engine,
+        d: Vec<Event>,
+        receipt: Vec<Option<Event>>,
+        ack: Vec<Option<Event>>,
+        starts: [u8; N],
+    }
+    fn fresh() -> Prod {
+        let (sender, mut target, d) = dispatched_n(N);
+        assert_eq!(sender.pending_start_dispatches(), d, "only the model's");
+        target.state.routed_deliveries.set_cap(0);
+        Prod {
+            sender,
+            target,
+            d,
+            receipt: vec![None; N],
+            ack: vec![None; N],
+            starts: [0; N],
+        }
+    }
+    fn step(p: &mut Prod, op: Op) {
+        match op {
+            Op::Deliver(i) => {
+                let out = p.target.apply_command(routed(&p.d[i])).unwrap();
+                let created = out
+                    .iter()
+                    .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+                    .count();
+                p.starts[i] += u8::try_from(created).unwrap();
+                p.receipt[i] = out
+                    .into_iter()
+                    .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }));
+                assert!(p.receipt[i].is_some(), "every delivery is answered");
+            }
+            Op::Ack(i) => {
+                let r = p.receipt[i].clone().unwrap();
+                let out = p.sender.apply_command(routed(&r)).unwrap();
+                assert_eq!(out.len(), 1);
+                p.ack[i] = Some(out[0].clone());
+            }
+            Op::Settle(i) => {
+                let a = p.ack[i].clone().unwrap();
+                p.target.apply_command(settle(&a)).unwrap();
+            }
+        }
+    }
+    fn check(m: &Model, p: &Prod, trace: &[Op]) {
+        let wm = p
+            .target
+            .state
+            .start_dispatch_watermarks
+            .get(&0)
+            .copied()
+            .unwrap_or(0);
+        for i in 0..N {
+            let dk = delivery_key_of(&p.d[i]);
+            let ledger = &p.target.state.routed_deliveries;
+            assert_eq!(m.starts[i], p.starts[i], "starts {i} after {trace:?}");
+            assert_eq!(m.recorded[i], ledger.contains(dk), "ledger {i} {trace:?}");
+            assert_eq!(
+                m.recorded[i],
+                ledger.is_awaiting_ack(dk),
+                "pin {i} {trace:?}"
+            );
+            assert_eq!(
+                m.pending[i],
+                p.sender.is_start_dispatch_pending(dk),
+                "pending {i} {trace:?}"
+            );
+            assert_eq!(m.answered[i], p.receipt[i].is_some(), "{trace:?}");
+            assert_eq!(m.acked[i] != 0, p.ack[i].is_some(), "{trace:?}");
+            assert_eq!(key(i) < m.watermark, dk < wm, "covers {i} {trace:?}");
+        }
+    }
+    fn walk(m: Model, trace: &mut Vec<Op>, depth: usize, runs: &mut usize) {
+        // Replay the trace on a fresh engine pair (engines are not `Clone`).
+        let mut p = fresh();
+        let mut mm = Model::new();
+        for &op in trace.iter() {
+            assert!(mm.step(op));
+            step(&mut p, op);
+            check(&mm, &p, trace);
+        }
+        assert_eq!(mm, m);
+        *runs += 1;
+        if depth == 0 {
+            return;
+        }
+        for op in Op::ALL {
+            let mut next = m;
+            if next.step(op) {
+                trace.push(op);
+                walk(next, trace, depth - 1, runs);
+                trace.pop();
+            }
+        }
+    }
+    let mut runs = 0;
+    walk(Model::new(), &mut Vec::new(), 7, &mut runs);
+    assert!(runs > 10_000, "explored {runs} sequences");
+}
+
+/// #2501 (review r4809046499): after the settled entry is evicted, the
+/// persisted per-sender watermark is the only guard against a second start.
+/// It must survive a target restart: partition-journal replay and a JSON
+/// snapshot round-trip both restore it, so a late copy is answered with a
+/// receipt but mints no second instance.
+#[test]
+fn late_copy_after_settlement_and_eviction_is_rejected_across_target_restart() {
+    let (mut sender, mut target, _, mut tlog, dispatch) = dispatched_with_target_log();
+    let delivered = target.apply_command(routed(&dispatch)).unwrap();
+    let receipt = delivered
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .unwrap()
+        .clone();
+    tlog.extend(delivered);
+    let ack = sender.apply_command(routed(&receipt)).unwrap();
+    tlog.extend(target.apply_command(settle(&ack[0])).unwrap());
+    assert_eq!(instances(&target), 1);
+    let key = delivery_key_of(&dispatch);
+
+    let check = |mut restored: Engine, how: &str| {
+        restored.set_num_partitions(2);
+        restored.state.routed_deliveries.set_cap(0);
+        assert!(
+            !restored.state.routed_deliveries.contains(key),
+            "{how}: entry not evicted"
+        );
+        let late = restored.apply_command(routed(&dispatch)).unwrap();
+        assert!(
+            late.iter().any(|e| matches!(
+                e,
+                Event::StartInstanceDispatchDelivered { delivery_key: k, .. } if *k == key
+            )),
+            "{how}: late copy not answered with a receipt: {late:?}"
+        );
+        assert_eq!(
+            instances(&restored),
+            1,
+            "{how}: late duplicate minted: {late:?}"
+        );
+    };
+    check(Engine::replay_partition(1, tlog), "replay");
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&target.snapshot()).unwrap();
+        check(
+            Engine::from_snapshot(serde_json::from_str(&json).unwrap()),
+            "snapshot",
+        );
+    }
 }

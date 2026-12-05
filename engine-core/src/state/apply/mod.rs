@@ -218,8 +218,29 @@ pub fn apply(state: &mut State, event: &Event) {
         // pending dispatch it clears lives on the sender partition.
         Event::StartInstanceDispatchDelivered { .. } => {}
         // The sender's acknowledgement (#2404) unpins the target's dedup entry.
-        Event::StartInstanceDispatchSettled { delivery_key, .. } => {
-            state.routed_deliveries.settle_start_dispatch(*delivery_key);
+        // It also raises the sender's watermark (#2501), and unpins the entry
+        // only once that watermark covers it.
+        Event::StartInstanceDispatchSettled {
+            delivery_key,
+            low_watermark,
+            ..
+        } => {
+            use crate::state::start_dispatch_dedup::{raise, settles};
+            let sender = crate::partition_of(*delivery_key);
+            let watermark = raise(
+                state
+                    .start_dispatch_watermarks
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or(0),
+                *low_watermark,
+            );
+            if watermark != 0 {
+                state.start_dispatch_watermarks.insert(sender, watermark);
+            }
+            if settles(*delivery_key, *low_watermark, watermark) {
+                state.routed_deliveries.settle_start_dispatch(*delivery_key);
+            }
         }
         // A Raft applied-entry record (#1405): state-neutral bookkeeping the
         // replay loop folds into the engine's `raft_applied` (see
