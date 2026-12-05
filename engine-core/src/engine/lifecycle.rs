@@ -114,7 +114,12 @@ impl Engine {
             let delivery_key = self.mint_key();
             // #2404: retained until acknowledged only past the replicated
             // `start-dispatch-ack-v1` latch (the rolling-upgrade boundary).
-            let ack_protocol = self.start_dispatch_ack_active(log);
+            let plan = super::start_dispatch::dispatch_plan(
+                self.start_dispatch_ack_envelope,
+                self.state.start_dispatch_ack_latched,
+            );
+            self.record_start_dispatch_latch(log, plan.record_activation);
+            let ack_protocol = plan.ack_protocol;
             self.emit(
                 log,
                 Event::StartInstanceDispatched {
