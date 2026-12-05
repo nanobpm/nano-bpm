@@ -4215,6 +4215,12 @@ pub struct ServerImpl {
     /// committed in partition 0's outbox (#2486), for the release-delay
     /// metric. Leader-local and advisory only: it never gates delivery.
     release_owed_since: Arc<std::sync::Mutex<ReleaseDelayTracker>>,
+    /// Serializes whole release-outbox drain passes (#2486 review): the
+    /// retry loop and the abort/recovery callers each snapshot the outbox
+    /// and feed it to [`ReleaseDelayTracker::observe`], so overlapping passes
+    /// could apply an older snapshot after a newer one. Independent of
+    /// `deploy_pipeline`, so a saturated pipeline never holds a release back.
+    release_drain: Arc<tokio::sync::Mutex<()>>,
     /// The partition-0 leader term whose release watermarks were last swept
     /// to partitions this node does not host (#2447 review).
     /// The deployment-log reconciler's state (#2284).
@@ -5279,6 +5285,7 @@ impl ServerImpl {
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
             release_owed_since: Arc::new(std::sync::Mutex::new(ReleaseDelayTracker::default())),
+            release_drain: Arc::new(tokio::sync::Mutex::new(())),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
@@ -22935,6 +22942,12 @@ impl ServerImpl {
     /// proposal per tick and is retried on the next one until it is back.
     /// Returns the number of records acknowledged.
     async fn drain_resource_deletion_release_outbox(&self) -> usize {
+        // One pass at a time, so tracker observations stay in snapshot order.
+        let _pass = self.release_drain.lock().await;
+        self.drain_resource_deletion_release_outbox_pass().await
+    }
+
+    async fn drain_resource_deletion_release_outbox_pass(&self) -> usize {
         let handle = if self.leads_deployment_partition() {
             self.engine_handle_for(0)
         } else {
@@ -28692,17 +28705,26 @@ impl ServerImpl {
     /// too, so an attempt a crash left open must still be aborted.
     fn spawn_deployment_log_reconciler(&self) {
         let reconcile_logs = raft_enabled() && self.engine.partition_count() >= 2;
+        self.spawn_background_reconcilers(DEPLOYMENT_LOG_RECONCILE_INTERVAL, reconcile_logs);
+    }
+
+    /// Spawns the reconcile tick loop and, independently, the committed
+    /// fence-release retry loop (#2486 review), so a reconcile pass waiting
+    /// on the deploy pipeline can never hold back a retry after a target
+    /// recovers. The single production registration; tests drive it directly.
+    fn spawn_background_reconcilers(
+        &self,
+        interval: std::time::Duration,
+        reconcile_logs: bool,
+    ) -> [tokio::task::JoinHandle<()>; 2] {
         let server = self.clone();
-        tokio::spawn(async move {
+        let tick = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
+                tokio::time::sleep(interval).await;
                 server.reconciler_tick(reconcile_logs).await;
             }
         });
-        // #2486 review: committed fence releases are retried on their own
-        // loop, so a reconcile pass waiting on the deploy pipeline can never
-        // hold back a retry after a target recovers.
-        self.spawn_release_retry_loop(DEPLOYMENT_LOG_RECONCILE_INTERVAL);
+        [tick, self.spawn_release_retry_loop(interval)]
     }
 
     /// The independent committed-fence-release retry loop (#2486): drains the
@@ -42297,28 +42319,53 @@ mod clustered_startup_tests {
         // Saturate the pipeline, and park a reconcile pass on it: the
         // release retry must not wait behind either.
         let busy = server.deploy_pipeline.clone().lock_owned().await;
-        let parked = {
-            let server = server.clone();
-            tokio::spawn(async move { server.reconciler_tick(true).await })
-        };
-        tokio::task::yield_now().await;
-        // Drive the production retry loop (no direct drain call), so removing
-        // the spawn or re-coupling it to the reconcile pass turns this red.
-        let retry = server.spawn_release_retry_loop(std::time::Duration::from_millis(10));
+        // Drive the production registration (no direct drain or retry-loop
+        // call), so dropping the retry loop from it, or re-coupling it to the
+        // reconcile tick, turns this red.
+        let loops = server.spawn_background_reconcilers(std::time::Duration::from_millis(10), true);
         let lifted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while fenced_on(&server, 1, k).await.is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
-        retry.abort();
+        for l in &loops {
+            l.abort();
+        }
         assert!(
             lifted.is_ok(),
             "a committed release must not wait for a free deploy pipeline"
         );
+        assert!(
+            server.deploy_pipeline.try_lock().is_err(),
+            "the fence lifted while the pipeline stayed held"
+        );
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
         drop(busy);
-        parked.abort();
+    }
+
+    /// #2486 review: drain passes are serialized, so a pass started while
+    /// another is in flight waits for it instead of interleaving its outbox
+    /// snapshot (and tracker observation) with the other's.
+    #[tokio::test]
+    async fn release_drain_passes_are_serialized() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let in_flight = server.release_drain.clone().lock_owned().await;
+        let second = {
+            let server = server.clone();
+            tokio::spawn(async move { server.drain_resource_deletion_release_outbox().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "overlapping pass must wait");
+        drop(in_flight);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), second).await;
+        assert!(matches!(done, Ok(Ok(0))));
     }
 
     /// #2486 review: only an ack that emitted `ResourceDeletionReleaseAcked`
