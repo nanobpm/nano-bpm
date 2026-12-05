@@ -123,3 +123,49 @@ fn resource_deletion_fence_step_exact() {
     kani::cover!(step == FenceStep::AlreadyFenced);
     kani::cover!(step == FenceStep::Fence);
 }
+
+/// The durable `deleteHistory` cleanup intent (#2280, #2306, #2487), over all
+/// four resource kinds (and an unclassified key), any live-instance count and
+/// both flag values: the intent is recorded iff the deletion is committed,
+/// asked for it and the kind has deletable history (process, DRD); it is never
+/// recorded for a form or generic resource, nor for a process definition
+/// that still has live instances (no live instance is ever targeted). The
+/// applier predicate agrees with the deciding command on every committed
+/// deletion. `cover!`s keep the recorded case non-vacuous for both history
+/// kinds and the not-recorded case for every reason.
+#[kani::proof]
+fn resource_deletion_cleanup_intent_iff_committed() {
+    let tag: u8 = kani::any();
+    kani::assume(tag < 5);
+    let kind = match tag {
+        0 => None,
+        1 => Some(DeletedResourceKind::Process),
+        2 => Some(DeletedResourceKind::DecisionRequirements),
+        3 => Some(DeletedResourceKind::Form),
+        _ => Some(DeletedResourceKind::Resource),
+    };
+    let live: usize = kani::any();
+    let delete_history: bool = kani::any();
+    let committed = deletion_step(kind, live) == DeletionStep::Delete;
+    let intent = deletion_records_cleanup_intent(kind, live, delete_history);
+    let history_kind = matches!(
+        kind,
+        Some(DeletedResourceKind::Process) | Some(DeletedResourceKind::DecisionRequirements)
+    );
+    assert!(intent == (committed && delete_history && history_kind));
+    assert!(!(intent && kind == Some(DeletedResourceKind::Process) && live > 0));
+    if let Some(k) = kind {
+        if committed {
+            assert!(intent == records_cleanup_intent(k, delete_history));
+        }
+        assert!(!records_cleanup_intent(k, false));
+    }
+    kani::cover!(intent && kind == Some(DeletedResourceKind::Process));
+    kani::cover!(intent && kind == Some(DeletedResourceKind::DecisionRequirements));
+    kani::cover!(!intent && delete_history && kind == Some(DeletedResourceKind::Form));
+    kani::cover!(!intent && delete_history && kind == Some(DeletedResourceKind::Resource));
+    kani::cover!(
+        !intent && delete_history && kind == Some(DeletedResourceKind::Process) && live > 0
+    );
+    kani::cover!(!intent && delete_history && kind.is_none());
+}
