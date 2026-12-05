@@ -27,7 +27,7 @@
 // copying it.
 //
 // Usage:
-//   node scripts/intermittent-tests.mjs run --repo OWNER/NAME --run-id ID [--dry-run]
+//   node scripts/intermittent-tests.mjs run --repo OWNER/NAME --run-id ID [--drain-days N] [--dry-run]
 //   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since YYYY-MM-DD [--workflow NAME] [--dry-run]
 //   node scripts/intermittent-tests.mjs list --repo OWNER/NAME
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
@@ -159,34 +159,99 @@ function xmlAttrs(tag) {
 /**
  * Failing test cases in a JUnit XML report (nextest `[profile.*.junit]`,
  * `node --test --test-reporter=junit`). A `<testcase>` failed when it has a
- * `<failure>` or `<error>` child. nextest names a case by `classname` = binary
- * id and `name` = test path; node:test sets `file` on the case.
+ * `<failure>` or `<error>` child.
+ * - nextest: the report is `<testsuites name="nextest-run">` (or the classname
+ *   is a `crate::target` binary id); the case is `classname` = binary id and
+ *   `name` = test path — the same identity and fields as `parseNextestLog`,
+ *   including library binaries whose id has no `::`.
+ * - node:test: nested `describe`s become nested `<testsuite>`s; the name joins
+ *   that ancestry with " > ", the same identity as `parseNodeTapLog`.
  */
 export function parseJunit(xml) {
   const out = new Map();
-  const re = /<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g;
-  for (const m of xml.matchAll(re)) {
-    const body = m[3] ?? "";
-    if (!/<(failure|error)\b/.test(body)) continue;
-    const a = xmlAttrs(m[1]);
-    const nextest = a.classname && a.classname.includes("::") && !a.file;
-    const name = nextest ? `${a.classname} ${a.name}` : a.classname && a.classname !== a.name && !a.file ? `${a.classname} > ${a.name}` : a.name;
-    const file = a.file ? relativeTestFile(a.file) : null;
-    if (!out.has(name)) {
-      out.set(
-        name,
-        nextest
-          ? { name, framework: "nextest", binary: a.classname, test: a.name, file: null }
-          : { name, framework: "junit", file },
-      );
+  const nextestReport = /<testsuites\b[^>]*\bname\s*=\s*["']nextest-run["']/.test(xml);
+  const suites = [];
+  const re = /<(\/?)(testsuite|testcase)\b([^>]*?)(\/?)>/g;
+  let m;
+  while ((m = re.exec(xml))) {
+    const [, close, tag, attrText, selfClose] = m;
+    if (tag === "testsuite") {
+      if (close) suites.pop();
+      else if (!selfClose) suites.push(xmlAttrs(attrText).name ?? "");
+      continue;
     }
+    if (close) continue;
+    let body = "";
+    if (!selfClose) {
+      const end = xml.indexOf("</testcase>", re.lastIndex);
+      body = end < 0 ? xml.slice(re.lastIndex) : xml.slice(re.lastIndex, end);
+      if (end >= 0) re.lastIndex = end + "</testcase>".length;
+    }
+    if (!/<(failure|error)\b/.test(body)) continue;
+    const a = xmlAttrs(attrText);
+    const nextest = !a.file && !!a.classname && (nextestReport || a.classname.includes("::"));
+    let t;
+    if (nextest) {
+      const name = `${a.classname} ${a.name}`;
+      t = { name, framework: "nextest", binary: a.classname, test: a.name, file: null };
+    } else if (a.file) {
+      const name = [...suites.filter(Boolean), a.name].join(" > ");
+      t = { name, framework: "junit", file: relativeTestFile(a.file) };
+    } else {
+      const name = a.classname && a.classname !== a.name ? `${a.classname} > ${a.name}` : a.name;
+      t = { name, framework: "junit", file: null };
+    }
+    if (!out.has(t.name)) out.set(t.name, t);
   }
   return [...out.values()];
 }
 
-/** Every failing test found in a log (nextest and node:test formats). */
+/** Failing tests in plain `cargo test` output (`test a::b ... FAILED`). */
+export function parseCargoTestLog(log) {
+  const out = new Map();
+  for (const raw of log.split("\n")) {
+    const m = stripLogPrefix(raw).match(/^\s*test (\S+) \.\.\. FAILED\s*$/);
+    if (m && !out.has(m[1])) out.set(m[1], { name: m[1], framework: "cargo", binary: null, test: m[1], file: null });
+  }
+  return [...out.values()];
+}
+
+const stripAnsi = (s) => s.replace(/\u001b\[[0-9;]*m/g, "");
+
+/**
+ * Failing tests in node:test's `spec` reporter output (Node 24's default on a
+ * TTY-less run with --test-reporter=spec). Its closing `✖ failing tests:`
+ * section lists each failure as `test at <file>:<l>:<c>` then `✖ <name> (<ms>)`.
+ */
+export function parseNodeSpecLog(log, { repoRoot } = {}) {
+  const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
+  const out = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const at = lines[i].match(/^\s*test at (.+?):\d+:\d+\s*$/);
+    if (!at) continue;
+    const n = (lines[i + 1] ?? "").match(/^\s*\u2716 (.*?)(?: \([\d.]+m?s\))?\s*$/);
+    if (!n) continue;
+    const name = n[1];
+    if (!out.has(name)) out.set(name, { name, framework: "node", file: relativeTestFile(at[1], repoRoot) });
+  }
+  return [...out.values()];
+}
+
+/** Failing tests in Vitest output (` FAIL  <file> > <suite> > <test>`). */
+export function parseVitestLog(log) {
+  const out = new Map();
+  for (const raw of log.split("\n")) {
+    const m = stripAnsi(stripLogPrefix(raw)).match(/^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)\s+>\s+(.+?)\s*$/);
+    if (!m) continue;
+    const name = `${m[1]} > ${m[2]}`;
+    if (!out.has(name)) out.set(name, { name, framework: "vitest", file: m[1] });
+  }
+  return [...out.values()];
+}
+
+/** Every failing test found in a log (nextest, cargo test, node:test TAP/spec, Vitest). */
 export function parseLog(log, opts) {
-  return [...parseNextestLog(log), ...parseNodeTapLog(log, opts)];
+  return [...parseNextestLog(log), ...parseCargoTestLog(log), ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +274,7 @@ const stem = (path) => basename(path).replace(/\.(test|spec)(?=\.)/, "").replace
 export function subjectStems(t) {
   const stems = new Set();
   if (t.file) stems.add(stem(t.file));
-  if (t.framework === "nextest") {
+  if (t.framework === "nextest" || t.framework === "cargo") {
     const kind = t.binary?.split("::")[1];
     if (kind) {
       const target = kind.replace(/^(bin|test|bench|example)\//, "");
@@ -231,8 +296,21 @@ export function subjectStems(t) {
  * head commit). Returns { intermittent, reason }.
  */
 export function classify(t, changedFiles) {
+  if (!Array.isArray(changedFiles)) throw new Error("classify: the change's changed files are unknown; refusing to classify without evidence");
   const stems = subjectStems(t);
-  for (const f of changedFiles ?? []) {
+  const rust = t.framework === "nextest" || t.framework === "cargo";
+  // A unit test (lib or bin target, or plain `cargo test` with no binary id)
+  // may live in an inline `mod tests` of the crate root; tie it to that root.
+  const kind = t.binary?.includes("::") ? t.binary.split("::")[1] : null;
+  const roots = !rust
+    ? []
+    : kind === null
+      ? ["src/main.rs", "src/lib.rs"]
+      : kind.startsWith("bin/")
+        ? ["src/main.rs", `src/bin/${kind.slice(4)}.rs`]
+        : [];
+  for (const f of changedFiles) {
+    if (roots.some((r) => f === r || f.endsWith(`/${r}`))) return { intermittent: false, reason: `change touches ${f}, the crate root of an inline test module` };
     if (t.file && f === t.file) return { intermittent: false, reason: `change touches the test file ${f}` };
     const s = stem(f).replace(/-/g, "_");
     for (const x of stems) {
@@ -240,7 +318,7 @@ export function classify(t, changedFiles) {
     }
     // A Rust module directory (`engine/join_guard/mod.rs` or `join_guard/foo.rs`).
     for (const dir of f.split("/").slice(0, -1)) {
-      if (stems.has(dir) && !GENERIC.has(dir) && t.framework === "nextest" && (t.test ?? "").split("::").includes(dir))
+      if (stems.has(dir) && !GENERIC.has(dir) && rust && (t.test ?? "").split("::").includes(dir))
         return { intermittent: false, reason: `change touches ${f}, in the test's module` };
     }
   }
@@ -351,15 +429,13 @@ function junitFromArtifacts(repo, id) {
 }
 
 function changedFiles(repo, run) {
+  // No try/catch: an unavailable diff is not evidence that the change is
+  // unrelated, so the run fails loudly instead of classifying everything.
   const pr = run.pull_requests?.[0];
-  try {
-    if (pr?.base?.sha) {
-      return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", "[.files[].filename]"]);
-    }
-    return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", "[.files[].filename]"]);
-  } catch {
-    return [];
+  if (pr?.base?.sha) {
+    return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", "[.files[].filename]"]);
   }
+  return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", "[.files[].filename]"]);
 }
 
 function trackedIssues(repo) {
@@ -436,7 +512,19 @@ function main(argv) {
   if (!o.repo) throw new Error("--repo OWNER/NAME is required");
   if (o.cmd === "run") {
     if (!o.runId) throw new Error("--run-id is required");
-    processRun(o.repo, o.runId, { dryRun: o.dryRun });
+    const issues = trackedIssues(o.repo);
+    processRun(o.repo, o.runId, { dryRun: o.dryRun, issues });
+    // Drain: the per-repo concurrency group keeps only one pending watcher, so
+    // a burst of failures can cancel some. Each watcher re-processes recent
+    // failed runs; the upsert is idempotent (a listed run is a no-op).
+    if (o.drainDays) {
+      const since = new Date(Date.now() - Number(o.drainDays) * 86400000).toISOString().slice(0, 10);
+      const ids = ghJson(["run", "list", "-R", o.repo, "--status", "failure", "--limit", "100", "--created", `>=${since}`, "--json", "databaseId"]).map((r) => r.databaseId).reverse();
+      for (const id of ids) {
+        if (String(id) === String(o.runId) || issues.some((i) => String(i.body ?? "").includes(`/actions/runs/${id}`))) continue;
+        processRun(o.repo, id, { dryRun: o.dryRun, issues });
+      }
+    }
   } else if (o.cmd === "backfill") {
     if (!o.since) throw new Error("--since YYYY-MM-DD is required");
     const args = ["run", "list", "-R", o.repo, "--status", "failure", "--limit", "1000", "--created", `>=${o.since}`, "--json", "databaseId"];

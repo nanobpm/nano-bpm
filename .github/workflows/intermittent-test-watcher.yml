@@ -69,7 +69,9 @@ permissions:
 jobs:
   track:
     name: track failing tests
-    if: github.event_name == 'workflow_call' || github.event.workflow_run.conclusion == 'failure'
+    # A reusable workflow keeps the CALLER's event_name, so detect a call by
+    # its explicit run-id input; processRun checks the run actually failed.
+    if: inputs.run-id != '' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -77,7 +79,8 @@ jobs:
       issues: write
     concurrency:
       # Serialise per repository: two failed runs of the same test must not
-      # both create an issue for it.
+      # both create an issue for it. Only one pending job survives a burst, so
+      # every watcher also drains recent failed runs (--drain-days).
       group: intermittent-test-watcher-${{ github.repository }}
       cancel-in-progress: false
     steps:
@@ -98,4 +101,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ inputs.run-id || github.event.workflow_run.id }}
-        run: node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID"
+        run: node scripts/intermittent-tests.mjs run --repo "$REPO" --run-id "$RUN_ID" --drain-days 2

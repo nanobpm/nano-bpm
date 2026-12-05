@@ -220,3 +220,72 @@ test("every test-running workflow is watched (or explicitly excluded)", () => {
     assert.ok(exists, `watched workflow "${name}" does not exist`);
   }
 });
+
+// --- Review round 2 (https://github.com/nanobpm/nano-bpm/pull/2532) ---
+
+test("JUnit: node:test nested suites keep the same `suite > leaf` identity as TAP", () => {
+  const xml = `<testsuites><testsuite name="outer"><testsuite name="inner">
+    <testcase name="leaf fails" classname="test" file="/home/runner/work/r/r/git.test.mjs"><failure/></testcase>
+  </testsuite></testsuite>
+  <testsuite name="other"><testcase name="leaf fails" classname="test" file="/home/runner/work/r/r/git.test.mjs"><failure/></testcase></testsuite></testsuites>`;
+  assert.deepEqual(
+    parseJunit(xml).map((t) => t.name),
+    ["outer > inner > leaf fails", "other > leaf fails"],
+  );
+});
+
+test("JUnit: nextest library binaries (no `::`) keep the nextest identity of the log parser", () => {
+  const xml = `<testsuites name="nextest-run"><testsuite name="nanobpmn-engine-core">
+    <testcase name="engine::join_guard::tests::ready" classname="nanobpmn-engine-core"><failure/></testcase></testsuite></testsuites>`;
+  const fromLog = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core engine::join_guard::tests::ready");
+  assert.deepEqual(parseJunit(xml), fromLog);
+});
+
+test("logs: cargo test, node spec reporter and vitest failures are collected", () => {
+  const cargo = [
+    "test engine::tests::ok ... ok",
+    "test engine::join_guard::tests::ready ... FAILED",
+    "failures:",
+    "    engine::join_guard::tests::ready",
+  ].join("\n");
+  assert.deepEqual(parseLog(cargo), [
+    { name: "engine::join_guard::tests::ready", framework: "cargo", binary: null, test: "engine::join_guard::tests::ready", file: null },
+  ]);
+  const spec = [
+    "\u2714 passes (1.2ms)",
+    "\u2716 failing tests:",
+    "",
+    "test at /home/runner/work/r/r/scripts/a.test.mjs:12:1",
+    "\u2716 a breaks (3.1ms)",
+    "  AssertionError: x",
+  ]
+    .map((l) => P + l)
+    .join("\n");
+  assert.deepEqual(parseLog(spec), [{ name: "a breaks", framework: "node", file: "scripts/a.test.mjs" }]);
+  const vitest = P + "\u001b[31m FAIL \u001b[39m src/lib/x.test.ts > suite > does it";
+  assert.deepEqual(parseLog(vitest), [{ name: "src/lib/x.test.ts > suite > does it", framework: "vitest", file: "src/lib/x.test.ts" }]);
+});
+
+test("classify: an inline unit-test module is tied to its crate root (main.rs / lib.rs)", () => {
+  const bin = parseNextestLog(
+    "FAIL [ 1.0s] nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server clustered_startup_tests::idle_tick",
+  )[0];
+  assert.equal(classify(bin, ["server/src/main.rs"]).intermittent, false);
+  const lib = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core engine::x::tests::y")[0];
+  assert.equal(classify(lib, ["engine-core/src/lib.rs"]).intermittent, false);
+  const cargo = parseLog("test engine::x::tests::y ... FAILED")[0];
+  assert.equal(classify(cargo, ["engine-core/src/engine/x.rs"]).intermittent, false);
+  assert.equal(classify(cargo, ["engine-core/src/lib.rs"]).intermittent, false);
+});
+
+test("classify: unknown changed files (null) fail closed", () => {
+  assert.throws(() => classify(T, null), /changed files/);
+});
+
+test("watcher: an explicit run-id input runs the job whatever the caller's event, and runs drain missed failures", () => {
+  const wf = readFileSync(join(root, ".github/workflows/intermittent-test-watcher.yml"), "utf8");
+  assert.doesNotMatch(wf, /github\.event_name == 'workflow_call'/);
+  assert.match(wf, /inputs\.run-id != ''/);
+  assert.match(wf, /--drain-days/);
+  assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--drain-days", "2"]).drainDays, "2");
+});
