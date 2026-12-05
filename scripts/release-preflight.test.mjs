@@ -124,6 +124,24 @@ test("the v0.16.0 regression: unset plugin-release App credentials are caught", 
   assert.ok(names.includes("secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY@gateway-release"), names.join());
 });
 
+test("quoted secrets: inherit fails closed", () => {
+  for (const v of ['"inherit"', "'inherit'", "INHERIT"]) {
+    const { unresolvable } = workflowCredentials(`jobs:\n  a:\n    uses: o/r/.github/workflows/x.yml@main\n    secrets: ${v}\n`);
+    assert.equal(unresolvable.length, 1, v);
+  }
+});
+
+test("contexts and names are case-insensitive", () => {
+  const yml = "jobs:\n  a:\n    env:\n      A: ${{ SECRETS.key }}\n      B: ${{ secrets.github_token }}\n      C: ${{ Vars.v1 }}\n      D: ${{ SECRETS['X'] }}\n";
+  const { refs, unresolvable } = workflowCredentials(yml);
+  assert.deepEqual(refs.map((r) => `${r.kind}.${r.name}`), ["secrets.KEY", "vars.V1"]);
+  assert.equal(unresolvable.length, 1);
+  const S = (...n) => new Set(n);
+  const req = requiredCredentials({ "x.yml": yml });
+  const avail = { repo: { vars: S("v1"), secrets: S("KEY") }, org: { vars: S(), secrets: S() }, env: new Map() };
+  assert.deepEqual(missingCredentials(req, avail), []);
+});
+
 // CI guard: every vars./secrets. mention in a release workflow must be visible
 // to the derivation, so a new credential can never be silently missed.
 test("every release workflow's credentials are statically derivable", () => {
@@ -139,7 +157,7 @@ test("every release workflow's credentials are statically derivable", () => {
     for (let i = 0; i < raws.length; i++) {
       if (/#\s*release-preflight:\s*optional\b/.test(raws[i])) continue;
       const code = codes[i];
-      raw += [...code.matchAll(/\b(vars|secrets)\.(?!GITHUB_TOKEN\b)[A-Za-z_]/g)].length;
+      raw += [...code.matchAll(/(?<![\w.-])(vars|secrets)\.(?!GITHUB_TOKEN\b)[A-Za-z_]/gi)].length;
     }
     assert.equal(refs.length, raw, `${file}: a vars./secrets. reference escaped the derivation`);
   }

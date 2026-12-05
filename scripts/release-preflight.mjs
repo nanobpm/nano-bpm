@@ -194,10 +194,11 @@ export function workflowCredentials(yml) {
   const refs = [];
   for (let i = 0; i < lines.length; i++) {
     const line = inBlock[i] ? lines[i] : stripComment(lines[i]);
-    if (/\b(vars|secrets)\s*\[/.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line)) {
+    if (/\b(vars|secrets)\s*\[/i.test(line) || /toJSON\(\s*(vars|secrets)\s*\)/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });
     }
-    if (/^\s*secrets:\s*inherit\s*$/.test(line)) {
+    // Quoted `"inherit"` / `'inherit'` are the same YAML scalar.
+    if (/^\s*secrets:\s*(["']?)inherit\1\s*$/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "secrets: inherit (names not visible)" });
     }
     // An expression split across lines (folded scalar) cannot be read per
@@ -208,10 +209,14 @@ export function workflowCredentials(yml) {
     // A reference the workflow deliberately tolerates being unset (it guards
     // on it) opts out with a trailing `# release-preflight: optional` marker.
     if (OPTIONAL_MARKER.test(lines[i])) continue;
-    for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
-      if (m[1] === "secrets" && BUILTIN_SECRETS.has(m[2])) continue;
+    // Contexts and credential names are case-insensitive in GitHub Actions
+    // (names are stored upper-case): normalise both so `SECRETS.key` matches.
+    for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\.([A-Za-z_][A-Za-z0-9_]*)/gi)) {
+      const kind = m[1].toLowerCase();
+      const name = m[2].toUpperCase();
+      if (kind === "secrets" && BUILTIN_SECRETS.has(name)) continue;
       const j = jobOfLine[i];
-      refs.push({ kind: m[1], name: m[2], job: j, environment: j ? (envOfJob.get(j) ?? null) : null, line: i + 1 });
+      refs.push({ kind, name, job: j, environment: j ? (envOfJob.get(j) ?? null) : null, line: i + 1 });
     }
   }
   return { refs, unresolvable };
@@ -240,7 +245,8 @@ export function requiredCredentials(workflows) {
  * names; a job without one sees the repo's and the org's.
  */
 export function missingCredentials(required, available) {
-  const has = (scope, kind, name) => Boolean(scope && scope[kind] && scope[kind].has(name));
+  const has = (scope, kind, name) =>
+    Boolean(scope && scope[kind] && [...scope[kind]].some((n) => n.toUpperCase() === name.toUpperCase()));
   return required.filter((r) => {
     if (has(available.repo, r.kind, r.name) || has(available.org, r.kind, r.name)) return false;
     if (r.environment && has(available.env.get(r.environment), r.kind, r.name)) return false;
