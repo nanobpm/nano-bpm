@@ -320,4 +320,9 @@ test("whole-context use with any function spelling fails closed", () => {
   }
   const ok = workflowCredentials("jobs:\n  a:\n    env:\n      K: ${{ secrets.K }}\n      V: ${{ vars . X }}\n");
   assert.equal(ok.unresolvable.length, 0);
+  // `vars`/`secrets` inside a string literal is data, not a context reference.
+  for (const e of ["contains(github.head_ref, 'secrets')", "format('it''s vars {0}', github.ref)"]) {
+    const lit = workflowCredentials(`jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`);
+    assert.equal(lit.unresolvable.length, 0, e);
+  }
 });

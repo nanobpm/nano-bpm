@@ -101,7 +101,9 @@ function scanLine(line) {
  */
 function wholeContextUse(line) {
   for (const m of line.matchAll(/\$\{\{([\s\S]*?)(?:\}\}|$)/g)) {
-    if (/(?<![\w.-])(vars|secrets)\b(?!\s*\.\s*[A-Za-z_])(?!\s*\[)/i.test(m[1])) return true;
+    // String literals ('...' with '' escapes) are data, not context references.
+    const expr = m[1].replace(/'(?:[^']|'')*'/g, "''");
+    if (/(?<![\w.-])(vars|secrets)\b(?!\s*\.\s*[A-Za-z_])(?!\s*\[)/i.test(expr)) return true;
   }
   return false;
 }
