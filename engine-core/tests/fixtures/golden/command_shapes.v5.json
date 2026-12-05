@@ -131,6 +131,7 @@
   "DeleteProcessInstanceHistory",
   "DeleteProcessInstanceHistory.instance_key",
   "DeleteResource",
+  "DeleteResource.attempt",
   "DeleteResource.distributed",
   "DeleteResource.resource_key",
   "DeployBundle",

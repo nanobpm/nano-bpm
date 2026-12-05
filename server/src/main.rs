@@ -20137,6 +20137,35 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        self.apply_partition_command_inner(key, command, operation_reference, false)
+            .await
+    }
+
+    /// [`apply_partition_command_ref`](Self::apply_partition_command_ref)
+    /// that FAILS (503) when the non-Raft journal write never became
+    /// durable (#2447 review): `Commit::wait` resolves even when the writer
+    /// vanished without persisting, so a caller that releases another
+    /// partition's fence, or drops an outbox entry, on success must use this
+    /// funnel — a non-durable success would let the side effect outrun the
+    /// logged write and be lost on restart. Under Raft the replicated
+    /// barrier already guarantees durability.
+    async fn apply_partition_command_durable_ref(
+        &self,
+        key: Key,
+        command: Command,
+        operation_reference: Option<i64>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        self.apply_partition_command_inner(key, command, operation_reference, true)
+            .await
+    }
+
+    async fn apply_partition_command_inner(
+        &self,
+        key: Key,
+        command: Command,
+        operation_reference: Option<i64>,
+        require_durable: bool,
+    ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
         if self.raft_replicated() {
             // `propose_partition_command` already awaits the durable barrier and
             // drives routing / job-sojourn / ad-hoc side effects on the replicated
@@ -20163,7 +20192,16 @@ impl ServerImpl {
         // Raft. The barrier is awaited here, so — like the Raft path — a ready
         // barrier is handed back and a caller's own `commit.wait()` is a harmless
         // no-op.
-        commit.wait().await;
+        if require_durable {
+            if !commit.wait_durable().await {
+                return Err((
+                    503,
+                    "the partition journal write did not become durable".to_string(),
+                ));
+            }
+        } else {
+            commit.wait().await;
+        }
         self.spawn_routing_if_needed(&events, operation_reference);
         self.observe_job_sojourn(&events, now_millis());
         self.record_adhoc_events(&events);
@@ -22356,7 +22394,14 @@ impl ServerImpl {
                         .map_err(|e| (e.problem_kind().status(), e.to_string()))
                 })
                 .await?;
-            commit.wait().await;
+            // A non-durable write must not report success (#2447 review):
+            // the abort's caller then releases other partitions' fences.
+            if !commit.wait_durable().await {
+                return Err((
+                    503,
+                    "the deployment partition journal write did not become durable".to_string(),
+                ));
+            }
             Ok(evs)
         };
         bounded_deletion_copy(0, write_forward_timeout(), apply).await
@@ -23037,7 +23082,7 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        self.apply_partition_command_ref(
+        self.apply_partition_command_durable_ref(
             key,
             // The cleanup intent is read from partition 0 only (#2280), so
             // the per-partition copies never carry it.
@@ -23071,7 +23116,7 @@ impl ServerImpl {
         // attempt (#2447 review), which recovers a fence whose own release
         // was lost; a legacy attempt-less release stays the legacy release.
         let command = nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt);
-        self.apply_partition_command_ref(key, command, operation_reference)
+        self.apply_partition_command_durable_ref(key, command, operation_reference)
             .await
             .map(|_| ())
     }
@@ -77227,6 +77272,80 @@ mod resource_deletion_tests {
                 "partition {p}: fenced={fenced} deleted={deleted}"
             );
         }
+    }
+
+    /// #2447 review: a deletion-protocol write that never became durable
+    /// (the journal writer is gone) must FAIL, never report success.
+    /// `Commit::wait` resolves either way, so a funnel that waited with it
+    /// would let an abort release other partitions' fences, or a target
+    /// release drop its outbox entry, ahead of a write a restart loses.
+    /// Covers every deletion funnel: the deployment partition (abort/ack),
+    /// the target fence/release copy, and the target delete copy.
+    #[tokio::test]
+    async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-2447-nondurable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+        let (writer, recovery) =
+            SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        deploy(&server, model("nondurable", false, "e")).await;
+        let def = definition_key(&server, "nondurable", 1).await;
+        for p in 0..2u64 {
+            server
+                .engine_handle_for(p)
+                .expect("single node hosts all")
+                .with(|j| j.kill_writer())
+                .await;
+        }
+        let err = server
+            .apply_resource_deletion_fence_local(1, def, false, 1, None)
+            .await
+            .expect_err("a non-durable fence must not succeed");
+        assert_eq!(err.0, 503, "{err:?}");
+        let err = server
+            .apply_resource_deletion_fence_local(1, def, true, 1, None)
+            .await
+            .expect_err("a non-durable release must not be acknowledged");
+        assert_eq!(err.0, 503, "{err:?}");
+        let err = server
+            .apply_resource_deletion_local(
+                1,
+                def,
+                nanobpmn_engine_core::DeletedResourceKind::Process,
+                None,
+            )
+            .await
+            .expect_err("a non-durable delete copy must not succeed");
+        assert_eq!(err.0, 503, "{err:?}");
+        let err = server
+            .apply_on_deploy_partition(Command::BeginResourceDeletion { resource_key: def }, None)
+            .await
+            .expect_err("a non-durable deployment-partition write must not succeed");
+        assert_eq!(err.0, 503, "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1954 review: the request's `operationReference` is stamped on the
