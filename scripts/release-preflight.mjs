@@ -42,11 +42,34 @@ export const OPTIONAL_MARKER = /#\s*release-preflight:\s*optional\b/;
 /** Release workflows: the files the derivation covers. */
 export const RELEASE_WORKFLOW_RE = /^(release|publish)-.*\.ya?ml$/;
 
-/** Strip YAML comments: whole comment lines and ` # …` trailers. */
-function stripComment(line) {
-  if (/^\s*#/.test(line)) return "";
-  return line.replace(/\s+#.*$/, "");
+/**
+ * Strip a YAML comment: a `#` at line start or after whitespace, OUTSIDE a
+ * quoted scalar. A `#` inside '…' or "…" is content (it must not hide a
+ * reference that follows it on the same line).
+ */
+export function stripComment(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q === "'") {
+      if (c === "'") {
+        if (line[i + 1] === "'") i++;
+        else q = null;
+      }
+    } else if (q === '"') {
+      if (c === "\\") i++;
+      else if (c === '"') q = null;
+    } else if (c === "'" || c === '"') {
+      q = c;
+    } else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).replace(/\s+$/, "");
+    }
+  }
+  return line;
 }
+
+/** A mapping value that opens a block scalar (`key: |`, `key: >-`, `- run: |2`). */
+const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?[^\s#'"][^:]*:\s*[|>][-+0-9]*\s*$/;
 
 const indentOf = (line) => line.match(/^ */)[0].length;
 
@@ -66,13 +89,23 @@ export function workflowCredentials(yml) {
   let inJobs = false;
   let job = null;
   let jobIndent = null;
+  let blockIndent = null; // indent of the key owning the block scalar we are inside
   for (let i = 0; i < lines.length; i++) {
+    if (blockIndent !== null) {
+      // Inside a block scalar body: its text is never YAML structure.
+      if (lines[i].trim() === "" || indentOf(lines[i]) > blockIndent) {
+        jobOfLine[i] = job;
+        continue;
+      }
+      blockIndent = null;
+    }
     const line = stripComment(lines[i]);
     if (line.trim() === "") {
       jobOfLine[i] = job;
       continue;
     }
     const ind = indentOf(line);
+    const opensBlock = BLOCK_SCALAR_RE.test(line);
     if (ind === 0) {
       inJobs = /^jobs:\s*$/.test(line);
       job = null;
@@ -99,6 +132,13 @@ export function workflowCredentials(yml) {
               }
             }
           }
+          if (/^[|>]/.test(value)) {
+            unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: `block-scalar environment for job ${job}` });
+            envOfJob.set(job, null);
+            jobOfLine[i] = job;
+            if (opensBlock) blockIndent = ind;
+            continue;
+          }
           value = value.replace(/^(['"])(.*)\1$/, "$2");
           if (!value || value.includes("${{")) {
             unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: `dynamic environment for job ${job}` });
@@ -110,6 +150,7 @@ export function workflowCredentials(yml) {
       }
     }
     jobOfLine[i] = job;
+    if (opensBlock) blockIndent = ind;
   }
   // Pass 2: collect references.
   const refs = [];
@@ -120,6 +161,11 @@ export function workflowCredentials(yml) {
     }
     if (/^\s*secrets:\s*inherit\s*$/.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "secrets: inherit (names not visible)" });
+    }
+    // An expression split across lines (folded scalar) cannot be read per
+    // line: fail closed rather than miss the reference it hides.
+    if ((line.match(/\$\{\{/g) || []).length !== (line.match(/\}\}/g) || []).length) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line ${{ }} expression" });
     }
     // A reference the workflow deliberately tolerates being unset (it guards
     // on it) opts out with a trailing `# release-preflight: optional` marker.

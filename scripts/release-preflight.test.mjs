@@ -12,6 +12,7 @@ import {
   missingCredentials,
   formatMissing,
   readReleaseWorkflows,
+  stripComment,
 } from "./release-preflight.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -72,6 +73,28 @@ test("dynamic lookups and dynamic environments are unresolvable", () => {
   }
 });
 
+test("a quoted # does not hide a reference", () => {
+  const { refs } = workflowCredentials('env:\n  R: "prefix # ${{ secrets.REQUIRED }}"\n  S: \'a # ${{ vars.V }}\' # ${{ secrets.C }}\n');
+  assert.deepEqual(refs.map((r) => r.name).sort(), ["REQUIRED", "V"]);
+});
+
+test("environment: inside a run block scalar is not the job's environment", () => {
+  const yml = "jobs:\n  a:\n    steps:\n      - run: |\n          environment: staging\n    environment: production\n    env:\n      K: ${{ secrets.K }}\n";
+  const { refs, unresolvable } = workflowCredentials(yml);
+  assert.deepEqual(unresolvable, []);
+  assert.deepEqual(refs.map((r) => r.environment), ["production"]);
+});
+
+test("block-scalar environment and multi-line expressions are unresolvable", () => {
+  for (const yml of [
+    "jobs:\n  a:\n    environment: >-\n      ${{ inputs.environment }}\n",
+    "jobs:\n  a:\n    env:\n      K: >-\n        ${{ secrets\n        ['MISSING_KEY'] }}\n",
+  ]) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.length >= 1, yml);
+  }
+});
+
 test("missingCredentials: env, repo and org scopes satisfy; another env does not", () => {
   const required = requiredCredentials({ "w.yml": WF });
   const S = (...n) => new Set(n);
@@ -112,7 +135,7 @@ test("every release workflow's credentials are statically derivable", () => {
     let raw = 0;
     for (const line of yml.split("\n")) {
       if (/^\s*#/.test(line) || /#\s*release-preflight:\s*optional\b/.test(line)) continue;
-      const code = line.replace(/\s+#.*$/, "");
+      const code = stripComment(line);
       raw += [...code.matchAll(/\b(vars|secrets)\.(?!GITHUB_TOKEN\b)[A-Za-z_]/g)].length;
     }
     assert.equal(refs.length, raw, `${file}: a vars./secrets. reference escaped the derivation`);
