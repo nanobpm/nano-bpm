@@ -26,5 +26,6 @@ public/whitepaper/
 # (see scripts/build-changelog.mjs).
 public/changelog.json
 test-results/
+junit-results/
 playwright-report/
 blob-report/
