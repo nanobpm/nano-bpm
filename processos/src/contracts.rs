@@ -345,7 +345,7 @@ impl NanoClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: nano_tls::reqwest_client(),
         }
     }
 

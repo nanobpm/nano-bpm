@@ -8039,7 +8039,7 @@ impl ProjectSupervisor {
         if files.is_empty() {
             return;
         }
-        let client = match reqwest::Client::builder()
+        let client = match nano_tls::reqwest_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
         {

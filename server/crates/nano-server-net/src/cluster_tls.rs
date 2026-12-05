@@ -142,8 +142,10 @@ impl ClusterTlsPaths {
     }
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// The canonical provider (issue #2451) restricted to `mode`'s key exchange
+/// groups.
+fn provider(mode: nano_tls::PqMode) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(nano_tls::provider_for(mode))
 }
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
@@ -191,6 +193,14 @@ pub fn refuse_plaintext_peer(secure: bool, tls_configured: bool) -> Result<(), S
 pub fn server_config(
     paths: &ClusterTlsPaths,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, ClusterTlsError> {
+    server_config_with_mode(paths, nano_tls::mode())
+}
+
+/// [`server_config`] under an explicit post-quantum policy (issue #2451).
+pub fn server_config_with_mode(
+    paths: &ClusterTlsPaths,
+    mode: nano_tls::PqMode,
+) -> Result<Option<Arc<rustls::ServerConfig>>, ClusterTlsError> {
     let Some((certs, key)) = paths.identity()? else {
         if paths.ca.is_some() {
             return Err(ClusterTlsError::Incomplete(
@@ -199,14 +209,14 @@ pub fn server_config(
         }
         return Ok(None);
     };
-    let builder = rustls::ServerConfig::builder_with_provider(provider())
+    let builder = rustls::ServerConfig::builder_with_provider(provider(mode))
         .with_safe_default_protocol_versions()
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
     let builder = match paths.ca_roots()? {
         Some(roots) => {
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                provider(),
+                provider(mode),
             )
             .build()
             .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
@@ -226,13 +236,21 @@ pub fn server_config(
 pub fn client_config(
     paths: &ClusterTlsPaths,
 ) -> Result<Arc<rustls::ClientConfig>, ClusterTlsError> {
+    client_config_with_mode(paths, nano_tls::mode())
+}
+
+/// [`client_config`] under an explicit post-quantum policy (issue #2451).
+pub fn client_config_with_mode(
+    paths: &ClusterTlsPaths,
+    mode: nano_tls::PqMode,
+) -> Result<Arc<rustls::ClientConfig>, ClusterTlsError> {
     let roots = match paths.ca_roots()? {
         Some(roots) => roots,
         None => rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         },
     };
-    let builder = rustls::ClientConfig::builder_with_provider(provider())
+    let builder = rustls::ClientConfig::builder_with_provider(provider(mode))
         .with_safe_default_protocol_versions()
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
         .with_root_certificates(roots);

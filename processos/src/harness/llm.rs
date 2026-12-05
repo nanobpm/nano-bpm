@@ -285,7 +285,7 @@ pub async fn complete(cfg: &LlmConfig, system: &str, user: &str) -> Result<Strin
                 .to_string(),
         );
     }
-    let client = reqwest::Client::builder()
+    let client = nano_tls::reqwest_client_builder()
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let base = cfg.base_url.trim_end_matches('/');
@@ -413,7 +413,7 @@ where
             cfg.provider
         ));
     }
-    let client = reqwest::Client::builder()
+    let client = nano_tls::reqwest_client_builder()
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let base = cfg.base_url.trim_end_matches('/');
@@ -584,7 +584,7 @@ pub fn extract_context_window(item: &serde_json::Value) -> Option<u64> {
 /// by the console to populate the model picker and the max-tokens field by querying the
 /// live endpoint. A `model` need not be set on `cfg`.
 pub async fn list_models(cfg: &LlmConfig) -> Result<Vec<ModelInfo>, String> {
-    let client = reqwest::Client::builder()
+    let client = nano_tls::reqwest_client_builder()
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let base = cfg.base_url.trim_end_matches('/');

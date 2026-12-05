@@ -568,7 +568,7 @@ impl AgentStep for OpenAiAgent {
         if !self.cfg.is_ready() {
             return Err("no LLM model configured (set PROCESSOS_LLM_MODEL)".into());
         }
-        let client = reqwest::Client::builder()
+        let client = nano_tls::reqwest_client_builder()
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         let url = self.endpoint();
@@ -608,7 +608,7 @@ impl AgentStep for OpenAiAgent {
         if !self.cfg.is_ready() {
             return Err("no LLM model configured (set PROCESSOS_LLM_MODEL)".into());
         }
-        let client = reqwest::Client::builder()
+        let client = nano_tls::reqwest_client_builder()
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         let url = self.endpoint();
