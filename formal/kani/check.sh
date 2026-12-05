@@ -74,6 +74,8 @@ ALL_HARNESSES=(
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact
   active_path_collector_total_and_exact
+  start_dispatch_exactly_once_across_redelivery
+  start_dispatch_below_latch_journals_nothing_new
 )
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.

@@ -925,7 +925,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // Only a dispatch whose sender runs the acknowledgement protocol:
             // a legacy record was never acknowledged, so retaining it would
             // re-drive an already-delivered start (r4786571174).
-            if *delivery_key != 0 && *ack_protocol {
+            if crate::engine::start_dispatch::retains_pending(*delivery_key != 0, *ack_protocol) {
                 state
                     .pending_start_dispatches
                     .insert(*delivery_key, event.clone());
