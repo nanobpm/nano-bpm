@@ -22709,7 +22709,15 @@ impl ServerImpl {
             nanobpmn_engine_core::ReleaseOutboxEntry,
             Option<nanobpmn_engine_core::DeletedResourceKind>,
         );
-        let owed: Vec<Owed> = tokio::time::timeout(
+        // The journal applies an entry to engine state before its write is
+        // durable, so the snapshot may include a decision (abort or deletion)
+        // whose persistence is still pending, failed or timed out. Take a
+        // durability barrier in the same critical section: it resolves only
+        // once every write enqueued before the snapshot is durable, and fails
+        // closed when the writer is gone. Nothing is delivered unless it
+        // does, so a remote partition never acts on a decision partition 0
+        // could lose on restart.
+        let snapshot = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -22720,13 +22728,29 @@ impl ServerImpl {
                         owed.push((*key, *target, *entry, kind));
                     }
                 }
-                owed
+                let barrier = (!owed.is_empty()).then(|| journal.barrier());
+                (owed, barrier)
             }),
         )
         .await
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .flatten();
+        let Some((owed, barrier)) = snapshot else {
+            return 0;
+        };
+        let owed: Vec<Owed> = match barrier {
+            None => return 0,
+            Some(barrier) => {
+                let durable =
+                    tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
+                        .await
+                        .unwrap_or(false);
+                if !durable {
+                    return 0;
+                }
+                owed
+            }
+        };
         let mut down: Vec<u64> = Vec::new();
         let mut acked = 0;
         for (resource_key, target, entry, kind) in owed {
@@ -41811,6 +41835,88 @@ mod clustered_startup_tests {
         assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
         // Drained: a repeat pass delivers and acknowledges nothing.
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2447 review regression: the journal applies an entry to engine
+    /// state before its write is durable, so the outbox snapshot can hold a
+    /// decision whose persistence failed. The drain must not deliver such a
+    /// record: with partition 0's writer gone, partition 1's fence stays held
+    /// and the record stays owed, so no remote partition acts on a decision
+    /// partition 0 could lose on restart.
+    #[tokio::test]
+    async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-2447-outbox-barrier-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+        let (writer, recovery) =
+            SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        let mut log = Vec::new();
+        let k = deploy_logged(&server, "undurable_abort", &mut log).await;
+        apply_logged(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: k },
+            &mut log,
+        )
+        .await;
+        apply_on_partition(
+            &server,
+            1,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: false,
+                attempt: 1,
+            },
+        )
+        .await;
+        apply_logged(
+            &server,
+            0,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: true,
+                attempt: 1,
+            },
+            &mut log,
+        )
+        .await;
+        assert_eq!(fenced_on(&server, 1, k).await, Some(1));
+        server
+            .engine_handle_for(0)
+            .expect("single node hosts all")
+            .with(|j| j.kill_writer())
+            .await;
+
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+        assert_eq!(
+            fenced_on(&server, 1, k).await,
+            Some(1),
+            "a release must not outrun partition 0's durability"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #2447: the release owed to a target partition that is down stays
