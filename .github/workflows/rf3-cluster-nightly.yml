@@ -1,0 +1,60 @@
+# Heavy RF=3 cluster and torn-write/torn-tail journal tests (#2509).
+#
+# These tests boot three in-process nodes (owner failover, owner killed
+# mid-delete) or re-open a journal once per byte of a fenced deletion batch.
+# Run inside the per-PR `server (test)` job they cost the hosted runner three
+# times (run lost, no log), so they are `#[ignore = "nightly: ..."]` there and
+# run here instead, serially (`--test-threads 1`), with `--run-ignored only`.
+# The cheap seglog torn-frame classification tests stay in `server (test)`.
+#
+# NOT a required gate (not in branch protection / .mergify.yml). No retries.
+# Run it by hand on a branch with `gh workflow run rf3-cluster-nightly.yml --ref <branch>`.
+
+name: RF=3 cluster tests (nightly)
+
+on:
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rf3-cluster-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rf3:
+    name: rf3-cluster (ignored heavy tests, serial)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: REST codegen (Java + uv)
+        uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate codegen and stub the console
+        run: |
+          make generate
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - name: Run the ignored heavy tests (serially)
+        working-directory: server
+        run: >-
+          cargo nextest run --run-ignored only --test-threads 1
+          -p nanobpm-gateway-rest-server -p nano-server-storage
+          -E 'test(/_rf3::/) or test(/torn_(tail|write)_inside_a_fenced_deletion_batch/)'

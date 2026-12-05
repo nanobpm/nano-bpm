@@ -98,7 +98,7 @@ pub fn journal_compress_from_env() -> bool {
 /// at one byte — which lets a single segment freely interleave the two (the
 /// compression flag can flip across a restart while the same active segment is
 /// still open).
-const FRAME_MAGIC: u8 = 0x1E;
+pub(crate) const FRAME_MAGIC: u8 = 0x1E;
 /// Frame carries the batch verbatim (compression declined but framing kept).
 const CODEC_RAW: u8 = 0;
 /// Frame body is raw-deflate (mirrors the Raft wire codec in `raft_net.rs`).
@@ -113,12 +113,12 @@ const CODEC_DEFLATE_CRC: u8 = 3;
 /// Frame header: `magic(1) | codec(1) | raw_len(u32 LE) | comp_len(u32 LE)`,
 /// followed — for the checksummed codecs only — by [`FRAME_CRC_LEN`] bytes of
 /// CRC-32 (LE) over the frame's PLAINTEXT.
-const FRAME_HEADER_LEN: usize = 10;
+pub(crate) const FRAME_HEADER_LEN: usize = 10;
 /// Length of the plaintext CRC-32 trailing a checksummed codec's header.
 const FRAME_CRC_LEN: usize = 4;
 
 /// Whether `codec` carries a plaintext CRC-32 after its header.
-fn codec_has_crc(codec: u8) -> bool {
+pub(crate) fn codec_has_crc(codec: u8) -> bool {
     matches!(codec, CODEC_RAW_CRC | CODEC_DEFLATE_CRC)
 }
 

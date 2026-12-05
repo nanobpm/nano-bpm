@@ -14197,6 +14197,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2509: the deletion-fence state a recovered journal holds — the fence,
+    /// its attempt, the released high-water mark and the tombstones.
+    fn fence_state_2509(j: &Journal) -> String {
+        let s = j.engine().state();
+        format!(
+            "fenced={:?} attempts={:?} released={:?} outbox={:?} deleted={:?}",
+            s.deletion_fenced_resources,
+            s.deletion_fence_attempt,
+            s.deletion_fence_released,
+            s.deletion_release_outbox,
+            s.deleted_resources
+        )
+    }
+
+    /// #2509: replays the deletion-attempt lifecycle on the deployment
+    /// partition (begin -> abort -> begin -> decide) through a non-Raft
+    /// segmented journal, writing every step as its own durable batch.
+    /// Returns the step commands, built against the deployed definition.
+    fn fence_steps_2509(dir: &std::path::Path) -> (Vec<Command>, Vec<String>, Vec<u64>) {
+        let (mut j, _) = Journal::open_segmented(dir).unwrap();
+        // Several partitions, so the abort and the decision each queue fence
+        // releases for the other partitions and emit a MULTI-event batch —
+        // persisted as one atomic frame (`persist_with`), not plaintext lines.
+        j.set_num_partitions(3);
+        let (deployed, c) = j
+            .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+            .unwrap();
+        c.blocking_wait();
+        let key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("deployed a definition");
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let len = || std::fs::metadata(&active).unwrap().len();
+        let mut states = vec![fence_state_2509(&j)];
+        let mut lens = vec![len()];
+        let mut steps = Vec::new();
+        let mut attempt = 0;
+        for (i, step) in ["begin", "abort", "begin", "decide"].iter().enumerate() {
+            let command = match *step {
+                "begin" => Command::BeginResourceDeletion { resource_key: key },
+                "abort" => Command::FenceResourceDeletion {
+                    resource_key: key,
+                    release: true,
+                    attempt,
+                },
+                _ => Command::DeleteResource {
+                    resource_key: key,
+                    distributed: None,
+                    attempt,
+                    delete_history: false,
+                },
+            };
+            let (events, c) = j
+                .apply_command_ref_at(command.clone(), 2 + i as u64, None)
+                .unwrap();
+            c.blocking_wait();
+            assert!(!events.is_empty(), "step {step} emitted nothing");
+            if *step != "begin" {
+                assert!(
+                    events.len() > 1,
+                    "step {step} must be a multi-event (framed) batch: {events:?}"
+                );
+            }
+            if *step == "begin" {
+                attempt = j
+                    .engine()
+                    .state()
+                    .deletion_fence_held_attempt(key)
+                    .expect("attempt opened");
+            }
+            steps.push(command);
+            states.push(fence_state_2509(&j));
+            lens.push(len());
+        }
+        assert!(
+            states.last().unwrap().contains(": Process"),
+            "the lifecycle ends tombstoned: {}",
+            states.last().unwrap()
+        );
+        (steps, states, lens)
+    }
+
+    /// #2509: a fenced deletion batch torn ANYWHERE inside its frame (a torn
+    /// tail at every byte cut) recovers to exactly the state before that
+    /// batch — never a prefix of it — and the whole frame recovers to the
+    /// state after it. Covered for every step of the attempt lifecycle, so
+    /// recovery never holds a fence without its attempt, releases a fence
+    /// without its abort, or tombstones without lifting the fence.
+    #[test]
+    #[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
+    fn torn_tail_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
+        let dir = temp_dir_1556("torn-fence-tail");
+        let (_, states, lens) = fence_steps_2509(&dir);
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let full = std::fs::read(&active).unwrap();
+        let scratch = temp_dir_1556("torn-fence-tail-scratch");
+        for step in 1..lens.len() {
+            let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
+            assert!(end > start + 1, "step {step} wrote a frame");
+            for cut in start..=end {
+                let _ = std::fs::remove_dir_all(&scratch);
+                std::fs::create_dir_all(&scratch).unwrap();
+                std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &full[..cut]).unwrap();
+                let (j, _) = Journal::open_segmented(&scratch).unwrap();
+                let want = if cut == end {
+                    &states[step]
+                } else {
+                    &states[step - 1]
+                };
+                assert_eq!(
+                    &fence_state_2509(&j),
+                    want,
+                    "step {step}, cut at {cut} of [{start}, {end}]"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2509: a torn WRITE inside the last fenced deletion batch (bytes of the
+    /// atomic frame overwritten, the length intact) either is detected and the
+    /// frame dropped whole — recovery lands on the state before that batch —
+    /// or, for a damaged frame header, fails closed; never a partially applied
+    /// fence transition.
+    #[test]
+    #[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
+    fn torn_write_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
+        let dir = temp_dir_1556("torn-fence-write");
+        let (_, states, lens) = fence_steps_2509(&dir);
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let full = std::fs::read(&active).unwrap();
+        let scratch = temp_dir_1556("torn-fence-write-scratch");
+        let step = lens.len() - 1;
+        let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
+        // Classify every offset by the shared frame layout (#2509 review):
+        // the per-offset contract, not aggregate counters, is what is checked.
+        assert_eq!(
+            full[start],
+            crate::seglog::FRAME_MAGIC,
+            "the last fenced batch is written as one atomic frame"
+        );
+        assert!(
+            crate::seglog::codec_has_crc(full[start + 1]),
+            "this build writes checksummed frames only"
+        );
+        let header_end = start + crate::seglog::FRAME_HEADER_LEN;
+        let (mut payload_checked, mut header_failed_closed) = (0usize, 0usize);
+        for at in start..end {
+            let mut torn = full.clone();
+            torn[at] ^= 0xFF;
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &torn).unwrap();
+            let opened = Journal::open_segmented(&scratch);
+            if at >= header_end {
+                // Checksum or payload damage: the CRC detects it and the frame
+                // is dropped whole — recovery MUST succeed, on the state
+                // before the batch.
+                let (j, _) = opened.unwrap_or_else(|e| {
+                    panic!("checksum/payload byte {at} of [{start}, {end}] torn must recover: {e}")
+                });
+                assert_eq!(
+                    &fence_state_2509(&j),
+                    &states[step - 1],
+                    "checksum/payload byte {at} of [{start}, {end}] torn"
+                );
+                payload_checked += 1;
+            } else {
+                // Header damage (magic, codec, lengths) may be unrecoverable
+                // and fail closed; if it opens, it must still be pre-batch —
+                // never a partially applied fence transition.
+                match opened {
+                    Ok((j, _)) => assert_eq!(
+                        &fence_state_2509(&j),
+                        &states[step - 1],
+                        "header byte {at} of [{start}, {end}] torn"
+                    ),
+                    Err(_) => header_failed_closed += 1,
+                }
+            }
+        }
+        assert_eq!(payload_checked, end - header_end, "every payload byte torn");
+        assert!(
+            header_failed_closed > 0,
+            "header damage that fails closed was exercised"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2447 review: an oversized non-Raft batch is refused (fail closed) and
     /// must NOT be projected into the read model — framing happens before the
     /// non-shared exporter send, mirroring `commit_raft_entry`.

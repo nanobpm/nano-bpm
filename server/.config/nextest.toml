@@ -29,6 +29,12 @@
 # suite stays strict (zero retries) and, apart from these serial-heavy tests,
 # fully parallel.
 #
+# The in-process RF=3 cluster tests (`clustered_startup_tests::*_rf3::`, in the
+# server's own unit-test binary) boot THREE nodes on a 4-worker runtime each and
+# drive quorum loss, failover and owner kills (#2509). Run in parallel with each
+# other and the rest of the suite they oversubscribed the 4-core runner, so they
+# join the serial-heavy group too: one at a time, nothing else alongside.
+#
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale
 # test name. A filter that matches nothing silently leaves those tests running
@@ -40,7 +46,7 @@
 serial-heavy = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 
