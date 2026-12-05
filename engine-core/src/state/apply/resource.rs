@@ -375,10 +375,11 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     };
     let key = *resource_key;
     state.deleted_resources.insert(key, *kind);
-    // The durable `deleteHistory` cleanup intent (#2280), process definitions
-    // only (the only kind whose history a deletion cleans up). Sticky: a
-    // re-applied record without the flag never clears it.
-    if *delete_history && *kind == crate::engine::resource_deletion::DeletedResourceKind::Process {
+    // The durable `deleteHistory` cleanup intent (#2280), for the kinds whose
+    // history a deletion cleans up: process definitions (process instances)
+    // and DRDs (decision instances, #2306). Sticky: a re-applied record
+    // without the flag never clears it.
+    if crate::engine::resource_deletion::records_cleanup_intent(*kind, *delete_history) {
         state.history_cleanup_intents.insert(key);
     }
     // The deletion completes the fence (#2279): the tombstone now refuses

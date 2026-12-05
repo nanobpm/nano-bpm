@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_message_guard, step_guard, Drive, Engine,
-    EngineError, Paused, RunToCompletion, Step, StepDriver,
+    publication_decision, resource_deletion, start_dispatch, start_message_guard, step_guard,
+    Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -121,6 +121,9 @@ impl Engine {
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
+        // #2404: record the start-dispatch-ack latch on any command applied
+        // under an enabling envelope, not only on a start dispatch.
+        self.start_dispatch_ack_active(log);
         self.emit_pending_correlation_ack(log);
         // An install command's frame carries its records alone (#2387): the
         // latch is left for the next command, whose envelope then re-arms
@@ -3155,6 +3158,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3286,6 +3290,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3561,6 +3566,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: true,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -4972,13 +4978,48 @@ impl Engine {
                 message_start,
                 delivery_key,
                 source_definition_key,
+                ack_protocol,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered dispatch
-                // whose `delivery_key` this partition already recorded is
-                // acknowledged WITHOUT minting a second process instance — the
-                // lost-ack duplicate the re-drive would otherwise create.
-                if delivery_key != 0 && self.state.routed_deliveries.contains(delivery_key) {
-                    return Ok((log, queue));
+                // is acknowledged WITHOUT minting a second process instance.
+                // The decision is the pure `start_dispatch::receive_gate`
+                // kernel (#2452): a duplicate is re-acknowledged (#2404) only
+                // past the `start-dispatch-ack-v1` latch, so before it the
+                // previous release's (silent) dedup runs unchanged; an
+                // `ack_protocol` dispatch reaching a partition that cannot pin
+                // its dedup entry is rejected retryably, recording nothing,
+                // so the sender's re-drive delivers it once the protocol
+                // activates here. The not-yet-latched check records no latch:
+                // a later validation error discards this command's events, so
+                // a latch applied here would stay set live with no journaled
+                // activation (r4792555115). `receipt_plan` below records it.
+                match start_dispatch::receive_gate(
+                    delivery_key != 0,
+                    self.state.routed_deliveries.contains(delivery_key),
+                    ack_protocol,
+                    self.start_dispatch_ack_envelope,
+                    self.state.start_dispatch_ack_latched,
+                ) {
+                    start_dispatch::ReceiveGate::Duplicate {
+                        record_activation,
+                        reack,
+                    } => {
+                        self.record_start_dispatch_latch(&mut log, record_activation);
+                        if reack {
+                            self.emit(
+                                &mut log,
+                                Event::StartInstanceDispatchDelivered {
+                                    delivery_key,
+                                    partition: self.partition_id,
+                                },
+                            );
+                        }
+                        return Ok((log, queue));
+                    }
+                    start_dispatch::ReceiveGate::RejectAckPending => {
+                        return Err(EngineError::StartDispatchAckPending { delivery_key });
+                    }
+                    start_dispatch::ReceiveGate::Proceed => {}
                 }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
@@ -5097,7 +5138,17 @@ impl Engine {
                         message_start,
                     );
                 }
-                if delivery_key != 0 {
+                // The acknowledgement protocol (#2404) runs only past the
+                // replicated `start-dispatch-ack-v1` latch, so a mixed-version
+                // cluster journals the previous release's events for the same
+                // command (`start_dispatch::receipt_plan`, #2452).
+                let plan = start_dispatch::receipt_plan(
+                    delivery_key != 0,
+                    self.start_dispatch_ack_envelope,
+                    self.state.start_dispatch_ack_latched,
+                );
+                self.record_start_dispatch_latch(&mut log, plan.record_activation);
+                if plan.record_delivery {
                     self.emit(
                         &mut log,
                         Event::RoutedDeliveryRecorded {
@@ -5105,6 +5156,60 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: None,
                             close_tombstone: false,
+                            // Pinned until the sender acknowledges the
+                            // receipt: it re-drives the dispatch until then,
+                            // so the dedup entry must outlive the cap (#2404).
+                            awaiting_ack: plan.awaiting_ack,
+                        },
+                    );
+                }
+                if plan.emit_receipt {
+                    // Tell the sender to stop re-driving it (#2404).
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchDelivered {
+                            delivery_key,
+                            partition: self.partition_id,
+                        },
+                    );
+                }
+            }
+
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                // Every receipt is answered, pending or not: the target
+                // re-drives its receipt until the answer settles its pinned
+                // dedup entry, so a lost answer must be re-sent. The apply
+                // drops the dispatch from the pending set (a no-op once
+                // already acknowledged). A key not minted here is foreign
+                // and ignored.
+                if start_dispatch::answers_receipt(
+                    delivery_key != 0,
+                    crate::partition_of(delivery_key) == self.partition_id,
+                ) {
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchAcknowledged {
+                            delivery_key,
+                            partition,
+                        },
+                    );
+                }
+            }
+
+            Command::SettleStartInstanceDispatch { delivery_key } => {
+                // Only a still-pinned entry is settled: a duplicate
+                // settlement is a no-op.
+                if start_dispatch::settles(
+                    self.state.routed_deliveries.is_awaiting_ack(delivery_key),
+                ) {
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchSettled {
+                            delivery_key,
+                            partition: self.partition_id,
                         },
                     );
                 }

@@ -54,6 +54,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub(crate) mod start_dispatch;
 mod start_message_guard;
 mod step_budget;
 mod step_guard;
@@ -89,7 +90,10 @@ pub use limits::{
 };
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
-pub use memory::SNAPSHOT_FORMAT_VERSION;
+pub use memory::{
+    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
+};
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
@@ -387,6 +391,11 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
+    /// The CURRENT replicated envelope's `start-dispatch-ack-v1` bit (#2404),
+    /// as last passed to [`Engine::set_start_dispatch_ack`]. Drives the
+    /// one-time [`Event::StartDispatchAckActivated`] record; the
+    /// acknowledgement protocol itself is gated on the durable latch only.
+    start_dispatch_ack_envelope: bool,
     /// Start of the log window the drain sweeps (`complete_drained_subprocesses`,
     /// `complete_finished_instances`) derive their touched-instance set from.
     /// `0` for a whole command; advanced to the fire point each time the
@@ -1288,6 +1297,13 @@ pub enum EngineError {
     /// (not environmental): every replica rejects it alike, the delivery is not
     /// recorded, and the sender re-delivers.
     DefinitionNotYetInstalled { process_id: String },
+    /// A routed start dispatch whose sender requires the `start-dispatch-ack-v1`
+    /// receipt protocol (#2404) reached a partition whose own latch is not
+    /// active: recording it unpinned would let the dedup entry be evicted while
+    /// the sender still re-drives it, minting a duplicate instance. Retryable
+    /// (503) and deterministic: the delivery is not recorded and the sender
+    /// re-drives it until this partition activates the protocol.
+    StartDispatchAckPending { delivery_key: Key },
 }
 
 impl std::fmt::Display for EngineError {
@@ -1499,6 +1515,13 @@ impl std::fmt::Display for EngineError {
                 write!(
                     f,
                     "process definition {resource_key} is being deleted; retry"
+                )
+            }
+            EngineError::StartDispatchAckPending { delivery_key } => {
+                write!(
+                    f,
+                    "start dispatch {delivery_key} requires the start-dispatch-ack \
+                     protocol, not yet active on this partition; retry"
                 )
             }
             EngineError::DefinitionNotYetInstalled { process_id } => {
@@ -1859,6 +1882,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::StartDispatchAckPending { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }

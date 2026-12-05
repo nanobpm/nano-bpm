@@ -25,6 +25,19 @@ pub enum DeletedResourceKind {
     Resource,
 }
 
+impl DeletedResourceKind {
+    /// Whether a `deleteHistory` deletion of this kind cleans up history
+    /// (#2280, #2306): process instances of a process definition, decision
+    /// instances of a DRD. The single source of truth for which deletions
+    /// record the durable cleanup intent.
+    pub const fn has_deletable_history(self) -> bool {
+        match self {
+            Self::Process | Self::DecisionRequirements => true,
+            Self::Form | Self::Resource => false,
+        }
+    }
+}
+
 /// What a `DeleteResource` command does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeletionStep {
@@ -264,6 +277,33 @@ pub fn deletion_step(kind: Option<DeletedResourceKind>, live_instances: usize) -
             DeletionStep::RejectLiveInstances
         }
         Some(_) => DeletionStep::Delete,
+    }
+}
+
+/// Whether an applied `ResourceDeleted` record of `kind` records the durable
+/// `deleteHistory` cleanup intent (#2280, #2306): only a deletion that asked
+/// for it, of a kind with deletable history. The single canonical predicate
+/// the `ResourceDeleted` applier calls.
+pub const fn records_cleanup_intent(kind: DeletedResourceKind, delete_history: bool) -> bool {
+    delete_history && kind.has_deletable_history()
+}
+
+/// Whether a `DeleteResource` command (deciding copy) ends with the durable
+/// cleanup intent recorded: the deletion is committed ([`deletion_step`] is
+/// `Delete`, so the `ResourceDeleted` record is emitted) and the record
+/// carries an intent ([`records_cleanup_intent`]). A rejected deletion (not
+/// found, or a process definition with live instances) never records one.
+/// The composition the engine performs across the command handler and the
+/// applier, stated once for the proof and the tests.
+#[cfg(any(test, kani))]
+pub fn deletion_records_cleanup_intent(
+    kind: Option<DeletedResourceKind>,
+    live_instances: usize,
+    delete_history: bool,
+) -> bool {
+    match (deletion_step(kind, live_instances), kind) {
+        (DeletionStep::Delete, Some(k)) => records_cleanup_intent(k, delete_history),
+        _ => false,
     }
 }
 

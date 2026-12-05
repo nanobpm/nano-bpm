@@ -1503,14 +1503,23 @@ fn engine_fingerprint() -> String {
 }
 
 /// Serializes the always-parseable snapshot envelope header for `dir` as a
-/// single-line JSON string (no trailing newline), at the current
-/// [`SNAPSHOT_FORMAT_VERSION`]. Used by the streaming/sidecar snapshot writer
-/// (#1337), which frames the header on its own line before the control + chunk
-/// frames; the shape is fixed for all time so any reader can learn the
-/// `format_version` before attempting the body.
-pub fn snapshot_envelope_header_line(dir: &Path) -> io::Result<String> {
+/// single-line JSON string (no trailing newline). Used by the streaming/sidecar
+/// snapshot writer (#1337), which frames the header on its own line before the
+/// control + chunk frames; the shape is fixed for all time so any reader can
+/// learn the `format_version` before attempting the body.
+///
+/// `start_dispatch_ack_latched` is whether ANY engine the snapshot holds has
+/// recorded the `start-dispatch-ack-v1` latch (#2404). It selects the written
+/// version through [`nanobpmn_engine_core::snapshot_format_version`]: the
+/// current [`SNAPSHOT_FORMAT_VERSION`] once latched (a rolled-back binary then
+/// refuses the post-latch data), the previous one before, so an old member of a
+/// mixed-version cluster can still install it mid-roll.
+pub fn snapshot_envelope_header_line(
+    dir: &Path,
+    start_dispatch_ack_latched: bool,
+) -> io::Result<String> {
     let header = SnapshotHeader {
-        format_version: SNAPSHOT_FORMAT_VERSION,
+        format_version: nanobpmn_engine_core::snapshot_format_version(start_dispatch_ack_latched),
         incarnation: read_or_init_incarnation(dir)?,
         engine_fingerprint: engine_fingerprint(),
     };
@@ -2251,7 +2260,8 @@ fn write_snapshot_parts(
     covered_events: u64,
 ) -> io::Result<()> {
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
-    let header_line = snapshot_envelope_header_line(dir)?;
+    let header_line =
+        snapshot_envelope_header_line(dir, capture.control.state.start_dispatch_ack_latched)?;
     let base_id = floor_stamp(dir, None, covered_events)?;
     crate::snapstream::write_streaming_snapshot_from_stores(
         &final_path,
@@ -3020,7 +3030,10 @@ fn write_multi_snapshot_streaming_based(
     base_ids: &crate::snapstream::MultiBaseIds,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
-    let header_line = snapshot_envelope_header_line(dir)?;
+    let latched = entries
+        .iter()
+        .any(|(_, _, capture, ..)| capture.control.state.start_dispatch_ack_latched);
+    let header_line = snapshot_envelope_header_line(dir, latched)?;
     crate::snapstream::write_multi_streaming_snapshot(&final_path, &header_line, entries, base_ids)
 }
 
@@ -4136,7 +4149,9 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    use nanobpmn_engine_core::{Command, ProcessBuilder};
+    use nanobpmn_engine_core::{
+        Command, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
+    };
 
     use super::*;
 
@@ -4573,7 +4588,9 @@ mod tests {
         let mut lines = text.lines();
         let header = lines.next().expect("header line");
         assert!(
-            header.contains(&format!("\"format_version\":{SNAPSHOT_FORMAT_VERSION}")),
+            header.contains(&format!(
+                "\"format_version\":{PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION}"
+            )),
             "chunked framing header at the current format version, got: {header}"
         );
         let control = lines.next().expect("control frame");
@@ -7156,6 +7173,43 @@ mod tests {
             .expect("loader error must carry a typed SnapshotLoadError")
     }
 
+    /// #2404: once the `start-dispatch-ack-v1` latch is recorded, local and
+    /// combined snapshots are written at the current format, which a
+    /// pre-#2404 build (newest readable format
+    /// `PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`) refuses as a
+    /// `FormatMismatch` instead of silently dropping the latch and the
+    /// pending dispatches. An unlatched snapshot stays at the previous format
+    /// (see `envelope_round_trips_and_stamps_header`), so an old member of a
+    /// mixed cluster can still install it mid-roll.
+    #[test]
+    fn start_dispatch_ack_latched_snapshot_is_written_at_the_current_format() {
+        const { assert!(SNAPSHOT_FORMAT_VERSION > PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION) };
+        let dir = temp_dir("envelope-start-dispatch-latched");
+        fs::create_dir_all(&dir).unwrap();
+        let mut latched = demo_snapshot();
+        latched.state.start_dispatch_ack_latched = true;
+
+        write_snapshot(&dir, latched.clone(), 3).expect("write");
+        assert_eq!(
+            peek_snapshot_format_version(&snap_path(&dir, 3)).unwrap(),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let (loaded, _) = load_latest_snapshot(&dir).expect("load").expect("present");
+        assert!(loaded.state.start_dispatch_ack_latched);
+
+        // Combined snapshot: ONE latched partition makes the file post-latch.
+        write_multi_snapshot(&dir, vec![(0, 4, demo_snapshot()), (1, 6, latched)])
+            .expect("write multi");
+        assert_eq!(
+            peek_snapshot_format_version(&dir.join(MULTI_SNAP_NAME)).unwrap(),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let map = load_multi_snapshot(&dir).expect("load").expect("present");
+        assert!(map.get(&1).unwrap().1.state.start_dispatch_ack_latched);
+        assert!(!map.get(&0).unwrap().1.state.start_dispatch_ack_latched);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// GREEN: a snapshot round-trips through the envelope, and the header stamps
     /// the current format version, a non-zero incarnation, and a build
     /// fingerprint — all readable without touching the payload body.
@@ -7169,7 +7223,11 @@ mod tests {
         // The on-disk file is `header-line \n payload`.
         let bytes = fs::read(snap_path(&dir, covered)).unwrap();
         let (header, payload) = parse_envelope(&bytes).expect("parse header");
-        assert_eq!(header.format_version, SNAPSHOT_FORMAT_VERSION);
+        // Not latched (#2404): the format an old member still reads.
+        assert_eq!(
+            header.format_version,
+            PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
+        );
         assert_ne!(header.incarnation, 0, "incarnation must be populated");
         assert!(
             header
@@ -8015,7 +8073,7 @@ mod tests {
         let path = snap_path(&dir, recovery.total_events);
         assert_eq!(
             peek_snapshot_format_version(&path).unwrap(),
-            Some(SNAPSHOT_FORMAT_VERSION),
+            Some(PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION),
             "the migrator rewrote a v3 snapshot"
         );
         let text = fs::read_to_string(&path).unwrap();
@@ -8600,7 +8658,7 @@ mod tests {
         assert_eq!(map.get(&1).unwrap().0, 6);
         assert_eq!(
             peek_snapshot_format_version(&dir.join(MULTI_SNAP_NAME)).unwrap(),
-            Some(SNAPSHOT_FORMAT_VERSION)
+            Some(PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION)
         );
 
         // Overwrite with a future-version header + valid payload.

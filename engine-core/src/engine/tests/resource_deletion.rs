@@ -645,6 +645,7 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
         }),
         delivery_key: 78,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let events = engine.apply_command(dispatch.clone()).unwrap();
     assert!(
@@ -681,6 +682,7 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             message_start: None,
             delivery_key: 79,
             source_definition_key: v1,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -712,6 +714,7 @@ fn dispatched_start_before_definition_installed_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 81,
         source_definition_key: 4242,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert!(
@@ -756,6 +759,7 @@ fn dispatched_timer_start_delivered_after_deletion_starts_nothing() {
             message_start: None,
             delivery_key: 80,
             source_definition_key: v2,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(
@@ -824,6 +828,7 @@ fn key_less_dispatched_start_after_only_version_deleted_is_suppressed() {
             message_start: None,
             delivery_key: 82,
             source_definition_key: 0,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -856,6 +861,7 @@ fn key_less_dispatched_start_runs_surviving_or_redeployed_version() {
         message_start: None,
         delivery_key: dk,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let created = |ev: &[Event]| {
         ev.iter()
@@ -913,6 +919,7 @@ fn pinned_message_start_before_pinned_version_installed_does_not_run_older_versi
         }),
         delivery_key: 83,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch).unwrap_err();
     assert!(
@@ -946,6 +953,7 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
         }),
         delivery_key: 84,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let result = engine.apply_command(dispatch);
     assert!(result.is_ok(), "{result:?}");
@@ -1200,6 +1208,7 @@ fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 83,
         source_definition_key: v1,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert_eq!(
@@ -1487,10 +1496,40 @@ fn delete_history_intent_is_recorded_with_the_deletion() {
     assert!(!plain.state().has_history_cleanup_intent(def2));
 }
 
-/// #2280: the intent is only meaningful for a process definition; a form or
-/// a re-applied record without the flag never records or clears it.
+/// #2280/#2306: the intent is only meaningful for a kind with history (a
+/// process definition or a DRD); a form, a generic resource, or a re-applied
+/// record without the flag never records or clears it. The intent reports the
+/// tombstoned kind, so a retry re-drives the right cleanup.
 #[test]
-fn delete_history_intent_is_process_only_and_sticky() {
+fn delete_history_intent_is_history_kinds_only_and_sticky() {
+    // Explicit expectations (not derived from `has_deletable_history`), so a
+    // predicate regression that admits a form or generic resource fails here.
+    for (key, kind, expected) in [
+        (
+            20,
+            DeletedResourceKind::Process,
+            Some(DeletedResourceKind::Process),
+        ),
+        (
+            21,
+            DeletedResourceKind::DecisionRequirements,
+            Some(DeletedResourceKind::DecisionRequirements),
+        ),
+        (22, DeletedResourceKind::Form, None),
+        (23, DeletedResourceKind::Resource, None),
+    ] {
+        let mut state = crate::state::State::default();
+        crate::state::apply(
+            &mut state,
+            &Event::ResourceDeleted {
+                resource_key: key,
+                kind,
+                delete_history: true,
+            },
+        );
+        assert_eq!(state.history_cleanup_intent_kind(key), expected, "{kind:?}");
+        assert_eq!(state.has_history_cleanup_intent(key), expected.is_some());
+    }
     let mut state = crate::state::State::default();
     crate::state::apply(
         &mut state,
@@ -1796,6 +1835,44 @@ fn fence_frame_release_lifts_legacy_and_attempt_fences() {
         assert!(
             target.state().deletion_fence_held_attempt(key).is_none(),
             "attempt {attempt} release must lift the fence"
+        );
+    }
+}
+
+/// #2487: through the command path, for all four kinds, a committed
+/// `deleteHistory` deletion records the intent exactly for the history kinds,
+/// and a process definition with a live instance is rejected without one.
+#[test]
+fn delete_history_intent_through_the_command_for_every_kind() {
+    let mut engine = Engine::new();
+    let (_, keys) = deploy_every_kind(&mut engine);
+    let (process, _) = keys[0];
+    let live = instance_key(&create(&mut engine, Some(process)).unwrap());
+    assert!(matches!(
+        engine.apply_command(Command::DeleteResource {
+            resource_key: process,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+        }),
+        Err(EngineError::ResourceHasLiveInstances { .. })
+    ));
+    assert!(!engine.state().has_history_cleanup_intent(process));
+    assert!(engine.state().instances.contains_key(&live));
+    for (key, kind) in keys.iter().copied().skip(1) {
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: key,
+                distributed: None,
+                attempt: 0,
+                delete_history: true,
+            })
+            .unwrap();
+        let expected = matches!(kind, DeletedResourceKind::DecisionRequirements);
+        assert_eq!(
+            engine.state().has_history_cleanup_intent(key),
+            expected,
+            "{kind:?}"
         );
     }
 }

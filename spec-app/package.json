@@ -45,13 +45,13 @@
   "devDependencies": {
     "ajv": "^8.17.1",
     "dts-bundle-generator": "^9.5.1",
-    "esbuild": "^0.24.2",
+    "esbuild": "^0.28.2",
     "json-schema-to-typescript": "^16.0.0",
     "typescript": "^5.9.3"
   },
   "dependencies": {
     "bpmn-moddle": "^9.0.4",
     "dmn-moddle": "^11.0.0",
-    "zeebe-bpmn-moddle": "^1.17.0"
+    "zeebe-bpmn-moddle": "^2.0.1"
   }
 }

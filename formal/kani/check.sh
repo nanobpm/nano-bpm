@@ -55,6 +55,7 @@ ALL_HARNESSES=(
   resource_deletion_fence_step_exact
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
+  resource_deletion_cleanup_intent_iff_committed
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound
@@ -75,6 +76,8 @@ ALL_HARNESSES=(
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact
   active_path_collector_total_and_exact
+  start_dispatch_exactly_once_across_redelivery
+  start_dispatch_below_latch_journals_nothing_new
 )
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.
