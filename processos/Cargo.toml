@@ -69,7 +69,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # (`workspaces/<ws>/processes/<proc>/annotations.json`) so accepted
 # semantic annotations survive across model revisions without a manual
 # version counter. sha2 is a small, well-vetted pure-Rust crate.
-sha2 = "0.10"
+sha2 = "0.11"
 
 [build-dependencies]
 pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
