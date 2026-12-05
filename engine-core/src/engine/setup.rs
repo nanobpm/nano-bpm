@@ -308,11 +308,21 @@ impl Engine {
     /// the protocol (so the very command that first runs under an enabling
     /// envelope already uses it) and once per drained command.
     pub(super) fn start_dispatch_ack_active(&mut self, log: &mut Vec<Event>) -> bool {
-        if self.start_dispatch_ack_envelope && !self.state.start_dispatch_ack_latched {
+        let step = super::start_dispatch::latch_step(
+            self.start_dispatch_ack_envelope,
+            self.state.start_dispatch_ack_latched,
+        );
+        self.record_start_dispatch_latch(log, step.record_activation);
+        step.active
+    }
+
+    /// Journals the `start-dispatch-ack-v1` activation when a
+    /// [`super::start_dispatch`] kernel decided it is due.
+    pub(super) fn record_start_dispatch_latch(&mut self, log: &mut Vec<Event>, record: bool) {
+        if record {
             let partition = self.partition_id;
             self.emit(log, Event::StartDispatchAckActivated { partition });
         }
-        self.state.start_dispatch_ack_latched
     }
 
     /// Whether this partition's retained log/snapshot depends on

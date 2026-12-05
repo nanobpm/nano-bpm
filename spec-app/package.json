@@ -52,6 +52,6 @@
   "dependencies": {
     "bpmn-moddle": "^9.0.4",
     "dmn-moddle": "^12.2.1",
-    "zeebe-bpmn-moddle": "^1.17.0"
+    "zeebe-bpmn-moddle": "^2.0.1"
   }
 }
