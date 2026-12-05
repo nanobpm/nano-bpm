@@ -32,15 +32,18 @@ export function readRequiredChecks(agentsMd) {
 function checkState(entry) {
   if (entry.__typename === "StatusContext") {
     const s = String(entry.state ?? "").toUpperCase();
-    if (s === "SUCCESS") return { name: entry.context, done: true, conclusion: "success" };
-    if (s === "PENDING" || s === "EXPECTED") return { name: entry.context, done: false };
-    return { name: entry.context, done: true, conclusion: "failure" };
+    const startedAt = entry.startedAt ?? "";
+    if (s === "SUCCESS") return { name: entry.context, done: true, conclusion: "success", startedAt };
+    if (s === "PENDING" || s === "EXPECTED") return { name: entry.context, done: false, startedAt };
+    return { name: entry.context, done: true, conclusion: "failure", startedAt };
   }
+  const startedAt = entry.startedAt ?? "";
   const done = String(entry.status ?? "").toUpperCase() === "COMPLETED";
   return {
     name: entry.name,
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
+    startedAt,
   };
 }
 
@@ -59,12 +62,20 @@ export function decide(pr, requiredChecks, queueBot) {
   const marker = markerFor(pr.headRefOid);
   if (!queueBot) throw new Error("queueBot (the queueing App's login) is required");
   const bot = String(queueBot).replace(/^app\//, "").replace(/\[bot\]$/, "");
-  const byBot = (login) =>
-    String(login ?? "").replace(/^app\//, "").replace(/\[bot\]$/, "") === bot;
+  // Only bot spellings count: a user login equal to the slug is a different
+  // account (App slugs and user logins are separate namespaces).
+  const byBot = (login) => login === `app/${bot}` || login === `${bot}[bot]`;
   if ((pr.comments ?? []).some((c) => byBot(c.author?.login) && String(c.body ?? "").includes(marker)))
     return skip(`already queued for ${pr.headRefOid}`);
 
-  const checks = (pr.statusCheckRollup ?? []).map(checkState);
+  // Keep only the latest run of each check name: a superseded (e.g. cancelled
+  // by `cancel-in-progress`) run must not block once its replacement reports.
+  const latest = new Map();
+  for (const c of (pr.statusCheckRollup ?? []).map(checkState)) {
+    const prev = latest.get(c.name);
+    if (!prev || c.startedAt >= prev.startedAt) latest.set(c.name, c);
+  }
+  const checks = [...latest.values()];
   // Any finished check that failed (required or not) blocks: a red PR is triaged.
   const failed = checks.filter((c) => c.done && !PASSING.has(c.conclusion));
   if (failed.length) return skip(`failing: ${failed.map((c) => c.name).join(", ")}`);
@@ -72,10 +83,8 @@ export function decide(pr, requiredChecks, queueBot) {
   if (pending.length) return skip(`pending: ${pending.map((c) => c.name).join(", ")}`);
 
   for (const { name, acceptedConclusions } of requiredChecks) {
-    // Several runs can report the same name; the newest one is last.
-    const runs = checks.filter((c) => c.name === name);
-    if (!runs.length) return skip(`required check missing: ${name}`);
-    const last = runs[runs.length - 1];
+    const last = latest.get(name);
+    if (!last) return skip(`required check missing: ${name}`);
     if (!acceptedConclusions.includes(last.conclusion))
       return skip(`required check ${name} is ${last.conclusion}`);
   }

@@ -47,7 +47,7 @@ for (const [label, mutate] of [
     __typename: "CheckRun", name: "audit", status: "COMPLETED", conclusion: "FAILURE" })],
   ["pending status context", (pr) => pr.statusCheckRollup.push({
     __typename: "StatusContext", context: "ext", state: "PENDING" })],
-  ["already queued for this head", (pr) => pr.comments.push({ author: { login: BOT }, body: queueComment(SHA) })],
+  ["already queued for this head", (pr) => pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment(SHA) })],
 ]) {
   test(`does not queue: ${label}`, () => {
     const pr = green();
@@ -58,7 +58,7 @@ for (const [label, mutate] of [
 
 test("a queue comment for an older head does not block a new head", () => {
   const pr = green();
-  pr.comments.push({ author: { login: BOT }, body: queueComment("old") });
+  pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment("old") });
   assert.equal(decide(pr, required, BOT).queue, true);
 });
 
@@ -88,4 +88,36 @@ test("the App login matches in app/ and [bot] spellings", () => {
 
 test("decide fails closed without the queue App login", () => {
   assert.throws(() => decide(green(), required));
+});
+
+test("a plain user whose login equals the App slug cannot suppress queueing", () => {
+  const pr = green();
+  pr.comments.push({ author: { login: BOT }, body: queueComment(SHA) });
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("a superseded cancelled run does not block when its replacement succeeded", () => {
+  const pr = green();
+  const name = required[0].name;
+  pr.statusCheckRollup.unshift({ __typename: "CheckRun", name, status: "COMPLETED",
+    conclusion: "CANCELLED", startedAt: "2026-01-01T00:00:00Z" });
+  pr.statusCheckRollup.find((c, i) => i > 0 && c.name === name).startedAt = "2026-01-01T01:00:00Z";
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("a newer failing run of a check still blocks after an older success", () => {
+  const pr = green();
+  const name = required[0].name;
+  pr.statusCheckRollup[0].startedAt = "2026-01-01T00:00:00Z";
+  pr.statusCheckRollup.push({ __typename: "CheckRun", name, status: "COMPLETED",
+    conclusion: "FAILURE", startedAt: "2026-01-01T01:00:00Z" });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("a newer pending run of a check still blocks after an older success", () => {
+  const pr = green();
+  const name = required[0].name;
+  pr.statusCheckRollup.push({ __typename: "CheckRun", name, status: "IN_PROGRESS",
+    startedAt: "2026-01-01T01:00:00Z" });
+  assert.equal(decide(pr, required, BOT).queue, false);
 });
