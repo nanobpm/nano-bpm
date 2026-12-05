@@ -179,24 +179,9 @@ merge_protections:
 # auto-merge, set `auto_merge_conditions: true` — a list, not a bool — and update
 # AGENTS.md "## Merging PRs".)
 
-# EXCEPTION (Dependabot only): a green Dependabot PR is queued automatically.
-# Dependency bumps have no review loop, so the only signal is CI. Once every
-# check on the PR has finished and none failed, the PR is enqueued into the
-# `default` queue. The queue still rebases it on the real `main` and the
-# `merge_protections` gate above still applies, so this lands nothing that a
-# manual `@mergifyio queue` would not. Every other author still merges manually.
-# A PR that goes red stays open for triage. Guarded by
-# console/scripts/merge-gates.test.mjs (only Dependabot is auto-queued).
-pull_request_rules:
-  - name: auto-queue green Dependabot PRs
-    conditions:
-      - author=dependabot[bot]
-      - base=main
-      - -draft
-      - -conflict
-      - "#check-success>=1"
-      - "#check-failure=0"
-      - "#check-pending=0"
-    actions:
-      queue:
-        name: default
+# Dependabot PRs are queued automatically by the GitHub Actions workflow
+# .github/workflows/dependabot-auto-queue.yml (#2483), NOT by a
+# `pull_request_rules` rule here: Mergify Workflow Automation
+# (`pull_request_rules`) is sunset and such a rule never fired (#2457). Do not
+# add `pull_request_rules` back; console/scripts/merge-gates.test.mjs fails if
+# the key appears.
