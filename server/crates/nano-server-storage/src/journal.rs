@@ -4091,6 +4091,24 @@ impl Journal {
             None => Vec::new(),
         };
         let bytes = self.serialize_events(events, &refs);
+        // On the segmented log a multi-event batch is ONE atomic frame
+        // (#2447 review, as `commit_raft_entry` does for a Raft entry): a
+        // torn tail then drops the command's records whole, so recovery never
+        // keeps a decision while losing the records that follow it (e.g. a
+        // deletion abort without its queued fence releases). An oversized
+        // batch fails closed rather than splitting into non-atomic writes.
+        let bytes = if self.seg.is_some() && events.len() > 1 {
+            let compress = self.seg.as_ref().is_some_and(|s| s.compress);
+            match crate::seglog::frame_atomic(&bytes, events.len() as u64, compress) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    tracing::error!("refusing a non-atomic journal batch write: {e}");
+                    return Commit::failed();
+                }
+            }
+        } else {
+            bytes
+        };
         self.send_write(bytes, events, shared_backed)
     }
 
@@ -14011,6 +14029,38 @@ mod tests {
         let (j, _) = Journal::open_segmented(&dir).unwrap();
         assert_eq!(j.engine().cluster_variables(), &before);
         drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2447 review: a non-Raft multi-event command batch is ONE atomic frame on
+    /// the segmented log, so a torn tail drops it whole — recovery never keeps
+    /// a decision while losing the records that follow it in the same batch.
+    #[test]
+    fn non_raft_multi_event_batch_is_dropped_whole_when_torn() {
+        let dir = temp_dir_1556("torn-batch");
+        let deployed = {
+            let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+            let (deploy, c) = j
+                .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+                .unwrap();
+            c.blocking_wait();
+            let (created, c) = j
+                .apply_command_ref_at(Command::create_instance("demo"), 2, None)
+                .unwrap();
+            c.blocking_wait();
+            assert!(created.len() > 1, "need a multi-event batch");
+            deploy.len()
+        };
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let bytes = std::fs::read(&active).unwrap();
+        // Tear the last few bytes off the final (multi-event) batch.
+        std::fs::write(&active, &bytes[..bytes.len() - 3]).unwrap();
+        let records = segment_records_1556(&dir);
+        assert_eq!(
+            records.len(),
+            deployed,
+            "a torn batch must be dropped whole, not kept as a prefix"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
