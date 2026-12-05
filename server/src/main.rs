@@ -2891,10 +2891,10 @@ mod cluster_variable_tests {
         let candidates = super::install_route_candidates(0, None, &[1, 2, 3]);
         assert_eq!(candidates.first(), Some(&Peer(1)));
         assert!(candidates.contains(&Peer(2)));
-        assert!(super::deletion_copy_tries_next_candidate(503));
-        assert!(super::deletion_copy_tries_next_candidate(500));
-        assert!(!super::deletion_copy_tries_next_candidate(409));
-        assert!(!super::deletion_copy_tries_next_candidate(404));
+        assert!(super::route_tries_next_candidate(503));
+        assert!(super::route_tries_next_candidate(500));
+        assert!(!super::route_tries_next_candidate(409));
+        assert!(!super::route_tries_next_candidate(404));
     }
 
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
@@ -4468,6 +4468,11 @@ pub struct ServerImpl {
     /// (`reconcile_lenient_completion_via_raft` honours it as the leader's own
     /// feature support).
     advertise_cluster_features: Arc<std::sync::atomic::AtomicBool>,
+    /// Features this node's `/cluster` handshake leaves out while it still
+    /// advertises the rest (#2471). Always empty in production; a
+    /// mixed-version test sets it to model the previous release, which has
+    /// every older capability but not the ones named here.
+    withheld_cluster_features: Arc<std::sync::RwLock<Vec<&'static str>>>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -5314,6 +5319,7 @@ impl ServerImpl {
             pipeline_bytes: Arc::new(AtomicU64::new(0)),
             pipeline_bytes_watermark,
             advertise_cluster_features: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            withheld_cluster_features: Arc::new(std::sync::RwLock::new(Vec::new())),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -8320,12 +8326,16 @@ enum InstallRoute {
     Peer(u32),
 }
 
-/// Whether a per-partition resource-deletion copy that failed with `status`
-/// on one replica candidate should be retried on the next (#2279 review): a
-/// non-leader (503) or any server-side failure moves on, but a definitive
-/// client rejection (e.g. the 409 fence on live instances) is the leader's
-/// answer and must not be masked by a later candidate's 503.
-fn deletion_copy_tries_next_candidate(status: u16) -> bool {
+/// Whether a write routed over [`InstallRoute`] candidates that failed with
+/// `status` on one candidate should be retried on the next: a non-leader
+/// (503) or any server-side failure moves on, but a definitive client
+/// rejection is the leader's answer and must not be masked by a later
+/// candidate's 503. Shared by every candidate loop — the per-partition
+/// resource-deletion copy (#2279 review: the 409 fence on live instances)
+/// and the deployment install (#2471: a staged unit over the byte cap is a
+/// 400, a superseded `Commit` a 409; masked as a 503, the reconciler retried
+/// the refused batch forever).
+fn route_tries_next_candidate(status: u16) -> bool {
     !(400..500).contains(&status)
 }
 
@@ -21452,7 +21462,7 @@ impl ServerImpl {
                 )
             })?;
             let res = link
-                .list_definition_instances(def_keys.clone(), suspended, terminating)
+                .list_definition_instances(def_keys.clone(), suspended, terminating, false)
                 .await
                 .map_err(|e| {
                     (
@@ -21588,10 +21598,22 @@ impl ServerImpl {
         // partition has projected everything it committed so far (every
         // instance end the live check above relied on), BEFORE anything is
         // deleted: a timeout is a 503 the client can simply retry.
+        //
+        // Cluster-wide preflight (#2281): every node — this one included —
+        // must enumerate its ended instances (live and archived) completely
+        // BEFORE anything is deleted, so an unreachable or older peer, or an
+        // unreadable archive, is a retryable 503 rather than a batch that
+        // reports completed while history remains. Each node runs its own
+        // projection barrier first.
+        // Only a process definition has history to delete: `deleteHistory`
+        // is ignored for forms and generic resources (spec/deployments.yaml),
+        // so their deletion must not depend on history listing at all. The
+        // owner re-classifies authoritatively and re-runs this preflight
+        // (`delete_resource_local`), so a lagging gateway that does not know
+        // the definition yet cannot skip it.
         if delete_history
-            && let Err(e) = self
-                .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
-                .await
+            && self.is_process_definition_key(resource_key).await
+            && let Err(e) = self.cluster_definition_history_keys(resource_key).await
         {
             return Ok(fail(e));
         }
@@ -21604,7 +21626,22 @@ impl ServerImpl {
         };
         let batch_operation =
             if delete_history && kind == nanobpmn_engine_core::DeletedResourceKind::Process {
-                let items = self.definition_history_batch_items(resource_key);
+                // Re-enumerated after the deletion's cross-partition start
+                // fence, so an instance that ended between the preflight and
+                // the fence is still covered. A failure here is reported, never
+                // degraded into a partial batch.
+                let items = match self.definition_history_batch_items(resource_key).await {
+                    Ok(items) => items,
+                    Err((status, detail)) => {
+                        return Ok(fail((
+                            status,
+                            format!(
+                                "resource '{resource_key}' was deleted, but its history could \
+                                 not be enumerated cluster-wide: {detail}"
+                            ),
+                        )));
+                    }
+                };
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteProcessInstance,
                     items,
@@ -21644,7 +21681,12 @@ impl ServerImpl {
         let handle = self
             .engine_handle_for(0)
             .unwrap_or_else(|| self.engine.all()[0].clone());
-        Self::deployed_kind_is_drd(&handle, resource_key).await
+        Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+        )
+        .await
             || self.store_names_drd(resource_key)
     }
 
@@ -21709,11 +21751,36 @@ impl ServerImpl {
                     .to_string(),
             ));
         };
-        Ok(Self::deployed_kind_is_drd(&handle, resource_key).await
+        Ok(Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+        )
+        .await
             || self.store_names_drd(resource_key))
     }
 
-    async fn deployed_kind_is_drd(handle: &DeepthiHandle, resource_key: u64) -> bool {
+    /// Whether `resource_key` names a deployed process definition, from
+    /// partition 0's deployed definitions or the read model (#2281). Only a
+    /// process definition has history for `deleteHistory` to enumerate.
+    async fn is_process_definition_key(&self, resource_key: u64) -> bool {
+        let handle = self
+            .engine_handle_for(0)
+            .unwrap_or_else(|| self.engine.all()[0].clone());
+        Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+        )
+        .await
+            || self.store.process_definition_by_key(resource_key).is_some()
+    }
+
+    async fn deployed_kind_is(
+        handle: &DeepthiHandle,
+        resource_key: u64,
+        want: nanobpmn_engine_core::DeletedResourceKind,
+    ) -> bool {
         let kind = handle
             .with(move |journal: &mut Journal| {
                 journal
@@ -21722,7 +21789,7 @@ impl ServerImpl {
                     .deployed_resource_kind(resource_key)
             })
             .await;
-        kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+        kind == Some(want)
     }
 
     fn store_names_drd(&self, resource_key: u64) -> bool {
@@ -21780,36 +21847,187 @@ impl ServerImpl {
         }
     }
 
-    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
-    /// resource deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
-    /// deleted process definition, live store and terminal archive alike, with
-    /// descendants covered by a selected ancestor dropped — the same selection
-    /// as `POST /v2/process-instances/deletion` (#1948).
-    fn definition_history_batch_items(&self, process_definition_key: u64) -> Vec<BatchItem> {
-        let def_key = process_definition_key.to_string();
-        let selected: Vec<u64> = self
-            .store
-            .try_process_instances_any()
-            .unwrap_or_else(|_| self.store.process_instances())
+    /// The ENDED (COMPLETED or TERMINATED) instances of
+    /// `process_definition_keys` this node's read model holds, live store AND
+    /// terminal archive (#1954, #2281), sorted — after waiting for this node's
+    /// own read-model projection (#2395). Fails (503 / 500) instead of
+    /// degrading to the live store when the archive cannot be read, so a
+    /// `deleteHistory` batch never silently skips archived history.
+    pub(crate) async fn local_definition_history_keys(
+        &self,
+        process_definition_keys: &[u64],
+    ) -> Result<Vec<u64>, (u16, String)> {
+        self.local_definition_history_keys_with(
+            process_definition_keys,
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Every partition this node OWNS (router-local) is applied through a
+    /// leader-confirmed Raft position (#2472): `ensure_linearizable` proves
+    /// this member leads the group and has applied every entry committed
+    /// before the read. A lagging owner (a follower still routed as owner, a
+    /// new leader not yet caught up, a timed-out read index) fails 503 rather
+    /// than enumerate history that misses committed instance ends. A
+    /// genuinely non-Raft deployment applies synchronously and passes; the
+    /// Raft boot window (replicated, group not yet registered) fails closed.
+    async fn owned_partitions_raft_fence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), (u16, String)> {
+        let replicated = self.raft_replicated();
+        for p in 0..self.engine.partition_count() as u64 {
+            if self.engine.owner_of(p).is_some() {
+                continue;
+            }
+            let Some(part) = self.raft.get(p) else {
+                if replicated {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p}'s Raft group is not registered yet; \
+                             nothing was deleted, retry later"
+                        ),
+                    ));
+                }
+                continue;
+            };
+            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p} cannot confirm a leader-applied position ({e}); \
+                             nothing was deleted, retry later"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p} did not apply through a leader-confirmed position \
+                             within {} ms; nothing was deleted, retry later",
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::local_definition_history_keys`] with the owned-partition Raft
+    /// fence injected (#2472). The fence runs BEFORE the projection barrier
+    /// and the read, so the projected history includes every committed
+    /// instance end; a failed fence fails the listing without reading.
+    async fn local_definition_history_keys_with(
+        &self,
+        process_definition_keys: &[u64],
+        raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        raft_fence.await?;
+        self.await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await?;
+        ended_definition_instance_keys(
+            self.store.try_process_instances_any(),
+            process_definition_keys,
+        )
+        .map_err(|e| (500, e))
+    }
+
+    /// The ENDED instances of `process_definition_key` across EVERY node
+    /// (#2281): this node's [`Self::local_definition_history_keys`] unioned
+    /// with every peer's `ListDefinitionInstances { ended: true }` answer. Any
+    /// peer that is unreachable, does not advertise
+    /// `FEATURE_FENCED_DEFINITION_HISTORY_LISTING` (#2472: an older peer's
+    /// unfenced listing could miss committed history), or cannot enumerate completely
+    /// fails the whole collection (503) — never a partial batch.
+    async fn cluster_definition_history_keys(
+        &self,
+        process_definition_key: u64,
+    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
+        let def_keys = vec![process_definition_key];
+        let mut all: std::collections::BTreeSet<u64> = self
+            .local_definition_history_keys(&def_keys)
+            .await?
             .into_iter()
-            .filter(|i| {
-                i.process_definition_key == def_key
-                    && matches!(
-                        i.state,
-                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                    )
-            })
-            .map(|i| i.key)
             .collect();
-        dedupe_selected_descendants(selected, |key| {
-            self.store
-                .try_parent_process_instance_key_any(key)
-                .ok()
-                .flatten()
-        })
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect()
+        for node in self.engine.peer_nodes() {
+            let link = self.peer_link(node).await.map_err(|(_, m)| {
+                (
+                    503,
+                    format!("history collection: peer {node} unreachable: {m}"),
+                )
+            })?;
+            if !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
+            ) {
+                return Err((
+                    503,
+                    format!(
+                        "deleteHistory unavailable: peer {node} cannot list its history behind \
+                         a Raft fence yet (rolling upgrade in progress)"
+                    ),
+                ));
+            }
+            let res = link
+                .list_definition_instances(def_keys.clone(), false, false, true)
+                .await
+                .map_err(|e| {
+                    (
+                        503,
+                        format!("history collection from peer {node} failed: {e}"),
+                    )
+                })?;
+            if res.status != 200 {
+                return Err((
+                    503,
+                    format!(
+                        "history collection from peer {node} answered {}: {}",
+                        res.status,
+                        res.body.map(|b| b.to_string()).unwrap_or_default()
+                    ),
+                ));
+            }
+            let keys: Vec<u64> = res
+                .body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("malformed history listing from peer {node}: {e}"),
+                    )
+                })?
+                .unwrap_or_default();
+            all.extend(keys);
+        }
+        Ok(all)
+    }
+
+    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
+    /// resource deletion (#1954, #2281): every ENDED instance of the deleted
+    /// process definition on EVERY node, live store and terminal archive
+    /// alike, with descendants covered by a selected ancestor dropped — the
+    /// same selection as `POST /v2/process-instances/deletion` (#1948).
+    async fn definition_history_batch_items(
+        &self,
+        process_definition_key: u64,
+    ) -> Result<Vec<BatchItem>, (u16, String)> {
+        let selected: Vec<u64> = self
+            .cluster_definition_history_keys(process_definition_key)
+            .await?
+            .into_iter()
+            .collect();
+        // Each node already dropped descendants of its own selected
+        // ancestors (`ended_definition_instance_keys`), peers included.
+        Ok(selected
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect())
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
@@ -21988,6 +22206,15 @@ impl ServerImpl {
             owner
                 .resource_deletion_cluster_ready(delete_history)
                 .await?;
+            // Re-run on the owner (#2281 review): an older gateway forwards
+            // `DeleteResource` straight here, skipping the gateway's
+            // cluster-wide history preflight and its listing-capability check,
+            // so the owner must not delete a process definition whose history
+            // it cannot then enumerate on every node. Classified after the
+            // authoritative partition-0 barrier above.
+            if delete_history && owner.is_process_definition_key(resource_key).await {
+                owner.cluster_definition_history_keys(resource_key).await?;
+            }
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -22712,7 +22939,7 @@ impl ServerImpl {
                 Ok(()) => return Ok(()),
                 // A definitive rejection (e.g. a 409 fence on live instances)
                 // came from the leader; do not mask it with a later 503.
-                Err(e) if !deletion_copy_tries_next_candidate(e.0) => return Err(e),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -27098,9 +27325,9 @@ impl ServerImpl {
     ) {
         if replicated_lenient
             || !self.activation_policy.may_be_leader_local()
-            || !self
-                .advertise_cluster_features
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || !self.locally_supports_cluster_feature(
+                nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION,
+            )
             || !self
                 .peers
                 .all_peers_support(
@@ -27753,11 +27980,29 @@ impl ServerImpl {
         if self.peers.requires_feature(F) {
             return true;
         }
-        if self.peers.all_peers_support(F).await {
+        // The local member counts too (#2471): a node modelling a release
+        // that predates staging must never establish the transition itself,
+        // even while it leads partition 0 and every peer supports it.
+        if self.peers.all_peers_support(F).await && self.locally_supports_cluster_feature(F) {
             self.peers.require_feature(F).await;
             return true;
         }
         false
+    }
+
+    /// Whether this node's own binary supports cluster `feature`: false when
+    /// it models a featureless pre-#1661 member or withholds `feature`
+    /// (#2471). Always true in production. The same source of truth as the
+    /// `/cluster` handshake response, so local decisions and advertisement
+    /// cannot drift.
+    fn locally_supports_cluster_feature(&self, feature: &str) -> bool {
+        self.advertise_cluster_features
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self
+                .withheld_cluster_features
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&feature)
     }
 
     /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
@@ -27911,6 +28156,7 @@ impl ServerImpl {
             };
             match outcome {
                 Ok(()) => return Ok(()),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -39989,6 +40235,7 @@ mod clustered_startup_tests {
     mod resource_deletion_fence_rf3;
     mod rf3_harness;
     mod signal_broadcast_rf3;
+    mod staged_install_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
@@ -55883,17 +56130,29 @@ mod clustered_startup_tests {
             spill,
             extra,
             None,
-            false,
+            Node2Binary::Current,
         )
         .await
+    }
+
+    /// Which binary node 2 models in [`boot_rf3_intake_cluster_inner`].
+    #[derive(Clone, Copy)]
+    pub(super) enum Node2Binary {
+        /// The current build: advertises every feature.
+        Current,
+        /// A pre-#1661 binary: sends no feature header at all.
+        Featureless,
+        /// A previous release lacking exactly these features (#2471).
+        Withholding(&'static [&'static str]),
     }
 
     /// Backing helper for every RF=3 cluster boot. `journal_root`, when set,
     /// backs each node's partitions with a disk-segmented shared writer under
     /// `<journal_root>/node<i>` (instead of in-memory journals), so a test can
     /// read the persisted record envelopes each replica journaled.
-    /// `legacy_node2` makes node 2 withhold its cluster features from boot, so
-    /// every cluster-wide capability gate stays closed through bootstrap.
+    /// `node2` picks the binary node 2 models from boot: a featureless
+    /// pre-#1661 member keeps every cluster-wide capability gate closed
+    /// through bootstrap; a withholding one keeps only the named gates closed.
     async fn boot_rf3_intake_cluster_inner(
         digest: bool,
         leader_durable: bool,
@@ -55901,7 +56160,7 @@ mod clustered_startup_tests {
         spill: Option<fn() -> SpillConfig>,
         extra: Vec<ProcessDefinition>,
         journal_root: Option<std::path::PathBuf>,
-        legacy_node2: bool,
+        node2_binary: Node2Binary,
     ) -> (
         ServerImpl,
         ServerImpl,
@@ -55959,10 +56218,17 @@ mod clustered_startup_tests {
         let mut node0 = build_node(0);
         let mut node1 = build_node(1);
         let mut node2 = build_node(2);
-        if legacy_node2 {
-            node2
+        match node2_binary {
+            Node2Binary::Current => {}
+            Node2Binary::Featureless => node2
                 .advertise_cluster_features
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(false, std::sync::atomic::Ordering::Relaxed),
+            Node2Binary::Withholding(features) => {
+                *node2
+                    .withheld_cluster_features
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = features.to_vec();
+            }
         }
 
         // Digest mode = leader-local activation PLUS the soft lease broadcast.
@@ -56480,7 +56746,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             None,
-            true,
+            Node2Binary::Featureless,
         )
         .await;
         async fn redial(nodes: [&ServerImpl; 3]) {
@@ -58768,7 +59034,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             Some(root.clone()),
-            false,
+            Node2Binary::Current,
         )
         .await;
 
@@ -68582,6 +68848,162 @@ mod subscription_placement_tests {
         (n0, n1)
     }
 
+    const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="d" targetNamespace="t">
+  <bpmn:process id="straight-through" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg">
+    <bpmndi:BPMNPlane id="pl" bpmnElement="straight-through">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="200" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_di" bpmnElement="f"><di:waypoint x="136" y="118" /><di:waypoint x="200" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+    /// #2281: the `deleteHistory` collection is cluster-wide. Ended instances
+    /// are spread over a two-node cluster; collecting through EITHER node
+    /// returns every one of them, including those whose history lives only
+    /// on the peer. The deletion classification only treats a process
+    /// definition as having history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_collection_spans_a_two_node_cluster() {
+        let (n0, n1) = two_node_cluster().await;
+        n0.deploy_centralized(
+            vec![("straight.bpmn".into(), STRAIGHT_THROUGH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+        let create_body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("straight-through".to_string()),
+            );
+        let mut def_key = 0u64;
+        let mut instances = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let created = match n0.create_process_instance_impl(&create_body).await {
+                Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => r,
+                other => panic!("expected 200 create, got {other:?}"),
+            };
+            def_key = created.process_definition_key.0.parse().expect("def key");
+            instances.insert(created.process_instance_key.0.parse::<u64>().expect("key"));
+        }
+        let ended_on = |node: &ServerImpl| -> std::collections::BTreeSet<u64> {
+            node.store
+                .process_instances()
+                .into_iter()
+                .filter(|i| {
+                    i.state == ProcessInstanceState::Completed && instances.contains(&i.key)
+                })
+                .map(|i| i.key)
+                .collect()
+        };
+        let mut settled = false;
+        for _ in 0..1000 {
+            if ended_on(&n0).len() + ended_on(&n1).len() == instances.len() {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(settled, "every instance completes");
+        assert!(
+            !ended_on(&n1).is_empty() && !ended_on(&n0).is_empty(),
+            "precondition: ended history lives on both nodes"
+        );
+        assert!(n0.is_process_definition_key(def_key).await);
+        assert!(
+            !n0.is_process_definition_key(def_key.wrapping_add(1_000_000))
+                .await
+        );
+        for gateway in [&n0, &n1] {
+            let collected = gateway
+                .cluster_definition_history_keys(def_key)
+                .await
+                .expect("cluster-wide collection");
+            assert_eq!(collected, instances, "the peer's history is included");
+        }
+    }
+
+    /// #2472: an owning shard that cannot apply through a leader-confirmed
+    /// Raft position (a lagging owner) fails the history listing 503 — even
+    /// though its read model would answer — and the read model is never
+    /// consulted before the fence passes.
+    #[tokio::test]
+    async fn delete_history_listing_fails_closed_on_a_lagging_owner() {
+        let mut server =
+            build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+        // The injected fence models an owner that lags its leader.
+        let err = server
+            .local_definition_history_keys_with(&[7], async {
+                Err((503, "partition 0 lags its leader".to_string()))
+            })
+            .await
+            .expect_err("a lagging owner must fail the listing");
+        assert_eq!(err.0, 503, "{err:?}");
+        // A non-Raft owner applies synchronously: the real fence passes.
+        server
+            .local_definition_history_keys(&[7])
+            .await
+            .expect("non-Raft owner lists");
+        // A Raft-replicated owner whose group cannot confirm a leader-applied
+        // position (here: not registered yet) fails the real listing closed.
+        server.raft_configured = true;
+        let err = server
+            .local_definition_history_keys(&[7])
+            .await
+            .expect_err("an unconfirmed Raft owner must fail the listing");
+        assert_eq!(err.0, 503, "{err:?}");
+    }
+
+    /// #2472: a peer that still runs the unfenced `definition-history-listing-v1`
+    /// listing (a rolling upgrade from #2470) fails the collection closed, even
+    /// though it answers the listing: its 200 may omit committed history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_collection_rejects_a_peer_with_an_unfenced_listing() {
+        let (n0, n1) = two_node_cluster().await;
+        n1.withheld_cluster_features
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(nano_falcon_protocol::cluster_join::FEATURE_FENCED_DEFINITION_HISTORY_LISTING);
+        let err = n0
+            .cluster_definition_history_keys(7)
+            .await
+            .expect_err("an unfenced peer listing must fail the collection");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(err.1.contains("Raft fence"), "{err:?}");
+    }
+
+    /// #2281: a peer that cannot answer the history listing fails the
+    /// collection closed (503) instead of returning a partial set.
+    #[tokio::test]
+    async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        let err = server
+            .cluster_definition_history_keys(7)
+            .await
+            .expect_err("an unreachable peer must fail the collection");
+        assert_eq!(err.0, 503, "{err:?}");
+    }
+
     /// #2168: `POST /v2/signals/broadcast` reaches EVERY partition of a
     /// multi-node cluster. Signal subscriptions live on each waiting
     /// instance's partition, so a broadcast entering through node 1 must
@@ -75990,6 +76412,47 @@ fn history_state_body(state: ProcessInstanceState) -> serde_json::Value {
     serde_json::json!({ "state": state.as_str(), "ended": history_state_ended(state) })
 }
 
+/// The keys of the ENDED (COMPLETED or TERMINATED) instances of
+/// `process_definition_keys` in `rows` — the live store plus terminal archive
+/// enumeration — sorted (#2281). A failed enumeration is an error, never a
+/// fallback to the live store alone: that would silently leave archived
+/// history behind while the batch reports completed.
+///
+/// Descendants covered by a selected ancestor are dropped
+/// ([`dedupe_selected_descendants`]) using the parent links in `rows`
+/// themselves: a call-activity child runs in its parent's engine, so both
+/// rows live on the same node and every node dedupes its OWN selection —
+/// including a peer answering `ListDefinitionInstances { ended: true }`,
+/// whose parent rows the coordinator's store does not hold (#2281).
+fn ended_definition_instance_keys<E: std::fmt::Display>(
+    rows: Result<Vec<readstore::ProcessInstanceRow>, E>,
+    process_definition_keys: &[u64],
+) -> Result<Vec<u64>, String> {
+    let rows = rows.map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))?;
+    let keys: std::collections::BTreeSet<String> =
+        process_definition_keys.iter().map(u64::to_string).collect();
+    let parents: std::collections::HashMap<u64, u64> = rows
+        .iter()
+        .filter_map(|i| i.parent_process_instance_key.map(|p| (i.key, p)))
+        .collect();
+    let mut out: Vec<u64> = rows
+        .into_iter()
+        .filter(|i| {
+            keys.contains(&i.process_definition_key)
+                && matches!(
+                    i.state,
+                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+                )
+        })
+        .map(|i| i.key)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    Ok(dedupe_selected_descendants(out, |key| {
+        parents.get(&key).copied()
+    }))
+}
+
 /// Drops every key in `selected` that has an ancestor (via `parent_of`) also in
 /// `selected` (#1948): deleting an instance's history deletes its call-activity
 /// descendants, so enqueuing both would make the descendant's item fail with a
@@ -76217,6 +76680,77 @@ mod process_instance_deletion_tests {
         // A corrupt parent cycle terminates.
         let cyclic = |k: u64| Some(k + 100);
         assert_eq!(dedupe_selected_descendants(vec![1], cyclic), vec![1]);
+    }
+
+    fn history_row(
+        key: u64,
+        def: &str,
+        state: ProcessInstanceState,
+    ) -> readstore::ProcessInstanceRow {
+        readstore::ProcessInstanceRow {
+            key,
+            process_id: "p".to_string(),
+            process_definition_id: "p".to_string(),
+            process_definition_key: def.to_string(),
+            version: 1,
+            state,
+            start_date_ms: 0,
+            has_incident: false,
+            tags: vec![],
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            suspended_date_ms: None,
+        }
+    }
+
+    /// #2281: a failed live+archive enumeration FAILS the `deleteHistory`
+    /// selection — it must never degrade to the live store alone, which left
+    /// archived history behind while the batch reported completed.
+    #[test]
+    fn ended_history_selection_fails_when_the_archive_is_unreadable() {
+        let rows: Result<Vec<readstore::ProcessInstanceRow>, &str> = Err("archive unreadable");
+        let err = ended_definition_instance_keys(rows, &[7]).unwrap_err();
+        assert!(err.contains("archive unreadable"), "got {err}");
+    }
+
+    /// #2281: the selection keeps exactly the ENDED instances of the given
+    /// definitions, sorted and deduplicated.
+    #[test]
+    fn ended_history_selection_keeps_only_ended_instances_of_the_definition() {
+        let rows: Result<_, &str> = Ok(vec![
+            history_row(5, "7", ProcessInstanceState::Terminated),
+            history_row(1, "7", ProcessInstanceState::Completed),
+            history_row(2, "7", ProcessInstanceState::Active),
+            history_row(3, "8", ProcessInstanceState::Completed),
+            history_row(4, "7", ProcessInstanceState::Suspended),
+        ]);
+        assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 5]));
+    }
+
+    /// #2281 review: each node dedupes its own selection from the parent
+    /// links in its enumeration, so a peer's listing never returns a child
+    /// whose ended ancestor it also returns (the coordinator cannot see the
+    /// peer's parent rows), while a child of an unselected parent is kept.
+    #[test]
+    fn ended_history_selection_drops_descendants_of_selected_ancestors() {
+        let mut child = history_row(2, "7", ProcessInstanceState::Completed);
+        child.parent_process_instance_key = Some(1);
+        let mut grandchild = history_row(3, "9", ProcessInstanceState::Completed);
+        grandchild.parent_process_instance_key = Some(2);
+        let mut great = history_row(4, "7", ProcessInstanceState::Completed);
+        great.parent_process_instance_key = Some(3);
+        let mut orphan = history_row(6, "7", ProcessInstanceState::Completed);
+        orphan.parent_process_instance_key = Some(5);
+        let rows: Result<_, &str> = Ok(vec![
+            history_row(1, "7", ProcessInstanceState::Completed),
+            child,
+            grandchild,
+            great,
+            history_row(5, "9", ProcessInstanceState::Active),
+            orphan,
+        ]);
+        assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 6]));
     }
 
     /// #1948 review: an ended instance that retention pruned into the
@@ -76596,7 +77130,7 @@ mod resource_deletion_tests {
             .await
             .expect_err("a stalled proposal must not wait forever");
         assert_eq!(err.0, 503);
-        assert!(deletion_copy_tries_next_candidate(err.0));
+        assert!(route_tries_next_candidate(err.0));
         assert_eq!(
             bounded_deletion_copy::<_, ()>(3, std::time::Duration::from_secs(5), async {
                 Err((409, "live".to_string()))

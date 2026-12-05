@@ -183,6 +183,23 @@ pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 /// does not.
 pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
 
+/// Cluster-wide history listing for `deleteHistory` (#2281): this binary
+/// answers `ListDefinitionInstances { ended: true }` with every ended instance
+/// of the definitions across its live read model and terminal archive, failing
+/// rather than answering a partial list. A `deleteHistory` resource deletion is
+/// rejected with 503 while any peer does not advertise this, so a batch never
+/// reports completed while a peer's history remains.
+pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v1";
+
+/// Raft-fenced history listing for `deleteHistory` (#2472): this binary's
+/// `ListDefinitionInstances { ended: true }` answer first proves every
+/// partition it owns is applied through a leader-confirmed Raft position, so
+/// a lagging owner answers 503 instead of an incomplete 200. A
+/// `deleteHistory` collection requires this from every peer: a peer that only
+/// advertises [`FEATURE_DEFINITION_HISTORY_LISTING`] (an unfenced, older
+/// listing) fails the collection closed during a rolling upgrade.
+pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v2-fenced";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -205,11 +222,26 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+    FEATURE_DEFINITION_HISTORY_LISTING,
+    FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
 pub fn local_features_header() -> String {
-    LOCAL_CLUSTER_FEATURES.join(",")
+    features_header_without(&[])
+}
+
+/// [`local_features_header`] minus `withheld`: how a previous release that
+/// lacks exactly those capabilities (but has every older one) answers the
+/// handshake. Mixed-version tests use it to model a realistic old member
+/// rather than a featureless pre-#1661 binary.
+pub fn features_header_without(withheld: &[&str]) -> String {
+    LOCAL_CLUSTER_FEATURES
+        .iter()
+        .filter(|f| !withheld.contains(f))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The [`CLUSTER_VERSION_HEADER`] value this binary advertises: the release
@@ -444,6 +476,25 @@ pub fn check_join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2471: a withholding header is the local one minus exactly the named
+    /// features, so a modelled previous release keeps every older capability.
+    #[test]
+    fn features_header_without_drops_only_the_withheld_features() {
+        assert_eq!(features_header_without(&[]), local_features_header());
+        let header = features_header_without(&[FEATURE_STAGED_DEPLOYMENT_INSTALL]);
+        let advertised = parse_features(Some(&header));
+        assert!(
+            !advertised
+                .iter()
+                .any(|a| a == FEATURE_STAGED_DEPLOYMENT_INSTALL)
+        );
+        for f in LOCAL_CLUSTER_FEATURES {
+            if *f != FEATURE_STAGED_DEPLOYMENT_INSTALL {
+                assert!(advertised.iter().any(|a| a == f), "{f} is still advertised");
+            }
+        }
+    }
 
     #[test]
     fn matching_partitions_and_features_join() {

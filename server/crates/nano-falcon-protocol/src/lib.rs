@@ -390,10 +390,12 @@ mod lease_contract_tests {
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
         };
+        assert!(!*ended, "absent `ended` decodes as false");
         assert_eq!(
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
@@ -414,6 +416,21 @@ mod lease_contract_tests {
             }
         ));
         assert_eq!(serde_json::to_value(&frame_t).unwrap(), wire_t);
+        // #2281: the additive `ended` flag round-trips its exact spelling.
+        let wire_e = serde_json::json!({
+            "type": "listDefinitionInstances", "corr": 6,
+            "processDefinitionKeys": [7], "suspended": false, "ended": true
+        });
+        let frame_e: ClientFrame = serde_json::from_value(wire_e.clone()).unwrap();
+        assert!(matches!(
+            frame_e,
+            ClientFrame::ListDefinitionInstances {
+                ended: true,
+                terminating: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -1062,6 +1079,15 @@ pub enum ClientFrame {
         /// `FEATURE_RESOURCE_DELETION`, so every recipient understands it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminating: bool,
+        /// Additive (#2281): list the ENDED (`COMPLETED` or `TERMINATED`)
+        /// instances instead, across the live read model AND the terminal
+        /// archive (takes precedence over `terminating` and `suspended`). The
+        /// peer first waits for its own read-model projection, and answers a
+        /// non-200 rather than a partial list when it cannot enumerate its
+        /// history completely. Only sent to a peer advertising
+        /// `FEATURE_DEFINITION_HISTORY_LISTING`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ended: bool,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which

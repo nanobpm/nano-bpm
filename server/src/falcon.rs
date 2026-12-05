@@ -888,6 +888,13 @@ async fn cluster_ws_handler(
         .server
         .advertise_cluster_features
         .load(std::sync::atomic::Ordering::Relaxed);
+    let features_header = cluster_join::features_header_without(
+        &state
+            .server
+            .withheld_cluster_features
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     let advertise_version = state
         .server
         .advertise_cluster_version
@@ -900,9 +907,7 @@ async fn cluster_ws_handler(
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
-    if advertise_features
-        && let Ok(value) = axum::http::HeaderValue::from_str(&cluster_join::local_features_header())
-    {
+    if advertise_features && let Ok(value) = axum::http::HeaderValue::from_str(&features_header) {
         response_headers.insert(cluster_join::CLUSTER_FEATURES_HEADER, value);
     }
     // The version header has its OWN advertisement gate (#1702): a test clears
@@ -1853,7 +1858,30 @@ async fn handle_client_frame(
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         } => {
+            if ended {
+                // A gateway collecting a `deleteHistory` batch (#2281): this
+                // node's ended instances, live and archived, after its own
+                // projection barrier — or a non-200, never a partial list.
+                let frame = match server
+                    .local_definition_history_keys(&process_definition_keys)
+                    .await
+                {
+                    Ok(keys) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(Value::from(keys)),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+                return;
+            }
             // A gateway collecting a definition suspend/resume batch (#2205)
             // or a resource deletion's live check (#1954): answer from this
             // node's own read model only, never fan out again.
