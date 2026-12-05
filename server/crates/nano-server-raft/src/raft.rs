@@ -143,6 +143,16 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
+    /// Whether this command may record the one-way `start-dispatch-ack-v1`
+    /// latch (#2404): the rolling-upgrade boundary of the durable
+    /// start-dispatch acknowledgement protocol, committed through this log.
+    /// Decided once by the proposing leader — `true` only while every cluster
+    /// member advertises
+    /// [`FEATURE_START_DISPATCH_ACK`](nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK)
+    /// — and applied identically on every replica. Additive: absent decodes
+    /// as `false`, omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_dispatch_ack: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -198,6 +208,10 @@ struct ReplicatedCommandWireOut<'a> {
     event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     message_correlation_ack_v2: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    start_dispatch_ack: bool,
+    #[serde(skip_serializing_if = "is_base_cluster_version")]
+    cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
     entry_version: u32,
 }
@@ -226,6 +240,8 @@ impl Serialize for ReplicatedCommand {
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
+            start_dispatch_ack: self.start_dispatch_ack,
+            cluster_version: cluster_version_for(self.start_dispatch_ack),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -304,6 +320,52 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
+/// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
+/// (#2404): the latch flag plus the cluster version it implies.
+const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
+
+/// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
+/// that this field fences has been committed. Absent on the wire.
+pub const CLUSTER_VERSION_BASE: u32 = 0;
+/// The cluster version of an entry applied under the committed
+/// `start-dispatch-ack-v1` transition (#2404).
+pub const CLUSTER_VERSION_START_DISPATCH_ACK: u32 = 1;
+/// The newest committed cluster version this build can apply (#2404).
+///
+/// Once a cluster-version transition commits, rolling back to an older binary
+/// is a downgrade, which nano-bpm does not support: the upgrade boundary is
+/// one-way. This build therefore fails closed on an entry stamped with a
+/// higher version instead of silently ignoring the unknown latch flag(s) it
+/// implies; because Raft log entries are decoded when a node reloads its log,
+/// such a node refuses to start with [`cluster_version_error`]'s message.
+/// A future one-way latch bumps this and [`cluster_version_for`] together.
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_DISPATCH_ACK;
+
+fn is_base_cluster_version(version: &u32) -> bool {
+    *version == CLUSTER_VERSION_BASE
+}
+
+/// The cluster version an entry with these one-way latch flags is stamped
+/// with (#2404): the single derivation used when encoding an entry and when
+/// validating a decoded one, so the stamp cannot drift from the flags.
+pub fn cluster_version_for(start_dispatch_ack: bool) -> u32 {
+    if start_dispatch_ack {
+        CLUSTER_VERSION_START_DISPATCH_ACK
+    } else {
+        CLUSTER_VERSION_BASE
+    }
+}
+
+/// The fail-closed decode error for a committed cluster version this build
+/// does not support (#2404).
+pub fn cluster_version_error(found: u32) -> String {
+    format!(
+        "replicated entry carries committed cluster version {found}, but this binary supports \
+         at most {SUPPORTED_CLUSTER_VERSION}: the cluster has been upgraded past this release \
+         and downgrading is not supported; start a binary at least as new as the one that \
+         committed the transition"
+    )
+}
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -330,6 +392,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let start_ack = if self.start_dispatch_ack {
+            START_DISPATCH_ACK_FIELD_BYTES
+        } else {
+            0
+        };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -340,7 +407,14 @@ impl ReplicatedCommand {
         } else {
             CALL_TREE_COMMAND_KEY_EXTRA_BYTES
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
+        self.command.approx_bytes()
+            + stamps
+            + remote
+            + gateway
+            + ack_v2
+            + start_ack
+            + version
+            + budget
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -400,6 +474,13 @@ impl ReplicatedCommand {
     fn enable_message_correlation_ack_v2(&mut self) {
         self.message_correlation_ack_v2 = true;
     }
+
+    /// Enables the `start-dispatch-ack-v1` latch for this command (#2404):
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_START_DISPATCH_ACK`](nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK).
+    fn enable_start_dispatch_ack(&mut self) {
+        self.start_dispatch_ack = true;
+    }
 }
 
 /// Raw wire shape of a [`ReplicatedCommand`], used to lift the legacy nested
@@ -423,6 +504,11 @@ struct ReplicatedCommandWire {
     event_gateway_runtime: bool,
     #[serde(default)]
     message_correlation_ack_v2: bool,
+    #[serde(default)]
+    start_dispatch_ack: bool,
+    /// Committed cluster version (#2404); absent decodes as the base version.
+    #[serde(default)]
+    cluster_version: u32,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
 }
@@ -478,6 +564,20 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 ));
             }
         };
+        // #2404: a cluster version past this build means the cluster was
+        // upgraded beyond it; refuse (downgrade unsupported) rather than
+        // ignore the latch flags this build does not know.
+        if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
+            return Err(cluster_version_error(wire.cluster_version));
+        }
+        let expected_cluster_version = cluster_version_for(wire.start_dispatch_ack);
+        if wire.cluster_version != expected_cluster_version {
+            return Err(format!(
+                "replicated entry cluster version {} does not match its latch flags \
+                 (expected {expected_cluster_version})",
+                wire.cluster_version
+            ));
+        }
         let nested_reference = legacy_command.nested_reference;
         let command = legacy_command.command;
         let expected = entry_version_for(&command);
@@ -497,6 +597,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
+            start_dispatch_ack: wire.start_dispatch_ack,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -515,6 +616,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            start_dispatch_ack: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -2683,10 +2785,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // synchronous — no nested engine round-trip.
         let write_path = path.clone();
         let write_result = tokio::task::spawn_blocking(move || {
+            // A post-latch snapshot is written at the current format, which
+            // a pre-#2404 member refuses; before the latch an old member of
+            // the mixed cluster can still install it (#2404).
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
+                capture.control.state.start_dispatch_ack_latched,
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -2976,6 +3082,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
+                                start_dispatch_ack,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3003,6 +3110,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // event-gateway runtime.
                                 journal.set_event_gateway_runtime(event_gateway_runtime);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
+                                // #2404: the leader's replicated decision
+                                // whether this command may latch the
+                                // start-dispatch acknowledgement protocol.
+                                journal.set_start_dispatch_ack(start_dispatch_ack);
                                 // Per-command actor profiling (off unless
                                 // NANOBPM_CMD_PROFILE): time + allocated-byte
                                 // delta by command kind, on the engine thread.
@@ -4566,6 +4677,23 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_message_correlation_ack_v2);
                 }
+                // Rolling-upgrade boundary of the durable start-dispatch
+                // acknowledgement protocol (#2404), committed through the log:
+                // the same cluster-wide decision, so a command records the
+                // `start-dispatch-ack-v1` latch only once every member can
+                // decode the acknowledgement commands it leads to. Until then
+                // every replica journals the previous release's events.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_start_dispatch_ack);
+                }
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
                 // Rolling-upgrade gate (#1664 / #1661): stamp only while
@@ -4697,6 +4825,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                start_dispatch_ack: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -7114,6 +7243,52 @@ mod tests {
         }
     }
 
+    /// #2404: an entry enabling the `start-dispatch-ack-v1` latch is stamped
+    /// with its committed cluster version; an entry stamped with a version
+    /// past this build (a cluster upgraded beyond it, then rolled back) fails
+    /// closed with the downgrade error instead of being applied with its
+    /// unknown latch flags ignored. Decoding happens when a node reloads its
+    /// log, so such a node refuses to start.
+    #[test]
+    fn committed_cluster_version_past_this_build_fails_closed() {
+        let mut enabled = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        enabled.start_dispatch_ack = true;
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains(r#""cluster_version":1"#), "{json}");
+        assert!(enabled.approx_bytes() >= json.len() as u64);
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert!(decoded.start_dispatch_ack);
+
+        let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("cluster_version")
+        );
+
+        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":2,"some_future_latch":true}"#;
+        let err = serde_json::from_str::<ReplicatedCommand>(future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("committed cluster version 2")
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
+
+        for inconsistent in [
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true}"#,
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"cluster_version":1}"#,
+        ] {
+            let err = serde_json::from_str::<ReplicatedCommand>(inconsistent)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("does not match its latch flags"), "{err}");
+        }
+    }
+
     /// #2370: every entry this build proposes carries its command under the
     /// call-tree key; an entry under `command` (every pre-#2370 leader's wire
     /// shape) decodes as per-instance semantics and re-encodes byte-identically;
@@ -8360,8 +8535,11 @@ mod tests {
             .await;
         let donor_body = journal_dir.join("leader-snapshot.bin");
         {
-            let header = nano_server_storage::seglog::snapshot_envelope_header_line(&journal_dir)
-                .expect("snapshot header");
+            let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+                &journal_dir,
+                capture.control.state.start_dispatch_ack_latched,
+            )
+            .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &donor_body,
                 &header,

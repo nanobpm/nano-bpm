@@ -340,6 +340,7 @@ fn delayed_dispatch_to_a_suspended_definition_starts_no_instance() {
         message_start: None,
         delivery_key: 77,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let events = engine.apply_command(dispatch()).unwrap();
     assert!(!events

@@ -546,8 +546,12 @@ impl StalledDeliveries {
     /// for the next pass. A pending resume handshake (#1949,
     /// `Engine::pending_resume_handshakes`) is paced the same way, keyed by
     /// `(subscription_key, 0)` (a real delivery key is never `0`), and so is
-    /// an unsettled ack (`Engine::pending_unsettled_receipts`). Any other
-    /// event is ignored.
+    /// an unsettled ack (`Engine::pending_unsettled_receipts`), and an
+    /// unacknowledged keyed start dispatch (#2404,
+    /// `Engine::pending_start_dispatches`, keyed `(0, delivery_key)`), and a
+    /// target's receipt its sender has not yet acknowledged
+    /// (`Engine::pending_start_dispatch_receipts`, keyed
+    /// `(u64::MAX, delivery_key)`). Any other event is ignored.
     pub(crate) fn due(&self, now: Vec<Event>) -> Vec<Event> {
         let identity = |event: &Event| match event {
             Event::RemoteMessageCorrelation {
@@ -567,6 +571,20 @@ impl StalledDeliveries {
                 delivery_key,
                 ..
             } => Some((*subscription_key, *delivery_key)),
+            // A keyed start dispatch not yet acknowledged (#2404,
+            // `Engine::pending_start_dispatches`): it addresses no
+            // subscription, so keyed `(0, delivery_key)` (a subscription key
+            // is never `0`).
+            Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+                Some((0, *delivery_key))
+            }
+            // A target's start-dispatch receipt its sender has not yet
+            // acknowledged (#2404, `Engine::pending_start_dispatch_receipts`):
+            // keyed `(u64::MAX, delivery_key)`, distinct from the sender's own
+            // pending dispatch of the same key.
+            Event::StartInstanceDispatchDelivered { delivery_key, .. } => {
+                Some((u64::MAX, *delivery_key))
+            }
             _ => None,
         };
         let mut previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());
@@ -1043,6 +1061,7 @@ mod tests {
             message_start: None,
             delivery_key,
             source_definition_key: 0,
+            ack_protocol: true,
         };
         assert!(is_background_redriven(&start(9)));
         assert!(!is_background_redriven(&start(0)));

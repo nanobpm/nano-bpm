@@ -638,6 +638,7 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
         }),
         delivery_key: 78,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let events = engine.apply_command(dispatch.clone()).unwrap();
     assert!(
@@ -674,6 +675,7 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             message_start: None,
             delivery_key: 79,
             source_definition_key: v1,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -705,6 +707,7 @@ fn dispatched_start_before_definition_installed_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 81,
         source_definition_key: 4242,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert!(
@@ -749,6 +752,7 @@ fn dispatched_timer_start_delivered_after_deletion_starts_nothing() {
             message_start: None,
             delivery_key: 80,
             source_definition_key: v2,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(
@@ -817,6 +821,7 @@ fn key_less_dispatched_start_after_only_version_deleted_is_suppressed() {
             message_start: None,
             delivery_key: 82,
             source_definition_key: 0,
+            ack_protocol: false,
         })
         .unwrap();
     assert!(!events
@@ -849,6 +854,7 @@ fn key_less_dispatched_start_runs_surviving_or_redeployed_version() {
         message_start: None,
         delivery_key: dk,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let created = |ev: &[Event]| {
         ev.iter()
@@ -906,6 +912,7 @@ fn pinned_message_start_before_pinned_version_installed_does_not_run_older_versi
         }),
         delivery_key: 83,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch).unwrap_err();
     assert!(
@@ -939,6 +946,7 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
         }),
         delivery_key: 84,
         source_definition_key: 0,
+        ack_protocol: false,
     };
     let result = engine.apply_command(dispatch);
     assert!(result.is_ok(), "{result:?}");
@@ -1046,6 +1054,7 @@ fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 83,
         source_definition_key: v1,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert_eq!(
