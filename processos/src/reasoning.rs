@@ -67,7 +67,7 @@ fn remember(base_url: &str, supported: bool) {
 }
 
 fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    nano_tls::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
         .ok()
