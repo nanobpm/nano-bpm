@@ -369,6 +369,7 @@
   "SettleMessageCorrelationReceipt.subscription_key",
   "SettleStartInstanceDispatch",
   "SettleStartInstanceDispatch.delivery_key",
+  "SettleStartInstanceDispatch.low_watermark",
   "SignalIntermediateCatchEvent",
   "SignalIntermediateCatchEvent.signal_name",
   "StartEvent",

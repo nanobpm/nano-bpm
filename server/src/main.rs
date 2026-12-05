@@ -15377,13 +15377,17 @@ impl ServerImpl {
             )),
             // The sender's answer (#2404) goes back to the target, unpinning
             // the dispatch's dedup entry there.
+            // It carries the sender's low watermark (#2501), so the target
+            // rejects a late in-flight copy even after evicting its entry.
             Event::StartInstanceDispatchAcknowledged {
                 delivery_key,
                 partition,
+                low_watermark,
             } => Some((
                 *partition,
                 Command::SettleStartInstanceDispatch {
                     delivery_key: *delivery_key,
+                    low_watermark: *low_watermark,
                 },
             )),
             // A message-start instance ended on this partition while its

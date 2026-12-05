@@ -2636,13 +2636,36 @@ pub enum Event {
         /// The target partition that processed the dispatch.
         #[cfg_attr(feature = "serde", serde(default))]
         partition: u64,
+        /// The sender's low watermark (#2501) once this acknowledgement is
+        /// applied: the smallest dispatch key still pending, or the next key
+        /// the sender will mint when none is. Every acknowledgement-protocol
+        /// dispatch the sender minted below it is acknowledged, i.e. was
+        /// delivered, so the target rejects a late copy of one as a duplicate
+        /// even after evicting its dedup entry. `0` on an older record (no
+        /// watermark); omitted on the wire when `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        low_watermark: Key,
     },
     /// The target applied the sender's acknowledgement (#2404): the
     /// dispatch's routed-delivery ledger entry, pinned outside the ledger cap
     /// since delivery (the sender could still re-drive it), becomes an
     /// ordinary cap-bounded entry. `partition` is this (target) partition:
     /// the delivery key is foreign.
-    StartInstanceDispatchSettled { delivery_key: Key, partition: u64 },
+    ///
+    /// It also raises the target's watermark for the sender (#2501,
+    /// [`crate::State::start_dispatch_watermarks`]); the entry is unpinned
+    /// only once that watermark covers its key (or `low_watermark` is `0`, an
+    /// older record), so it is never evicted while a late copy could still
+    /// mint a second instance.
+    StartInstanceDispatchSettled {
+        delivery_key: Key,
+        partition: u64,
+        /// The sender's low watermark carried by the acknowledgement (see
+        /// [`Event::StartInstanceDispatchAcknowledged`]). `0` on an older
+        /// record; omitted on the wire when `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        low_watermark: Key,
+    },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,
     /// stable/8.10). Emitted when an [`crate::model::ElementKind::AgentTask`]

@@ -134,7 +134,10 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK_V2: &str = "message-correlation-ack-v2
 /// runs the protocol only after a replicated, one-way latch that the leader
 /// enables (through the Raft log) once every member advertises this, and an
 /// entry carrying the latch bit or either command never ships to a peer that
-/// does not.
+/// does not. The protocol's low watermark (#2501: the `low_watermark` of the
+/// acknowledgement, settlement and `SettleStartInstanceDispatch`, and the
+/// target's `State::start_dispatch_watermarks`) is part of the same feature:
+/// both ship unreleased together, so no binary advertises this without it.
 pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 
 /// Process-instance history deletion (#1948): this binary decodes and applies

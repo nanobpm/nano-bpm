@@ -1274,10 +1274,14 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::StartInstanceDispatchAcknowledged {
             delivery_key: 25,
             partition: 1,
+            // #2501: additive low watermark.
+            low_watermark: 30,
         },
         Event::StartInstanceDispatchSettled {
             delivery_key: 25,
             partition: 1,
+            // #2501: additive low watermark.
+            low_watermark: 30,
         },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).

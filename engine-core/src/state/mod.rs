@@ -8,6 +8,7 @@ mod apply;
 mod kani_model;
 #[cfg(kani)]
 mod kani_proofs;
+pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
 
 pub use apply::apply;

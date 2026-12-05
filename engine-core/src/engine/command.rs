@@ -15,6 +15,7 @@ use super::{
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
 use crate::model::{ElementId, ElementKind, IncomingFlow, ProcessDefinition, SequenceFlow, Value};
+use crate::state::start_dispatch_dedup;
 use crate::state::{self, Key, ProcessInstanceState};
 
 impl Engine {
@@ -4851,9 +4852,22 @@ impl Engine {
                 // a later validation error discards this command's events, so
                 // a latch applied here would stay set live with no journaled
                 // activation (r4792555115). `receipt_plan` below records it.
+                // A late copy below the sender's low watermark (#2501) is a
+                // duplicate too, even once its ledger entry is evicted
+                // (`start_dispatch_dedup::dispatch_gate`).
+                let already_recorded = start_dispatch_dedup::dispatch_gate(
+                    delivery_key,
+                    ack_protocol,
+                    self.state.routed_deliveries.contains(delivery_key),
+                    self.state
+                        .start_dispatch_watermarks
+                        .get(&crate::partition_of(delivery_key))
+                        .copied()
+                        .unwrap_or(0),
+                ) == start_dispatch_dedup::DispatchGate::Duplicate;
                 match start_dispatch::receive_gate(
                     delivery_key != 0,
-                    self.state.routed_deliveries.contains(delivery_key),
+                    already_recorded,
                     ack_protocol,
                     self.start_dispatch_ack_envelope,
                     self.state.start_dispatch_ack_latched,
@@ -5047,27 +5061,57 @@ impl Engine {
                     delivery_key != 0,
                     crate::partition_of(delivery_key) == self.partition_id,
                 ) {
+                    // The watermark the target may reject late copies below
+                    // (#2501), as of this acknowledgement.
+                    let pending: Vec<Key> = self
+                        .state
+                        .pending_start_dispatches
+                        .keys()
+                        .copied()
+                        .collect();
+                    let low_watermark = start_dispatch_dedup::low_watermark(
+                        &pending,
+                        delivery_key,
+                        self.peek_next_key(),
+                    );
                     self.emit(
                         &mut log,
                         Event::StartInstanceDispatchAcknowledged {
                             delivery_key,
                             partition,
+                            low_watermark,
                         },
                     );
                 }
             }
 
-            Command::SettleStartInstanceDispatch { delivery_key } => {
-                // Only a still-pinned entry is settled: a duplicate
-                // settlement is a no-op.
-                if start_dispatch::settles(
-                    self.state.routed_deliveries.is_awaiting_ack(delivery_key),
+            Command::SettleStartInstanceDispatch {
+                delivery_key,
+                low_watermark,
+            } => {
+                // Only a still-pinned entry is settled, and only when the
+                // settlement unpins it or raises the sender's watermark
+                // (#2501): a duplicate settlement is a no-op.
+                let watermark = self
+                    .state
+                    .start_dispatch_watermarks
+                    .get(&crate::partition_of(delivery_key))
+                    .copied()
+                    .unwrap_or(0);
+                if start_dispatch_dedup::settlement_changes(
+                    start_dispatch::settles(
+                        self.state.routed_deliveries.is_awaiting_ack(delivery_key),
+                    ),
+                    delivery_key,
+                    low_watermark,
+                    watermark,
                 ) {
                     self.emit(
                         &mut log,
                         Event::StartInstanceDispatchSettled {
                             delivery_key,
                             partition: self.partition_id,
+                            low_watermark,
                         },
                     );
                 }

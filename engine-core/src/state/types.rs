@@ -3381,6 +3381,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub start_dispatch_ack_latched: bool,
+    /// Per sender partition, the highest low watermark (#2501) a
+    /// [`crate::Event::StartInstanceDispatchSettled`] carried: every
+    /// acknowledgement-protocol dispatch key that sender minted below it was
+    /// acknowledged, so a late copy of one is a duplicate even once its
+    /// routed-delivery entry is evicted. Monotonic. Additive; populated only
+    /// past the `start-dispatch-ack-v1` latch, so it rides the same snapshot
+    /// format boundary ([`crate::SNAPSHOT_FORMAT_VERSION`] 6).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub start_dispatch_watermarks: BTreeMap<u64, Key>,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.

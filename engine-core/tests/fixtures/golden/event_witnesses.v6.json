@@ -100,12 +100,14 @@
   {
     "StartInstanceDispatchAcknowledged": {
       "delivery_key": 25,
+      "low_watermark": 30,
       "partition": 1
     }
   },
   {
     "StartInstanceDispatchSettled": {
       "delivery_key": 25,
+      "low_watermark": 30,
       "partition": 1
     }
   },

@@ -76,6 +76,8 @@ ALL_HARNESSES=(
   active_path_collector_total_and_exact
   start_dispatch_exactly_once_across_redelivery
   start_dispatch_below_latch_journals_nothing_new
+  start_dispatch_exactly_once_with_in_flight_copies
+  start_dispatch_dedup_kernels_total
 )
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.
