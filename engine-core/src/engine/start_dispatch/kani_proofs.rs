@@ -7,6 +7,15 @@
 //! the receipt in flight, the target's latch, and a ghost count of minted
 //! instances. Every transition delegates its decision to the production
 //! kernels; the harness only does the bookkeeping the event applies do.
+//!
+//! Assumptions (not yet discharged, tracked in
+//! https://github.com/nanobpm/nano-bpm/issues/2501):
+//! - Delivery happens only while the sender's dispatch is pending: no copy
+//!   already in flight survives the acknowledgement. The host's pending check
+//!   is not atomic with delivery, so this is an assumption about transport,
+//!   not a proven property.
+//! - The `KeyState` bookkeeping mirrors the production event applies; it is
+//!   not yet tied to them by a refinement test.
 
 use super::*;
 
