@@ -28,6 +28,8 @@ const RING_FEATURES: &[&str] = &[
     "rustls-tls-native-roots",
     "rustls-tls-manual-roots",
     "__rustls-ring",
+    // reqwest 0.12: `http3` enables `rustls-tls-manual-roots` -> `__rustls-ring`.
+    "http3",
 ];
 
 fn repo_root() -> PathBuf {
@@ -85,11 +87,42 @@ fn dependency_tables(doc: &toml_edit::DocumentMut) -> Vec<&dyn toml_edit::TableL
     tables
 }
 
+/// `[workspace.dependencies]` key -> real package name, for resolving a
+/// member's `x = { workspace = true }` that inherits an alias.
+fn workspace_aliases(manifest: &str) -> Vec<(String, String)> {
+    let Ok(doc) = manifest.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(deps) = doc
+        .as_table()
+        .get("workspace")
+        .and_then(|w| w.as_table_like())
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.as_table_like())
+    else {
+        return Vec::new();
+    };
+    deps.iter()
+        .filter_map(|(key, dep)| {
+            let name = dep.as_table_like()?.get("package")?.as_str()?;
+            Some((key.to_string(), name.to_string()))
+        })
+        .collect()
+}
+
+/// [`violations_inheriting`] for a manifest that inherits no workspace aliases.
+fn violations(manifest: &str) -> Vec<String> {
+    violations_inheriting(manifest, &[])
+}
+
 /// The ring-enabling features on one manifest's TLS dependencies. The
 /// manifest is parsed as TOML, so inline, multi-line and `[dependencies.x]`
 /// table forms (and `package = "..."` renames) are all covered. An
 /// unparseable manifest is itself a violation (fail closed).
-fn violations(manifest: &str) -> Vec<String> {
+/// `inherited` maps the enclosing workspace's dependency aliases (see
+/// [`workspace_aliases`]) so `tls = { workspace = true, features = ["ring"] }`
+/// resolves to the aliased package.
+fn violations_inheriting(manifest: &str, inherited: &[(String, String)]) -> Vec<String> {
     let doc = match manifest.parse::<toml_edit::DocumentMut>() {
         Ok(doc) => doc,
         Err(e) => return vec![format!("unparseable manifest: {e}")],
@@ -100,10 +133,20 @@ fn violations(manifest: &str) -> Vec<String> {
     let mut aliases: Vec<(String, String)> = Vec::new();
     for deps in dependency_tables(&doc) {
         for (key, dep) in deps.iter() {
-            let name = dep
-                .as_table_like()
+            let table = dep.as_table_like();
+            let inherits = table
+                .and_then(|d| d.get("workspace"))
+                .and_then(|w| w.as_bool())
+                == Some(true);
+            let name = table
                 .and_then(|d| d.get("package"))
                 .and_then(|p| p.as_str())
+                .or_else(|| {
+                    inherits
+                        .then(|| inherited.iter().find(|(k, _)| k == key))
+                        .flatten()
+                        .map(|(_, n)| n.as_str())
+                })
                 .unwrap_or(key);
             aliases.push((key.to_string(), name.to_string()));
             let Some(dep) = dep.as_table_like() else {
@@ -213,6 +256,54 @@ fn the_guard_detects_manifest_feature_forwarding() {
 }
 
 #[test]
+fn the_guard_detects_reqwest_http3() {
+    let http3 = "[dependencies]\nreqwest = { version = \"0.12\", features = [\"http3\"] }\n";
+    assert_eq!(violations(http3), vec!["reqwest: \"http3\""]);
+    let forward = "[dependencies]\nreqwest = \"0.12\"\n[features]\nq = [\"reqwest/http3\"]\n";
+    assert_eq!(violations(forward), vec!["reqwest: \"http3\""]);
+}
+
+#[test]
+fn the_guard_resolves_inherited_workspace_aliases() {
+    let workspace = "[workspace.dependencies]\ntls = { package = \"rustls\", version = \"0.23\", default-features = false }\n";
+    assert!(violations(workspace).is_empty());
+    let inherited = workspace_aliases(workspace);
+    let member = "[dependencies]\ntls = { workspace = true, features = [\"ring\"] }\n";
+    assert_eq!(
+        violations_inheriting(member, &inherited),
+        vec!["rustls: \"ring\""]
+    );
+    let forward = "[dependencies]\ntls = { workspace = true }\n[features]\nx = [\"tls/ring\"]\n";
+    assert_eq!(
+        violations_inheriting(forward, &inherited),
+        vec!["rustls: \"ring\""]
+    );
+    // A local `tls` that does not inherit is not the workspace alias.
+    let local = "[dependencies]\ntls = { version = \"1\", features = [\"ring\"] }\n";
+    assert!(violations_inheriting(local, &inherited).is_empty());
+}
+
+/// The workspace manifest governing `path`: the nearest ancestor (or itself)
+/// declaring `[workspace]`.
+fn enclosing_workspace(path: &Path, root: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let candidate = d.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&candidate)
+            && let Ok(doc) = text.parse::<toml_edit::DocumentMut>()
+            && doc.as_table().contains_key("workspace")
+        {
+            return Some(candidate);
+        }
+        if d == root {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+#[test]
 fn no_first_party_crate_enables_the_ring_provider() {
     let root = repo_root();
     assert!(
@@ -225,7 +316,11 @@ fn no_first_party_crate_enables_the_ring_provider() {
     let mut bad = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(&path).unwrap();
-        for v in violations(&text) {
+        let inherited = enclosing_workspace(&path, &root)
+            .and_then(|ws| std::fs::read_to_string(ws).ok())
+            .map(|ws| workspace_aliases(&ws))
+            .unwrap_or_default();
+        for v in violations_inheriting(&text, &inherited) {
             bad.push(format!("{}: {v}", path.display()));
         }
     }
