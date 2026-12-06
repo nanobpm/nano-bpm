@@ -1,0 +1,231 @@
+//! #2390 rolling-upgrade boundary of the budget-audit bounds.
+//!
+//! The stored-depth check and the new FEEL limits change the outcome of
+//! commands (a rejection, an incident instead of a result). Replicas re-plan
+//! every committed command, so the bounds apply only to entries the Raft
+//! leader marked `Bounded` (once every member supports them). An entry
+//! without the mark, which is everything a previous release wrote, must apply
+//! exactly as that release did.
+//!
+//! The "old replica" below is an engine pinned to [`InputBounds::Legacy`] for
+//! every command: the legacy branches are the pre-#2390 code kept verbatim.
+//! The "new replica" applies each entry under the entry's own mark. For every
+//! limit there is one command just above it, and both replicas must produce
+//! identical events and keys for legacy entries.
+#![cfg(feature = "serde")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "non-production target (integration tests / examples)"
+)]
+
+use std::collections::BTreeMap;
+
+use nanobpmn_engine_core::{
+    Command, Engine, EngineError, Event, InputBounds, IoMapping, Mapping, ProcessBuilder, Value,
+    MAX_STORED_VALUE_DEPTH,
+};
+
+const WORKER_STACK: usize = 8 * 1024 * 1024;
+
+fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn value_of_depth(depth: usize) -> Value {
+    let mut v = Value::Int(1);
+    for _ in 1..depth {
+        v = Value::List(vec![v]);
+    }
+    v
+}
+
+/// A process whose service task evaluates `source` into `target` on entry.
+fn mapping_process(id: &str, source: String, target: String) -> Command {
+    let def = ProcessBuilder::new(id)
+        .start_event("s")
+        .service_task("t", "work")
+        .with_io(
+            "t",
+            IoMapping {
+                inputs: vec![Mapping { source, target }],
+                outputs: Vec::new(),
+            },
+        )
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .unwrap();
+    Command::DeployProcess(def)
+}
+
+/// One command just above each limit the audit added, after the deploys it
+/// needs. Each command is paired with its expected legacy/bounded outcome.
+fn boundary_log() -> Vec<Command> {
+    let deep_list = format!(
+        "={}1{}",
+        "[".repeat(MAX_STORED_VALUE_DEPTH),
+        "]".repeat(MAX_STORED_VALUE_DEPTH)
+    );
+    let long_target = vec!["a"; MAX_STORED_VALUE_DEPTH + 1].join(".");
+    let user_task = ProcessBuilder::new("wait")
+        .start_event("s")
+        .user_task("u")
+        .end_event("e")
+        .connect("s", "u")
+        .connect("u", "e")
+        .build()
+        .unwrap();
+    vec![
+        Command::DeployProcess(user_task),
+        // FEEL result one level past the stored depth.
+        mapping_process("feel-deep", deep_list, "r".to_string()),
+        // Dotted IO target composing one level past the stored depth.
+        mapping_process("io-deep", "=1".to_string(), long_target),
+        // Default `sort` whose comparisons exceed the step budget once charged.
+        mapping_process(
+            "sort-steps",
+            "=sort(for i in 1..1000 return s + string(i))".to_string(),
+            "r".to_string(),
+        ),
+        Command::create_instance_with("feel-deep", BTreeMap::new()),
+        Command::create_instance_with("io-deep", BTreeMap::new()),
+        Command::create_instance_with(
+            "sort-steps",
+            BTreeMap::from([("s".to_string(), Value::Str("a".repeat(4_000)))]),
+        ),
+        // A command value one level past the stored depth.
+        Command::create_instance_with(
+            "wait",
+            BTreeMap::from([("v".to_string(), value_of_depth(MAX_STORED_VALUE_DEPTH + 1))]),
+        ),
+    ]
+}
+
+/// Applies `log` (each command with its entry mark) and returns, per command,
+/// the events or the rejection.
+fn replay(
+    log: &[(Command, InputBounds)],
+    pin: Option<InputBounds>,
+) -> Vec<Result<Vec<Event>, EngineError>> {
+    let mut engine = Engine::new();
+    log.iter()
+        .map(|(command, mark)| {
+            engine.set_input_bounds(pin.unwrap_or(*mark));
+            engine.apply_command(command.clone())
+        })
+        .collect()
+}
+
+fn marked(mark: InputBounds) -> Vec<(Command, InputBounds)> {
+    boundary_log().into_iter().map(|c| (c, mark)).collect()
+}
+
+fn incident_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::IncidentRaised { .. }))
+        .count()
+}
+
+/// A legacy entry applies identically on an old replica and a new one: same
+/// events, same keys, for one command just above each new limit.
+#[test]
+fn legacy_entries_apply_identically_on_old_and_new_replicas() {
+    let (old, new) = on_worker_stack(|| {
+        let log = marked(InputBounds::Legacy);
+        (
+            replay(&log, Some(InputBounds::Legacy)),
+            replay(&log, None),
+        )
+    });
+    assert_eq!(old, new);
+    // And they keep the previous release's outcomes: every command succeeds
+    // and no limit raises an incident.
+    for (i, r) in new.iter().enumerate() {
+        let events = r.as_ref().unwrap_or_else(|e| panic!("entry {i}: {e}"));
+        assert_eq!(incident_count(events), 0, "entry {i}: {events:?}");
+    }
+}
+
+/// A bounded entry applies every new limit, identically on every replica
+/// that applies it (only members advertising the bounds ever receive one).
+#[test]
+fn bounded_entries_apply_the_new_limits() {
+    let (a, b) = on_worker_stack(|| {
+        let log = marked(InputBounds::Bounded);
+        (
+            replay(&log, None),
+            replay(&log, Some(InputBounds::Bounded)),
+        )
+    });
+    assert_eq!(a, b);
+    let incidents: Vec<usize> = a[4..7]
+        .iter()
+        .map(|r| incident_count(r.as_ref().unwrap()))
+        .collect();
+    assert_eq!(incidents, [1, 1, 1], "{a:?}");
+    assert_eq!(
+        a[7],
+        Err(EngineError::ValueTooDeep {
+            max: MAX_STORED_VALUE_DEPTH
+        })
+    );
+}
+
+/// The mark is per entry, not a latch: a log that mixes legacy entries
+/// (written before the transition) with bounded ones applies each under its
+/// own mark, whatever the replica's build default.
+#[test]
+fn a_mixed_log_applies_each_entry_under_its_own_mark() {
+    let log: Vec<(Command, InputBounds)> = boundary_log()
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mark = if i % 2 == 0 {
+                InputBounds::Legacy
+            } else {
+                InputBounds::Bounded
+            };
+            (c, mark)
+        })
+        .collect();
+    let (stamped, expected) = on_worker_stack(move || {
+        let stamped = replay(&log, None);
+        // Reference: the same engine, re-armed per entry by hand.
+        let mut engine = Engine::new();
+        let expected: Vec<_> = log
+            .iter()
+            .map(|(c, mark)| {
+                engine.set_input_bounds(*mark);
+                engine.apply_command(c.clone())
+            })
+            .collect();
+        (stamped, expected)
+    });
+    assert_eq!(stamped, expected);
+    // Entry 4 (a legacy-marked deep FEEL result) succeeds; entry 5 (a
+    // bounded-marked dotted target) raises its incident; entry 7 (a
+    // bounded-marked deep command value) is refused.
+    assert_eq!(incident_count(stamped[4].as_ref().unwrap()), 0);
+    assert_eq!(incident_count(stamped[5].as_ref().unwrap()), 1);
+    assert_eq!(
+        stamped[7],
+        Err(EngineError::ValueTooDeep {
+            max: MAX_STORED_VALUE_DEPTH
+        })
+    );
+}
+
+/// A fresh engine applies the current bounds: only a replicated legacy mark
+/// relaxes them.
+#[test]
+fn the_engine_default_is_bounded() {
+    assert_eq!(Engine::new().input_bounds(), InputBounds::Bounded);
+}

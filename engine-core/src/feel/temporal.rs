@@ -259,7 +259,7 @@ impl Time {
         };
         // The longest valid clock is `HH:MM:SS.fffffffff±HH:MM:SS`; bounding
         // it keeps offset detection linear-time on adversarial input (#2390).
-        if body.len() > MAX_CLOCK_LEN {
+        if body.len() > MAX_CLOCK_LEN && super::env::bounded() {
             return None;
         }
         let (clock, offset) = split_offset(body);

@@ -339,6 +339,9 @@ impl<'a> Ctx<'a> {
 /// lexed, so an oversized expression costs no more than an evaluation may
 /// allocate (#2390).
 pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
+    if !super::env::bounded() {
+        return Ok(());
+    }
     let mut budget = Budget::default();
     budget.charge(src.len())
 }

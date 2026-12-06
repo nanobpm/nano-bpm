@@ -133,7 +133,9 @@ impl FeelVal {
     /// (#2390): such a value would be journaled and then fail to decode.
     pub(crate) fn into_stored_value(self) -> Result<Value, super::FeelError> {
         let v = self.into_value();
-        if v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+        // Legacy entries (written before every member had the bound) keep
+        // the previous release's result (#2390).
+        if super::env::bounded() && v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
             return Err(super::FeelError(format!(
                 "result nesting exceeds the maximum stored depth of {}",
                 crate::model::MAX_STORED_VALUE_DEPTH

@@ -382,6 +382,11 @@ pub struct Engine {
     /// pre-#2370 leader says otherwise. Host-set per command from the Raft
     /// entry, never persisted.
     budget_scope: step_budget::BudgetScope,
+    /// The input bounds the next command is applied under (#2390; see
+    /// [`crate::model::InputBounds`]): `Bounded` unless a replicated entry
+    /// written before every member supported them says otherwise. Host-set
+    /// per command from the Raft entry, never persisted.
+    input_bounds: crate::model::InputBounds,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

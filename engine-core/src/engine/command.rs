@@ -171,8 +171,11 @@ impl Engine {
     ) -> Result<(Vec<Event>, VecDeque<Step>), EngineError> {
         // A value nested past the stored-depth bound would be journaled and
         // then fail to decode on replay: refuse it before anything runs
-        // (#2390).
-        if command.payload_value_too_deep() {
+        // (#2390). Only under the replicated `Bounded` stamp: a legacy entry
+        // applies exactly as the release that wrote it did.
+        if self.input_bounds == crate::model::InputBounds::Bounded
+            && command.payload_value_too_deep()
+        {
             return Err(EngineError::ValueTooDeep {
                 max: crate::model::MAX_STORED_VALUE_DEPTH,
             });
@@ -202,6 +205,7 @@ impl Engine {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ self.peek_next_key();
         self.feel_env = crate::feel::EvalEnv::new(now, seed);
+        self.feel_env.bounds = self.input_bounds;
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();

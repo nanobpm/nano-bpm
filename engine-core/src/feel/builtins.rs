@@ -758,12 +758,11 @@ fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, Feel
         .iter()
         .map(|v| want_num(v, "median"))
         .collect::<Result<_, _>>()?;
-    // Sorting is charged per comparison like `sort` (#2390).
-    ctx.budget.charge(sort_scratch(nums.len()))?;
-    let nums = merge_sort(nums, |a, b| {
-        ctx.budget.work(1)?;
-        Ok(a.total_cmp(b) == std::cmp::Ordering::Less)
-    })?;
+    let nums = if super::env::bounded() {
+        median_sort_bounded(nums, ctx)?
+    } else {
+        legacy_median_sort(nums)
+    };
     let mid = nums.len() / 2;
     Ok(match (nums.len() % 2 == 1, mid.checked_sub(1)) {
         (true, _) => nums.get(mid).copied().map_or(FeelVal::Null, FeelVal::num),
@@ -885,7 +884,66 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
     Ok(FeelVal::Str(parts.join(&sep)))
 }
 
+/// `median`'s sort under the #2390 bounds: charged per comparison like
+/// `sort`, and total (`f64::total_cmp`, merge sort).
+fn median_sort_bounded(
+    nums: Vec<f64>,
+    ctx: &mut super::eval::Ctx,
+) -> Result<Vec<f64>, FeelError> {
+    ctx.budget.charge(sort_scratch(nums.len()))?;
+    merge_sort(nums, |a, b| {
+        ctx.budget.work(1)?;
+        Ok(a.total_cmp(b) == std::cmp::Ordering::Less)
+    })
+}
+
+/// `median`'s sort before #2390, kept verbatim for legacy entries so a
+/// mixed-version cluster reaches identical results (see
+/// [`crate::model::InputBounds::Legacy`]).
+fn legacy_median_sort(mut nums: Vec<f64>) -> Vec<f64> {
+    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    nums
+}
+
+/// `sort` before #2390, kept verbatim for legacy entries (see
+/// [`crate::model::InputBounds::Legacy`]): uncharged comparisons and
+/// `slice::sort_by`, whose order on a non-total comparator differs from the
+/// bounded merge sort.
+fn legacy_sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
+    let mut list = want_list(&arg(args, 0), "sort")?;
+    match args.get(1) {
+        Some(FeelVal::Function(f)) => {
+            let f = f.clone();
+            let mut cmp_err = None;
+            list.sort_by(|a, b| {
+                if cmp_err.is_some() {
+                    return std::cmp::Ordering::Equal;
+                }
+                match super::eval::apply(&f, vec![a.clone(), b.clone()], ctx) {
+                    Ok(FeelVal::Bool(true)) => std::cmp::Ordering::Less,
+                    Ok(FeelVal::Bool(false)) => std::cmp::Ordering::Greater,
+                    Ok(_) => std::cmp::Ordering::Equal,
+                    Err(e) => {
+                        cmp_err = Some(e);
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
+            if let Some(e) = cmp_err {
+                return Err(e);
+            }
+        }
+        _ => {
+            list.sort_by(|a, b| super::eval::compare(a, b).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
+    Ok(FeelVal::List(list))
+}
+
 fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
+    if !super::env::bounded() {
+        return legacy_sort(args, ctx);
+    }
     let list = want_list(&arg(args, 0), "sort")?;
     ctx.budget.charge(sort_scratch(list.len()))?;
     let sorted = match args.get(1) {

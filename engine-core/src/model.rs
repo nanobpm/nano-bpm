@@ -42,6 +42,26 @@ pub type ElementId = String;
 /// the FEEL API boundary).
 pub const MAX_STORED_VALUE_DEPTH: usize = 48;
 
+/// Which input bounds a command is applied under (#2390): the replicated
+/// upgrade boundary of the stored-value depth check and the FEEL limits the
+/// budget audit added. Replicated, never a host setting: the Raft leader marks
+/// an entry [`InputBounds::Bounded`] only once every cluster member advertises
+/// the `stored-value-bounds-v1` capability, and every replica applies the
+/// entry under that mark. An entry without it (everything a previous release
+/// wrote) is applied under [`InputBounds::Legacy`] on every replica, so a
+/// mixed-version cluster reaches identical results for the same entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InputBounds {
+    /// The pre-#2390 behaviour: no stored-depth check at command ingress, at
+    /// the FEEL result boundary or on dotted IO targets; no source-length or
+    /// clock-length bound; `sort`/`median` use `slice::sort_by` and charge
+    /// no comparisons.
+    Legacy,
+    /// #2390: every bound of the budget audit applies.
+    #[default]
+    Bounded,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {

@@ -1297,8 +1297,10 @@ impl Engine {
             ),
         };
         // Each segment past the first nests the value one level: refuse an
-        // over-long path before `set_io_path` recurses over it.
-        if parts.len() > crate::model::MAX_STORED_VALUE_DEPTH {
+        // over-long path before `set_io_path` recurses over it. Only under the
+        // replicated `Bounded` stamp: a legacy entry composes as before.
+        let bounded = crate::feel::bounded();
+        if bounded && parts.len() > crate::model::MAX_STORED_VALUE_DEPTH {
             return Err(too_deep());
         }
         let (top, composed) = match parts.as_slice() {
@@ -1316,7 +1318,7 @@ impl Engine {
         };
         // A dotted target nests the value one level per segment: refuse a
         // composed value the journal could not decode (#2390).
-        if composed.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+        if bounded && composed.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
             return Err(too_deep());
         }
         result.insert(top.to_string(), composed);
