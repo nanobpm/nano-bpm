@@ -32,6 +32,8 @@ base64 = "0.22.1"
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tracing = "0.1"
+# Parses the hot-reloaded provider files (tokens, users, cluster secrets).
+toml = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }
@@ -42,7 +44,6 @@ proptest = "1"
 tracing-test = "0.2"
 tracing-subscriber = "0.3"
 rcgen = "0.13"
-toml = "0.8"
 tempfile = "3"
 
 [lints.rust]

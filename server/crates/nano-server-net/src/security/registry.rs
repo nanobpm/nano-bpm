@@ -36,7 +36,7 @@ pub fn build_providers(
         inputs.api_token_env.as_deref(),
     )?;
     let oidc = oidc::from_config(&cfg.oidc, files)?;
-    let basic = basic::from_config(&cfg.basic, files)?;
+    let basic = basic::from_config(&cfg.basic, files, &inputs.loopback.allowed_origins)?;
 
     let order = cfg.provider_order();
     for (name, configured) in [
@@ -119,19 +119,22 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(
+        // `basic` is implemented: its section is still built while unlisted,
+        // so the unreadable file fails startup.
+        assert!(matches!(
             build_providers(&cfg, &f, &RegistryInputs::default()).err(),
-            Some(ConfigError::NotYetSupported("security.basic.file"))
-        );
+            Some(ConfigError::File { .. })
+        ));
         let cfg = SecurityConfig {
             static_tokens: StaticTokensSection {
                 file: Some("/t".into()),
             },
             ..Default::default()
         };
-        assert_eq!(
+        // Implemented (phase 2): an unreadable tokens file still fails startup.
+        assert!(matches!(
             build_providers(&cfg, &f, &RegistryInputs::default()).err(),
-            Some(ConfigError::NotYetSupported("security.static-tokens.file"))
-        );
+            Some(ConfigError::File { .. })
+        ));
     }
 }

@@ -612,11 +612,7 @@ impl OidcProvider {
     /// Authenticates one bearer token: `None` = not a JWT from a configured
     /// issuer.
     pub fn authenticate_token(&self, token: &str) -> Option<Result<Principal, AuthError>> {
-        if token.split('.').count() != 3 {
-            return None;
-        }
-        let iss = unverified_issuer(token)?;
-        let issuer = self.issuers.iter().find(|i| i.issuer == iss)?;
+        let issuer = self.issuer_for(token)?;
         // A configured issuer's token with an undecodable or disallowed
         // header (e.g. `alg=none`) is rejected, never passed on.
         let Ok(header) = jsonwebtoken::decode_header(token) else {
@@ -629,9 +625,26 @@ impl OidcProvider {
     }
 }
 
+impl OidcProvider {
+    /// The configured issuer that owns `token`, decided from its unverified
+    /// `iss` alone: the single routing rule shared by [`Self::authenticate_token`]
+    /// and [`AuthProvider::claims`], so the cost preflight never verifies.
+    fn issuer_for(&self, token: &str) -> Option<&Issuer> {
+        if token.split('.').count() != 3 {
+            return None;
+        }
+        let iss = unverified_issuer(token)?;
+        self.issuers.iter().find(|i| i.issuer == iss)
+    }
+}
+
 impl AuthProvider for OidcProvider {
     fn name(&self) -> &str {
         NAME
+    }
+
+    fn claims(&self, req: &RequestParts<'_>) -> bool {
+        req.bearer().is_some_and(|t| self.issuer_for(t).is_some())
     }
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {

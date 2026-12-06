@@ -204,7 +204,21 @@ pub(crate) fn origin_permits_loopback(allowed_origins: &[String], headers: &Head
     };
     let origin = origin.trim().trim_end_matches('/');
     let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or(origin);
-    authority_is_loopback(authority) || allowed_origins.iter().any(|o| o == "*" || o == origin)
+    authority_is_loopback(authority) || origin_is_allow_listed(allowed_origins, origin)
+}
+
+/// Whether a normalised `origin` (trimmed, no trailing `/`) is in the
+/// operator's CORS allow-list (`NANOBPM_CORS_ORIGINS`) as an EXPLICIT entry.
+/// Entries are compared trimmed and without a trailing `/`. A wildcard `*`
+/// (permissive CORS) names no app, so it is never a trust grant here: CORS
+/// does not protect WebSockets or simple POSTs, and honouring `*` would let
+/// any web page reach a credential-free path. The one matcher every provider
+/// uses, so the allow-list means the same thing everywhere.
+pub(crate) fn origin_is_allow_listed(allowed_origins: &[String], origin: &str) -> bool {
+    allowed_origins.iter().any(|o| {
+        let o = o.trim();
+        o != "*" && o.trim_end_matches('/') == origin
+    })
 }
 
 /// What [`decide`] concluded about one request.
@@ -619,6 +633,27 @@ mod tests {
             ("authorization", &bearer),
         ]);
         assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Allow);
+    }
+
+    #[test]
+    fn wildcard_cors_grants_no_loopback_exemption() {
+        let mut a = auth(Some(TOKEN));
+        a.allowed_origins = vec!["*".to_string()];
+        let lo = Some("127.0.0.1".parse().unwrap());
+        for h in [
+            headers(&[("origin", "https://evil.example")]),
+            headers(&[("origin", "https://evil.example"), ("upgrade", "websocket")]),
+        ] {
+            assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Unauthorized);
+        }
+        assert!(!origin_is_allow_listed(
+            &[" * ".to_string()],
+            "https://evil.example"
+        ));
+        assert!(origin_is_allow_listed(
+            &[" https://app.example/ ".to_string()],
+            "https://app.example"
+        ));
     }
 
     #[test]

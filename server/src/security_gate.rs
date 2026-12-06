@@ -133,9 +133,17 @@ impl SecurityGate {
     }
 }
 
+impl SecurityGate {
+    /// The one exemption predicate shared by `check` and `is_expensive`, so the
+    /// admission decision cannot drift from the authentication decision.
+    fn is_metrics_exempt(&self, req: &RequestParts<'_>) -> bool {
+        self.metrics_exempt && req.path == "/metrics"
+    }
+}
+
 impl RequestGate for SecurityGate {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict {
-        if self.metrics_exempt && req.path == "/metrics" {
+        if self.is_metrics_exempt(req) {
             return GateVerdict::Allow(Principal::new(
                 "metrics",
                 PrincipalKind::Anonymous,
@@ -166,6 +174,16 @@ impl RequestGate for SecurityGate {
                 GateVerdict::Forbidden(principal)
             }
         }
+    }
+
+    fn challenges(&self) -> Vec<&'static str> {
+        self.chain.challenges()
+    }
+
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        // An exempt request skips the chain in `check`, so it never verifies a
+        // password and must not take (or be shed for want of) a permit.
+        !self.is_metrics_exempt(req) && self.chain.is_expensive(req)
     }
 }
 
@@ -398,14 +416,9 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
-        let pw = hash_cli(&a(&["hash", "--kind=password"]), "s").unwrap_err();
-        assert_eq!(
-            pw,
-            nano_server_net::security::basic::hash_secret("s")
-                .unwrap_err()
-                .to_string()
-        );
-        assert_ne!(token, pw);
+        // `basic` is implemented (phase 4): a salted argon2id hash.
+        let pw = hash_cli(&a(&["hash", "--kind=password"]), "s").unwrap();
+        assert!(pw.starts_with("$argon2id$"), "{pw}");
         assert_eq!(hash_cli(&a(&["hash"]), "s").unwrap_err(), HASH_USAGE);
         assert_eq!(
             hash_cli(&a(&["hash", "--kind", "bogus"]), "s").unwrap_err(),
@@ -525,22 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn every_stub_refuses_startup_naming_its_key() {
-        let files = WatchedFileFactory::default();
-        for (toml, key) in [
-            (
-                "[security.static-tokens]\nfile = \"/t\"\n",
-                "security.static-tokens.file",
-            ),
-            ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
-        ] {
-            let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
-            assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
-            assert!(err.to_string().contains(key));
-        }
-    }
-
-    #[test]
     fn metrics_exemption_is_configurable() {
         let files = WatchedFileFactory::default();
         let g = SecurityGate::build(
@@ -558,6 +555,36 @@ mod tests {
             g.check(&Method::GET, &req),
             GateVerdict::Unauthorized(_)
         ));
+    }
+
+    /// An exempt `/metrics` request never reaches the chain, so it must not
+    /// take a password-verification permit either: a Basic header on it would
+    /// otherwise be shed with `503` while verification slots are exhausted.
+    #[test]
+    fn exempt_metrics_is_never_expensive() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("users.toml");
+        std::fs::write(&users, "").unwrap();
+        let toml = format!(
+            "[security]\nproviders = [\"loopback\", \"basic\"]\n\n[security.basic]\nfile = {:?}\n\n[security.metrics]\nexempt = {{}}\n",
+            users.display().to_string()
+        );
+        let files = WatchedFileFactory::default();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic YWxpY2U6cHc=".parse().unwrap(),
+        );
+        let remote: IpAddr = [10, 0, 0, 1].into();
+        let metrics = RequestParts::new(&headers, Some(remote), "/metrics", None);
+        let other = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        let exempt =
+            SecurityGate::build(&parse(&toml.replace("{}", "true")), &files, inputs(None)).unwrap();
+        assert!(!exempt.is_expensive(&metrics));
+        assert!(exempt.is_expensive(&other));
+        let gated = SecurityGate::build(&parse(&toml.replace("{}", "false")), &files, inputs(None))
+            .unwrap();
+        assert!(gated.is_expensive(&metrics));
     }
 
     #[test]
