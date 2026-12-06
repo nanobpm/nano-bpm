@@ -4096,11 +4096,43 @@ enum DataGatewayPath {
 /// legacy app always keeps the embedded gateway. `urban_data_available` folds
 /// both "an `urban` resolves" and "it carries the `data` op" (probed at the call
 /// site via [`super::urban::urban_supports_data`]).
-fn data_gateway_path(is_urban: bool, urban_data_available: bool) -> DataGatewayPath {
-    match (is_urban, urban_data_available) {
-        (true, true) => DataGatewayPath::UrbanData,
+///
+/// `sqlite_contained` (issue #2369): when the project opted into sqlite path
+/// containment, the request always takes the embedded gateway, which enforces
+/// it (`data_sdk.ts` `sqlitePath`). The shared toolkit's `urban data --serve`
+/// does not enforce containment, so delegating to it would fail open.
+fn data_gateway_path(
+    is_urban: bool,
+    urban_data_available: bool,
+    sqlite_contained: bool,
+) -> DataGatewayPath {
+    match (is_urban, urban_data_available, sqlite_contained) {
+        (true, true, false) => DataGatewayPath::UrbanData,
         _ => DataGatewayPath::Embedded,
     }
+}
+
+/// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
+/// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
+/// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
+/// contained here; the embedded gateway reports the manifest error itself.
+fn sqlite_contained_requested(dir: &Path, env: impl Fn(&str) -> Option<String>) -> bool {
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if manifest
+        .as_ref()
+        .and_then(|m| m.pointer("/data/sqliteContained"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let v = env("NANOBPM_SQLITE_CONTAINED")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(v.as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Drive one datasource op through an already-configured gateway subprocess: pipe
@@ -4658,7 +4690,8 @@ async fn run_data_op_inner(
     if is_urban && !name_still_binds() {
         return Err(DataError::NoProject);
     }
-    match data_gateway_path(is_urban, urban.is_some()) {
+    let contained = is_urban && sqlite_contained_requested(&dir, |k| std::env::var(k).ok());
+    match data_gateway_path(is_urban, urban.is_some(), contained) {
         DataGatewayPath::UrbanData => {
             let urban = urban.ok_or_else(|| {
                 DataError::Gateway(
@@ -12827,12 +12860,12 @@ mod tests {
         // the Data panel keeps working until the pack ships a `urban` with `data`
         // (slice c then removes the fallback).
         assert_eq!(
-            data_gateway_path(true, true),
+            data_gateway_path(true, true, false),
             DataGatewayPath::UrbanData,
             "urban app + toolkit → urban data"
         );
         assert_eq!(
-            data_gateway_path(true, false),
+            data_gateway_path(true, false, false),
             DataGatewayPath::Embedded,
             "urban app + no toolkit → transitional embedded fallback"
         );
@@ -12842,8 +12875,50 @@ mod tests {
     fn data_gateway_legacy_app_always_uses_embedded() {
         // A legacy-shaped project keeps the embedded gateway regardless of whether
         // an urban binary happens to be resolvable on the host.
-        assert_eq!(data_gateway_path(false, false), DataGatewayPath::Embedded);
-        assert_eq!(data_gateway_path(false, true), DataGatewayPath::Embedded);
+        assert_eq!(
+            data_gateway_path(false, false, false),
+            DataGatewayPath::Embedded
+        );
+        assert_eq!(
+            data_gateway_path(false, true, false),
+            DataGatewayPath::Embedded
+        );
+    }
+
+    #[test]
+    fn data_gateway_contained_project_never_delegates_to_urban() {
+        // #2369: `urban data --serve` does not enforce sqlite containment, so a
+        // contained project must take the embedded gateway that does.
+        for (u, a) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(data_gateway_path(u, a, true), DataGatewayPath::Embedded);
+        }
+    }
+
+    #[test]
+    fn sqlite_contained_requested_reads_manifest_and_env() {
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        let none = |_: &str| None;
+        assert!(!sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true}}"#,
+        )
+        .unwrap();
+        assert!(sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":false}}"#,
+        )
+        .unwrap();
+        assert!(!sqlite_contained_requested(&td, none));
+        for v in ["1", "true", " YES ", "on"] {
+            assert!(sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        for v in ["", "0", "off", "no"] {
+            assert!(!sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// #522 slice (b) end-to-end: an Urban-shaped app whose toolkit resolves *and*

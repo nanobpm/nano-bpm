@@ -46,5 +46,10 @@ project directory and point `url` at it with a relative path. Contained mode
 may become the default in a later major release, once migration guidance
 exists.
 
+An Urban project in contained mode always uses the console's embedded data
+gateway, which enforces containment, and never delegates to the toolkit's
+`urban data --serve` (which does not enforce it). See `data_gateway_path` in
+`server/crates/nano-server-console/src/projects.rs`.
+
 The implementation is `sqlitePath` / `sqliteContainedRequested` in
 `server/crates/nano-server-console/src/data_sdk.ts`.
