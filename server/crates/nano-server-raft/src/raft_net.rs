@@ -104,17 +104,62 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
 /// peer cannot inflate a tiny deflate stream into unbounded memory (#2302).
 pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
+/// Floor on the decoded-RPC cap: room for one minimal AppendEntries.
+const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Output amplification bound (#2427): the journal events one applied Raft
+/// entry emits are at most this many times the entry's serialized bytes.
+/// The journal writes one entry's events as ONE atomic frame bounded by
+/// [`nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES`] and fails closed past it,
+/// so replication limits are derived from `frame / amplification` rather than
+/// configured independently of the frame (a drift surface that let a raised
+/// `NANOBPMN_RAFT_MAX_RPC_BYTES` commit an entry the replica cannot apply).
+pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
+
+/// Largest serialized Raft entry whose amplified output still fits one
+/// atomic journal frame. Derived from the single frame cap.
+pub const MAX_FRAME_DERIVED_ENTRY_BYTES: u64 =
+    nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION;
+
+/// Largest decoded-RPC cap honoured: an entry can never exceed the RPC that
+/// carries it, so capping the RPC at the frame-derived entry bound bounds
+/// every coalesced entry too. Clamped at startup ([`clamp_rpc_cap`]).
+pub const MAX_FRAME_DERIVED_RPC_BYTES: usize = MAX_FRAME_DERIVED_ENTRY_BYTES as usize;
+
+const _: () = assert!(
+    DEFAULT_MAX_RPC_PAYLOAD_BYTES <= MAX_FRAME_DERIVED_RPC_BYTES
+        && MIN_RPC_PAYLOAD_BYTES < MAX_FRAME_DERIVED_RPC_BYTES
+        && (MAX_FRAME_DERIVED_RPC_BYTES as u64) * ENTRY_OUTPUT_AMPLIFICATION
+            <= nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES
+);
+
+/// Pure clamp of a configured `NANOBPMN_RAFT_MAX_RPC_BYTES` (`None` = unset
+/// or unparsable → default) into `[64 KiB, MAX_FRAME_DERIVED_RPC_BYTES]`.
+pub fn clamp_rpc_cap(configured: Option<usize>) -> usize {
+    configured
+        .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
+        .clamp(MIN_RPC_PAYLOAD_BYTES, MAX_FRAME_DERIVED_RPC_BYTES)
+}
+
 /// The configured cap on a decoded Raft RPC payload
 /// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
-/// floored at 64 KiB). Read once per process.
+/// clamped by [`clamp_rpc_cap`]). Read once per process.
 pub fn max_rpc_payload_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+        let configured = std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
-            .max(64 * 1024)
+            .and_then(|v| v.parse::<usize>().ok());
+        let cap = clamp_rpc_cap(configured);
+        if configured.is_some_and(|c| c > cap) {
+            tracing::warn!(
+                configured = configured.unwrap_or_default(),
+                clamped = cap,
+                "NANOBPMN_RAFT_MAX_RPC_BYTES clamped so a committed entry's output fits one \
+                 journal frame (MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION)"
+            );
+        }
+        cap
     })
 }
 
@@ -217,6 +262,9 @@ pub fn replication_bounds_for_cap(
     configured_fill_bytes: u64,
     configured_payload_entries: u64,
 ) -> ReplicationBounds {
+    // Defence in depth (#2427): the frame-derived clamp also holds for a cap
+    // that bypassed `clamp_rpc_cap`.
+    let cap = cap.min(MAX_FRAME_DERIVED_RPC_BYTES);
     let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
     let room =
         u64::try_from(cap.saturating_sub(envelope)).unwrap_or(u64::MAX) / ENTRY_JSON_EXPANSION;
@@ -1037,6 +1085,52 @@ mod codec_tests {
             (b.fill_bytes, b.command_limit_bytes, b.payload_entries),
             (1, 1, 1)
         );
+    }
+
+    /// #2427: whatever the operator configures, a committed coalesced entry's
+    /// worst-case applied output (entry bytes x the output amplification
+    /// bound) fits ONE atomic journal frame, so a replica never stops on a
+    /// frame overflow after Raft has committed the entry. Guards the class:
+    /// every configured RPC cap / entry budget, including `usize::MAX`.
+    #[test]
+    fn configured_limits_clamp_so_a_committed_entry_fits_one_frame() {
+        let frame = nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES;
+        for configured in [
+            None,
+            Some(0),
+            Some(64 * 1024),
+            Some(DEFAULT_MAX_RPC_PAYLOAD_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES + 1),
+            Some(u32::MAX as usize),
+            Some(usize::MAX),
+        ] {
+            let cap = clamp_rpc_cap(configured);
+            assert!(
+                (64 * 1024..=MAX_FRAME_DERIVED_RPC_BYTES).contains(&cap),
+                "{configured:?} -> {cap}"
+            );
+            for fill in [1, 1024 * 1024, u64::MAX] {
+                for entries in [1, 16, u64::MAX] {
+                    let b = replication_bounds_for_cap(cap, fill, entries);
+                    let out =
+                        u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION);
+                    assert!(
+                        out <= u128::from(frame),
+                        "{configured:?}/{fill}/{entries}: {b:?}"
+                    );
+                }
+            }
+        }
+        // Clamping also holds when the pure derivation is handed an unclamped cap.
+        let b = replication_bounds_for_cap(usize::MAX, u64::MAX, u64::MAX);
+        assert!(
+            u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION)
+                <= u128::from(frame),
+            "{b:?}"
+        );
+        // The default is unchanged by the clamp.
+        assert_eq!(clamp_rpc_cap(None), DEFAULT_MAX_RPC_PAYLOAD_BYTES);
     }
 
     /// #1661: the outbound requirement is derived from the entries actually
