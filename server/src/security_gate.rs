@@ -525,15 +525,12 @@ mod tests {
     }
 
     #[test]
-    fn every_stub_refuses_startup_naming_its_key() {
+    fn basic_stub_refuses_startup_naming_its_key() {
         let files = WatchedFileFactory::default();
-        for (toml, key) in [
-            ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
-        ] {
-            let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
-            assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
-            assert!(err.to_string().contains(key));
-        }
+        let (toml, key) = ("[security.basic]\nfile = \"/b\"\n", "security.basic.file");
+        let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
+        assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
+        assert!(err.to_string().contains(key));
     }
 
     #[test]
