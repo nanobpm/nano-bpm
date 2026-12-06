@@ -660,7 +660,7 @@ pub fn from_config(
         if seen.contains(&s.issuer.as_str()) {
             return Err(ConfigError::Invalid(format!(
                 "security.oidc: issuer `{}` is configured twice",
-                s.issuer
+                redact_url(&s.issuer)
             )));
         }
         seen.push(&s.issuer);

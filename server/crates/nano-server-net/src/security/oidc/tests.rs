@@ -832,4 +832,13 @@ fn config_errors_redact_url_credentials() {
     };
     let msg = format!("{cfg_err:?}");
     assert!(!msg.contains("s3cret") && !msg.contains("tok3n"), "{msg}");
+
+    // Duplicate-issuer error: a secure issuer configured twice.
+    let dup = "https://user:s3cret@idp.example/x?token=tok3n";
+    let Err(cfg_err) = from_config(&[section("a", dup), section("b", dup)], &f) else {
+        panic!("duplicate issuer accepted");
+    };
+    let msg = format!("{cfg_err:?}");
+    assert!(msg.contains("configured twice"), "{msg}");
+    assert!(!msg.contains("s3cret") && !msg.contains("tok3n"), "{msg}");
 }
