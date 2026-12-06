@@ -57,35 +57,90 @@ fn collection(segment: &str) -> Option<ResourceType> {
     })
 }
 
-/// Every POST `statistics` route the API registers, as
-/// `(collection, has_key, suffix)`: `/v2/{collection}[/{key}]/statistics/{suffix}`.
-/// Kept in sync with `spec/` by the `statistics_routes_match_spec` test.
-const STATISTICS_ROUTES: &[(&str, bool, &str)] = &[
-    ("incidents", false, "process-instances-by-definition"),
-    ("incidents", false, "process-instances-by-error"),
-    ("jobs", false, "by-types"),
-    ("jobs", false, "by-workers"),
-    ("jobs", false, "errors"),
-    ("jobs", false, "global"),
-    ("jobs", false, "time-series"),
-    ("process-definitions", true, "element-instances"),
-    ("process-definitions", false, "message-subscriptions"),
-    ("process-definitions", false, "process-instances-by-version"),
-    ("process-definitions", false, "process-instances"),
-    ("process-instances", true, "element-instances"),
-    ("process-instances", true, "wait-states"),
+/// Every query route the API registers (POST `search` / `lookup` /
+/// `statistics` endpoints, plus the GET statistics ones), as spec path
+/// templates under `/v2` with each `{param}` written as `{}`. A request is a
+/// query only when its path matches one of these exactly, never because its
+/// last segment merely *equals* `search` / `lookup` / `statistics`: a
+/// user-chosen id may be any of those
+/// (`POST /v2/cluster-variables/tenants/search` creates a variable).
+/// Kept in sync with `spec/` by the `query_routes_match_spec` test.
+const QUERY_ROUTES: &[&str] = &[
+    "/agent-definitions/search",
+    "/agent-instances/search",
+    "/agent-instances/{}/history/search",
+    "/audit-logs/search",
+    "/authentication/me/authorizations/search",
+    "/authorizations/search",
+    "/batch-operation-items/search",
+    "/batch-operations/search",
+    "/cluster-variables/search",
+    "/correlated-message-subscriptions/search",
+    "/decision-definitions/search",
+    "/decision-instances/search",
+    "/decision-requirements/search",
+    "/element-instances/search",
+    "/element-instances/wait-states/search",
+    "/element-instances/{}/incidents/search",
+    "/global-task-listeners/search",
+    "/groups/search",
+    "/groups/{}/clients/search",
+    "/groups/{}/mapping-rules/search",
+    "/groups/{}/roles/search",
+    "/groups/{}/users/search",
+    "/incidents/search",
+    "/incidents/statistics/process-instances-by-definition",
+    "/incidents/statistics/process-instances-by-error",
+    "/jobs/search",
+    "/jobs/statistics/by-types",
+    "/jobs/statistics/by-workers",
+    "/jobs/statistics/errors",
+    "/jobs/statistics/global",
+    "/jobs/statistics/time-series",
+    "/mapping-rules/search",
+    "/message-subscriptions/search",
+    "/process-definitions/search",
+    "/process-definitions/statistics/message-subscriptions",
+    "/process-definitions/statistics/process-instances",
+    "/process-definitions/statistics/process-instances-by-version",
+    "/process-definitions/{}/statistics/element-instances",
+    "/process-definitions/{}/variable-names/search",
+    "/process-instances/search",
+    "/process-instances/{}/incidents/search",
+    "/process-instances/{}/statistics/element-instances",
+    "/process-instances/{}/statistics/wait-states",
+    "/resources/search",
+    "/roles/search",
+    "/roles/{}/clients/search",
+    "/roles/{}/groups/search",
+    "/roles/{}/mapping-rules/search",
+    "/roles/{}/users/search",
+    "/tenants/search",
+    "/tenants/{}/clients/search",
+    "/tenants/{}/groups/search",
+    "/tenants/{}/mapping-rules/search",
+    "/tenants/{}/roles/search",
+    "/tenants/{}/users/search",
+    "/user-tasks/search",
+    "/user-tasks/{}/audit-logs/search",
+    "/user-tasks/{}/effective-variables/search",
+    "/user-tasks/{}/lookup",
+    "/user-tasks/{}/variables/search",
+    "/users/search",
+    "/variables/search",
 ];
 
-/// Whether `path` is exactly one of the registered [`STATISTICS_ROUTES`].
-fn is_statistics_route(path: &str) -> bool {
+/// Whether `path` (under `/v2`) is exactly one of the [`QUERY_ROUTES`]; a
+/// `{}` template segment matches any non-empty segment.
+fn is_query_route(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches("/v2/").split('/').collect();
-    STATISTICS_ROUTES
-        .iter()
-        .any(|&(coll, has_key, suffix)| match segs.as_slice() {
-            [c, "statistics", s] if !has_key => *c == coll && *s == suffix,
-            [c, k, "statistics", s] if has_key => *c == coll && !k.is_empty() && *s == suffix,
-            _ => false,
-        })
+    QUERY_ROUTES.iter().any(|tpl| {
+        let t: Vec<&str> = tpl.trim_start_matches('/').split('/').collect();
+        t.len() == segs.len()
+            && t.iter()
+                .zip(&segs)
+                .all(|(t, s)| if *t == "{}" { !s.is_empty() } else { t == s })
+    })
 }
 
 /// The action of a `/v2` request on resource type `kind`.
@@ -103,14 +158,9 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
             _ => Action::Delete,
         };
     }
-    // POST query routes are reads: `search`, `lookup`, and the registered
-    // `statistics` routes. `statistics` is matched against the exact route
-    // shapes in [`STATISTICS_ROUTES`], never as "any segment equal to
-    // `statistics`": a user-chosen id may be `statistics`
-    // (`POST /v2/cluster-variables/tenants/statistics` creates a variable).
-    if *method == Method::POST
-        && (last == "search" || last == "lookup" || is_statistics_route(path))
-    {
+    // POST query routes are reads, matched against the exact route shapes
+    // in [`QUERY_ROUTES`] (see there for why not by suffix).
+    if *method == Method::POST && is_query_route(path) {
         return Action::Read;
     }
     match (kind, last) {
@@ -497,23 +547,18 @@ mod tests {
             let (a, _) = rest(&Method::POST, p).expect(p);
             assert_ne!(a, Action::Read, "POST {p}");
         }
-        for (coll, has_key, suffix) in STATISTICS_ROUTES {
-            let p = if *has_key {
-                format!("/v2/{coll}/1/statistics/{suffix}")
-            } else {
-                format!("/v2/{coll}/statistics/{suffix}")
-            };
-            assert_eq!(
-                rest(&Method::POST, &p).map(|r| r.0),
-                Some(Action::Read),
-                "{p}"
-            );
+        for tpl in QUERY_ROUTES {
+            let p = format!("/v2{}", tpl.replace("{}", "1"));
+            let kind = rest(&Method::POST, &p).map(|r| r.0);
+            if collection(tpl.split('/').nth(1).unwrap_or_default()).is_some() {
+                assert_eq!(kind, Some(Action::Read), "{p}");
+            }
         }
     }
 
-    /// [`STATISTICS_ROUTES`] is exactly the set of statistics paths in `spec/`.
+    /// [`QUERY_ROUTES`] is exactly the set of query paths in `spec/`.
     #[test]
-    fn statistics_routes_match_spec() {
+    fn query_routes_match_spec() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec");
         let mut spec = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(dir).expect("spec dir") {
@@ -525,26 +570,37 @@ mod tests {
                 let Some(p) = p.strip_suffix(':') else {
                     continue;
                 };
-                if p.split('/').any(|s| s == "statistics") {
-                    spec.insert(format!("/{p}"));
+                if p.split('/')
+                    .any(|s| matches!(s, "search" | "lookup" | "statistics"))
+                {
+                    let norm: Vec<&str> = p
+                        .split('/')
+                        .map(|s| if s.starts_with('{') { "{}" } else { s })
+                        .collect();
+                    spec.insert(format!("/{}", norm.join("/")));
                 }
             }
         }
-        let ours: std::collections::BTreeSet<String> = STATISTICS_ROUTES
-            .iter()
-            .map(|(c, k, s)| {
-                spec.iter()
-                    .find(|p| {
-                        let segs: Vec<&str> = p.trim_start_matches('/').split('/').collect();
-                        segs.first() == Some(c)
-                            && segs.last() == Some(s)
-                            && segs.len() == if *k { 4 } else { 3 }
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| format!("missing: {c} {k} {s}"))
-            })
-            .collect();
+        let ours: std::collections::BTreeSet<String> =
+            QUERY_ROUTES.iter().map(|s| s.to_string()).collect();
         assert_eq!(ours, spec);
+    }
+
+    /// A user-chosen id equal to a query keyword is never a query route.
+    #[test]
+    fn query_keyword_ids_are_not_reads() {
+        for id in ["search", "lookup", "statistics"] {
+            for path in [
+                format!("/v2/cluster-variables/tenants/{id}"),
+                format!("/v2/cluster-variables/global/{id}"),
+                format!("/v2/users/u1/{id}"),
+            ] {
+                let (action, _) = rest(&Method::POST, &path).expect("mapped");
+                assert_ne!(action, Action::Read, "{path}");
+            }
+        }
+        let (action, _) = rest(&Method::POST, "/v2/tenants/t1/users/search").expect("mapped");
+        assert_eq!(action, Action::Read);
     }
 
     /// `GetByKey` is authorized against the entity its `ReadKind` selects.
