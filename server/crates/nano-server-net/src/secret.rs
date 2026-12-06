@@ -111,8 +111,8 @@ impl ClusterSecretSet {
 /// Parses a `[cluster.secret] file`: a strict TOML subset of two keys,
 ///
 /// ```toml
-/// current = "secret this node presents (and accepts)"
-/// next    = "secret this node also accepts (optional)"
+/// current = "s3cr3t-presented-and-accepted"
+/// next    = "s3cr3t-also-accepted-optional"
 /// ```
 ///
 /// with blank lines and `#` comment lines allowed. Values are double-quoted
