@@ -5032,6 +5032,9 @@ mod asyncapi_spec_guard {
         /// Allowed string values (`enum` / `const`), if restricted.
         values: Option<BTreeSet<String>>,
         items: Option<Box<Shape>>,
+        /// Value schema of a map (`additionalProperties: <schema>`); `None` =
+        /// any value (`true` / absent).
+        map_values: Option<Box<Shape>>,
     }
 
     fn spec_json() -> Value {
@@ -5078,8 +5081,20 @@ mod asyncapi_spec_guard {
                             .collect(),
                     ),
                     items: None,
+                    map_values: None,
                 },
-                // A tagged object union: an opaque nested object for this guard.
+                // A tagged object union: an object whose inner shape this guard
+                // does not compare, but whose type and nullability it does.
+                many if many.iter().all(|m| m.types.contains("object")) => Shape {
+                    types: BTreeSet::from(["object".to_string()]),
+                    nullable: false,
+                    format: None,
+                    unsigned: false,
+                    values: None,
+                    items: None,
+                    map_values: None,
+                },
+                // Any other mixed union is treated as unrestricted.
                 _ => Shape {
                     types: BTreeSet::new(),
                     nullable: false,
@@ -5087,6 +5102,7 @@ mod asyncapi_spec_guard {
                     unsigned: false,
                     values: None,
                     items: None,
+                    map_values: None,
                 },
             };
             s.nullable |= nullable;
@@ -5132,6 +5148,10 @@ mod asyncapi_spec_guard {
             unsigned: schema.get("minimum").and_then(Value::as_f64) == Some(0.0),
             values,
             items: schema.get("items").map(|i| Box::new(shape(root, i))),
+            map_values: schema
+                .get("additionalProperties")
+                .filter(|a| a.is_object())
+                .map(|a| Box::new(shape(root, a))),
         }
     }
 
@@ -5251,6 +5271,7 @@ mod asyncapi_spec_guard {
                 || d.unsigned
                 || d.values.is_some()
                 || d.items.is_some()
+                || d.map_values.is_some()
             {
                 out.push(format!(
                     "{at}: documented with constraints {d:?}, but any JSON value is valid in code"
@@ -5294,6 +5315,15 @@ mod asyncapi_spec_guard {
             _ => out.push(format!(
                 "{at}: array items documented differently from code"
             )),
+        }
+        // Map values (e.g. `variables`): a documented value schema must match
+        // the derived one; restricting an open `Map<String, Value>` would
+        // reject valid payloads.
+        match (&d.map_values, &c.map_values) {
+            (Some(dv), Some(cv)) => compare(&format!("{at}{{}}"), dv, cv, out),
+            (None, None) => {}
+            (Some(dv), None) if dv.types.is_empty() => {}
+            _ => out.push(format!("{at}: map values documented differently from code")),
         }
     }
 
@@ -5351,6 +5381,7 @@ mod asyncapi_spec_guard {
             unsigned: false,
             values: None,
             items: None,
+            map_values: None,
         };
         let with = |f: fn(&mut Shape)| {
             let mut d = any.clone();
@@ -5372,6 +5403,18 @@ mod asyncapi_spec_guard {
                     unsigned: false,
                     values: None,
                     items: None,
+                    map_values: None,
+                }))
+            }),
+            with(|d| {
+                d.map_values = Some(Box::new(Shape {
+                    types: BTreeSet::from(["string".to_string()]),
+                    nullable: false,
+                    format: None,
+                    unsigned: false,
+                    values: None,
+                    items: None,
+                    map_values: None,
                 }))
             }),
         ];
@@ -5383,6 +5426,58 @@ mod asyncapi_spec_guard {
         let mut out = Vec::new();
         compare("f", &any, &any, &mut out);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// An open variables map (`Map<String, Value>`) must not be documented
+    /// with a narrower value schema, and an object's nullability is compared.
+    #[test]
+    fn map_value_restrictions_and_object_nullability_are_drift() {
+        let root = json!({});
+        let code = shape(
+            &root,
+            &json!({"type": ["object", "null"], "additionalProperties": true}),
+        );
+        let ok = shape(
+            &root,
+            &json!({"type": "object", "nullable": true, "additionalProperties": true}),
+        );
+        let mut out = Vec::new();
+        compare("v", &ok, &code, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        for bad in [
+            json!({"type": "object", "nullable": true, "additionalProperties": {"type": "string"}}),
+            json!({"type": "object", "additionalProperties": true}),
+        ] {
+            let mut out = Vec::new();
+            compare("v", &shape(&root, &bad), &code, &mut out);
+            assert!(!out.is_empty(), "{bad} passed");
+        }
+        // A nullable tagged object union keeps its nullability and object type.
+        let union = shape(
+            &root,
+            &json!({"anyOf": [
+                {"oneOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "object", "properties": {"b": {"type": "string"}}}
+                ]},
+                {"type": "null"}
+            ]}),
+        );
+        assert!(
+            union.nullable && union.types.contains("object"),
+            "{union:?}"
+        );
+        let mut out = Vec::new();
+        compare(
+            "u",
+            &shape(&root, &json!({"type": "object"})),
+            &union,
+            &mut out,
+        );
+        assert!(
+            !out.is_empty(),
+            "non-nullable doc of a nullable union passed"
+        );
     }
 
     /// Hand-written frames for the variants whose required payloads (engine
