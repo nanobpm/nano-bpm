@@ -482,3 +482,22 @@ test("YAML anchors, aliases and tags fail closed", () => {
     assert.deepEqual(unresolvable, [], yml);
   }
 });
+
+test("flow-style if: (implicit condition in a flow collection) fails closed", () => {
+  for (const yml of [
+    "jobs:\n  a:\n    steps:\n      - {if: \"contains(toJSON(vars), 'RELEASE_ENABLED')\", run: echo publish}\n",
+    "jobs:\n  a:\n    steps: [{if: \"contains(toJSON(vars), 'X')\", run: echo publish}]\n",
+    "jobs:\n  a:\n    steps:\n      - {run: echo, 'if': vars.X}\n",
+    "jobs:\n  a:\n    steps:\n      - {\"if\": success()}\n",
+  ]) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.some((u) => /flow-style if:/.test(u.reason)), yml);
+  }
+  // Plain scalars mentioning `{if:` are not flow collections.
+  for (const yml of [
+    "jobs:\n  a:\n    steps:\n      - run: echo '{if: x}'\n",
+    "jobs:\n  a:\n    steps:\n      - run: |\n          {if: x}\n",
+  ]) {
+    assert.deepEqual(workflowCredentials(yml).unresolvable, [], yml);
+  }
+});

@@ -101,14 +101,24 @@ export function hasDoubleQuotedEscape(line) {
  * https://github.com/nanobpm/nano-bpm/pull/2524).
  */
 export function hasNodeProperty(line) {
-  // `${{ … }}` is plain-scalar content (GitHub expression), not flow YAML:
-  // blank it so `${{ !x }}` does not read as a tag after `{`.
-  const bare = scanLine(line).bare.replace(/\$\{\{.*?\}\}/g, (m) => " ".repeat(m.length));
+  const bare = bareStructure(line);
   if (/(?:^\s*(?:-\s+)*|:\s+)[&*!]/.test(bare)) return true;
   // `[`, `{` and `,` are flow indicators only inside a flow collection, i.e.
   // when the value itself opens one; in a plain scalar (`run: echo a, *.txt`)
   // they are ordinary text and must not fail closed.
-  return /(?:^\s*(?:-\s+)*|:\s+)[[{]/.test(bare) && /[[{,]\s*[&*!]/.test(bare);
+  return opensFlowCollection(line) && /[[{,]\s*[&*!]/.test(bare);
+}
+
+// The line's YAML structure: quoted scalars and comments blanked, and
+// `${{ … }}` (plain-scalar content, not flow YAML) blanked so `${{ !x }}`
+// does not read as a tag after `{`.
+function bareStructure(line) {
+  return scanLine(line).bare.replace(/\$\{\{.*?\}\}/g, (m) => " ".repeat(m.length));
+}
+
+/** Does the line's node value itself open a flow collection (`- {…}`, `k: [`)? */
+export function opensFlowCollection(line) {
+  return /(?:^\s*(?:-\s+)*|:\s+)[[{]/.test(bareStructure(line));
 }
 
 function scanLine(line) {
@@ -366,6 +376,12 @@ export function workflowCredentials(yml) {
       if (k < lines.length && indentOf(lines[k]) > plainIf[1].length) {
         unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line plain if: scalar" });
       }
+    }
+    // A flow collection (`- {if: …, run: …}`, `steps: [{if: …}]`) carries
+    // its `if:` key mid-line, where the per-line `if:` checks above never
+    // look: its implicit condition goes unread, so fail closed.
+    if (!inBlock[i] && opensFlowCollection(lines[i]) && /[{,]\s*(["']?)if\1\s*:/i.test(line)) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "flow-style if: condition (not modelled)" });
     }
     if (!inBlock[i] && hasNodeProperty(lines[i])) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "YAML anchor/alias/tag (not modelled)" });
