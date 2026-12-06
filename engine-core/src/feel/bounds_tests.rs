@@ -738,3 +738,33 @@ fn expression_source_is_charged_to_the_element_budget() {
     let err = err_of(expr);
     assert!(err.contains("allocated elements"), "{err}");
 }
+
+#[test]
+fn repeated_median_sorting_exhausts_the_step_budget() {
+    // #2390: `median` sorts, and its comparisons are charged like `sort`'s.
+    let e = err_of(
+        "{l: for j in 1..5000 return modulo(j * 7919, 5003), r: for i in 1..200 return median(l)}.r"
+            .to_string(),
+    );
+    assert!(e.contains("budget"), "{e}");
+    assert_eq!(
+        run("median([5, 1, 4, 2, 3])".to_string()).unwrap(),
+        Value::Int(3)
+    );
+}
+
+#[test]
+fn merge_sort_is_stable_and_ordered() {
+    assert_eq!(
+        run("sort([3, 1, 2, 1, 5, 4], function(a, b) a < b)".to_string()).unwrap(),
+        run("[1, 1, 2, 3, 4, 5]".to_string()).unwrap()
+    );
+    assert_eq!(
+        run(
+            "sort([{k:1,v:\"a\"},{k:0,v:\"b\"},{k:1,v:\"c\"}], function(a, b) a.k < b.k).v"
+                .to_string()
+        )
+        .unwrap(),
+        run("[\"b\", \"a\", \"c\"]".to_string()).unwrap()
+    );
+}

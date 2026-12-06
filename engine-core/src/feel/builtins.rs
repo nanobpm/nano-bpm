@@ -431,7 +431,7 @@ pub fn call(
             }
             Ok(FeelVal::num(total / items.len() as f64))
         }
-        "median" => median(&list_or_varargs(&args)),
+        "median" => median(&list_or_varargs(&args), ctx),
         "stddev" => stddev(&list_or_varargs(&args)),
         "mode" => mode(&list_or_varargs(&args), ctx),
         "all" | "and" => bool_reduce(&list_or_varargs(&args), true),
@@ -750,15 +750,20 @@ fn bool_reduce(items: &[FeelVal], all: bool) -> Result<FeelVal, FeelError> {
     Ok(FeelVal::Bool(result))
 }
 
-fn median(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::Null);
     }
-    let mut nums: Vec<f64> = items
+    let nums: Vec<f64> = items
         .iter()
         .map(|v| want_num(v, "median"))
         .collect::<Result<_, _>>()?;
-    nums.sort_by(f64::total_cmp);
+    // Sorting is charged per comparison like `sort` (#2390).
+    ctx.budget.charge(sort_scratch(nums.len()))?;
+    let nums = merge_sort(nums, |a, b| {
+        ctx.budget.work(1)?;
+        Ok(a.total_cmp(b) == std::cmp::Ordering::Less)
+    })?;
     let mid = nums.len() / 2;
     Ok(match (nums.len() % 2 == 1, mid.checked_sub(1)) {
         (true, _) => nums.get(mid).copied().map_or(FeelVal::Null, FeelVal::num),
@@ -882,6 +887,7 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
 
 fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let list = want_list(&arg(args, 0), "sort")?;
+    ctx.budget.charge(sort_scratch(list.len()))?;
     let sorted = match args.get(1) {
         Some(FeelVal::Function(f)) => {
             let f = f.clone();
@@ -912,40 +918,64 @@ fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelErr
 /// predicate. Unlike `slice::sort_by` it is total for any predicate (a FEEL
 /// comparator need not be a total order, and `sort_by` may panic on one), and
 /// it stops at the first error, so a budget error aborts the sort at once
-/// (#2390).
-fn merge_sort<F>(items: Vec<FeelVal>, mut before: F) -> Result<Vec<FeelVal>, FeelError>
+/// (#2390). It merges two contiguous index buffers, so its scratch is two
+/// `usize` vectors whatever the element type; callers charge that scratch
+/// before calling.
+fn merge_sort<T, F>(items: Vec<T>, mut before: F) -> Result<Vec<T>, FeelError>
 where
-    F: FnMut(&FeelVal, &FeelVal) -> Result<bool, FeelError>,
+    F: FnMut(&T, &T) -> Result<bool, FeelError>,
 {
-    let mut runs: Vec<Vec<FeelVal>> = items.into_iter().map(|v| vec![v]).collect();
-    while runs.len() > 1 {
-        let mut merged = Vec::with_capacity(runs.len().div_ceil(2));
-        let mut it = runs.into_iter();
-        while let Some(left) = it.next() {
-            let Some(right) = it.next() else {
-                merged.push(left);
-                break;
-            };
-            let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
-            let mut l = left.into_iter().peekable();
-            let mut r = right.into_iter().peekable();
-            loop {
-                let take_right = match (l.peek(), r.peek()) {
-                    (Some(a), Some(b)) => before(b, a)?,
+    let n = items.len();
+    let mut src: Vec<usize> = (0..n).collect();
+    let mut dst: Vec<usize> = vec![0; n];
+    let mut width: usize = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = start.saturating_add(width).min(n);
+            let end = mid.saturating_add(width).min(n);
+            let (mut i, mut j) = (start, mid);
+            let mut k = start;
+            while k < end {
+                let take_right = match (
+                    src.get(i).filter(|_| i < mid),
+                    src.get(j).filter(|_| j < end),
+                ) {
+                    (Some(&a), Some(&b)) => match (items.get(b), items.get(a)) {
+                        (Some(x), Some(y)) => before(x, y)?,
+                        _ => false,
+                    },
                     (Some(_), None) => false,
-                    (None, Some(_)) => true,
-                    (None, None) => break,
+                    _ => true,
                 };
-                let next = if take_right { r.next() } else { l.next() };
-                if let Some(v) = next {
-                    out.push(v);
+                let pick = if take_right {
+                    j = j.saturating_add(1);
+                    src.get(j.saturating_sub(1))
+                } else {
+                    i = i.saturating_add(1);
+                    src.get(i.saturating_sub(1))
+                };
+                if let (Some(&p), Some(slot)) = (pick, dst.get_mut(k)) {
+                    *slot = p;
                 }
+                k = k.saturating_add(1);
             }
-            merged.push(out);
+            start = end;
         }
-        runs = merged;
+        std::mem::swap(&mut src, &mut dst);
+        width = width.saturating_mul(2);
     }
-    Ok(runs.into_iter().next().unwrap_or_default())
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    Ok(src
+        .iter()
+        .filter_map(|&i| slots.get_mut(i).and_then(Option::take))
+        .collect())
+}
+
+/// Index slots of scratch [`merge_sort`] allocates for `n` items, charged to
+/// the element budget before sorting (#2390).
+fn sort_scratch(n: usize) -> usize {
+    n.saturating_mul(2)
 }
 
 fn partition(args: &[FeelVal]) -> Result<FeelVal, FeelError> {

@@ -2053,7 +2053,6 @@ impl Command {
         match self {
             Command::CreateInstance { variables, .. }
             | Command::EvaluateDecision { variables, .. }
-            | Command::CompleteJob { variables, .. }
             | Command::CompleteUserTask { variables, .. }
             | Command::ThrowJobError { variables, .. }
             | Command::SetVariables { variables, .. }
@@ -2062,6 +2061,18 @@ impl Command {
             | Command::EvaluateConditionalStartEvents { variables, .. }
             | Command::CorrelateMessageSubscription { variables, .. }
             | Command::DispatchStartInstance { variables, .. } => vars(variables, f),
+            // A job result also seeds ad-hoc tool activations, which are
+            // journaled like any other variables.
+            Command::CompleteJob {
+                variables,
+                adhoc_result,
+                ..
+            } => {
+                vars(variables, f);
+                for a in adhoc_result.iter().flat_map(|r| &r.activate_elements) {
+                    vars(&a.variables, f);
+                }
+            }
             Command::CreateClusterVariable {
                 value, metadata, ..
             }

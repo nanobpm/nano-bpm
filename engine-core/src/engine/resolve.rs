@@ -252,7 +252,7 @@ impl Engine {
                     trusted.iter().cloned(),
                 ) {
                     Ok(evaluated) => {
-                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value);
+                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value)?;
                         if !path.is_empty() && !evaluated.referenced_secrets.is_empty() {
                             provenance.push(crate::state::SecretProvenance {
                                 path,
@@ -279,7 +279,7 @@ impl Engine {
                     vars,
                     &m.target,
                     Value::Str(m.source.to_string()),
-                );
+                )?;
             }
         }
         Ok((result, provenance))
@@ -306,7 +306,7 @@ impl Engine {
         let mut result: BTreeMap<String, Value> = BTreeMap::new();
         for m in mappings {
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -394,7 +394,7 @@ impl Engine {
                 }
             }
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -1287,13 +1287,23 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
         target: &str,
         value: Value,
-    ) {
+    ) -> Result<(), IoMappingFailure> {
         let parts = io_target_segments(target);
-        match parts.as_slice() {
-            [] => {}
-            [single] => {
-                result.insert((*single).to_string(), value);
-            }
+        let too_deep = || IoMappingFailure {
+            reason: format!(
+                "io mapping target '{}' nests its value past the maximum stored depth of {}",
+                target,
+                crate::model::MAX_STORED_VALUE_DEPTH
+            ),
+        };
+        // Each segment past the first nests the value one level: refuse an
+        // over-long path before `set_io_path` recurses over it.
+        if parts.len() > crate::model::MAX_STORED_VALUE_DEPTH {
+            return Err(too_deep());
+        }
+        let (top, composed) = match parts.as_slice() {
+            [] => return Ok(()),
+            [single] => (*single, value),
             [top, rest @ ..] => {
                 let mut root = result
                     .get(*top)
@@ -1301,9 +1311,16 @@ impl Engine {
                     .cloned()
                     .unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new()));
                 Self::set_io_path(&mut root, rest, value);
-                result.insert((*top).to_string(), root);
+                (*top, root)
             }
+        };
+        // A dotted target nests the value one level per segment: refuse a
+        // composed value the journal could not decode (#2390).
+        if composed.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+            return Err(too_deep());
         }
+        result.insert(top.to_string(), composed);
+        Ok(())
     }
 
     /// Sets a nested path inside a [`Value`], coercing intermediate nodes to

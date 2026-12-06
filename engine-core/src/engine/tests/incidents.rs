@@ -5467,3 +5467,102 @@ fn stamped_orphan_quarantine_cold_path_matches_resident_after_wrap() {
         "no incident on the evicted replica: {on_evicted:?}"
     );
 }
+
+#[test]
+fn dotted_io_target_past_the_stored_depth_is_an_io_mapping_incident() {
+    // #2390: each dotted segment nests the value one level. A target that
+    // composes a value deeper than the stored bound would be journaled and
+    // then fail to decode; it must raise IO_MAPPING_ERROR instead. The class
+    // covers a composed path at the bound + 1 and an over-long path.
+    for segments in [crate::model::MAX_STORED_VALUE_DEPTH + 1, 80] {
+        let target = vec!["a"; segments].join(".");
+        let def = ProcessBuilder::new("io-deep-target")
+            .start_event("s")
+            .service_task("t", "work")
+            .with_io(
+                "t",
+                crate::model::IoMapping {
+                    inputs: vec![crate::model::Mapping {
+                        source: "=1".to_string(),
+                        target,
+                    }],
+                    outputs: Vec::new(),
+                },
+            )
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with("io-deep-target", vars(&[])))
+            .unwrap();
+        let active = engine.active_incidents();
+        assert_eq!(active.len(), 1, "{segments}: {active:?}");
+        assert_eq!(active[0].kind, state::IncidentKind::IoMapping);
+        assert!(
+            active[0].reason.contains("maximum stored depth"),
+            "{segments}: {:?}",
+            active[0].reason
+        );
+    }
+}
+
+#[test]
+fn dotted_io_target_at_the_stored_depth_is_accepted() {
+    let target = vec!["a"; crate::model::MAX_STORED_VALUE_DEPTH].join(".");
+    let def = ProcessBuilder::new("io-ok-target")
+        .start_event("s")
+        .service_task("t", "work")
+        .with_io(
+            "t",
+            crate::model::IoMapping {
+                inputs: vec![crate::model::Mapping {
+                    source: "=1".to_string(),
+                    target,
+                }],
+                outputs: Vec::new(),
+            },
+        )
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::create_instance_with("io-ok-target", vars(&[])))
+        .unwrap();
+    assert!(engine.active_incidents().is_empty());
+}
+
+#[test]
+fn deep_adhoc_activation_variables_in_a_job_result_are_refused() {
+    // #2390: a worker's ad-hoc result seeds journaled tool variables, so the
+    // ingress depth check must visit them even with empty top-level variables.
+    let mut deep = Value::Int(1);
+    for _ in 0..crate::model::MAX_STORED_VALUE_DEPTH {
+        deep = Value::List(vec![deep]);
+    }
+    let mut c = Command::complete_job_with(1, BTreeMap::new());
+    if let Command::CompleteJob { adhoc_result, .. } = &mut c {
+        *adhoc_result = Some(crate::model::AdHocJobResult {
+            activate_elements: vec![crate::model::AdHocActivateElement {
+                element_id: "tool".into(),
+                variables: BTreeMap::from([("v".to_string(), deep)]),
+            }],
+            ..Default::default()
+        });
+    }
+    assert!(c.payload_value_too_deep());
+    let mut engine = Engine::new();
+    assert_eq!(
+        engine.apply_command(c).unwrap_err(),
+        EngineError::ValueTooDeep {
+            max: crate::model::MAX_STORED_VALUE_DEPTH
+        }
+    );
+}
