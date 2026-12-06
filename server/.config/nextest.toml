@@ -64,3 +64,7 @@ threads-required = 'num-test-threads'
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 leak-timeout = { period = "500ms", result = "fail" }
+
+[profile.hang]
+slow-timeout = { period = "60s", terminate-after = 2 }
+leak-timeout = { period = "500ms", result = "fail" }
