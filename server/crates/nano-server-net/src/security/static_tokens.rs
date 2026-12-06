@@ -320,22 +320,34 @@ enum MatchOutcome<'a> {
     Saturated,
 }
 
+/// The lowest cached argon2 entry index verified for `token_digest`, if any.
+fn cached_index(set: &TokenSet, token_digest: &[u8; 32]) -> Option<usize> {
+    let cache = set
+        .argon2_verified
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut hit: Option<usize> = None;
+    for (d, i) in cache.iter() {
+        if crate::secret_eq(token_digest, d) && hit.is_none_or(|h| *i < h) {
+            hit = Some(*i);
+        }
+    }
+    hit
+}
+
+/// Whether authenticating `token` against `set` would run argon2: the set
+/// has an argon2 entry and the bearer's digest is not cached. Cheap (one
+/// SHA-256 and a cache read), so the gate's cost preflight can call it.
+fn needs_argon2(set: &TokenSet, token: &[u8]) -> bool {
+    set.tokens
+        .iter()
+        .any(|t| matches!(t.hash, TokenHash::Argon2(_)))
+        && cached_index(set, &Sha256::digest(token).into()).is_none()
+}
+
 fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> MatchOutcome<'a> {
     let token_digest: [u8; 32] = Sha256::digest(token).into();
-    // The lowest cached index wins, whatever order entries were inserted in.
-    let cached: Option<usize> = {
-        let cache = set
-            .argon2_verified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hit: Option<usize> = None;
-        for (d, i) in cache.iter() {
-            if crate::secret_eq(&token_digest, d) && hit.is_none_or(|h| *i < h) {
-                hit = Some(*i);
-            }
-        }
-        hit
-    };
+    let cached = cached_index(set, &token_digest);
     let has_argon2 = set
         .tokens
         .iter()
@@ -400,6 +412,15 @@ impl AuthProvider for StaticTokensProvider {
     /// gate's cost preflight must not run the (argon2) scan a second time.
     fn claims(&self, req: &RequestParts<'_>) -> bool {
         req.bearer().is_some()
+    }
+
+    /// An uncached argon2 verification is expensive, so the gate runs it on
+    /// the bounded blocking pool rather than an async worker. Classified
+    /// against the current snapshot: after a reload swaps the set, its empty
+    /// cache makes every argon2 bearer expensive again.
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        req.bearer()
+            .is_some_and(|b| !b.is_empty() && needs_argon2(&self.snapshot(), b.as_bytes()))
     }
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
@@ -760,7 +781,24 @@ mod tests {
         let p = StaticTokensProvider {
             source: Source::Fixed(Arc::new(parse_tokens_file(toml.as_bytes()).unwrap())),
         };
+        let parts_for = |tok: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {tok}").parse().unwrap(),
+            );
+            h
+        };
+        let expensive = |tok: &str| {
+            let h = parts_for(tok);
+            p.is_expensive(&RequestParts::new(&h, None, "/v2/topology", None))
+        };
+        // Uncached argon2 work is routed off the async workers.
+        assert!(expensive(ALPHA));
         assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
+        // Cached: verification is a digest compare, inline is fine.
+        assert!(!expensive(ALPHA));
+        assert!(expensive(BETA));
         // Second call is served from the verified-digest cache.
         assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
         assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
@@ -1009,6 +1047,24 @@ mod tests {
         // Served from the cache now.
         assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
         assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
+
+        // A reload that keeps the argon2 entry drops the cache, so the next
+        // verification is classified expensive again.
+        publish(&path, format!("{argon}{}", entry("gamma", BETA, ""))).unwrap();
+        let Source::File(w) = &p.source else {
+            panic!("file-backed")
+        };
+        assert_ne!(
+            w.reload_now(),
+            super::super::reload::ReloadOutcome::KeptLastGood
+        );
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {ALPHA}").parse().unwrap(),
+        );
+        assert!(p.is_expensive(&RequestParts::new(&h, None, "/x", None)));
+        assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
 
         publish(&path, entry("beta", BETA, "")).unwrap();
         let Source::File(w) = &p.source else {
