@@ -213,10 +213,17 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
 /// - `pty`: a WebSocket upgrade that spawns a shell as the gateway user.
 /// - `derived-models`: runs the project's workflow modules to derive models.
 /// - `export`: regenerates artifacts through a project-resolved executable.
+/// - `data/sources`, `data/{source}/schema`, `data/{source}/migrations`,
+///   `triggers/inbox`: each runs `projects::run_data_op`, which can execute
+///   the project-local `urban` binary.
 const ADMIN_CONSOLE_GETS: &[&str] = &[
     "console/api/projects/{}/pty",
     "console/api/projects/{}/derived-models",
     "console/api/projects/{}/export",
+    "console/api/projects/{}/data/sources",
+    "console/api/projects/{}/data/{}/schema",
+    "console/api/projects/{}/data/{}/migrations",
+    "console/api/projects/{}/triggers/inbox",
 ];
 
 /// Console subtrees where every method, GET included, needs `CONSOLE/ADMIN`.
@@ -454,6 +461,11 @@ mod tests {
             "/console/api/projects/demo/derived-models/",
             "/console/api/projects/demo/export",
             "/console/api/projects/demo/export/",
+            "/console/api/projects/demo/data/sources",
+            "/console/api/projects/demo/data/sources/",
+            "/console/api/projects/demo/data/app/schema",
+            "/console/api/projects/demo/data/app/migrations/",
+            "/console/api/projects/demo/triggers/inbox",
         ] {
             for m in [Method::GET, Method::HEAD] {
                 assert_eq!(
