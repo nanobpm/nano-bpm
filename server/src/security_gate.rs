@@ -16,13 +16,13 @@ use std::sync::{Arc, OnceLock};
 
 use axum::http::Method;
 use nano_falcon_protocol::ClientFrame;
-use nano_server_net::secret::{ClusterSecretProvider, SharedClusterSecrets};
+use nano_server_net::secret::{CLUSTER_PROVIDER_NAME, ClusterSecretProvider, SharedClusterSecrets};
 use nano_server_net::security::authz::{
     AllowAuthenticated, Authorizer, Decision, Resource, ResourceType,
 };
 use nano_server_net::security::config::{AuthorizationsSection, FileConfig};
 use nano_server_net::security::gate::{GateVerdict, RequestGate, authenticate_and_record};
-use nano_server_net::security::loopback::{ExemptPaths, LoopbackProvider};
+use nano_server_net::security::loopback::{EXEMPT_NAME, ExemptPaths, LoopbackProvider};
 use nano_server_net::security::registry::{RegistryInputs, build_providers};
 use nano_server_net::security::{
     AuthProvider, ConfigError, Principal, PrincipalKind, ProviderChain, RequestParts,
@@ -146,6 +146,15 @@ impl RequestGate for SecurityGate {
             Ok(p) => p,
             Err(e) => return GateVerdict::Unauthorized(e),
         };
+        // Exempt paths (`/health`, webhook ingress) are served without a
+        // credential, so there is no principal to authorize: grants never
+        // apply to them, exactly like `[security.metrics] exempt`. A cluster
+        // peer admitted by the cluster secret (only ever on `/cluster`) is
+        // node-to-node admission, not a client: client grants do not apply,
+        // as on the dedicated internal listener.
+        if principal.provider == EXEMPT_NAME || principal.provider == CLUSTER_PROVIDER_NAME {
+            return GateVerdict::Allow(principal);
+        }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
             nano_server_net::security::authz::Action::Read,
             Resource::of(ResourceType::System),
@@ -230,12 +239,20 @@ pub fn authorize_frame(principal: &Principal, frame: &ClientFrame) -> bool {
     let Some(gate) = INSTALLED.get() else {
         return true;
     };
-    let (action, resource) = crate::security_mapping::falcon(frame);
-    match gate.authorizer.authorize(principal, &action, &resource) {
-        Decision::Allow => true,
-        Decision::Deny => {
-            tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "falcon frame forbidden");
-            false
+    gate.authorize_frame(principal, frame)
+}
+
+impl SecurityGate {
+    /// Authorizes one Falcon frame against this gate's authorizer (the
+    /// per-frame check [`authorize_frame`] runs for every admitted session).
+    pub fn authorize_frame(&self, principal: &Principal, frame: &ClientFrame) -> bool {
+        let (action, resource) = crate::security_mapping::falcon(frame);
+        match self.authorizer.authorize(principal, &action, &resource) {
+            Decision::Allow => true,
+            Decision::Deny => {
+                tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "falcon frame forbidden");
+                false
+            }
         }
     }
 }
@@ -258,6 +275,116 @@ mod tests {
 
     fn parse(s: &str) -> FileConfig {
         crate::config_file::parse(s).unwrap()
+    }
+
+    fn grants_gate(grants: &str) -> SecurityGate {
+        let cfg = format!("[security.authorizations]\nenabled = true\n{grants}");
+        SecurityGate::build(
+            &parse(&cfg),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap()
+    }
+
+    const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
+    const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
+
+    #[test]
+    fn exempt_health_is_not_authorized_against_grants() {
+        // Regression: with grants enabled and no anonymous grant, `/health`
+        // must stay reachable without a credential (readiness probes).
+        use axum::http::HeaderMap;
+        let headers = HeaderMap::new();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        for grants in ["", SYSTEM_READ] {
+            let gate = grants_gate(grants);
+            let req = RequestParts::new(&headers, Some(remote), "/health", None);
+            assert!(
+                matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                "grants {grants:?}"
+            );
+            // A non-exempt path is still authorized (no credential => 401).
+            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+            assert!(matches!(
+                gate.check(&Method::GET, &req),
+                GateVerdict::Unauthorized(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn cluster_secret_peer_is_not_authorized_against_client_grants() {
+        // Regression: on the public listener `/cluster` admits peers by the
+        // cluster secret; client grants must not 403 the peer upgrade.
+        use axum::http::{HeaderMap, HeaderValue};
+        use nano_server_net::secret::{ClusterSecretSet, SharedClusterSecrets};
+        let secret = "peer-secret-0123456789abcdef0123";
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        for grants in ["", SYSTEM_READ, JOB_WORK] {
+            let cfg = format!("[security.authorizations]\nenabled = true\n{grants}");
+            let mut inp = inputs(Some(TOKEN));
+            inp.cluster_secrets = Some(Arc::new(SharedClusterSecrets::new(
+                ClusterSecretSet::single(secret),
+            )));
+            let gate =
+                SecurityGate::build(&parse(&cfg), &WatchedFileFactory::default(), inp).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-nano-cluster-secret", HeaderValue::from_static(secret));
+            let req = RequestParts::new(&headers, Some(remote), "/cluster", None);
+            assert!(
+                matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                "grants {grants:?}"
+            );
+            // The secret admits nothing outside `/cluster`.
+            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+            assert!(matches!(
+                gate.check(&Method::GET, &req),
+                GateVerdict::Unauthorized(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn frame_and_rest_job_activation_share_grant_decisions() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
+        );
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let frame = ClientFrame::ActivateJobs {
+            corr: 1,
+            job_type: "t".into(),
+            with_lease: false,
+            worker: "w".into(),
+            max_jobs: 1,
+            timeout: None,
+            fetch_variable: None,
+        };
+        for (grants, allowed) in [
+            (SYSTEM_READ.to_string(), false),
+            (format!("{SYSTEM_READ}{JOB_WORK}"), true),
+        ] {
+            let gate = grants_gate(&grants);
+            // The upgrade (SYSTEM/READ) is admitted either way.
+            let up = RequestParts::new(&headers, Some(remote), "/falcon", None);
+            let GateVerdict::Allow(principal) = gate.check(&Method::GET, &up) else {
+                panic!("upgrade must be admitted");
+            };
+            assert_eq!(gate.authorize_frame(&principal, &frame), allowed);
+            let rest = RequestParts::new(&headers, Some(remote), "/v2/jobs/activation", None);
+            let verdict = gate.check(&Method::POST, &rest);
+            assert_eq!(
+                matches!(verdict, GateVerdict::Allow(_)),
+                allowed,
+                "{verdict:?}"
+            );
+            if !allowed {
+                assert!(matches!(verdict, GateVerdict::Forbidden(_)));
+            }
+        }
     }
 
     #[test]
@@ -406,10 +533,6 @@ mod tests {
                 "security.static-tokens.file",
             ),
             ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
-            (
-                "[security.authorizations]\nenabled = true\n",
-                "security.authorizations",
-            ),
         ] {
             let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
             assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");

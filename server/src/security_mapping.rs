@@ -208,6 +208,57 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     }
 }
 
+/// Console GET routes that are not reads: each executes project code or
+/// writes files, so it needs `CONSOLE/ADMIN`, never `CONSOLE/READ`.
+/// - `pty`: a WebSocket upgrade that spawns a shell as the gateway user.
+/// - `derived-models`: runs the project's workflow modules to derive models.
+/// - `export`: regenerates artifacts through a project-resolved executable.
+/// - `data/sources`, `data/{source}/schema`, `data/{source}/migrations`,
+///   `triggers/inbox`: each runs `projects::run_data_op`, which can execute
+///   the project-local `urban` binary.
+/// - `config/ide`: runs each installed language pack's manifest-selected
+///   toolchain binary (`--version`), i.e. pack code as the gateway user.
+const ADMIN_CONSOLE_GETS: &[&str] = &[
+    "console/api/config/ide",
+    "console/api/projects/{}/pty",
+    "console/api/projects/{}/derived-models",
+    "console/api/projects/{}/export",
+    "console/api/projects/{}/data/sources",
+    "console/api/projects/{}/data/{}/schema",
+    "console/api/projects/{}/data/{}/migrations",
+    "console/api/projects/{}/triggers/inbox",
+];
+
+/// Console subtrees where every method, GET included, needs `CONSOLE/ADMIN`.
+/// The app-view proxy forwards any request (and WebSocket upgrades, a
+/// bidirectional bridge) to a user app, so a GET there can have arbitrary
+/// side effects and is never a mere console read. The gateway proxy is the
+/// same class: a server-side HTTP client that forwards any method to another
+/// gateway (whose own app-view or side-effecting GETs it can reach), so a GET
+/// through it must not be granted on `CONSOLE/READ` either.
+const ADMIN_CONSOLE_PREFIXES: &[&str] = &["console/app-view", "console/api/gateway-proxy"];
+
+fn is_admin_console_get(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    if ADMIN_CONSOLE_PREFIXES
+        .iter()
+        .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")))
+    {
+        return true;
+    }
+    ADMIN_CONSOLE_GETS.iter().any(|tpl| {
+        let mut t = tpl.split('/');
+        let mut s = path.trim_start_matches('/').split('/');
+        loop {
+            match (t.next(), s.next()) {
+                (None, None) => return true,
+                (Some(t), Some(s)) if (t == "{}" && !s.is_empty()) || t == s => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
 /// Maps one REST request. `None` = a path this gateway does not register.
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
@@ -237,7 +288,9 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
         "falcon" => Some((Action::Read, Resource::of(ResourceType::System))),
         "cluster" => Some((Action::ClusterPeer, Resource::of(ResourceType::System))),
         "console" | "" => {
-            let action = if *method == Method::GET || *method == Method::HEAD {
+            let action = if is_admin_console_get(path) {
+                Action::Admin
+            } else if *method == Method::GET || *method == Method::HEAD {
                 Action::Read
             } else {
                 Action::Admin
@@ -382,6 +435,98 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    #[test]
+    fn app_view_proxy_needs_console_admin_not_read() {
+        for m in [Method::GET, Method::HEAD, Method::POST] {
+            for p in [
+                "/console/app-view",
+                "/console/app-view/Workforce/",
+                "/console/app-view/Workforce/app/api/x",
+                "/console/app-view/Workforce/ws",
+                "/console/api/gateway-proxy",
+                "/console/api/gateway-proxy/v2/topology",
+                "/console/api/gateway-proxy/console/app-view/W/app/api/x/",
+            ] {
+                assert_eq!(
+                    rest(&m, p),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {p}"
+                );
+            }
+        }
+        // A sibling whose name merely starts with the prefix stays a read.
+        for p in ["/console/app-viewer", "/console/api/gateway-proxyx"] {
+            assert_eq!(
+                rest(&Method::GET, p),
+                Some((Action::Read, Resource::of(ResourceType::Console))),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_executing_project_gets_need_console_admin_not_read() {
+        for path in [
+            "/console/api/projects/demo/derived-models",
+            "/console/api/projects/demo/derived-models/",
+            "/console/api/projects/demo/export",
+            "/console/api/projects/demo/export/",
+            "/console/api/projects/demo/data/sources",
+            "/console/api/projects/demo/data/sources/",
+            "/console/api/projects/demo/data/app/schema",
+            "/console/api/projects/demo/data/app/migrations/",
+            "/console/api/projects/demo/triggers/inbox",
+            "/console/api/config/ide",
+            "/console/api/config/ide/",
+        ] {
+            for m in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    rest(&m, path),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {path}"
+                );
+            }
+        }
+        // Read-only siblings stay reads.
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects/demo/logs"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/config/server"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+    }
+
+    #[test]
+    fn pty_upgrade_needs_console_admin_not_read() {
+        for m in [Method::GET, Method::HEAD] {
+            for p in [
+                "/console/api/projects/demo/pty",
+                "/console/api/projects/demo/pty/",
+            ] {
+                assert_eq!(
+                    rest(&m, p),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {p}"
+                );
+            }
+        }
+        // Neighbouring reads stay reads.
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects/demo/logs"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/config/server"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects//pty"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
     }
 
     #[test]
