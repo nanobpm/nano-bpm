@@ -12896,6 +12896,7 @@ mod tests {
 
     #[test]
     fn sqlite_contained_requested_reads_manifest_and_env() {
+        let _g = lock();
         let td = temp_root();
         std::fs::create_dir_all(&td).unwrap();
         let none = |_: &str| None;
