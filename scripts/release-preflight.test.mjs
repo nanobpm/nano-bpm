@@ -462,6 +462,8 @@ test("YAML anchors, aliases and tags fail closed", () => {
     anchorEnv: "jobs:\n  a:\n    environment: &target >-\n      ${{ inputs.target }}\n",
     alias: "jobs:\n  s:\n    environment: staging\n    env: &c\n      K: ${{ secrets.RELEASE_KEY }}\n  p:\n    environment: production\n    env: *c\n",
     tag: "jobs:\n  a:\n    env:\n      K: !!str ${{ secrets.X }}\n",
+    flowAlias: "jobs:\n  a:\n    needs: [b, *c]\n",
+    flowMapAnchor: "jobs:\n  a:\n    env: {K: &k x}\n",
   };
   for (const [name, yml] of Object.entries(cases)) {
     const { unresolvable } = workflowCredentials(yml);
@@ -471,6 +473,9 @@ test("YAML anchors, aliases and tags fail closed", () => {
   for (const yml of [
     "jobs:\n  a:\n    if: '!cancelled()'\n",
     "jobs:\n  a:\n    steps:\n      - run: a && b *c !d\n",
+    "jobs:\n  a:\n    steps:\n      - run: echo a, *.txt\n",
+    "jobs:\n  a:\n    steps:\n      - run: grep -v x [!a]\n",
+    "jobs:\n  a:\n    steps:\n      - run: echo {&b}\n",
     "jobs:\n  a:\n    steps:\n      - run: |\n          !x && *y\n          &z\n",
   ]) {
     const { unresolvable } = workflowCredentials(yml);

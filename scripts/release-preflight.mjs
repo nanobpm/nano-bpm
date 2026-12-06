@@ -104,7 +104,11 @@ export function hasNodeProperty(line) {
   // `${{ … }}` is plain-scalar content (GitHub expression), not flow YAML:
   // blank it so `${{ !x }}` does not read as a tag after `{`.
   const bare = scanLine(line).bare.replace(/\$\{\{.*?\}\}/g, (m) => " ".repeat(m.length));
-  return /(?:^\s*(?:-\s+)*|:\s+|[[{,]\s*)[&*!]/.test(bare);
+  if (/(?:^\s*(?:-\s+)*|:\s+)[&*!]/.test(bare)) return true;
+  // `[`, `{` and `,` are flow indicators only inside a flow collection, i.e.
+  // when the value itself opens one; in a plain scalar (`run: echo a, *.txt`)
+  // they are ordinary text and must not fail closed.
+  return /(?:^\s*(?:-\s+)*|:\s+)[[{]/.test(bare) && /[[{,]\s*[&*!]/.test(bare);
 }
 
 function scanLine(line) {
