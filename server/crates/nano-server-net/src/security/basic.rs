@@ -359,10 +359,7 @@ fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: &[String]) 
         // Only an EXPLICITLY listed origin is trusted here: a wildcard `*`
         // (permissive CORS) names no app, and CORS does not protect
         // WebSockets or simple POSTs, so it must not bypass provenance.
-        let explicit = allowed_origins
-            .iter()
-            .any(|o| o.trim() != "*" && o.trim().trim_end_matches('/') == origin);
-        if explicit {
+        if crate::remote_auth::origin_is_allow_listed(allowed_origins, origin) {
             return true;
         }
     }
