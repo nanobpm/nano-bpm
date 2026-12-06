@@ -40,12 +40,13 @@ hash = "$argon2id$v=19$m=19456,t=2,p=1$…"   # argon2 PHC strings also work
 ## Hashing a token
 
 ```sh
-openssl rand -hex 32 > new-token          # a high-entropy token (>= 32 chars)
+(umask 077; openssl rand -hex 32 > new-token)   # owner-only (0600), >= 32 chars
 nanobpm security hash --kind token < new-token
 # sha256:…
 ```
 
-`new-token` holds the plain token. Hand it to the client through your secret
+`new-token` holds the plain token, so it is created owner-only (`umask 077`)
+and other local users cannot read it. Hand it to the client through your secret
 store, then delete it (`shred -u new-token` or `rm new-token`). Never commit it
 or leave it next to the tokens file.
 
