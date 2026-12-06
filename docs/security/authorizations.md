@@ -26,12 +26,14 @@ owner-id = "workers"
 resource-type = "JOB"
 permissions = ["WORK"]
 
-# Every principal in tenant `acme` may start one process.
+# Every principal in tenant `acme` may start and read process instances.
+# (Creation maps to PROCESS_INSTANCE today, not PROCESS_DEFINITION as in
+# Camunda; see security_mapping.rs. Specific resource-ids match nothing yet.)
 [[security.authorizations.grants]]
 owner-type = "tenant"
 owner-id = "acme"
-resource-type = "PROCESS_DEFINITION"
-resource-ids = ["order-process"]
+resource-type = "PROCESS_INSTANCE"
+resource-ids = ["*"]
 permissions = ["CREATE_PROCESS_INSTANCE", "READ"]
 ```
 
