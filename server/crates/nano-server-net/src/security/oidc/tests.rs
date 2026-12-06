@@ -164,10 +164,9 @@ fn non_jwt_and_unknown_issuer_abstain() {
     let (p, src) = one_issuer(&key);
     assert!(p.authenticate_token("opaque-static-token-123").is_none());
     assert!(p.authenticate_token("a.b.c").is_none());
-    assert!(
-        p.authenticate_token(&key.sign(&claims("https://other.example")))
-            .is_none()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims("https://other.example")))
+        .is_none());
     assert_eq!(src.hits(), 0, "abstaining never fetches keys");
 }
 
@@ -267,17 +266,15 @@ fn none_and_hmac_algorithms_are_rejected() {
 fn unknown_kid_refetches_exactly_once_rate_limited() {
     let key = Key::new("k1");
     let (p, src) = one_issuer(&key);
-    assert!(
-        p.authenticate_token(&key.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     assert_eq!(src.hits(), 1, "cold cache fetch");
-    assert!(
-        p.authenticate_token(&key.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     assert_eq!(src.hits(), 1, "cached");
 
     let rogue = Key::new("k-unknown");
@@ -298,18 +295,16 @@ fn unknown_kid_refetches_exactly_once_rate_limited() {
 fn rotated_key_is_picked_up_by_the_refetch() {
     let key = Key::new("k1");
     let (p, src) = one_issuer(&key);
-    assert!(
-        p.authenticate_token(&key.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     let next = Key::new("k2");
     src.keys.lock().unwrap().push(next.jwk.clone());
-    assert!(
-        p.authenticate_token(&next.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&next.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     assert_eq!(src.hits(), 2);
 }
 
@@ -453,11 +448,10 @@ fn down_idp_after_ttl_serves_stale_keys_with_bounded_fetches() {
         ok: 1,
     };
     let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
-    assert!(
-        p.authenticate_token(&key.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     let Some(past) = std::time::Instant::now().checked_sub(CACHE_TTL + Duration::from_secs(1))
     else {
         return; // host uptime shorter than the TTL: cannot age the cache
@@ -482,11 +476,10 @@ fn down_idp_beyond_grace_stops_trusting_stale_keys() {
         ok: 1,
     };
     let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
-    assert!(
-        p.authenticate_token(&key.sign(&claims(ISS_A)))
-            .unwrap()
-            .is_ok()
-    );
+    assert!(p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .is_ok());
     let Some(past) =
         std::time::Instant::now().checked_sub(CACHE_TTL + STALE_KEY_GRACE + Duration::from_secs(1))
     else {
@@ -936,5 +929,108 @@ fn http_source_fails_closed_when_an_additional_jwks_fails() {
             additional: vec![bad.clone()],
         };
         assert!(src.fetch().is_err(), "{bad}");
+    }
+}
+
+/// Test-only RSA-2048 key (generated for this fixture, never used elsewhere):
+/// `rcgen` on `ring` cannot generate RSA keys, so the RS*/PS* paths use a
+/// fixed PKCS#8 key with its matching public modulus.
+const RSA_TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDDii+kXrank/bG
+qGi1G8eFMfjOcV9eQBA3OAe5sfa/59npy321DBK9ARJV+hI7u7jTIvhVjDL8QFx5
+Ly2NNDsktHsbsrU2MfVNd0EWiIh9lCpX7Pxg/IIxWWJR2YvISzyrcPs4UiBHotOi
+U6XyLC8l089AM7ljs8WY/AGjry5ZwFjb+pnfsi0d5EET6BScOznC8CThGJye5aUU
+KdveDkZXVFmPqH+GgfoyrOkcYgUrPIeNbSkSB379+tspXb8kaF5Z1CXiSZLdIVIM
+LUcPvRR7fVESK73bKwWSABy9afD1xcqmT8iVQPz2c+cDsuYEI2EfaOFS/toXEyIn
+X4NCgtkPAgMBAAECggEAIeyVe2TbN5OaGrkZAWLCaL9UtSxCKW3f4lScMoFHl9+3
+lLIzKvffQF8xOS1bgHV/CVJl1yGtrsnTwUqIEplfMW0GdrW4bqCYOEpaRniFhZPx
+DLQWzRTB2aHyRtUBRUyYR/4f95N3+jWrldwBTFSSEXP/3tmabkvAGlyOREGePv+r
+oVuGP3eUGHcTrLbAZlVSan8SeYvQ920jLAZsOlJv6x+lSmhtIF9Ls0SeC/ZUoYzy
+o7Njl0ETkTuxiBkFo0LbO3sL7J1m8kLDd5ZA7nqZCTmTdgau5AcI5Q+jv0dHalry
+Zw7ohwRx+cqt9pTkmjRpvtF4MiuLz0QO6cAGiwgjMQKBgQD+ufwsM2l6Khry7L0o
+/Ib1xxsnPfzN6ib1Ve6vkvul1OxJrjSJuu3ThlZZTauGGTZRlX37VfYVLLVC3dmn
+f/GFQ+bFWXMNGu/1nkD8On0M0XxvyFvBmp3Tl5GlTGzl9XO4YKuIf1ZZXtzWgMfi
+01BRYfN9AsuFXQOspNdXt52/KwKBgQDEhHM/RNoohtSa2FqsSUBW5pbICV3yNRSL
+9mTGmNNxgdS2RKmDIP4bW5c9yxoXUnkI99f1boKOpUsd0OJ7mrn6T490zlXsqVek
+siaj+jsh68eV3uf3U+qdA6aaDKMCxNOnJMjepAMF+qSf0ORdxJe2R/2tXH/txKVF
+vI4ylq17rQKBgQC6StcMlIUdnVGcPFuTcCxb78QCDSmohwj7AF/R9FMq0vAEau1t
+lVJ+Eo9wPIenSSUawZQjjpisn8fpIUsfX0kJx8Esr+CewwafwZ+RWE1AZKz3K7c/
+fo7SwtT36U7zV3HMdJa++zHxppkoH4MQdq8U9egXk0W5QW+AggYj1tv9hQKBgQCr
+4AgIEwkXHu29zHJpctux5ZWEuSSQnTouO77iL3HnOZ04GQ+FH4r/lHjP094q/bfc
+TyBziUboycrL9hDP+ICmW4VlrL1b8rQz2JiRHF8xiM0T2FRbbeqpjzLcUycTWeCf
+tD129E2sog3vtTy2giYKiCZnxJoi87V1K7fWqRBsNQKBgHTypV/T1K/HJPBS9h4J
+TTnAwhIeOgwLrBJMpmKWLoygL/RQoBSMa2kcvc5MIPGo6a72gUhqKy+PV0t3oAtE
+XGOPn6JcDzHYoHK2clHX17zGYLARQqkWPVNtKmOSAFBUb3rga3KokgdTRlDpCpwg
+UWWO+fsrEguuDstyrg+D0t2S
+-----END PRIVATE KEY-----
+";
+const RSA_TEST_N: &str = "w4ovpF62p5P2xqhotRvHhTH4znFfXkAQNzgHubH2v-fZ6ct9tQwSvQESVfoSO7u40yL4VYwy_EBceS8tjTQ7JLR7G7K1NjH1TXdBFoiIfZQqV-z8YPyCMVliUdmLyEs8q3D7OFIgR6LTolOl8iwvJdPPQDO5Y7PFmPwBo68uWcBY2_qZ37ItHeRBE-gUnDs5wvAk4RicnuWlFCnb3g5GV1RZj6h_hoH6MqzpHGIFKzyHjW0pEgd-_frbKV2_JGheWdQl4kmS3SFSDC1HD70Ue31REiu92ysFkgAcvWnw9cXKpk_IlUD89nPnA7LmBCNhH2jhUv7aFxMiJ1-DQoLZDw";
+
+/// A signing key of any supported family, with its public JWK (no `alg`, so
+/// the same RSA key can sign both RS* and PS* tokens).
+fn key_for(alg: Algorithm, kid: &str) -> (EncodingKey, Jwk) {
+    let (enc, jwk) = match alg {
+        Algorithm::ES384 => {
+            let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let raw = kp.public_key_raw();
+            assert_eq!(raw.len(), 97);
+            (
+                EncodingKey::from_ec_pem(kp.serialize_pem().as_bytes()).unwrap(),
+                json!({"kty": "EC", "crv": "P-384",
+                       "x": b64url(&raw[1..49]), "y": b64url(&raw[49..97])}),
+            )
+        }
+        Algorithm::EdDSA => {
+            let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            (
+                EncodingKey::from_ed_pem(kp.serialize_pem().as_bytes()).unwrap(),
+                json!({"kty": "OKP", "crv": "Ed25519", "x": b64url(kp.public_key_raw())}),
+            )
+        }
+        _ => (
+            EncodingKey::from_rsa_pem(RSA_TEST_PEM.as_bytes()).unwrap(),
+            json!({"kty": "RSA", "n": RSA_TEST_N, "e": "AQAB"}),
+        ),
+    };
+    let mut jwk = jwk;
+    jwk["kid"] = json!(kid);
+    jwk["use"] = json!("sig");
+    (enc, serde_json::from_value(jwk).unwrap())
+}
+
+#[test]
+fn every_supported_asymmetric_algorithm_authenticates_a_valid_token() {
+    for alg in [
+        Algorithm::RS256,
+        Algorithm::RS384,
+        Algorithm::RS512,
+        Algorithm::PS256,
+        Algorithm::PS384,
+        Algorithm::PS512,
+        Algorithm::ES384,
+        Algorithm::EdDSA,
+    ] {
+        assert!(is_asymmetric(alg), "{alg:?}");
+        let (enc, jwk) = key_for(alg, "k-alg");
+        let src = Fixed::new(vec![jwk]);
+        let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src))]);
+        let mut h = Header::new(alg);
+        h.kid = Some("k-alg".into());
+        let tok = jsonwebtoken::encode(&h, &claims(ISS_A), &enc).unwrap();
+        let pr = p
+            .authenticate_token(&tok)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{alg:?} rejected: {e:?}"));
+        assert_eq!(pr.id, "orders-worker", "{alg:?}");
+
+        // The same token with a tampered signature is rejected for every family.
+        let mut bad = tok.clone();
+        let last = bad.pop().unwrap();
+        bad.push(if last == 'A' { 'B' } else { 'A' });
+        let r = p.authenticate_token(&bad);
+        assert!(
+            matches!(r, Some(Err(_))),
+            "{alg:?} accepted a bad signature"
+        );
     }
 }
