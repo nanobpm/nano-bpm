@@ -203,7 +203,15 @@ fn parse_hash(s: &str) -> Option<TokenHash> {
     if let Some(v) = phc.version {
         argon2::Version::try_from(v).ok()?;
     }
-    phc.salt?;
+    // Mirror argon2's own salt handling (decode into a 64-byte buffer, then
+    // require >= MIN_SALT_LEN bytes): a salt PHC parsing accepts but argon2
+    // cannot use would load as a token that never verifies, silently
+    // replacing a valid credential on reload.
+    let mut salt_buf = [0u8; 64];
+    let salt_len = phc.salt?.decode_b64(&mut salt_buf).ok()?.len();
+    if salt_len < argon2::MIN_SALT_LEN {
+        return None;
+    }
     let out_len = phc.hash?.len();
     if !(argon2::Params::MIN_OUTPUT_LEN..=argon2::Params::MAX_OUTPUT_LEN).contains(&out_len) {
         return None;
@@ -619,6 +627,25 @@ mod tests {
         assert!(bearer(&p, BETA).is_err());
         // Failures are never cached (the cache stays bounded).
         assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn argon2_hashes_with_unusable_salts_are_rejected_at_parse() {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+        let phc = Argon2::default()
+            .hash_password(ALPHA.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        let good_salt = salt.as_str().to_string();
+        // Too short once decoded (4 chars = 3 bytes), not valid B64, and
+        // longer than argon2's 64-byte decode buffer: PHC parsing accepts
+        // the shape, argon2 can never verify against it.
+        for bad in ["AAAA", "AAAAAAA*AAAA", &"A".repeat(90)] {
+            let h = phc.replace(&good_salt, bad);
+            let toml = format!("[[token]]\nname = \"argon\"\nhash = \"{h}\"\n");
+            assert!(parse_tokens_file(toml.as_bytes()).is_err(), "salt {bad:?}");
+        }
     }
 
     #[test]
