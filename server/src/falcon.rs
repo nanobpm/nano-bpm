@@ -5329,7 +5329,22 @@ mod asyncapi_spec_guard {
         match (&d.map_values, &c.map_values) {
             (Some(dv), Some(cv)) => compare(&format!("{at}{{}}"), dv, cv, out),
             (None, None) => {}
-            (Some(dv), None) if dv.types.is_empty() => {}
+            (Some(dv), None) => {
+                // The code accepts any value: compare against an unrestricted
+                // shape so every constraint check (minimum, format, enum, …)
+                // applies, not only the type set.
+                let any = Shape {
+                    types: BTreeSet::new(),
+                    nullable: true,
+                    format: None,
+                    unsigned: false,
+                    values: None,
+                    items: None,
+                    map_values: None,
+                    closed_map: false,
+                };
+                compare(&format!("{at}{{}}"), dv, &any, out);
+            }
             _ => out.push(format!("{at}: map values documented differently from code")),
         }
         // A closed object (`additionalProperties: false`) rejects keys the
@@ -5467,6 +5482,10 @@ mod asyncapi_spec_guard {
             json!({"type": "object", "additionalProperties": true}),
             // A closed variables schema would reject every non-empty map.
             json!({"type": "object", "nullable": true, "additionalProperties": false}),
+            // A typeless but constrained value schema still rejects valid values.
+            json!({"type": "object", "nullable": true, "additionalProperties": {"minimum": 0}}),
+            json!({"type": "object", "nullable": true, "additionalProperties": {"format": "int64"}}),
+            json!({"type": "object", "nullable": true, "additionalProperties": {"enum": ["A"]}}),
         ] {
             let mut out = Vec::new();
             compare("v", &shape(&root, &bad), &code, &mut out);
