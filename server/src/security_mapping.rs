@@ -352,21 +352,20 @@ mod tests {
         out
     }
 
-    fn read(rel: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-    }
-
     #[test]
     fn every_registered_rest_route_is_mapped() {
-        let mut paths = registered_paths(&read("../generated/src/server/mod.rs"));
+        let mut paths = registered_paths(
+            // Embedded at compile time: CI runs tests from a nextest archive
+            // on a runner without the gitignored `generated/` sources.
+            include_str!("../../generated/src/server/mod.rs"),
+        );
         let generated = paths.len();
         assert!(
             generated > 100,
             "expected the generated /v2 router, found {generated} routes"
         );
-        paths.extend(registered_paths(&read("src/main.rs")));
-        paths.extend(registered_paths(&read("src/falcon.rs")));
+        paths.extend(registered_paths(include_str!("main.rs")));
+        paths.extend(registered_paths(include_str!("falcon.rs")));
         let mut unmapped = Vec::new();
         for p in &paths {
             // Path parameters (`{key}` / `:key`) are mapped like any segment.
