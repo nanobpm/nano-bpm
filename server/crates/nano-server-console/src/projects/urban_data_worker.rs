@@ -467,6 +467,13 @@ impl Lease {
         self
     }
 
+    /// [`Lease::revoked`] against `limiter`'s registry, for gateways outside
+    /// this module (the embedded `data-cli.ts`, issue #2369) that must recheck
+    /// the lease after their own admission wait.
+    pub(super) fn revoked_in(&self, limiter: &DataGatewayLimiter) -> bool {
+        self.revoked(&limiter.workers)
+    }
+
     /// Whether retirement (or loss of the name binding) has invalidated this
     /// lease.
     fn revoked(&self, registry: &WorkerRegistry) -> bool {
@@ -2787,7 +2794,8 @@ mod tests {
         let _ticket = Reaping::new(&lim);
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat"]);
-        let r = super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({})).await;
+        let r = super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({}), || true)
+            .await;
         assert!(matches!(r, Err(DataError::Busy(_))), "got {r:?}");
     }
 

@@ -4112,6 +4112,23 @@ fn data_gateway_path(
     }
 }
 
+/// Migration ops the embedded gateway refuses for a contained Urban project
+/// (issue #2369). `data-cli.ts` keeps its own `_nano_migrations` ledger, while
+/// an Urban app's runtime records migrations in `_urban_migrations`; serving
+/// these ops would report applied migrations as pending and could re-run them
+/// (one DB, two ledgers — #673). Fail closed until the embedded gateway reads
+/// the Urban ledger.
+fn contained_urban_op_rejection(is_urban: bool, contained: bool, op: &str) -> Option<&'static str> {
+    if is_urban && contained && matches!(op, "migrate" | "migrations") {
+        Some(
+            "migrations are not available from the console for a sqlite-contained Urban app: \
+             they are owned by the Urban runtime (`urban run`) and its `_urban_migrations` ledger",
+        )
+    } else {
+        None
+    }
+}
+
 /// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
 /// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
 /// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
@@ -4212,28 +4229,40 @@ fn gateway_output_parse_error(err: &serde_json::Error, raw_len: usize, trimmed: 
     )
 }
 
+#[cfg(test)]
 async fn pipe_data_gateway(
     cmd: Command,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, DataError> {
-    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request).await
+    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request, || true).await
 }
 
 /// [`pipe_data_gateway`] against an explicit [`DataGatewayLimiter`]: the child
 /// is spawned only while holding a slot, and the slot is held until the child
 /// has exited (`wait`), so at most `concurrency` gateway processes are ever
 /// alive at once (#1329).
+///
+/// `still_valid` is rechecked after the admission waits and immediately
+/// before spawning (issue #2369): a project deleted/renamed while this request
+/// was queued fails with [`DataError::NoProject`] and spawns nothing.
 async fn pipe_data_gateway_limited(
     limiter: &DataGatewayLimiter,
     mut cmd: Command,
     request: &serde_json::Value,
+    still_valid: impl Fn() -> bool,
 ) -> Result<serde_json::Value, DataError> {
+    if !still_valid() {
+        return Err(DataError::NoProject);
+    }
     let _permit = limiter.acquire().await?;
     // Idle resident serve workers count against the same live-process budget.
     urban_data_worker::enforce_resident_budget(limiter);
     tokio::time::timeout(limiter.timeout, limiter.await_teardown_capacity())
         .await
         .map_err(|_| limiter.busy())?;
+    if !still_valid() {
+        return Err(DataError::NoProject);
+    }
 
     cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
@@ -4727,6 +4756,10 @@ async fn run_data_op_inner(
         }
         DataGatewayPath::Embedded => {}
     }
+    let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(msg) = contained_urban_op_rejection(is_urban, contained, op) {
+        return Err(DataError::Gateway(msg.to_string()));
+    }
 
     // Embedded `data-cli.ts` (legacy-shaped project, or transitional Urban
     // fallback while the pack's toolkit is unresolved).
@@ -4744,7 +4777,13 @@ async fn run_data_op_inner(
     c.current_dir(&dir);
     node_fallback_command(&mut c, &dir.join(GEN_DIR).join("node-register.mjs"));
     c.arg(&cli);
-    pipe_data_gateway(c, &request).await
+    // Carry the lifecycle lease through admission (issue #2369): an alias
+    // deleted while this request waits for a slot must not run its op.
+    let limiter = data_gateway_limiter();
+    pipe_data_gateway_limited(limiter, c, &request, || {
+        lease.as_ref().is_none_or(|l| !l.revoked_in(limiter)) && (!is_urban || name_still_binds())
+    })
+    .await
 }
 
 /// Case-insensitive project-name collision guard, the server-side half of the
@@ -12895,6 +12934,60 @@ mod tests {
     }
 
     #[test]
+    fn contained_urban_rejects_migration_ops_only() {
+        // #2369: the embedded gateway's `_nano_migrations` ledger is not the
+        // Urban `_urban_migrations` ledger, so a contained Urban app must not
+        // list or apply migrations through it.
+        for op in ["migrate", "migrations"] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_some(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(true, false, op).is_none(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(false, true, op).is_none(),
+                "{op}"
+            );
+        }
+        for op in [
+            "schema",
+            "query",
+            "exec",
+            "script",
+            "sources",
+            "domaintypes",
+            "",
+        ] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_none(),
+                "{op}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_gateway_spawns_nothing_once_invalidated_during_admission() {
+        // #2369: a request queued for a slot must recheck its project lifecycle
+        // after admission; an alias deleted meanwhile spawns nothing.
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let marker = temp_root().join("spawned-2369");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
+        let r =
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                // valid on entry, revoked by the post-admission recheck
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            })
+            .await;
+        assert!(matches!(r, Err(DataError::NoProject)));
+        assert!(!marker.exists(), "gateway spawned after invalidation");
+    }
+
+    #[test]
     fn sqlite_contained_requested_reads_manifest_and_env() {
         let _g = lock();
         let td = temp_root();
@@ -13498,7 +13591,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         let tasks: Vec<_> = (0..K + Q)
             .map(|_| {
                 let (l, cmd, req) = (limiter.clone(), mk(), req.clone());
-                tokio::spawn(async move { pipe_data_gateway_limited(&l, cmd, &req).await })
+                tokio::spawn(async move { pipe_data_gateway_limited(&l, cmd, &req, || true).await })
             })
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -13513,7 +13606,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Overflow: refused as Busy and no child is spawned for it.
-        let r = pipe_data_gateway_limited(&limiter, mk(), &req).await;
+        let r = pipe_data_gateway_limited(&limiter, mk(), &req, || true).await;
         assert!(
             matches!(r, Err(DataError::Busy(_))),
             "overflow must be Busy, got {r:?}"
@@ -13574,7 +13667,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
             pidfile.display()
         ));
-        let r = pipe_data_gateway_limited(&limiter, hung, &req).await;
+        let r = pipe_data_gateway_limited(&limiter, hung, &req, || true).await;
         assert!(
             matches!(&r, Err(DataError::Gateway(m)) if m.contains("timed out")),
             "hung child must time out, got {r:?}"
@@ -13608,7 +13701,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null; printf '{\"ok\":true}'");
-        pipe_data_gateway_limited(&limiter, cmd, &req)
+        pipe_data_gateway_limited(&limiter, cmd, &req, || true)
             .await
             .expect("slot is released after a timeout");
     }
