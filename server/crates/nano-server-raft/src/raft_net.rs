@@ -108,12 +108,17 @@ pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Output amplification bound (#2427): the journal events one applied Raft
-/// entry emits are at most this many times the entry's serialized bytes.
-/// The journal writes one entry's events as ONE atomic frame bounded by
-/// [`nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES`] and fails closed past it,
-/// so replication limits are derived from `frame / amplification` rather than
-/// configured independently of the frame (a drift surface that let a raised
-/// `NANOBPMN_RAFT_MAX_RPC_BYTES` commit an entry the replica cannot apply).
+/// entry emits are ASSUMED to be at most this many times the entry's
+/// serialized bytes. The journal writes one entry's events as ONE atomic frame
+/// bounded by [`nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES`] and fails closed
+/// past it, so NEW-entry admission is derived from `frame / amplification`.
+///
+/// CAVEAT: nothing enforces this factor. State-dependent commands (e.g. a
+/// `BroadcastSignal` fanning a payload out to many subscriptions) can emit
+/// more than 8x their own size; an engine-level emitted-bytes bound or
+/// byte-bounded continuations are tracked as a follow-up. This clamp closes
+/// the configuration drift surface only (a raised `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// no longer raises the admitted entry size past the frame-derived bound).
 pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
 
 /// Largest serialized Raft entry whose amplified output still fits one
@@ -121,9 +126,10 @@ pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
 pub const MAX_FRAME_DERIVED_ENTRY_BYTES: u64 =
     nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION;
 
-/// Largest decoded-RPC cap honoured: an entry can never exceed the RPC that
-/// carries it, so capping the RPC at the frame-derived entry bound bounds
-/// every coalesced entry too. Clamped at startup ([`clamp_rpc_cap`]).
+/// Largest RPC cap the NEW-entry admission bounds are derived from
+/// ([`replication_bounds_for_cap`]). Only admission is clamped: transport,
+/// decode and the retained-log startup check keep the configured cap, so a
+/// node restarts over entries admitted under a larger cap before an upgrade.
 pub const MAX_FRAME_DERIVED_RPC_BYTES: usize = MAX_FRAME_DERIVED_ENTRY_BYTES as usize;
 
 const _: () = assert!(
@@ -133,33 +139,26 @@ const _: () = assert!(
             <= nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES
 );
 
-/// Pure clamp of a configured `NANOBPMN_RAFT_MAX_RPC_BYTES` (`None` = unset
-/// or unparsable → default) into `[64 KiB, MAX_FRAME_DERIVED_RPC_BYTES]`.
-pub fn clamp_rpc_cap(configured: Option<usize>) -> usize {
+/// Pure transport cap from a configured `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// (`None` = unset or unparsable → default), floored at 64 KiB. NOT clamped
+/// by the frame-derived bound (see [`MAX_FRAME_DERIVED_RPC_BYTES`]).
+pub fn rpc_cap_from_config(configured: Option<usize>) -> usize {
     configured
         .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
-        .clamp(MIN_RPC_PAYLOAD_BYTES, MAX_FRAME_DERIVED_RPC_BYTES)
+        .max(MIN_RPC_PAYLOAD_BYTES)
 }
 
 /// The configured cap on a decoded Raft RPC payload
 /// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
-/// clamped by [`clamp_rpc_cap`]). Read once per process.
+/// floored at 64 KiB by [`rpc_cap_from_config`]). Read once per process.
 pub fn max_rpc_payload_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let configured = std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
-        let cap = clamp_rpc_cap(configured);
-        if configured.is_some_and(|c| c > cap) {
-            tracing::warn!(
-                configured = configured.unwrap_or_default(),
-                clamped = cap,
-                "NANOBPMN_RAFT_MAX_RPC_BYTES clamped so a committed entry's output fits one \
-                 journal frame (MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION)"
-            );
-        }
-        cap
+        rpc_cap_from_config(
+            std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok()),
+        )
     })
 }
 
@@ -262,8 +261,8 @@ pub fn replication_bounds_for_cap(
     configured_fill_bytes: u64,
     configured_payload_entries: u64,
 ) -> ReplicationBounds {
-    // Defence in depth (#2427): the frame-derived clamp also holds for a cap
-    // that bypassed `clamp_rpc_cap`.
+    // #2427: NEW-entry admission is clamped to the frame-derived bound; the
+    // transport/decode cap stays as configured.
     let cap = cap.min(MAX_FRAME_DERIVED_RPC_BYTES);
     let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
     let room =
@@ -1105,11 +1104,8 @@ mod codec_tests {
             Some(u32::MAX as usize),
             Some(usize::MAX),
         ] {
-            let cap = clamp_rpc_cap(configured);
-            assert!(
-                (64 * 1024..=MAX_FRAME_DERIVED_RPC_BYTES).contains(&cap),
-                "{configured:?} -> {cap}"
-            );
+            let cap = rpc_cap_from_config(configured);
+            assert!(cap >= 64 * 1024, "{configured:?} -> {cap}");
             for fill in [1, 1024 * 1024, u64::MAX] {
                 for entries in [1, 16, u64::MAX] {
                     let b = replication_bounds_for_cap(cap, fill, entries);
@@ -1130,7 +1126,31 @@ mod codec_tests {
             "{b:?}"
         );
         // The default is unchanged by the clamp.
-        assert_eq!(clamp_rpc_cap(None), DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+        assert_eq!(rpc_cap_from_config(None), DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+    }
+
+    /// #2427 review: the frame-derived clamp applies to NEW-entry admission
+    /// only. The transport/decode cap and the retained-log startup check keep
+    /// the configured cap, so a node that retains an entry admitted under a
+    /// larger cap (e.g. 600 MiB, before the upgrade) still restarts with that
+    /// configuration instead of being refused with no way to compact.
+    #[test]
+    fn frame_clamp_does_not_shrink_transport_or_retained_log_check() {
+        let one_gib = 1024 * 1024 * 1024;
+        let cap = rpc_cap_from_config(Some(one_gib));
+        assert_eq!(cap, one_gib, "transport cap must not be frame-clamped");
+        assert!(cap > MAX_FRAME_DERIVED_RPC_BYTES);
+        let retained = 600 * 1024 * 1024;
+        assert!(retained > MAX_FRAME_DERIVED_ENTRY_BYTES);
+        assert_eq!(check_retained_entries_fit_cap(retained, cap), Ok(()));
+        // ...while new admission under the same cap stays frame-bounded.
+        let b = replication_bounds_for_cap(cap, u64::MAX, u64::MAX);
+        assert!(
+            b.max_entry_bytes() <= MAX_FRAME_DERIVED_ENTRY_BYTES,
+            "{b:?}"
+        );
+        // The floor still holds.
+        assert_eq!(rpc_cap_from_config(Some(0)), MIN_RPC_PAYLOAD_BYTES);
     }
 
     /// #1661: the outbound requirement is derived from the entries actually
