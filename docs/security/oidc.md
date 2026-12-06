@@ -33,7 +33,8 @@ audiences = ["api://nano"]
 - A JWT from a configured issuer that fails validation is rejected with `401`;
   no later provider is asked.
 - Validation: signature, `exp` / `nbf` with 30 s leeway, `iss`, and `aud`
-  against `audiences` (any match). Only RS256/384/512, PS256/384/512, ES256/384
+  against `audiences` (any match; with `audiences` set, a token without `aud`
+  is rejected). Only RS256/384/512, PS256/384/512, ES256/384
   and EdDSA are accepted; `none` and HS* are always rejected.
 - Keys: the JWKS from `<issuer>/.well-known/openid-configuration` (or
   `jwks-uri`), plus `additional-jwks-uris`, fetched on first use and cached for
@@ -42,6 +43,9 @@ audiences = ["api://nano"]
   restart and random `kid`s cannot hammer the IdP. Each fetch request times out
   after 5 s. An IdP that is down at startup does not stop the gateway; its
   tokens are rejected (`unavailable`) until it answers.
+- Transport: `issuer`, `jwks-uri`, `additional-jwks-uris`, the discovered
+  `jwks_uri` and every redirect must be `https` (plain `http` only on a loopback
+  host, for local test IdPs); otherwise config load or the fetch fails.
 
 ## Principal mapping
 

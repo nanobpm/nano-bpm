@@ -70,6 +70,16 @@ impl HttpJwksSource {
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .no_proxy()
+            // A redirect may not downgrade to a non-HTTPS (non-loopback) URL.
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                if a.previous().len() >= 5 {
+                    a.error("too many redirects")
+                } else if url_is_secure(a.url().as_str()) {
+                    a.follow()
+                } else {
+                    a.error("redirect to a non-HTTPS URL")
+                }
+            }))
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         let primary = match &self.jwks_uri {
@@ -96,6 +106,9 @@ impl HttpJwksSource {
         };
         let mut keys = Vec::new();
         for uri in std::iter::once(&primary).chain(self.additional.iter()) {
+            if !url_is_secure(uri) {
+                return Err(format!("jwks {uri}: not an HTTPS URL"));
+            }
             let set: JwkSet = client
                 .get(uri)
                 .send()
@@ -115,28 +128,50 @@ impl JwksSource for HttpJwksSource {
     fn fetch(&self) -> Result<JwkSet, String> {
         // `authenticate` is synchronous and may run on any runtime flavour, so
         // the fetch runs on its own thread with a private current-thread
-        // runtime, bounded by the client timeout.
-        // On a multi-thread tokio runtime (the server's gate), tell the
-        // scheduler this worker is about to block so other tasks move off it.
-        let blocking = || {
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| format!("runtime: {e}"))?;
-                    rt.block_on(self.fetch_async())
-                })
-                .join()
-                .unwrap_or_else(|_| Err("jwks fetch thread panicked".to_string()))
+        // runtime, bounded by the client timeout. The caller
+        // ([`Issuer::key_for`]) already marks the whole lock + fetch section
+        // as blocking for the tokio scheduler.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("runtime: {e}"))?;
+                rt.block_on(self.fetch_async())
             })
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(blocking)
-            }
-            _ => blocking(),
+            .join()
+            .unwrap_or_else(|_| Err("jwks fetch thread panicked".to_string()))
+        })
+    }
+}
+
+/// `true` for an `https` URL, or an `http` URL on a loopback host (local test
+/// IdPs only). Anything else could let a network attacker swap the keys.
+fn url_is_secure(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match u.scheme() {
+        "https" => true,
+        "http" => u.host_str().is_some_and(|h| {
+            let h = h.trim_start_matches('[').trim_end_matches(']');
+            h.eq_ignore_ascii_case("localhost")
+                || h.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
+/// Runs `f`, which may block (a mutex wait or an HTTP fetch). On a
+/// multi-thread tokio runtime (the server's gate) the worker is first handed
+/// off, so other tasks keep running while this one waits.
+fn blocking_section<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
         }
+        _ => f(),
     }
 }
 
@@ -227,12 +262,17 @@ impl Issuer {
     }
 
     fn key_for(&self, kid: Option<&str>) -> KeyLookup {
+        blocking_section(|| self.key_for_blocking(kid))
+    }
+
+    fn key_for_blocking(&self, kid: Option<&str>) -> KeyLookup {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let stale = cache.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL);
         let backing_off = cache
             .last_failure
             .is_some_and(|t| t.elapsed() < REFETCH_MIN_INTERVAL);
-        if stale && !backing_off {
+        let fetched_now = stale && !backing_off;
+        if fetched_now {
             self.fetch_into(&mut cache);
         }
         if cache.keys.is_none() {
@@ -246,7 +286,10 @@ impl Issuer {
         let may_refetch = cache
             .last_refetch
             .is_none_or(|t| t.elapsed() >= REFETCH_MIN_INTERVAL);
-        if !stale && may_refetch {
+        if fetched_now {
+            // The cold/stale fetch was this miss's refetch: rate limit the next.
+            cache.last_refetch = Some(Instant::now());
+        } else if !stale && may_refetch {
             cache.last_refetch = Some(Instant::now());
             self.fetch_into(&mut cache);
             if let Some(k) = Self::find(cache.keys.as_ref(), kid) {
@@ -284,9 +327,32 @@ impl Issuer {
         } else {
             v.set_audience(&self.audiences);
         }
+        if !self.audiences.is_empty() {
+            // jsonwebtoken does not require `aud` by itself: a missing or null
+            // audience must not pass when audiences are configured.
+            v.required_spec_claims.insert("aud".to_string());
+        }
         match jsonwebtoken::decode::<Claims>(token, &key, &v) {
+            Ok(d) if !self.audience_ok(&d.claims) => reject(AuthFailureReason::WrongAudience),
             Ok(d) => self.map_principal(d.claims),
             Err(e) => reject(reason_for(e.kind())),
+        }
+    }
+
+    /// Belt and braces over the library check: with audiences configured,
+    /// `aud` must be a string or array naming one of them.
+    fn audience_ok(&self, claims: &Claims) -> bool {
+        if self.audiences.is_empty() {
+            return true;
+        }
+        let ok = |v: &serde_json::Value| {
+            v.as_str()
+                .is_some_and(|a| self.audiences.iter().any(|x| x == a))
+        };
+        match claims.get("aud") {
+            Some(v @ serde_json::Value::String(_)) => ok(v),
+            Some(serde_json::Value::Array(a)) => a.iter().any(ok),
+            _ => false,
         }
     }
 
@@ -357,13 +423,20 @@ fn reason_for(kind: &ErrorKind) -> AuthFailureReason {
 /// Reads `iss` without verifying anything; `None` when the payload does not
 /// decode as JWT claims. Only used to pick the issuer that then verifies.
 fn unverified_issuer(token: &str) -> Option<String> {
+    // Swap in a fixed, decodable header (`{"alg":"HS256"}`) so the payload is
+    // read independently of the real header: a token whose header is invalid
+    // or disallowed (`alg=none`) still names its issuer, and is then rejected
+    // by that issuer instead of falling through to a later provider.
+    let mut parts = token.split('.');
+    let (_, payload, sig) = (parts.next()?, parts.next()?, parts.next()?);
+    let token = format!("eyJhbGciOiJIUzI1NiJ9.{payload}.{sig}");
     let mut v = Validation::default();
     v.insecure_disable_signature_validation();
     v.validate_exp = false;
     v.validate_nbf = false;
     v.validate_aud = false;
     v.required_spec_claims.clear();
-    let data = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(&[]), &v).ok()?;
+    let data = jsonwebtoken::decode::<Claims>(&token, &DecodingKey::from_secret(&[]), &v).ok()?;
     data.claims
         .get("iss")
         .and_then(|v| v.as_str())
@@ -394,9 +467,16 @@ impl OidcProvider {
         if token.split('.').count() != 3 {
             return None;
         }
-        let header = jsonwebtoken::decode_header(token).ok()?;
         let iss = unverified_issuer(token)?;
         let issuer = self.issuers.iter().find(|i| i.issuer == iss)?;
+        // A configured issuer's token with an undecodable or disallowed
+        // header (e.g. `alg=none`) is rejected, never passed on.
+        let Ok(header) = jsonwebtoken::decode_header(token) else {
+            return Some(Err(AuthError::new(
+                NAME,
+                AuthFailureReason::InvalidCredential,
+            )));
+        };
         Some(issuer.validate(token, &header))
     }
 }
@@ -436,6 +516,17 @@ pub fn from_config(
             )));
         }
         seen.push(&s.issuer);
+        let urls = std::iter::once(&s.issuer)
+            .chain(s.jwks_uri.iter())
+            .chain(s.additional_jwks_uris.iter());
+        for u in urls {
+            if !url_is_secure(u) {
+                return Err(ConfigError::Invalid(format!(
+                    "security.oidc `{}`: `{u}` must be an https URL (http only for loopback)",
+                    s.name
+                )));
+            }
+        }
     }
     Ok(Some(Arc::new(OidcProvider::with_sources(
         issuers

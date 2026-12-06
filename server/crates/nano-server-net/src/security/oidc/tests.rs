@@ -473,3 +473,149 @@ fn down_idp_after_ttl_serves_stale_keys_with_bounded_fetches() {
     }
     assert_eq!(src.inner.hits(), 2, "one failed refresh, then back-off");
 }
+
+#[test]
+fn non_https_urls_are_rejected_at_config_except_loopback() {
+    let f = WatchedFileFactory::default();
+    let bad = |mut s: OidcIssuerSection| {
+        s.name = "x".into();
+        matches!(from_config(&[s], &f), Err(ConfigError::Invalid(_)))
+    };
+    assert!(bad(section("a", "http://idp.example")));
+    let mut s = section("a", ISS_A);
+    s.jwks_uri = Some("http://idp.example/jwks".into());
+    assert!(bad(s));
+    let mut s = section("a", ISS_A);
+    s.additional_jwks_uris = vec!["http://idp.example/more".into()];
+    assert!(bad(s));
+    assert!(bad(section("a", "ftp://idp.example")));
+    for ok in [
+        "http://127.0.0.1:8080",
+        "http://localhost:1",
+        "http://[::1]:9",
+    ] {
+        assert!(from_config(&[section("a", ok)], &f).is_ok(), "{ok}");
+    }
+}
+
+#[test]
+fn discovered_http_jwks_uri_is_refused() {
+    let src = HttpJwksSource {
+        issuer: ISS_A.into(),
+        jwks_uri: Some("http://idp.example/jwks".into()),
+        additional: vec![],
+    };
+    let e = src.fetch().unwrap_err();
+    assert!(e.contains("not an HTTPS URL"), "{e}");
+}
+
+#[test]
+fn missing_or_null_audience_is_rejected_when_audiences_configured() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let mut c = claims(ISS_A);
+    c.as_object_mut().unwrap().remove("aud");
+    assert!(matches!(p.authenticate_token(&key.sign(&c)), Some(Err(_))));
+    c["aud"] = serde_json::Value::Null;
+    assert!(matches!(p.authenticate_token(&key.sign(&c)), Some(Err(_))));
+    c["aud"] = json!(["other", "nano-api"]);
+    assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
+}
+
+#[test]
+fn unsigned_token_from_configured_issuer_is_rejected_not_passed_on() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    let es = key.sign(&claims(ISS_A));
+    let payload = es.split('.').nth(1).unwrap();
+    for h in [&br#"{"alg":"none","typ":"JWT"}"#[..], b"not json"] {
+        let t = format!("{}.{payload}.", b64url(h));
+        assert_eq!(
+            reason(p.authenticate_token(&t)),
+            AuthFailureReason::InvalidCredential
+        );
+    }
+    assert_eq!(src.hits(), 0);
+}
+
+#[test]
+fn cold_or_stale_fetch_miss_rate_limits_the_next_refetch() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    let rogue = Key::new("k-unknown").sign(&claims(ISS_A));
+    for _ in 0..3 {
+        assert_eq!(
+            reason(p.authenticate_token(&rogue)),
+            AuthFailureReason::UnknownKey
+        );
+    }
+    assert_eq!(src.hits(), 1, "cold fetch counts as the refetch");
+    let Some(past) = std::time::Instant::now().checked_sub(CACHE_TTL + Duration::from_secs(1))
+    else {
+        return;
+    };
+    p.issuers[0].cache.lock().unwrap().fetched_at = Some(past);
+    p.issuers[0].cache.lock().unwrap().last_refetch = Some(past);
+    for _ in 0..3 {
+        assert_eq!(
+            reason(p.authenticate_token(&rogue)),
+            AuthFailureReason::UnknownKey
+        );
+    }
+    assert_eq!(src.hits(), 2, "stale fetch counts as the refetch");
+}
+
+/// A source whose fetch blocks for a while.
+struct Slow(Fixed, Arc<AtomicUsize>);
+impl JwksSource for Slow {
+    fn fetch(&self) -> Result<JwkSet, String> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        self.0.fetch()
+    }
+}
+
+#[test]
+fn concurrent_waiters_on_a_slow_fetch_do_not_stall_the_runtime() {
+    let key = Key::new("k1");
+    let started = Arc::new(AtomicUsize::new(0));
+    let p = Arc::new(OidcProvider::with_sources(vec![(
+        section("a", ISS_A),
+        Box::new(Slow(Fixed::new(vec![key.jwk.clone()]), started.clone())),
+    )]));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ticks = rt.block_on(async {
+        let t = key.sign(&claims(ISS_A));
+        let mut auths = Vec::new();
+        for _ in 0..3 {
+            let (p, t) = (p.clone(), t.clone());
+            auths.push(tokio::spawn(async move {
+                assert!(p.authenticate_token(&t).unwrap().is_ok());
+            }));
+        }
+        // Let the first fetch start and the others queue on the cache lock.
+        while started.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        let ticker = tokio::spawn(async move {
+            let mut n = 0u32;
+            while start.elapsed() < Duration::from_millis(400) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                n += 1;
+            }
+            n
+        });
+        let n = ticker.await.unwrap();
+        for a in auths {
+            a.await.unwrap();
+        }
+        n
+    });
+    assert!(ticks >= 10, "runtime stalled: only {ticks} ticks");
+}
