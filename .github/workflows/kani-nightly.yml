@@ -89,17 +89,16 @@ jobs:
             ~/.cargo/bin/kani
             ~/.kani
           key: kani-${{ steps.kani.outputs.version }}
-      # GNU time for peak RSS measurement. No bare apt (#1546): the
-      # build-tools action is the one place CI installs distro packages.
-      - name: Install GNU time (peak RSS measurement)
-        uses: ./.github/actions/build-tools
-        with:
-          apt: time
+      # No distro packages on the proof path (#2437): an apt mirror stall once
+      # hung this leg's GNU-time install until the job timeout, and the
+      # harness was filed as `no-result`. memguard.sh samples the peak RSS
+      # itself (KANI_REQUIRE_RSS is satisfied by it); GNU time is optional.
       # The hard memory cap must actually fire (#2040): a deliberately
       # oversized workload has to be killed with a clean, reported failure.
       - name: Memory cap self-check
         run: formal/kani/memguard-selftest.sh
       - name: Kani proof (timed, memory-bounded)
+        id: proof
         env:
           KANI_REQUIRE_RSS: '1'
           KANI_FAILURE_FILE: ${{ runner.temp }}/kani-failure
@@ -121,12 +120,17 @@ jobs:
         env:
           HARNESS: ${{ matrix.harness }}
           OUTCOME: ${{ job.status }}
+          PROOF_OUTCOME: ${{ steps.proof.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/outcome"
           if [[ "$OUTCOME" == success ]]; then
             echo pass > "$RUNNER_TEMP/outcome/record"
           elif [[ -s "$RUNNER_TEMP/kani-failure" ]]; then
             cp "$RUNNER_TEMP/kani-failure" "$RUNNER_TEMP/outcome/record"
+          elif [[ -z "$PROOF_OUTCOME" || "$PROOF_OUTCOME" == skipped ]]; then
+            # The proof never started (#2437): a setup step failed, so this
+            # says nothing about the harness bound.
+            echo "error $HARNESS setup-failed" > "$RUNNER_TEMP/outcome/record"
           else
             echo "error $HARNESS no-result" > "$RUNNER_TEMP/outcome/record"
           fi

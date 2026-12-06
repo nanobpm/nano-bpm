@@ -169,7 +169,7 @@ for h in "${HARNESSES[@]}"; do
     (( sampled_kb > 0 )) && peak_kb="$sampled_kb"
   fi
   if [[ -z "$peak_kb" && "$REQUIRE_RSS" == 1 && $rc -eq 0 ]]; then
-    echo "::error::kani $h: peak RSS not measured (/usr/bin/time missing)"
+    echo "::error::kani $h: peak RSS not measured (neither memguard sample nor /usr/bin/time)"
     fail error "$h" "no-rss"
     exit 1
   fi

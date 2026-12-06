@@ -583,6 +583,11 @@ jobs:
         # An apt mirror outage must not fail required jobs: native build tools
         # come only through .github/actions/build-tools (release downloads).
         run: node --test scripts/no-bare-apt.test.mjs
+      - name: Kani legs have no setup network step (#2437)
+        # A mirror stall must not be filed as a harness failure: the kani leg
+        # installs no distro packages, and a leg whose proof never ran is
+        # recorded `setup-failed`, not `no-result`.
+        run: node --test scripts/kani-nightly-setup.test.mjs
       - name: No uncached / unretried tool fetch in CI (#2184)
         # A GitHub Releases 403 or Maven Central transfer error must not fail a
         # required job: cargo tools come only through .github/actions/cargo-tool
