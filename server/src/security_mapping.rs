@@ -57,6 +57,37 @@ fn collection(segment: &str) -> Option<ResourceType> {
     })
 }
 
+/// Every POST `statistics` route the API registers, as
+/// `(collection, has_key, suffix)`: `/v2/{collection}[/{key}]/statistics/{suffix}`.
+/// Kept in sync with `spec/` by the `statistics_routes_match_spec` test.
+const STATISTICS_ROUTES: &[(&str, bool, &str)] = &[
+    ("incidents", false, "process-instances-by-definition"),
+    ("incidents", false, "process-instances-by-error"),
+    ("jobs", false, "by-types"),
+    ("jobs", false, "by-workers"),
+    ("jobs", false, "errors"),
+    ("jobs", false, "global"),
+    ("jobs", false, "time-series"),
+    ("process-definitions", true, "element-instances"),
+    ("process-definitions", false, "message-subscriptions"),
+    ("process-definitions", false, "process-instances-by-version"),
+    ("process-definitions", false, "process-instances"),
+    ("process-instances", true, "element-instances"),
+    ("process-instances", true, "wait-states"),
+];
+
+/// Whether `path` is exactly one of the registered [`STATISTICS_ROUTES`].
+fn is_statistics_route(path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_start_matches("/v2/").split('/').collect();
+    STATISTICS_ROUTES
+        .iter()
+        .any(|&(coll, has_key, suffix)| match segs.as_slice() {
+            [c, "statistics", s] if !has_key => *c == coll && *s == suffix,
+            [c, k, "statistics", s] if has_key => *c == coll && !k.is_empty() && *s == suffix,
+            _ => false,
+        })
+}
+
 /// The action of a `/v2` request on resource type `kind`.
 fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     let last = path.rsplit('/').next().unwrap_or_default();
@@ -72,18 +103,15 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
             _ => Action::Delete,
         };
     }
-    // POST query routes are reads: `search`, `lookup`, and every
-    // `statistics` route, including nested ones such as
-    // `/v2/jobs/statistics/time-series` or `/v2/process-instances/{key}/statistics/wait-states`.
-    // `statistics` is only honoured right after the collection or after
-    // `{collection}/{key}`, the two places the API registers it.
-    if *method == Method::POST {
-        let mut segs = path.trim_start_matches("/v2/").split('/').skip(1);
-        let first = segs.next().unwrap_or_default();
-        let second = segs.next().unwrap_or_default();
-        if last == "search" || last == "lookup" || first == "statistics" || second == "statistics" {
-            return Action::Read;
-        }
+    // POST query routes are reads: `search`, `lookup`, and the registered
+    // `statistics` routes. `statistics` is matched against the exact route
+    // shapes in [`STATISTICS_ROUTES`], never as "any segment equal to
+    // `statistics`": a user-chosen id may be `statistics`
+    // (`POST /v2/cluster-variables/tenants/statistics` creates a variable).
+    if *method == Method::POST
+        && (last == "search" || last == "lookup" || is_statistics_route(path))
+    {
+        return Action::Read;
     }
     match (kind, last) {
         (ResourceType::ProcessInstance, "process-instances") if *method == Method::POST => {
@@ -447,13 +475,76 @@ mod tests {
             (
                 Method::POST,
                 "/v2/users/statistics",
-                Action::Read,
+                Action::Create,
                 ResourceType::User,
             ),
         ];
         for (m, p, a, k) in cases {
             assert_eq!(rest(&m, p), Some((a, Resource::of(k))), "{m} {p}");
         }
+    }
+
+    /// A user-chosen id equal to `statistics` must not turn a write into a
+    /// read: only the registered statistics routes are reads.
+    #[test]
+    fn statistics_id_does_not_downgrade_writes_to_read() {
+        for p in [
+            "/v2/cluster-variables/tenants/statistics",
+            "/v2/documents/statistics/links",
+            "/v2/jobs/statistics/unknown",
+            "/v2/process-instances/1/statistics/wait-states/x",
+        ] {
+            let (a, _) = rest(&Method::POST, p).expect(p);
+            assert_ne!(a, Action::Read, "POST {p}");
+        }
+        for (coll, has_key, suffix) in STATISTICS_ROUTES {
+            let p = if *has_key {
+                format!("/v2/{coll}/1/statistics/{suffix}")
+            } else {
+                format!("/v2/{coll}/statistics/{suffix}")
+            };
+            assert_eq!(
+                rest(&Method::POST, &p).map(|r| r.0),
+                Some(Action::Read),
+                "{p}"
+            );
+        }
+    }
+
+    /// [`STATISTICS_ROUTES`] is exactly the set of statistics paths in `spec/`.
+    #[test]
+    fn statistics_routes_match_spec() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec");
+        let mut spec = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir).expect("spec dir") {
+            let text = std::fs::read_to_string(entry.expect("entry").path()).unwrap_or_default();
+            for line in text.lines() {
+                let Some(p) = line.strip_prefix("  /") else {
+                    continue;
+                };
+                let Some(p) = p.strip_suffix(':') else {
+                    continue;
+                };
+                if p.split('/').any(|s| s == "statistics") {
+                    spec.insert(format!("/{p}"));
+                }
+            }
+        }
+        let ours: std::collections::BTreeSet<String> = STATISTICS_ROUTES
+            .iter()
+            .map(|(c, k, s)| {
+                spec.iter()
+                    .find(|p| {
+                        let segs: Vec<&str> = p.trim_start_matches('/').split('/').collect();
+                        segs.first() == Some(c)
+                            && segs.last() == Some(s)
+                            && segs.len() == if *k { 4 } else { 3 }
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| format!("missing: {c} {k} {s}"))
+            })
+            .collect();
+        assert_eq!(ours, spec);
     }
 
     /// `GetByKey` is authorized against the entity its `ReadKind` selects.
