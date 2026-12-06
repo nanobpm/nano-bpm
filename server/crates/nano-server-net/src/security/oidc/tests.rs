@@ -702,3 +702,37 @@ fn malformed_nbf_is_rejected_and_fractional_nbf_is_honoured() {
     c.as_object_mut().unwrap().remove("nbf");
     assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
 }
+
+#[test]
+fn merged_sources_sharing_a_kid_try_every_candidate() {
+    // Two JWKS sources publish different keys under the same `kid`.
+    let first = Key::new("shared");
+    let second = Key::new("shared");
+    let src = Fixed::new(vec![first.jwk.clone(), second.jwk.clone()]);
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src))]);
+    for k in [&first, &second] {
+        let r = p.authenticate_token(&k.sign(&claims(ISS_A)));
+        assert!(matches!(r, Some(Ok(_))), "{r:?}");
+    }
+    // A token signed by neither still fails on its signature.
+    let other = Key::new("shared");
+    assert_eq!(
+        reason(p.authenticate_token(&other.sign(&claims(ISS_A)))),
+        reason_for(&jsonwebtoken::errors::ErrorKind::InvalidSignature)
+    );
+}
+
+#[test]
+fn unsupported_keys_in_a_jwks_are_skipped_not_fatal() {
+    let key = Key::new("k1");
+    let doc = json!({"keys": [
+        {"kty": "RSA", "kid": "enc", "use": "enc", "alg": "ECDH-ES+A999KW", "n": "AQAB", "e": "AQAB"},
+        {"kty": "OKP-unknown", "kid": "weird"},
+        serde_json::to_value(&key.jwk).unwrap(),
+    ]});
+    let keys = parse_jwks(&doc).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].common.key_id.as_deref(), Some("k1"));
+    assert!(parse_jwks(&json!({"nokeys": []})).is_err());
+    assert!(parse_jwks(&json!({"keys": {}})).is_err());
+}

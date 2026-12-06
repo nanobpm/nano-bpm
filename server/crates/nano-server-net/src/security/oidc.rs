@@ -108,7 +108,7 @@ impl HttpJwksSource {
             if !url_is_secure(uri) {
                 return Err(format!("jwks {uri}: not an HTTPS URL"));
             }
-            let set: JwkSet = client
+            let doc: serde_json::Value = client
                 .get(uri)
                 .send()
                 .await
@@ -117,7 +117,7 @@ impl HttpJwksSource {
                 .json()
                 .await
                 .map_err(|e| format!("jwks {uri}: {e}"))?;
-            keys.extend(set.keys);
+            keys.extend(parse_jwks(&doc).map_err(|e| format!("jwks {uri}: {e}"))?);
         }
         Ok(JwkSet { keys })
     }
@@ -257,7 +257,7 @@ impl std::fmt::Debug for Issuer {
 
 /// The outcome of looking a `kid` up, with at most one refetch.
 enum KeyLookup {
-    Found(Box<Jwk>),
+    Found(Vec<Jwk>),
     Unknown,
     Unavailable,
 }
@@ -299,13 +299,23 @@ impl Issuer {
         }
     }
 
-    fn find(set: Option<&JwkSet>, kid: Option<&str>) -> Option<Jwk> {
-        let set = set?;
+    /// Every key a token with this `kid` may have been signed with. Merged
+    /// JWKS sources can share a `kid`, so all matches are candidates, never
+    /// just the first. Empty = unknown.
+    fn find(set: Option<&JwkSet>, kid: Option<&str>) -> Vec<Jwk> {
+        let Some(set) = set else {
+            return Vec::new();
+        };
         match kid {
-            Some(k) => set.find(k).cloned(),
+            Some(k) => set
+                .keys
+                .iter()
+                .filter(|j| j.common.key_id.as_deref() == Some(k))
+                .cloned()
+                .collect(),
             // No `kid`: only unambiguous with a single key.
-            None if set.keys.len() == 1 => set.keys.first().cloned(),
-            None => None,
+            None if set.keys.len() == 1 => set.keys.clone(),
+            None => Vec::new(),
         }
     }
 
@@ -326,8 +336,9 @@ impl Issuer {
         if cache.keys.is_none() {
             return KeyLookup::Unavailable;
         }
-        if let Some(k) = Self::find(cache.keys.as_ref(), kid) {
-            return KeyLookup::Found(Box::new(k));
+        let found = Self::find(cache.keys.as_ref(), kid);
+        if !found.is_empty() {
+            return KeyLookup::Found(found);
         }
         // Unknown kid: exactly one refetch, rate limited per issuer. A fetch
         // that just happened because the cache was cold/stale counts as it.
@@ -340,8 +351,9 @@ impl Issuer {
         } else if !stale && may_refetch {
             cache.last_refetch = Some(Instant::now());
             self.fetch_into(&mut cache);
-            if let Some(k) = Self::find(cache.keys.as_ref(), kid) {
-                return KeyLookup::Found(Box::new(k));
+            let found = Self::find(cache.keys.as_ref(), kid);
+            if !found.is_empty() {
+                return KeyLookup::Found(found);
             }
         }
         KeyLookup::Unknown
@@ -352,23 +364,29 @@ impl Issuer {
         if !is_asymmetric(header.alg) {
             return reject(AuthFailureReason::InvalidCredential);
         }
-        let jwk = match self.key_for(header.kid.as_deref()) {
+        let candidates = match self.key_for(header.kid.as_deref()) {
             KeyLookup::Found(k) => k,
             KeyLookup::Unknown => return reject(AuthFailureReason::UnknownKey),
             KeyLookup::Unavailable => return reject(AuthFailureReason::Unavailable),
         };
-        // A key pinned to an algorithm only verifies that algorithm.
-        if let Some(key_alg) = jwk.common.key_algorithm
-            && format!("{key_alg:?}") != format!("{:?}", header.alg)
-        {
+        // A key pinned to an algorithm only verifies that algorithm, and a key
+        // whose usage forbids verification is never used.
+        let alg_ok = |jwk: &Jwk| {
+            jwk.common
+                .key_algorithm
+                .is_none_or(|a| format!("{a:?}") == format!("{:?}", header.alg))
+        };
+        if !candidates.iter().any(alg_ok) {
             return reject(AuthFailureReason::InvalidCredential);
         }
-        if !jwk_allows_verify(&jwk) {
+        let keys: Vec<DecodingKey> = candidates
+            .iter()
+            .filter(|j| alg_ok(j) && jwk_allows_verify(j))
+            .filter_map(|j| DecodingKey::from_jwk(j).ok())
+            .collect();
+        if keys.is_empty() {
             return reject(AuthFailureReason::UnknownKey);
         }
-        let Ok(key) = DecodingKey::from_jwk(&jwk) else {
-            return reject(AuthFailureReason::UnknownKey);
-        };
         let mut v = Validation::new(header.alg);
         v.leeway = LEEWAY_SECS;
         v.validate_nbf = true;
@@ -383,7 +401,25 @@ impl Issuer {
             // audience must not pass when audiences are configured.
             v.required_spec_claims.insert("aud".to_string());
         }
-        match jsonwebtoken::decode::<Claims>(token, &key, &v) {
+        // Try every usable candidate: the first whose signature verifies
+        // decides. Only signature failures move on to the next key.
+        let mut last = None;
+        let mut decoded = None;
+        for key in &keys {
+            match jsonwebtoken::decode::<Claims>(token, key, &v) {
+                Err(e) if *e.kind() == ErrorKind::InvalidSignature => {
+                    last = Some(e);
+                }
+                r => {
+                    decoded = Some(r);
+                    break;
+                }
+            }
+        }
+        let Some(result) = decoded.or_else(|| last.map(Err)) else {
+            return reject(AuthFailureReason::UnknownKey);
+        };
+        match result {
             Ok(d) if !self.audience_ok(&d.claims) => reject(AuthFailureReason::WrongAudience),
             Ok(d) => match check_nbf(&d.claims, jsonwebtoken::get_current_timestamp()) {
                 Err(r) => reject(r),
@@ -442,6 +478,26 @@ impl Issuer {
         p.claims = claims;
         Ok(p)
     }
+}
+
+/// Parse a JWKS document key by key. A key this build cannot represent (an
+/// encryption key such as `alg: RSA-OAEP`, an unknown `kty`) is skipped, not
+/// allowed to discard the signing keys next to it. A document without a
+/// `keys` array is an error.
+fn parse_jwks(doc: &serde_json::Value) -> Result<Vec<Jwk>, String> {
+    let Some(raw) = doc.get("keys").and_then(|k| k.as_array()) else {
+        return Err("no `keys` array".to_string());
+    };
+    Ok(raw
+        .iter()
+        .filter_map(|k| match serde_json::from_value::<Jwk>(k.clone()) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                tracing::debug!(error = %e, "oidc: skipping unsupported JWK");
+                None
+            }
+        })
+        .collect())
 }
 
 type Claims = serde_json::Map<String, serde_json::Value>;
