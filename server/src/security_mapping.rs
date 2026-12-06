@@ -176,6 +176,9 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         (ResourceType::Signal, _) => Action::Correlate,
         (ResourceType::Decision, "evaluation" | "evaluate") => Action::Evaluate,
         (ResourceType::Incident, "resolution") => Action::Update,
+        // Suspending/resuming modifies existing definitions: same action as
+        // the Falcon `SetProcessDefinitionSuspension` frame.
+        (ResourceType::ProcessDefinition, "suspension" | "resumption") => Action::Update,
         _ if *method == Method::POST => Action::Create,
         _ => Action::Update,
     }
@@ -439,6 +442,16 @@ mod tests {
                 R::ProcessInstance,
             ),
             ("/v2/incidents/1/resolution", Action::Update, R::Incident),
+            (
+                "/v2/process-definitions/suspension",
+                Action::Update,
+                R::ProcessDefinition,
+            ),
+            (
+                "/v2/process-definitions/resumption",
+                Action::Update,
+                R::ProcessDefinition,
+            ),
         ];
         for (p, a, k) in cases {
             assert_eq!(
