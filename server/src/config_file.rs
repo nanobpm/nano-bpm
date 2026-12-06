@@ -285,6 +285,6 @@ mod tests {
         assert!(matches!(err, ConfigError::File { .. }), "{err:?}");
         let f = parse("[cluster.mtls]\nenabled = true\n").unwrap();
         let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
-        assert_eq!(err, ConfigError::NotYetSupported("cluster.mtls"));
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
     }
 }

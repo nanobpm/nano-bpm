@@ -84,19 +84,45 @@ static INSTALLED_PATHS: std::sync::OnceLock<ClusterTlsPaths> = std::sync::OnceLo
 
 /// THE PLUG-IN SEAM for `[cluster.mtls]` (epic #2533). `enabled = false`
 /// (the default) = `Ok(None)`: today's transport, configured by the
-/// `NANOBPMN_CLUSTER_TLS_*` environment variables. `enabled = true` is not yet
-/// supported (phase 5b).
+/// `NANOBPMN_CLUSTER_TLS_*` environment variables.
+///
+/// `enabled = true` turns on mutual TLS for the `/cluster` channel: `cert`,
+/// `key` and `ca` are all required, and the material is loaded once here so a
+/// bad file fails startup rather than the first peer handshake. The internal
+/// listener then requires a client certificate signed by `ca`, and the peer
+/// uplink trusts only `ca` and presents `cert`.
 pub fn from_config(
     section: &crate::security::config::ClusterMtlsSection,
     _files: &crate::security::WatchedFileFactory,
 ) -> Result<Option<Arc<ClusterTlsPaths>>, crate::security::ConfigError> {
-    if section.enabled {
-        Err(crate::security::ConfigError::NotYetSupported(
-            "cluster.mtls",
-        ))
-    } else {
-        Ok(None)
+    use crate::security::ConfigError;
+    if !section.enabled {
+        if section.cert.is_some() || section.key.is_some() || section.ca.is_some() {
+            tracing::warn!(
+                "`[cluster.mtls]` lists certificate paths but `enabled` is false; cluster mTLS is off"
+            );
+        }
+        return Ok(None);
     }
+    let require = |v: &Option<PathBuf>, key: &str| {
+        v.clone().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "`[cluster.mtls] enabled = true` requires `cluster.mtls.{key}`"
+            ))
+        })
+    };
+    let paths = ClusterTlsPaths {
+        cert: Some(require(&section.cert, "cert")?),
+        key: Some(require(&section.key, "key")?),
+        ca: Some(require(&section.ca, "ca")?),
+    };
+    let to_config_error = |e: ClusterTlsError| match e {
+        ClusterTlsError::Pem { path, detail } => ConfigError::File { path, detail },
+        other => ConfigError::Invalid(format!("`[cluster.mtls]`: {other}")),
+    };
+    server_config(&paths).map_err(to_config_error)?;
+    client_config(&paths).map_err(to_config_error)?;
+    Ok(Some(Arc::new(paths)))
 }
 
 /// Installs the cluster TLS paths the config loader resolved, so the internal
@@ -462,5 +488,212 @@ mod tests {
         };
         assert!(server_config(&paths).unwrap().is_some());
         client_config(&paths).unwrap();
+    }
+
+    mod mtls {
+        use std::path::{Path, PathBuf};
+
+        use rcgen::{
+            BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa,
+            KeyPair,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use super::super::{ClusterTlsPaths, client_config, from_config, server_config};
+        use crate::security::config::ClusterMtlsSection;
+        use crate::security::{ConfigError, WatchedFileFactory};
+
+        struct Ca {
+            cert: Certificate,
+            key: KeyPair,
+        }
+
+        fn ca(name: &str) -> Ca {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Ca { cert, key }
+        }
+
+        /// Writes `<name>.pem`/`<name>.key` for a leaf signed by `ca`.
+        fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
+            let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+            let (c, k) = (
+                dir.join(format!("{name}.pem")),
+                dir.join(format!("{name}.key")),
+            );
+            std::fs::write(&c, cert.pem()).unwrap();
+            std::fs::write(&k, key.serialize_pem()).unwrap();
+            (c, k)
+        }
+
+        fn write_ca(dir: &Path, name: &str, ca: &Ca) -> PathBuf {
+            let p = dir.join(format!("{name}-ca.pem"));
+            std::fs::write(&p, ca.cert.pem()).unwrap();
+            p
+        }
+
+        fn section(cert: &Path, key: &Path, ca: &Path) -> ClusterMtlsSection {
+            ClusterMtlsSection {
+                enabled: true,
+                cert: Some(cert.to_path_buf()),
+                key: Some(key.to_path_buf()),
+                ca: Some(ca.to_path_buf()),
+            }
+        }
+
+        /// A TLS handshake plus one byte echoed, over an in-memory pipe.
+        async fn handshake(server: &ClusterTlsPaths, client: &ClusterTlsPaths) -> bool {
+            let server_cfg = server_config(server).unwrap().unwrap();
+            let client_cfg = client_config(client).unwrap();
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let srv = tokio::spawn(async move {
+                let mut tls = acceptor.accept(a).await.ok()?;
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.ok()?;
+                tls.write_all(&buf).await.ok()?;
+                tls.flush().await.ok()
+            });
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let client_ok = async {
+                let mut tls = connector.connect(name, b).await.ok()?;
+                tls.write_all(b"x").await.ok()?;
+                tls.flush().await.ok()?;
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.ok()?;
+                (buf == *b"x").then_some(())
+            }
+            .await
+            .is_some();
+            let server_ok = srv.await.unwrap().is_some();
+            client_ok && server_ok
+        }
+
+        #[tokio::test]
+        async fn valid_peer_cert_is_accepted_and_unknown_ca_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let cluster = ca("cluster-ca");
+            let rogue = ca("rogue-ca");
+            let ca_path = write_ca(dir.path(), "cluster", &cluster);
+            let rogue_ca_path = write_ca(dir.path(), "rogue", &rogue);
+            let (a_cert, a_key) = leaf(dir.path(), "node-a", &cluster);
+            let (b_cert, b_key) = leaf(dir.path(), "node-b", &cluster);
+            let (r_cert, r_key) = leaf(dir.path(), "rogue", &rogue);
+            let files = WatchedFileFactory::default();
+
+            let node_a = from_config(&section(&a_cert, &a_key, &ca_path), &files)
+                .unwrap()
+                .unwrap();
+            let node_b = from_config(&section(&b_cert, &b_key, &ca_path), &files)
+                .unwrap()
+                .unwrap();
+            assert!(node_a.is_mutual());
+            assert!(handshake(&node_a, &node_b).await, "cluster peer accepted");
+            assert!(handshake(&node_b, &node_a).await, "both directions");
+
+            // A peer whose certificate comes from another CA (that trusts our
+            // server via its own config) is refused by our listener.
+            let intruder = ClusterTlsPaths {
+                cert: Some(r_cert),
+                key: Some(r_key),
+                ca: Some(ca_path.clone()),
+            };
+            assert!(!handshake(&node_a, &intruder).await, "unknown client CA");
+            // A server from another CA is refused by our uplink.
+            let rogue_server = ClusterTlsPaths {
+                cert: intruder.cert.clone(),
+                key: intruder.key.clone(),
+                ca: Some(rogue_ca_path),
+            };
+            assert!(
+                !handshake(&rogue_server, &node_a).await,
+                "unknown server CA"
+            );
+            // No client certificate at all.
+            let anonymous = ClusterTlsPaths {
+                ca: Some(ca_path),
+                ..Default::default()
+            };
+            assert!(!handshake(&node_a, &anonymous).await, "no client cert");
+        }
+
+        #[test]
+        fn default_off_is_unchanged() {
+            let files = WatchedFileFactory::default();
+            assert!(
+                from_config(&ClusterMtlsSection::default(), &files)
+                    .unwrap()
+                    .is_none()
+            );
+            let off = ClusterMtlsSection {
+                enabled: false,
+                cert: Some("/absent.pem".into()),
+                key: None,
+                ca: None,
+            };
+            assert!(from_config(&off, &files).unwrap().is_none());
+        }
+
+        #[test]
+        fn enabled_requires_every_file_and_loadable_material() {
+            let dir = tempfile::tempdir().unwrap();
+            let cluster = ca("cluster-ca");
+            let ca_path = write_ca(dir.path(), "cluster", &cluster);
+            let (cert, key) = leaf(dir.path(), "node", &cluster);
+            let files = WatchedFileFactory::default();
+            for (missing, s) in [
+                (
+                    "cert",
+                    ClusterMtlsSection {
+                        cert: None,
+                        ..section(&cert, &key, &ca_path)
+                    },
+                ),
+                (
+                    "key",
+                    ClusterMtlsSection {
+                        key: None,
+                        ..section(&cert, &key, &ca_path)
+                    },
+                ),
+                (
+                    "ca",
+                    ClusterMtlsSection {
+                        ca: None,
+                        ..section(&cert, &key, &ca_path)
+                    },
+                ),
+            ] {
+                match from_config(&s, &files) {
+                    Err(ConfigError::Invalid(m)) => assert!(m.contains(missing), "{m}"),
+                    other => panic!("missing {missing}: {other:?}"),
+                }
+            }
+            let absent = dir.path().join("absent.pem");
+            assert!(matches!(
+                from_config(&section(&absent, &key, &ca_path), &files),
+                Err(ConfigError::File { .. })
+            ));
+            // A key that does not match the certificate.
+            let (_, other_key) = leaf(dir.path(), "other", &cluster);
+            let err = from_config(&section(&cert, &other_key, &ca_path), &files).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+            assert!(
+                !err.to_string().contains("PRIVATE KEY"),
+                "no key material in the error"
+            );
+        }
     }
 }
