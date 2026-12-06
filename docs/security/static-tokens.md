@@ -82,11 +82,14 @@ changes apply within that period, without a restart:
    audit log (principal = token name) until the old name gets no traffic.
 3. **Remove the old entry** from the file. Requests that use it get `401`
    within one poll period. The other tokens are unaffected.
-4. **Revoke** a leaked token at once by deleting its entry. Nothing else is
-   needed: no restart, no cache to flush. `static-tokens` creates no sessions:
-   every request is checked against the current file, so no request
-   authenticated by the removed token is accepted after the next poll. Check the audit log for requests made
-   under that principal name.
+4. **Revoke** a leaked token by deleting its entry. No restart or cache
+   flush is needed for REST: `static-tokens` creates no sessions, every REST
+   request and every new Falcon WebSocket upgrade is checked against the
+   current file, so they are rejected after the next poll. **An already open
+   Falcon WebSocket session keeps the principal it was upgraded with** and is
+   not re-checked on later frames. To cut off a leaked token completely,
+   also close its open Falcon sessions (restart the affected gateways).
+   Check the audit log for requests made under that principal name.
 
 To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
 that holds the hash of the current env token, configure the file and restart
