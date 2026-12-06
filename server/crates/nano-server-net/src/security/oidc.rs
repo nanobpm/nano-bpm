@@ -45,6 +45,10 @@ pub const LEEWAY_SECS: u64 = 30;
 pub const REFETCH_MIN_INTERVAL: Duration = Duration::from_secs(10);
 /// A cached JWKS older than this is refreshed on next use.
 pub const CACHE_TTL: Duration = Duration::from_secs(3600);
+/// How long past [`CACHE_TTL`] cached keys are still trusted while refreshes
+/// fail. Beyond it the issuer is `Unavailable`: a revoked key must not stay
+/// trusted for the whole length of an IdP outage.
+pub const STALE_KEY_GRACE: Duration = Duration::from_secs(3600);
 /// Bound on each HTTP request of a discovery + JWKS fetch.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -230,7 +234,8 @@ struct KeyCache {
     last_refetch: Option<Instant>,
     /// When the last fetch failed; while within [`REFETCH_MIN_INTERVAL`] no
     /// TTL/cold fetch is retried, so a down IdP costs one bounded fetch per
-    /// interval instead of one per request (stale keys keep being served).
+    /// interval instead of one per request (stale keys keep being served,
+    /// up to [`STALE_KEY_GRACE`]).
     last_failure: Option<Instant>,
 }
 
@@ -333,7 +338,10 @@ impl Issuer {
         if fetched_now {
             self.fetch_into(&mut cache);
         }
-        if cache.keys.is_none() {
+        let expired = cache
+            .fetched_at
+            .is_none_or(|t| t.elapsed() >= CACHE_TTL.saturating_add(STALE_KEY_GRACE));
+        if cache.keys.is_none() || expired {
             return KeyLookup::Unavailable;
         }
         let found = Self::find(cache.keys.as_ref(), kid);

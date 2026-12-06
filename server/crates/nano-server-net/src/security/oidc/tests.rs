@@ -475,6 +475,34 @@ fn down_idp_after_ttl_serves_stale_keys_with_bounded_fetches() {
 }
 
 #[test]
+fn down_idp_beyond_grace_stops_trusting_stale_keys() {
+    let key = Key::new("k1");
+    let src = Flaky {
+        inner: Fixed::new(vec![key.jwk.clone()]),
+        ok: 1,
+    };
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    let Some(past) =
+        std::time::Instant::now().checked_sub(CACHE_TTL + STALE_KEY_GRACE + Duration::from_secs(1))
+    else {
+        return; // host uptime shorter than TTL + grace: cannot age the cache
+    };
+    p.issuers[0].cache.lock().unwrap().fetched_at = Some(past);
+    for _ in 0..3 {
+        let err = p
+            .authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .expect_err("keys past the grace period must not be trusted");
+        assert_eq!(err.reason, AuthFailureReason::Unavailable);
+    }
+}
+
+#[test]
 fn non_https_urls_are_rejected_at_config_except_loopback() {
     let f = WatchedFileFactory::default();
     let bad = |mut s: OidcIssuerSection| {
