@@ -1048,3 +1048,28 @@ fn every_supported_asymmetric_algorithm_authenticates_a_valid_token() {
         );
     }
 }
+
+/// `claims` routes without verifying: it never fetches keys, and agrees
+/// with `authenticate` on which tokens this provider decides.
+#[test]
+fn claims_routes_without_verifying() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    let req = |token: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        h
+    };
+    let mine = req(&key.sign(&claims(ISS_A)));
+    let other = req(&key.sign(&claims(ISS_B)));
+    let opaque = req("not-a-jwt");
+    for (h, expect) in [(&mine, true), (&other, false), (&opaque, false)] {
+        let parts = RequestParts::new(h, None, "/", None);
+        assert_eq!(p.claims(&parts), expect);
+    }
+    assert_eq!(src.hits(), 0, "claims must not verify");
+    for (h, expect) in [(&mine, true), (&other, false), (&opaque, false)] {
+        let parts = RequestParts::new(h, None, "/", None);
+        assert_eq!(p.authenticate(&parts).is_some(), expect);
+    }
+}

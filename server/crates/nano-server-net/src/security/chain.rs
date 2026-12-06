@@ -111,7 +111,7 @@ impl ProviderChain {
             if p.is_expensive(req) {
                 return true;
             }
-            if p.authenticate(req).is_some() {
+            if p.claims(req) {
                 return false;
             }
         }
@@ -218,6 +218,37 @@ mod tests {
         assert!(!ProviderChain::new(vec![accept, basic.clone()]).is_expensive(&at("/x")));
         let abstain = Arc::new(Fixed("cheap", Verdict::Abstain));
         assert!(ProviderChain::new(vec![abstain, basic]).is_expensive(&at("/x")));
+    }
+
+    /// A provider whose verification is costly (OIDC signature checks) and
+    /// that counts how often it verifies.
+    struct Verifying(std::sync::atomic::AtomicUsize);
+
+    impl AuthProvider for Verifying {
+        fn name(&self) -> &str {
+            "verifying"
+        }
+        fn authenticate(&self, _: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(Principal::new("v", PrincipalKind::Client, "v")))
+        }
+        fn claims(&self, _: &RequestParts<'_>) -> bool {
+            true
+        }
+    }
+
+    /// The cost preflight routes via `claims`, never `authenticate`, so a
+    /// credential is verified exactly once per request.
+    #[test]
+    fn is_expensive_never_verifies() {
+        let v = Arc::new(Verifying(std::sync::atomic::AtomicUsize::new(0)));
+        let chain = ProviderChain::new(vec![v.clone() as Arc<dyn AuthProvider>]);
+        let headers = HeaderMap::new();
+        let req = RequestParts::new(&headers, None, "/x", None);
+        assert!(!chain.is_expensive(&req));
+        assert_eq!(v.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = chain.authenticate(&req);
+        assert_eq!(v.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

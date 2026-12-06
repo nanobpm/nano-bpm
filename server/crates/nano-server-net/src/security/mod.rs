@@ -266,4 +266,13 @@ pub trait AuthProvider: Send + Sync {
     fn is_expensive(&self, _req: &RequestParts<'_>) -> bool {
         false
     }
+    /// Whether [`Self::authenticate`] would decide `req` (return `Some`),
+    /// answered WITHOUT verifying the credential. The chain's cost preflight
+    /// uses it so a credential is never verified twice per request. The
+    /// default runs `authenticate`, which is only correct for providers whose
+    /// check is cheap and side-effect free; a provider that verifies
+    /// signatures or hashes must override it with its routing decision alone.
+    fn claims(&self, req: &RequestParts<'_>) -> bool {
+        self.authenticate(req).is_some()
+    }
 }

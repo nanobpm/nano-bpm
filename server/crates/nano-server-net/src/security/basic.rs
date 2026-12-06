@@ -343,8 +343,9 @@ impl AuthProvider for BasicProvider {
 ///   matches `X-Forwarded-Proto` when a TLS-terminating proxy sets it.
 ///
 /// An `Origin` in the operator's CORS allow-list (`allowed_origins`,
-/// `NANOBPM_CORS_ORIGINS`; `*` = any) is admitted whatever its
-/// `Sec-Fetch-Site`: the operator explicitly trusts that browser app.
+/// `NANOBPM_CORS_ORIGINS`) is admitted whatever its `Sec-Fetch-Site`: the
+/// operator explicitly trusts that browser app. A wildcard `*` entry is NOT
+/// such a trust grant and never bypasses the provenance checks.
 ///
 /// Native clients send neither header and are unaffected; anything
 /// unreadable fails closed.
@@ -355,7 +356,13 @@ fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: &[String]) 
             return false;
         };
         let origin = origin.trim().trim_end_matches('/');
-        if crate::remote_auth::origin_is_allow_listed(allowed_origins, origin) {
+        // Only an EXPLICITLY listed origin is trusted here: a wildcard `*`
+        // (permissive CORS) names no app, and CORS does not protect
+        // WebSockets or simple POSTs, so it must not bypass provenance.
+        let explicit = allowed_origins
+            .iter()
+            .any(|o| o.trim() != "*" && o.trim().trim_end_matches('/') == origin);
+        if explicit {
             return true;
         }
     }
@@ -609,9 +616,15 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        // `*` (an explicit operator choice) admits any origin.
+        // `*` (permissive CORS) is no trust grant: untrusted origins are
+        // still refused, while same-origin requests still pass.
         let any = provider("s3cret").with_allowed_origins(vec!["*".into()]);
-        assert!(ws_auth(&any, &other).unwrap().is_ok());
+        assert!(ws_auth(&any, &other).unwrap().is_err());
+        assert!(ws_auth(&any, &cross).unwrap().is_err());
+        let with_listed =
+            provider("s3cret").with_allowed_origins(vec!["*".into(), "https://app.example".into()]);
+        assert!(ws_auth(&with_listed, &cross).unwrap().is_ok());
+        assert!(ws_auth(&with_listed, &other).unwrap().is_err());
         // Without an allow-list the same request is refused.
         assert!(ws_auth(&provider("s3cret"), &cross).unwrap().is_err());
     }
