@@ -28,7 +28,8 @@ file = "/etc/nanobpm/cluster-secret.toml"
 ```toml
 # /etc/nanobpm/cluster-secret.toml
 current = "the-secret-this-node-presents"
-next    = "a-secret-this-node-also-accepts"   # optional
+# optional:
+next    = "a-secret-this-node-also-accepts"
 ```
 
 - A peer is admitted if it presents **any** listed secret. All of them are compared in constant time.
@@ -36,7 +37,7 @@ next    = "a-secret-this-node-also-accepts"   # optional
 - The node rereads the file every poll period (2 s by default), so it needs no restart. A change applies to new `/cluster` connections. Links that are already established stay up.
 - If a reread finds the file unreadable or malformed, the node **keeps the last good set** and logs an error. The error names the path, never the contents. At startup, a missing or malformed file stops the node.
 - If both the file and `NANOBPMN_CLUSTER_SECRET` are set, the file wins and a startup warning names the variable (never its value).
-- Format: a strict TOML subset. Only the keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed, each at most once. Values are double-quoted strings without `"` or `\`. Blank lines and `#` comments are allowed.
+- Format: a strict TOML subset. Only the keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed, each at most once. Values are double-quoted strings of visible ASCII (no spaces, control characters or non-ASCII; no `"` or `\`), so they fit in the cluster-secret HTTP header. Blank lines and whole-line `#` comments are allowed; a trailing comment after a value is not.
 
 Protect the file like a private key: `chmod 600`, owned by the service user.
 
@@ -90,8 +91,9 @@ With `enabled = true`, all three paths are required. The node loads the material
 2. For each node, issue a leaf certificate:
    - the SAN must match the host name in that node's `NANOBPMN_NODES` URL;
    - the extended key usage must include **both** `serverAuth` and `clientAuth`, because the same certificate serves the listener and the uplink.
-3. Copy `node.pem`, `node.key` and `cluster-ca.pem` to the node (`chmod 600` on the key). Add the `[cluster.mtls]` section, set `NANOBPMN_INTERNAL_ADDR`, and use `https://` peer URLs.
-4. Restart the nodes. Nodes with mTLS and nodes without it cannot talk to each other, so turning mTLS on in a live cluster means a short window where they are split.
+3. Copy `node.pem`, `node.key` and `cluster-ca.pem` to the node (`chmod 600` on the key). Add the `[cluster.mtls]` section and set `NANOBPMN_INTERNAL_ADDR`.
+4. Point peers at the internal TLS listener. Peers dial the URLs in `NANOBPMN_NODES`, not `NANOBPMN_INTERNAL_ADDR`, so each node's entry must be an `https://` URL that reaches **that node's internal listener directly** (host:port of `NANOBPMN_INTERNAL_ADDR`), not the public gateway listener, which neither terminates cluster TLS nor mounts `/cluster` (ADR 0039). Do not put a TLS-terminating proxy in between: it would break end-to-end mTLS. Clients keep using the gateway listener for every other route; only peer traffic moves.
+5. Restart the nodes. Nodes with mTLS and nodes without it cannot talk to each other, so turning mTLS on in a live cluster means a short window where they are split.
 
 Example with openssl, for one node:
 
