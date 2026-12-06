@@ -37,7 +37,7 @@ Each train has its own credentials, documented in place:
 - **npm nano-bernd**: no secret — publishing uses npm OIDC trusted publishing (a Trusted Publisher configured on npmjs.com, no `NPM_TOKEN`); see [`clients/nano-bernd/RELEASING.md`](clients/nano-bernd/RELEASING.md).
 - **JVM nano-bernd**: `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` — see [`clients/nano-bernd-jvm/RELEASING.md`](clients/nano-bernd-jvm/RELEASING.md).
 
-Verify all secrets are set at <https://github.com/nanobpm/nano-bpm/settings/secrets/actions> before your first release.
+You don't check these by hand: `make release-tags` runs a **pre-flight** (`scripts/release-preflight.mjs`, #2522) that derives every `vars.*` / `secrets.*` name the about-to-run release workflows reference, together with the `environment:` of the job using it, from the workflow files themselves, so there is no separate list to keep in sync. Through `gh api` it then checks that each name exists on that environment, at repo level or at org level. It refuses to tag if anything is missing, and lists each missing name, where to set it and which workflow needs it. It reads names only, never values, and listing secrets needs repo admin. To run it by hand: `node scripts/release-preflight.mjs` checks every release workflow, and `--workflow <file.yml>` checks one. A reference the workflow deliberately tolerates being unset (it skips the step) carries a trailing `# release-preflight: optional` comment. CI (`scripts/release-preflight.test.mjs`) fails if a release workflow references a credential the derivation cannot see, such as `secrets[...]`, `toJSON(secrets)`, `secrets: inherit` or a dynamic `environment:`.
 
 ## Cutting a coordinated release
 
@@ -57,9 +57,11 @@ must **not** be rolled across a cluster (Raft members re-execute committed
 commands, so a mixed-version window leaves replicas permanently divergent).
 List them — the `prev-release` determinism gate prints each as an
 `UPGRADE BOUNDARY` line (`scripts/determinism-ci.sh prev-release OUTDIR`) —
-and paste the operator-facing warning from the "Release-note line" in
+and put the operator-facing warning from the "Release-note line" in
 `engine-core/examples/determinism/README.md` into the release PR description
-**and** the published GitHub release notes for the gateway. The console
+**and** the release-notes draft `docs/releases/v<version>.md` (§1f). The
+publish workflow appends the ledger's `UPGRADE BOUNDARY` lines to the release
+body itself. The console
 changelog is generated from commit subjects and does not carry it. A release
 with an unpublished boundary warning must not be distributed.
 
@@ -168,11 +170,17 @@ with a `distributed` kind), never by an out-of-log install.
 
 ### 1f. Release notes draft
 
-Gateway release bodies are written by hand: the publish workflows create the
-release with a fixed one-line body. Draft the notes in
-`docs/releases/<tag>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
-in the release PR, with a "Breaking changes / Upgrade notes" section first,
-and paste that file into the GitHub release after the tag workflow creates it.
+Gateway release bodies are derived, never pasted (#2520). Draft the notes in
+`docs/releases/v<version>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
+in the release PR, with a "Breaking changes / Upgrade notes" section first.
+`publish-processos-binaries.yml` creates the `v*` release with the body
+`node scripts/release-notes.mjs body v<version>` renders: the draft (its `# `
+title line and HTML comments stripped), then one `UPGRADE BOUNDARY` line per
+entry the ledger `engine-core/examples/determinism/upgrade-boundaries.json`
+records for the version. `make release-tags` refuses to tag a gateway version
+whose draft is missing when the ledger records boundaries for it or a commit
+since the last `v*` tag is breaking (`type!:` or a `BREAKING CHANGE:` footer);
+check it ahead with `node scripts/release-notes.mjs check v<version>`.
 User-facing upgrade steps go in [`docs/upgrading.md`](docs/upgrading.md).
 `scripts/docs-env-drift.test.mjs` (CI) fails if these documents name an
 environment variable the code does not read.
@@ -191,6 +199,7 @@ The script (`scripts/release-tags.mjs`):
 
 - **Derives** each tag from the train's version source, so a tag can't disagree with the version it publishes. It refuses to run if the nano-bernd npm and JVM versions differ.
 - **Only cuts trains whose version isn't already tagged on the remote.** Trains you didn't bump are skipped.
+- **Pre-flights credentials** before anything is tagged: every variable and secret the trains' workflows need must exist (see Prerequisites, #2522). v0.16.0 failed 70 minutes after tagging because two `gateway-release` credentials had never been created.
 - **Requires** a clean tree whose `HEAD` is `origin/main`.
 - **Pushes each tag in its own `git push`.** Never batch release tags: **GitHub creates no push events when more than three tags are pushed at once**, so every workflow is silently skipped. v0.0.24 pushed four tags in one push and nothing ran (#1289).
 - **Confirms each train's workflows actually started**, and exits non-zero naming any that didn't.

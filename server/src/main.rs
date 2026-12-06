@@ -17385,7 +17385,6 @@ impl ServerImpl {
     /// response. Used when this gateway's round-robin placement lands on a
     /// partition owned by another node.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn forward_create(
         &self,
         node: u32,
@@ -37679,13 +37678,20 @@ fn listen_ip_or_exit() -> std::net::IpAddr {
 /// probe, and the webhook ingresses, which authenticate producers with their
 /// own per-trigger secret.
 fn remote_auth_exempt(path: &str) -> bool {
-    if path == "/health" {
-        return true;
-    }
-    #[cfg(feature = "console")]
-    if nano_server_console::local_operator::is_webhook_ingress_path(path) {
-        return true;
-    }
+    path == "/health" || is_webhook_ingress_path(path)
+}
+
+/// Webhook ingresses exist only with the `console` feature. Gating a helper
+/// (rather than a statement inside `remote_auth_exempt`) keeps both feature
+/// builds a single boolean expression, which `clippy::needless_bool` (Rust
+/// 1.100, #2540) otherwise flags in the default build.
+#[cfg(feature = "console")]
+fn is_webhook_ingress_path(path: &str) -> bool {
+    nano_server_console::local_operator::is_webhook_ingress_path(path)
+}
+
+#[cfg(not(feature = "console"))]
+fn is_webhook_ingress_path(_path: &str) -> bool {
     false
 }
 
@@ -37746,6 +37752,11 @@ fn gateway_usage() -> String {
 #[tokio::main]
 async fn main() {
     handle_cli_flags();
+    // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
+    if let Err(e) = nano_tls::init_from_env() {
+        eprintln!("nanobpm: {e}");
+        std::process::exit(2);
+    }
     // Structured logging. Route through a non-blocking (lossy) writer so a burst
     // of log lines can never stall the emitting task on synchronous stdout/journald
     // I/O — critical on the Raft replication hot path, where openraft can emit

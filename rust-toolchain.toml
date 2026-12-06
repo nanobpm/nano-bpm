@@ -6,4 +6,4 @@
 # scripts/rust-toolchain-pin.test.mjs fails CI when a workflow drifts from this
 # file.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"

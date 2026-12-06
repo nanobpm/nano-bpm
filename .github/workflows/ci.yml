@@ -100,6 +100,10 @@ jobs:
               # still validate ProcessOS — without this it would skip the
               # processos job entirely (see #1294).
               - 'server/crates/nano-provisioning-advisor/**'
+              # processos/Cargo.toml also path-depends on the shared TLS crate
+              # (rustls provider + reqwest client), so changes to it must re-run
+              # ProcessOS's independently resolved build.
+              - 'server/crates/nano-tls/**'
               # The pinned Rust toolchain: a bump can change compile/clippy.
               - 'rust-toolchain.toml'
               # The fail-open sccache wiring the processos job uses (#1325).
@@ -319,7 +323,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -383,7 +387,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
@@ -426,7 +430,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
@@ -470,6 +474,17 @@ jobs:
         # trigger drifts from the train table. Lives in this REQUIRED job so a
         # regression in the release tooling blocks the merge.
         run: node --test scripts/release-tags.test.mjs
+      - name: Gateway release body is derived from docs/releases (#2520)
+        # scripts/release-notes.mjs renders the v* release body from
+        # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
+        # its tests pin the render, the boundary-line wording and the guard.
+        run: node --test scripts/release-notes.test.mjs
+      - name: Release pre-flight derives every credential (#2522)
+        # scripts/release-preflight.mjs derives the variables/secrets the
+        # release workflows need from the workflow files and checks they exist
+        # before release-tags pushes a tag. Fails if a vars./secrets. reference
+        # is dynamic or otherwise invisible to that derivation.
+        run: node --test scripts/release-preflight.test.mjs
       - name: Allowlist introduced_in is derived, not guessed (#1801)
         # Every divergence-allowlist entry's introduced_in must be the NEXT
         # gateway release (derived from the latest v* tag + the pending
@@ -515,6 +530,10 @@ jobs:
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
         run: node --test scripts/rust-toolchain-pin.test.mjs
+      - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
+        run: node --test scripts/cargo-build-dir-layout.test.mjs
+      - name: Codegen postprocess fails closed on infallible FromStr
+        run: node --test scripts/postprocess-infallible.test.mjs
       - name: Every Linux Rust job provisions mold (#1964)
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
@@ -526,6 +545,10 @@ jobs:
         run: node --test scripts/ci-needs-gate.test.mjs
       - name: Dependabot auto-queue decision (#2483)
         run: node --test scripts/dependabot-auto-queue.test.mjs
+      - name: Intermittent-test watcher parsing, classification and upsert (#2528)
+        # Every test failure on any branch is tracked as an `intermittent-test`
+        # issue unless the change touches the test or its subject.
+        run: node --test scripts/intermittent-tests.test.mjs
       - name: No workflow is rejected at startup (#2505)
         # pull_request_target is restricted on public repos and ends in a
         # silent startup_failure; the scheduled guard's logic is tested here.
@@ -560,6 +583,11 @@ jobs:
         # An apt mirror outage must not fail required jobs: native build tools
         # come only through .github/actions/build-tools (release downloads).
         run: node --test scripts/no-bare-apt.test.mjs
+      - name: Kani legs have no setup network step (#2437)
+        # A mirror stall must not be filed as a harness failure: the kani leg
+        # installs no distro packages, and a leg whose proof never ran is
+        # recorded `setup-failed`, not `no-result`.
+        run: node --test scripts/kani-nightly-setup.test.mjs
       - name: No uncached / unretried tool fetch in CI (#2184)
         # A GitHub Releases 403 or Maven Central transfer error must not fail a
         # required job: cargo tools come only through .github/actions/cargo-tool
@@ -595,7 +623,7 @@ jobs:
           node --test scripts/release-supply-chain.test.mjs
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -750,7 +778,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -880,6 +908,15 @@ jobs:
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
         run: mvn --batch-mode --no-transfer-progress verify
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-jvm
+          path: clients/nano-bernd-jvm/target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Save Maven repository
         if: success() && steps.m2.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -1230,7 +1267,7 @@ jobs:
           key: lean-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
@@ -1354,7 +1391,7 @@ jobs:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -1414,7 +1451,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
@@ -1496,7 +1533,7 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
@@ -1593,7 +1630,7 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
@@ -1904,6 +1941,14 @@ jobs:
         with:
           name: playwright-traces
           path: console/test-results/
+          retention-days: 7
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-journeys
+          path: console/junit-results/
           retention-days: 7
 
   console-ts:

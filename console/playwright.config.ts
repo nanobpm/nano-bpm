@@ -109,7 +109,9 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   forbidOnly: !!process.env.CI,
-  reporter: process.env.CI ? "list" : "line",
+  // CI also writes JUnit, uploaded as `junit-journeys` so the intermittent-test
+  // watcher (scripts/intermittent-tests.mjs, #2528) tracks journey failures.
+  reporter: process.env.CI ? [["list"], ["junit", { outputFile: "junit-results/journeys.xml" }]] : "line",
   webServer: [
     {
       // Bind explicitly: vite's default `localhost` can resolve to ::1, which left

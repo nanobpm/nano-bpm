@@ -1153,7 +1153,7 @@ async fn gateway_proxy(
         .collect();
 
     let url = format!("{target}/{rest}");
-    let client = match reqwest::Client::builder()
+    let client = match nano_tls::reqwest_client_builder()
         .resolve_to_addrs(host, &pinned)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -1514,7 +1514,7 @@ async fn app_view_proxy_inner(
 
     // Don't follow redirects: we rewrite `Location` so the browser stays inside
     // the proxied namespace.
-    let client = match reqwest::Client::builder()
+    let client = match nano_tls::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
@@ -5733,11 +5733,13 @@ mod app_view_ws_tests {
         super::projects::supervisor()
             .test_force_running(name, console)
             .await;
-        let resp = reqwest::get(format!(
-            "http://127.0.0.1:{console}/console/app-view/{name}/"
-        ))
-        .await
-        .unwrap();
+        let resp = nano_tls::reqwest_client()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/"
+            ))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     }
 
@@ -5770,7 +5772,7 @@ mod app_view_ws_tests {
             axum::serve(listener, app).await.unwrap();
         });
         super::local_operator::register_self_port(port);
-        let client = reqwest::Client::builder()
+        let client = nano_tls::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();

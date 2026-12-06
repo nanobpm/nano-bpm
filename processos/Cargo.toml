@@ -1,6 +1,6 @@
 [package]
 name = "processos"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 description = "ProcessOS — the runtime process-optimization plane for Nano BPM. Stage T1: ingest Nano's trace/metrics export and serve an Insights report. Talks to Nano only over its public contracts; Nano never depends on this crate."
 
@@ -20,6 +20,7 @@ default = ["duckdb-bundled"]
 duckdb-bundled = ["duckdb/bundled"]
 
 [dependencies]
+nano-tls = { path = "../server/crates/nano-tls", features = ["reqwest"] }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "io-util", "time"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,7 +29,7 @@ serde_json = "1"
 # Localhost gateway + local llama.cpp are plain HTTP, but Anthropic (and most
 # hosted model APIs) require HTTPS — so we enable the pure-Rust rustls backend
 # (no system OpenSSL; still builds offline from the crate cache).
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "multipart", "stream"] }
 # Stream combinators for consuming the LLM's token stream (reqwest bytes_stream) and
 # bridging the agent's event channel into an axum SSE response.
 futures-util = "0.3"
