@@ -163,7 +163,21 @@ impl RequestGate for SecurityGate {
 /// `security hash --kind token|password`: hashes `secret` with the owning
 /// module's `hash_secret` (`static_tokens` for tokens, `basic` for passwords).
 /// `args` are the words after `security`.
+#[cfg(test)]
 pub fn hash_cli(args: &[String], secret: &str) -> Result<String, String> {
+    hash_with(parse_hash_args(args)?, secret)
+}
+
+/// What `security hash` hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    Token,
+    Password,
+}
+
+/// Parses the words after `security` WITHOUT touching stdin, so help and
+/// invalid invocations answer immediately. `Err` carries the usage text.
+pub fn parse_hash_args(args: &[String]) -> Result<HashKind, String> {
     let mut it = args.iter().map(String::as_str);
     if it.next() != Some("hash") {
         return Err(HASH_USAGE.to_string());
@@ -171,16 +185,30 @@ pub fn hash_cli(args: &[String], secret: &str) -> Result<String, String> {
     let mut kind = None;
     while let Some(a) = it.next() {
         match a {
+            "-h" | "--help" => return Err(HASH_USAGE.to_string()),
             "--kind" => kind = it.next(),
             other => kind = other.strip_prefix("--kind=").or(kind),
         }
     }
+    match kind {
+        Some("token") => Ok(HashKind::Token),
+        Some("password") => Ok(HashKind::Password),
+        _ => Err(HASH_USAGE.to_string()),
+    }
+}
+
+/// Hashes `secret` with the owning module's `hash_secret`.
+pub fn hash_with(kind: HashKind, secret: &str) -> Result<String, String> {
     let result = match kind {
-        Some("token") => nano_server_net::security::static_tokens::hash_secret(secret),
-        Some("password") => nano_server_net::security::basic::hash_secret(secret),
-        _ => return Err(HASH_USAGE.to_string()),
+        HashKind::Token => nano_server_net::security::static_tokens::hash_secret(secret),
+        HashKind::Password => nano_server_net::security::basic::hash_secret(secret),
     };
     result.map_err(|e| e.to_string())
+}
+
+/// True when the `security` args only ask for help.
+pub fn is_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
 }
 
 /// Usage of the `security` subcommand.
@@ -257,6 +285,82 @@ mod tests {
             HASH_USAGE
         );
         assert_eq!(hash_cli(&a(&["nope"]), "s").unwrap_err(), HASH_USAGE);
+    }
+
+    #[test]
+    fn hash_args_parse_without_a_secret() {
+        // Parsing never needs the secret, so main validates before stdin.
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_hash_args(&a(&["hash", "--kind", "token"])),
+            Ok(HashKind::Token)
+        );
+        assert_eq!(
+            parse_hash_args(&a(&["hash", "--kind=password"])),
+            Ok(HashKind::Password)
+        );
+        for bad in [
+            &["hash", "--kind", "bogus"][..],
+            &["--help"],
+            &["hash", "--help"],
+            &[],
+        ] {
+            assert_eq!(parse_hash_args(&a(bad)).unwrap_err(), HASH_USAGE, "{bad:?}");
+        }
+        assert!(is_help(&a(&["--help"])) && is_help(&a(&["hash", "-h"])));
+        assert!(!is_help(&a(&["hash", "--kind", "token"])));
+    }
+
+    #[test]
+    fn explicit_none_admits_remote_and_its_absence_refuses() {
+        use axum::http::HeaderMap;
+        let files = WatchedFileFactory::default();
+        let public: IpAddr = [0, 0, 0, 0].into();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let headers = HeaderMap::new();
+        let open = SecurityGate::build(
+            &parse("[security]\nproviders = [\"none\"]"),
+            &files,
+            inputs(None),
+        )
+        .unwrap();
+        assert!(open.check_bind(public).is_ok());
+        for path in ["/v2/topology", "/falcon"] {
+            let req = RequestParts::new(&headers, Some(remote), path, None);
+            match open.check(&Method::GET, &req) {
+                GateVerdict::Allow(p) => assert_eq!(p.kind, PrincipalKind::Anonymous, "{path}"),
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+        // Same bind without the explicit opt-in: refused.
+        let closed = SecurityGate::build(&FileConfig::default(), &files, inputs(None)).unwrap();
+        assert!(closed.check_bind(public).is_err());
+        let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        assert!(matches!(
+            closed.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
+    }
+
+    #[test]
+    fn empty_bearer_never_falls_through_to_none() {
+        use axum::http::HeaderMap;
+        let g = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\", \"none\"]"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        for h in ["Bearer", "Bearer   ", "Bearer wrong"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", h.parse().unwrap());
+            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+            assert!(
+                matches!(g.check(&Method::GET, &req), GateVerdict::Unauthorized(_)),
+                "{h:?}"
+            );
+        }
     }
 
     #[test]

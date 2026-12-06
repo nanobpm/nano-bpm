@@ -59,6 +59,12 @@ impl AuthProvider for StaticTokensProvider {
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let presented = req.bearer()?;
+        // The Bearer scheme with no token is a malformed credential, not an
+        // absent one: abstaining would let a later provider (e.g. `none`)
+        // admit it.
+        if presented.is_empty() {
+            return Some(Err(AuthError::new(NAME, AuthFailureReason::Malformed)));
+        }
         // Compare against every token (no early exit) so timing does not
         // reveal which, if any, matched.
         let mut matched: Option<&NamedToken> = None;
@@ -77,15 +83,7 @@ impl AuthProvider for StaticTokensProvider {
 /// Validates the `NANOBPM_API_TOKEN` value: blank = unset; shorter than
 /// [`MIN_API_TOKEN_LEN`] = error (never echoing the token).
 pub fn token_from_env_value(env: Option<&str>) -> Result<Option<String>, ConfigError> {
-    let token = env.map(str::trim).filter(|t| !t.is_empty());
-    if let Some(t) = token
-        && t.chars().count() < MIN_API_TOKEN_LEN
-    {
-        return Err(ConfigError::Invalid(format!(
-            "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
-        )));
-    }
-    Ok(token.map(str::to_string))
+    crate::remote_auth::validate_api_token(env).map_err(ConfigError::Invalid)
 }
 
 /// THE PLUG-IN SEAM for `static-tokens`. Reads `NANOBPM_API_TOKEN` from the
@@ -144,6 +142,11 @@ mod tests {
         assert!(auth(&p, Some("Bearer wrong")).unwrap().is_err());
         assert!(auth(&p, Some("Basic dXNlcjpwYXNz")).is_none());
         assert!(auth(&p, None).is_none());
+        // Bearer scheme without a token: malformed, never an abstention.
+        for h in ["Bearer", "bearer", "Bearer    "] {
+            let e = auth(&p, Some(h)).unwrap().unwrap_err();
+            assert_eq!(e.reason, AuthFailureReason::Malformed, "{h:?}");
+        }
         assert!(!format!("{p:?}").contains(TOKEN));
     }
 

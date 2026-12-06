@@ -69,19 +69,28 @@ pub fn authority_is_loopback(authority: &str) -> bool {
 ///
 /// The error text names the env var but never echoes the token.
 pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<String>, String> {
+    let token = validate_api_token(env)?;
+    if token.is_none() && !ip_is_loopback(listen_ip) {
+        return Err(format!(
+            "listening on {listen_ip} exposes the gateway beyond this host; set \
+             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
+             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
+        ));
+    }
+    Ok(token)
+}
+
+/// THE single validator of a `NANOBPM_API_TOKEN` value (shared by
+/// [`resolve_api_token`] and the `static-tokens` provider): trimmed, blank =
+/// unset, shorter than [`MIN_API_TOKEN_LEN`] characters = error. The error
+/// names the env var but never echoes the token.
+pub fn validate_api_token(env: Option<&str>) -> Result<Option<String>, String> {
     let token = env.map(str::trim).filter(|t| !t.is_empty());
     if let Some(t) = token
         && t.chars().count() < MIN_API_TOKEN_LEN
     {
         return Err(format!(
             "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
-        ));
-    }
-    if token.is_none() && !ip_is_loopback(listen_ip) {
-        return Err(format!(
-            "listening on {listen_ip} exposes the gateway beyond this host; set \
-             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
-             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
         ));
     }
     Ok(token.map(str::to_string))

@@ -90,9 +90,12 @@ impl<'a> RequestParts<'a> {
     }
 
     /// The token of an `Authorization: Bearer <token>` header (scheme
-    /// case-insensitive).
+    /// case-insensitive). `Some("")` when the scheme is Bearer but the token
+    /// is missing, so callers can reject it as malformed; `None` only when
+    /// the header is absent or another scheme.
     pub fn bearer(&self) -> Option<&'a str> {
-        let (scheme, rest) = self.authorization()?.split_once(' ')?;
+        let value = self.authorization()?.trim();
+        let (scheme, rest) = value.split_once(' ').unwrap_or((value, ""));
         scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
     }
 }

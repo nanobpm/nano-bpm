@@ -37654,13 +37654,26 @@ const GATEWAY_NAME: &str = "nanobpm-gateway-rest-server";
 fn handle_cli_flags() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("security") {
+        // Validate (and answer --help) before blocking on stdin.
+        let kind = match crate::security_gate::parse_hash_args(&args[1..]) {
+            Ok(k) => k,
+            Err(usage) => {
+                let help = crate::security_gate::is_help(&args[1..]);
+                if help {
+                    println!("{usage}");
+                } else {
+                    eprintln!("error: {usage}");
+                }
+                std::process::exit(if help { 0 } else { 2 });
+            }
+        };
         let mut secret = String::new();
         if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut secret) {
             eprintln!("error: cannot read the secret from stdin: {e}");
             std::process::exit(2);
         }
         let secret = secret.trim_end_matches(['\r', '\n']);
-        match crate::security_gate::hash_cli(&args[1..], secret) {
+        match crate::security_gate::hash_with(kind, secret) {
             Ok(hash) => {
                 println!("{hash}");
                 std::process::exit(0);
