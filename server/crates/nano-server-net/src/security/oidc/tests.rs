@@ -1,0 +1,408 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::http::HeaderMap;
+use jsonwebtoken::{EncodingKey, Header};
+use serde_json::json;
+
+use super::*;
+
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// An ES256 signing key and its public JWK.
+struct Key {
+    enc: EncodingKey,
+    jwk: Jwk,
+}
+
+impl Key {
+    fn new(kid: &str) -> Self {
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let raw = kp.public_key_raw();
+        assert_eq!(raw.len(), 65);
+        let jwk: Jwk = serde_json::from_value(json!({
+            "kty": "EC", "crv": "P-256", "kid": kid, "use": "sig", "alg": "ES256",
+            "x": b64url(&raw[1..33]), "y": b64url(&raw[33..65]),
+        }))
+        .unwrap();
+        Self {
+            enc: EncodingKey::from_ec_pem(kp.serialize_pem().as_bytes()).unwrap(),
+            jwk,
+        }
+    }
+
+    fn kid(&self) -> &str {
+        self.jwk.common.key_id.as_deref().unwrap()
+    }
+
+    fn sign(&self, claims: &serde_json::Value) -> String {
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some(self.kid().to_string());
+        jsonwebtoken::encode(&h, claims, &self.enc).unwrap()
+    }
+}
+
+/// A key source serving a mutable set and counting fetches.
+#[derive(Clone)]
+struct Fixed {
+    keys: Arc<Mutex<Vec<Jwk>>>,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Fixed {
+    fn new(keys: Vec<Jwk>) -> Self {
+        Self {
+            keys: Arc::new(Mutex::new(keys)),
+            hits: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl JwksSource for Fixed {
+    fn fetch(&self) -> Result<JwkSet, String> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        Ok(JwkSet {
+            keys: self.keys.lock().unwrap().clone(),
+        })
+    }
+}
+
+fn section(name: &str, issuer: &str) -> OidcIssuerSection {
+    OidcIssuerSection {
+        name: name.into(),
+        issuer: issuer.into(),
+        audiences: vec!["nano-api".into()],
+        client_id_claim: None,
+        groups_claim: None,
+        username_claim: None,
+        prefer_username_claim: None,
+        jwks_uri: None,
+        additional_jwks_uris: vec![],
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+const ISS_A: &str = "https://idp-a.example";
+const ISS_B: &str = "https://idp-b.example/realms/x";
+
+fn claims(iss: &str) -> serde_json::Value {
+    json!({"iss": iss, "aud": "nano-api", "sub": "svc-1", "azp": "orders-worker",
+           "exp": now() + 300, "iat": now()})
+}
+
+fn one_issuer(key: &Key) -> (OidcProvider, Fixed) {
+    let src = Fixed::new(vec![key.jwk.clone()]);
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
+    (p, src)
+}
+
+fn reason(r: Option<Result<Principal, AuthError>>) -> AuthFailureReason {
+    r.expect("recognised").expect_err("rejected").reason
+}
+
+#[test]
+fn absent_section_is_none_and_present_section_builds() {
+    let f = WatchedFileFactory::default();
+    assert!(from_config(&[], &f).unwrap().is_none());
+    let p = from_config(&[section("a", ISS_A), section("b", ISS_B)], &f).unwrap();
+    assert!(p.is_some());
+}
+
+#[test]
+fn duplicate_or_empty_issuer_is_invalid() {
+    let f = WatchedFileFactory::default();
+    assert!(matches!(
+        from_config(&[section("a", ISS_A), section("b", ISS_A)], &f),
+        Err(ConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        from_config(&[section("a", " ")], &f),
+        Err(ConfigError::Invalid(_))
+    ));
+}
+
+#[test]
+fn valid_client_credentials_token_maps_to_client() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let pr = p
+        .authenticate_token(&key.sign(&claims(ISS_A)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.id, "orders-worker");
+    assert_eq!(pr.kind, PrincipalKind::Client);
+    assert_eq!(pr.provider, NAME);
+    assert_eq!(pr.claims.get("sub"), Some(&json!("svc-1")));
+}
+
+#[test]
+fn non_jwt_and_unknown_issuer_abstain() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    assert!(p.authenticate_token("opaque-static-token-123").is_none());
+    assert!(p.authenticate_token("a.b.c").is_none());
+    assert!(
+        p.authenticate_token(&key.sign(&claims("https://other.example")))
+            .is_none()
+    );
+    assert_eq!(src.hits(), 0, "abstaining never fetches keys");
+}
+
+#[test]
+fn authenticate_reads_the_bearer_header() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let mut h = HeaderMap::new();
+    let req = RequestParts::new(&h, None, "/v2/topology", None);
+    assert!(p.authenticate(&req).is_none(), "no header -> None");
+    h.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {}", key.sign(&claims(ISS_A)))
+            .parse()
+            .unwrap(),
+    );
+    let req = RequestParts::new(&h, None, "/v2/topology", None);
+    assert!(p.authenticate(&req).unwrap().is_ok());
+    h.insert(
+        axum::http::header::AUTHORIZATION,
+        "Basic dXNlcjpwYXNz".parse().unwrap(),
+    );
+    let req = RequestParts::new(&h, None, "/v2/topology", None);
+    assert!(p.authenticate(&req).is_none(), "Basic -> None");
+}
+
+#[test]
+fn expired_token_is_rejected_beyond_leeway_only() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let mut c = claims(ISS_A);
+    c["exp"] = json!(now() - LEEWAY_SECS - 60);
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&c))),
+        AuthFailureReason::Expired
+    );
+    c["exp"] = json!(now() - 5);
+    assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
+    let mut c = claims(ISS_A);
+    c["nbf"] = json!(now() + LEEWAY_SECS + 60);
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&c))),
+        AuthFailureReason::Expired
+    );
+}
+
+#[test]
+fn wrong_audience_is_rejected() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let mut c = claims(ISS_A);
+    c["aud"] = json!("someone-else");
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&c))),
+        AuthFailureReason::WrongAudience
+    );
+    c["aud"] = json!(["someone-else", "nano-api"]);
+    assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
+}
+
+#[test]
+fn bad_signature_is_rejected() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let mut imposter = Key::new("k1");
+    imposter.jwk = key.jwk.clone();
+    assert_eq!(
+        reason(p.authenticate_token(&imposter.sign(&claims(ISS_A)))),
+        AuthFailureReason::InvalidCredential
+    );
+}
+
+#[test]
+fn none_and_hmac_algorithms_are_rejected() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    let mut h = Header::new(Algorithm::HS256);
+    h.kid = Some("k1".into());
+    let hs = jsonwebtoken::encode(&h, &claims(ISS_A), &EncodingKey::from_secret(b"k")).unwrap();
+    assert_eq!(
+        reason(p.authenticate_token(&hs)),
+        AuthFailureReason::InvalidCredential
+    );
+    // alg=none: hand-built, empty signature.
+    let es = key.sign(&claims(ISS_A));
+    let payload = es.split('.').nth(1).unwrap();
+    let none = format!("{}.{payload}.", b64url(br#"{"alg":"none","typ":"JWT"}"#));
+    let r = p.authenticate_token(&none);
+    assert!(
+        !matches!(r, Some(Ok(_))),
+        "alg=none must never authenticate"
+    );
+    assert_eq!(src.hits(), 0, "symmetric/none never reach key lookup");
+}
+
+#[test]
+fn unknown_kid_refetches_exactly_once_rate_limited() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(src.hits(), 1, "cold cache fetch");
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(src.hits(), 1, "cached");
+
+    let rogue = Key::new("k-unknown");
+    let t = rogue.sign(&claims(ISS_A));
+    assert_eq!(
+        reason(p.authenticate_token(&t)),
+        AuthFailureReason::UnknownKey
+    );
+    assert_eq!(src.hits(), 2, "one refetch on unknown kid");
+    assert_eq!(
+        reason(p.authenticate_token(&t)),
+        AuthFailureReason::UnknownKey
+    );
+    assert_eq!(src.hits(), 2, "refetch is rate limited");
+}
+
+#[test]
+fn rotated_key_is_picked_up_by_the_refetch() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    let next = Key::new("k2");
+    src.keys.lock().unwrap().push(next.jwk.clone());
+    assert!(
+        p.authenticate_token(&next.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(src.hits(), 2);
+}
+
+#[test]
+fn unavailable_jwks_is_a_rejection() {
+    struct Down;
+    impl JwksSource for Down {
+        fn fetch(&self) -> Result<JwkSet, String> {
+            Err("connection refused".into())
+        }
+    }
+    let key = Key::new("k1");
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(Down))]);
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&claims(ISS_A)))),
+        AuthFailureReason::Unavailable
+    );
+}
+
+#[test]
+fn two_issuers_each_use_their_own_keys_and_mapping() {
+    let ka = Key::new("a1");
+    let kb = Key::new("b1");
+    let mut sb = section("b", ISS_B);
+    sb.audiences = vec!["account".into()];
+    sb.username_claim = Some("preferred_username".into());
+    sb.prefer_username_claim = Some(true);
+    sb.groups_claim = Some("groups".into());
+    let p = OidcProvider::with_sources(vec![
+        (
+            section("a", ISS_A),
+            Box::new(Fixed::new(vec![ka.jwk.clone()])),
+        ),
+        (sb, Box::new(Fixed::new(vec![kb.jwk.clone()]))),
+    ]);
+
+    let a = p
+        .authenticate_token(&ka.sign(&claims(ISS_A)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (a.id.as_str(), a.kind),
+        ("orders-worker", PrincipalKind::Client)
+    );
+
+    let b_claims = json!({"iss": ISS_B, "aud": "account", "sub": "u-42", "azp": "console",
+        "preferred_username": "demo", "groups": ["ops", "dev"], "exp": now() + 300});
+    let b = p.authenticate_token(&kb.sign(&b_claims)).unwrap().unwrap();
+    assert_eq!((b.id.as_str(), b.kind), ("demo", PrincipalKind::User));
+    assert_eq!(b.groups, vec!["ops".to_string(), "dev".to_string()]);
+
+    // Issuer B's key does not verify a token claiming issuer A.
+    assert_eq!(
+        reason(p.authenticate_token(&kb.sign(&claims(ISS_A)))),
+        AuthFailureReason::UnknownKey
+    );
+    // Issuer A's audience does not apply to issuer B.
+    assert_eq!(
+        reason(
+            p.authenticate_token(&kb.sign(&json!({"iss": ISS_B, "aud": "nano-api",
+            "preferred_username": "demo", "exp": now() + 300})))
+        ),
+        AuthFailureReason::WrongAudience
+    );
+}
+
+#[test]
+fn token_without_identity_claims_is_rejected() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let c = json!({"iss": ISS_A, "aud": "nano-api", "exp": now() + 300});
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&c))),
+        AuthFailureReason::InvalidCredential
+    );
+}
+
+#[test]
+fn user_token_without_client_id_maps_to_user() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let c = json!({"iss": ISS_A, "aud": "nano-api", "sub": "alice", "exp": now() + 300});
+    let pr = p.authenticate_token(&key.sign(&c)).unwrap().unwrap();
+    assert_eq!((pr.id.as_str(), pr.kind), ("alice", PrincipalKind::User));
+}
+
+#[test]
+fn debug_output_never_contains_key_material() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let t = key.sign(&claims(ISS_A));
+    let _ = p.authenticate_token(&t);
+    let dbg = format!("{p:?}");
+    assert!(!dbg.contains(&t));
+    assert!(dbg.contains(ISS_A));
+}

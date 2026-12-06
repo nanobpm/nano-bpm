@@ -405,10 +405,6 @@ mod tests {
                 "[security.static-tokens]\nfile = \"/t\"\n",
                 "security.static-tokens.file",
             ),
-            (
-                "[[security.oidc]]\nname = \"a\"\nissuer = \"https://i\"\n",
-                "security.oidc",
-            ),
             ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
             (
                 "[security.authorizations]\nenabled = true\n",
