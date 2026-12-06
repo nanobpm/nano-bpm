@@ -29,7 +29,7 @@
 //! [[security.authorizations.grants]]
 //! owner-type = "group"
 //! owner-id = "ops"
-//! resource-type = "PROCESS_DEFINITION"
+//! resource-type = "PROCESS_INSTANCE"
 //! resource-ids = ["*"]
 //! permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
 //!
