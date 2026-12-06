@@ -37,8 +37,8 @@ fn random_graph(rng: &mut Rng) -> Graph {
         src: [0; FLOWS],
         tgt: [0; FLOWS],
     };
-    for n in 0..NODES {
-        g.kind[n] = KINDS[rng.below(KINDS.len())];
+    for kind in g.kind.iter_mut() {
+        *kind = KINDS[rng.below(KINDS.len())];
     }
     for f in 0..FLOWS {
         g.src[f] = rng.below(NODES);

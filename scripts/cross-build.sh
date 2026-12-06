@@ -171,7 +171,12 @@ if [ "$WINDOWS" = 0 ]; then
   # Self-heal a target dir poisoned before this fix: cargo won't re-run the
   # jemalloc build script for an env change, so drop any empty archive's build
   # dir and let it rebuild. A real libjemalloc.a is megabytes.
-  for archive in "$server_target"/"$TARGET"/release/build/tikv-jemalloc-sys-*/out/lib/libjemalloc.a; do
+  # Match both cargo build-dir layouts: `build/<crate>-<hash>/` (cargo <= 1.99)
+  # and `build/<crate>/<hash>/` (cargo >= 1.100, #2540). A target dir built by
+  # either may be on disk.
+  for archive in \
+    "$server_target"/"$TARGET"/release/build/tikv-jemalloc-sys-*/out/lib/libjemalloc.a \
+    "$server_target"/"$TARGET"/release/build/tikv-jemalloc-sys/*/out/lib/libjemalloc.a; do
     [ -f "$archive" ] || continue
     if [ "$(wc -c <"$archive")" -lt 1024 ]; then
       stale="${archive%/out/lib/libjemalloc.a}"

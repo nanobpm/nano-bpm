@@ -86,10 +86,6 @@ http = "1"
 # `Body::size_hint` on the response body, used by the response-contract guard to
 # detect an oversized body before consuming it (issue #1594).
 http-body = "1"
-# Windows-safe canonicalize. `std::fs::canonicalize` returns a `\\?\` verbatim
-# path on Windows that Node's ESM loader and some CLI tools reject; `dunce`
-# strips it when possible and is a transparent passthrough to std on Unix.
-dunce = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # YAML for the optional runtime config file (ADR 0035). Chosen over TOML to match
