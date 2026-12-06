@@ -208,10 +208,16 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     }
 }
 
-/// Console GET routes that are not reads: a GET that upgrades to a
-/// WebSocket with side effects. The PTY upgrade spawns a shell as the gateway
-/// user, so it needs `CONSOLE/ADMIN`, never `CONSOLE/READ`.
-const ADMIN_CONSOLE_GETS: &[&str] = &["console/api/projects/{}/pty"];
+/// Console GET routes that are not reads: each executes project code or
+/// writes files, so it needs `CONSOLE/ADMIN`, never `CONSOLE/READ`.
+/// - `pty`: a WebSocket upgrade that spawns a shell as the gateway user.
+/// - `derived-models`: runs the project's workflow modules to derive models.
+/// - `export`: regenerates artifacts through a project-resolved executable.
+const ADMIN_CONSOLE_GETS: &[&str] = &[
+    "console/api/projects/{}/pty",
+    "console/api/projects/{}/derived-models",
+    "console/api/projects/{}/export",
+];
 
 /// Console subtrees where every method, GET included, needs `CONSOLE/ADMIN`.
 /// The app-view proxy forwards any request (and WebSocket upgrades, a
@@ -437,6 +443,29 @@ mod tests {
         // A sibling whose name merely starts with the prefix stays a read.
         assert_eq!(
             rest(&Method::GET, "/console/app-viewer"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+    }
+
+    #[test]
+    fn code_executing_project_gets_need_console_admin_not_read() {
+        for path in [
+            "/console/api/projects/demo/derived-models",
+            "/console/api/projects/demo/derived-models/",
+            "/console/api/projects/demo/export",
+            "/console/api/projects/demo/export/",
+        ] {
+            for m in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    rest(&m, path),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {path}"
+                );
+            }
+        }
+        // Read-only siblings stay reads.
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects/demo/logs"),
             Some((Action::Read, Resource::of(ResourceType::Console)))
         );
     }
