@@ -216,21 +216,19 @@ fn cluster_mtls_off_by_default_keeps_plaintext() {
 /// (or anything the server spawned) running. Dropping the guard of a LIVE
 /// server kills its whole process group; `ServerGuard::drop` itself panics if
 /// the group survives, and this asserts it from outside too.
+#[cfg(unix)]
 #[test]
 fn dropping_the_guard_leaves_no_server_process_running() {
     let dir = tempfile::tempdir().unwrap();
     let (gw, internal) = boot(dir.path(), None);
     assert_eq!(eventually(|| plain_upgrade(internal)), Some(401));
-    #[cfg(unix)]
-    {
-        let pgid = gw.id();
-        assert!(server_guard::group_alive(pgid), "server is running");
-        drop(gw);
-        assert!(
-            !server_guard::group_alive(pgid),
-            "server process group {pgid} outlived its guard"
-        );
-    }
+    let pgid = gw.id();
+    assert!(server_guard::group_alive(pgid), "server is running");
+    drop(gw);
+    assert!(
+        !server_guard::group_alive(pgid),
+        "server process group {pgid} outlived its guard"
+    );
 }
 
 #[test]
