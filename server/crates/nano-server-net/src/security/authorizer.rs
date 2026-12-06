@@ -1,34 +1,159 @@
-//! The grants-based authorizer (`[security.authorizations]`). Phase 5a of epic
-//! #2533; this build refuses `enabled = true` as not yet supported. With
-//! authorizations disabled the gate uses [`super::authz::AllowAuthenticated`].
+//! The grants-based authorizer (`[security.authorizations]`, epic #2533 phase
+//! 5a), modelled on Camunda 8 `camunda.security.authorizations`.
+//!
+//! A grant gives a set of permissions ([`Action`]s) on one [`ResourceType`]
+//! (optionally restricted to resource ids) to an owner: a principal id, a
+//! group, or a tenant (every principal that is a member of it). Anything not
+//! granted is denied (`403`). With `multi-tenancy-checks-enabled`, a resource
+//! that carries a tenant is only reachable by principals whose
+//! [`Principal::tenants`] include it, whatever the grants say.
+//!
+//! This module is the *collector*: it resolves strings into the dense inputs
+//! of the pure kernel [`super::authorizer_kernel::decide`].
+//! With authorizations disabled the gate uses [`super::authz::AllowAuthenticated`].
 
 use std::sync::Arc;
 
-use super::authz::{Action, Authorizer, Decision, Resource};
-use super::config::AuthorizationsSection;
+use super::authorizer_kernel::{self, KernelGrant, TenantCheck, Verdict};
+use super::authz::{Action, Authorizer, Decision, Resource, ResourceType};
+use super::config::{AuthorizationsSection, GrantSection, OwnerType};
 use super::{ConfigError, Principal, WatchedFileFactory};
 
-/// The grants authorizer. Not yet implemented: never constructed by
-/// [`from_config`] in this build.
+/// The wildcard resource id.
+pub const WILDCARD: &str = "*";
+
+/// A grant, normalised at load time.
+#[derive(Debug, Clone)]
+struct Grant {
+    owner_type: OwnerType,
+    owner_id: String,
+    resource_type: usize,
+    /// `None` = all ids.
+    ids: Option<Vec<String>>,
+    permissions: u32,
+}
+
+/// The grants authorizer built by [`from_config`].
 #[derive(Debug)]
 pub struct GrantsAuthorizer {
-    _private: (),
+    grants: Vec<Grant>,
+    tenant_checks: bool,
+}
+
+/// Index of `a` in [`Action::ALL`].
+pub fn action_index(a: Action) -> usize {
+    let mut i = 0;
+    while i < Action::ALL.len() {
+        if Action::ALL.get(i) == Some(&a) {
+            return i;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+/// Index of `t` in [`ResourceType::ALL`].
+pub fn resource_type_index(t: ResourceType) -> usize {
+    let mut i = 0;
+    while i < ResourceType::ALL.len() {
+        if ResourceType::ALL.get(i) == Some(&t) {
+            return i;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+fn normalise(g: &GrantSection) -> Grant {
+    let mut permissions = 0u32;
+    for p in &g.permissions {
+        if let Some(bit) = u32::try_from(action_index(*p))
+            .ok()
+            .and_then(|i| 1u32.checked_shl(i))
+        {
+            permissions |= bit;
+        }
+    }
+    let ids = if g.resource_ids.is_empty() || g.resource_ids.iter().any(|i| i == WILDCARD) {
+        None
+    } else {
+        Some(g.resource_ids.clone())
+    };
+    Grant {
+        owner_type: g.owner_type,
+        owner_id: g.owner_id.clone(),
+        resource_type: resource_type_index(g.resource_type),
+        ids,
+        permissions,
+    }
+}
+
+impl GrantsAuthorizer {
+    /// Builds the authorizer from a parsed section (whether or not enabled).
+    pub fn new(section: &AuthorizationsSection) -> Self {
+        Self {
+            grants: section.grants.iter().map(normalise).collect(),
+            tenant_checks: section.multi_tenancy_checks_enabled,
+        }
+    }
+
+    /// The collector: resolves the request into kernel inputs.
+    fn collect(
+        &self,
+        principal: &Principal,
+        resource: &Resource,
+    ) -> (Vec<KernelGrant>, TenantCheck) {
+        let grants = self
+            .grants
+            .iter()
+            .map(|g| KernelGrant {
+                owner_matches: match g.owner_type {
+                    OwnerType::Principal => principal.id == g.owner_id,
+                    OwnerType::Group => principal.groups.contains(&g.owner_id),
+                    OwnerType::Tenant => principal.tenants.contains(&g.owner_id),
+                },
+                resource_type: g.resource_type,
+                covers_id: match (&g.ids, &resource.id) {
+                    (None, _) => true,
+                    (Some(ids), Some(id)) => ids.contains(id),
+                    (Some(_), None) => false,
+                },
+                permissions: g.permissions,
+            })
+            .collect();
+        let tenant = match (&resource.tenant, self.tenant_checks) {
+            (Some(t), true) if principal.tenants.contains(t) => TenantCheck::Member,
+            (Some(_), true) => TenantCheck::NotMember,
+            _ => TenantCheck::NotRequired,
+        };
+        (grants, tenant)
+    }
 }
 
 impl Authorizer for GrantsAuthorizer {
-    fn authorize(&self, _: &Principal, _: &Action, _: &Resource) -> Decision {
-        Decision::Deny
+    fn authorize(&self, principal: &Principal, action: &Action, resource: &Resource) -> Decision {
+        let (grants, tenant) = self.collect(principal, resource);
+        match authorizer_kernel::decide(
+            &grants,
+            resource_type_index(resource.kind),
+            action_index(*action),
+            tenant,
+        ) {
+            Verdict::Allow(_) => Decision::Allow,
+            Verdict::NoGrant | Verdict::WrongTenant => Decision::Deny,
+        }
     }
 }
 
 /// THE PLUG-IN SEAM for authorizations. `enabled = false` = `Ok(None)` (the
-/// gate then uses `AllowAuthenticated`); `enabled = true` = not yet supported.
+/// gate then uses `AllowAuthenticated`); `enabled = true` = the grants
+/// authorizer. Grants live in the config file itself, so `_files` is unused.
 pub fn from_config(
     section: &AuthorizationsSection,
     _files: &WatchedFileFactory,
 ) -> Result<Option<Arc<GrantsAuthorizer>>, ConfigError> {
     if section.enabled {
-        Err(ConfigError::NotYetSupported("security.authorizations"))
+        Ok(Some(Arc::new(GrantsAuthorizer::new(section))))
     } else {
         Ok(None)
     }
@@ -43,23 +168,261 @@ pub fn hash_secret(_secret: &str) -> Result<String, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::security::PrincipalKind;
+
+    fn grant(
+        ot: OwnerType,
+        owner: &str,
+        rt: ResourceType,
+        ids: &[&str],
+        p: &[Action],
+    ) -> GrantSection {
+        GrantSection {
+            owner_type: ot,
+            owner_id: owner.into(),
+            resource_type: rt,
+            resource_ids: ids.iter().map(|s| s.to_string()).collect(),
+            permissions: p.to_vec(),
+        }
+    }
+
+    fn section(tenants: bool, grants: Vec<GrantSection>) -> AuthorizationsSection {
+        AuthorizationsSection {
+            enabled: true,
+            multi_tenancy_checks_enabled: tenants,
+            grants,
+        }
+    }
+
+    fn principal(id: &str, groups: &[&str], tenants: &[&str]) -> Principal {
+        let mut p = Principal::new(id, PrincipalKind::Client, "test");
+        p.groups = groups.iter().map(|s| s.to_string()).collect();
+        p.tenants = tenants.iter().map(|s| s.to_string()).collect();
+        p
+    }
+
+    fn res(kind: ResourceType, id: Option<&str>, tenant: Option<&str>) -> Resource {
+        Resource {
+            kind,
+            id: id.map(str::to_string),
+            tenant: tenant.map(str::to_string),
+        }
+    }
 
     #[test]
-    fn stub_seam() {
+    fn seam() {
         let f = WatchedFileFactory::default();
         assert!(
             from_config(&AuthorizationsSection::default(), &f)
                 .unwrap()
                 .is_none()
         );
-        let s = AuthorizationsSection {
-            enabled: true,
-            ..Default::default()
-        };
+        assert!(from_config(&section(false, vec![]), &f).unwrap().is_some());
+    }
+
+    #[test]
+    fn indices_are_dense_and_total() {
+        for (i, a) in Action::ALL.iter().enumerate() {
+            assert_eq!(action_index(*a), i);
+        }
+        for (i, t) in ResourceType::ALL.iter().enumerate() {
+            assert_eq!(resource_type_index(*t), i);
+        }
+        assert!(Action::ALL.len() <= 32, "permission bitmask is a u32");
+    }
+
+    #[test]
+    fn owner_kinds() {
+        let a = GrantsAuthorizer::new(&section(
+            false,
+            vec![
+                grant(
+                    OwnerType::Principal,
+                    "alice",
+                    ResourceType::Job,
+                    &[],
+                    &[Action::Work],
+                ),
+                grant(
+                    OwnerType::Group,
+                    "ops",
+                    ResourceType::System,
+                    &["*"],
+                    &[Action::Admin],
+                ),
+                grant(
+                    OwnerType::Tenant,
+                    "acme",
+                    ResourceType::ProcessInstance,
+                    &[],
+                    &[Action::Read],
+                ),
+            ],
+        ));
+        let job = res(ResourceType::Job, None, None);
         assert_eq!(
-            from_config(&s, &f).unwrap_err(),
-            ConfigError::NotYetSupported("security.authorizations")
+            a.authorize(&principal("alice", &[], &[]), &Action::Work, &job),
+            Decision::Allow
         );
+        assert_eq!(
+            a.authorize(&principal("bob", &[], &[]), &Action::Work, &job),
+            Decision::Deny
+        );
+        assert_eq!(
+            a.authorize(&principal("alice", &[], &[]), &Action::Read, &job),
+            Decision::Deny
+        );
+        let sys = res(ResourceType::System, None, None);
+        assert_eq!(
+            a.authorize(&principal("bob", &["ops"], &[]), &Action::Admin, &sys),
+            Decision::Allow
+        );
+        let pi = res(ResourceType::ProcessInstance, Some("1"), None);
+        assert_eq!(
+            a.authorize(&principal("bob", &[], &["acme"]), &Action::Read, &pi),
+            Decision::Allow
+        );
+        assert_eq!(
+            a.authorize(&principal("bob", &[], &["other"]), &Action::Read, &pi),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn specific_ids() {
+        let a = GrantsAuthorizer::new(&section(
+            false,
+            vec![grant(
+                OwnerType::Principal,
+                "p",
+                ResourceType::ProcessDefinition,
+                &["order"],
+                &[Action::Read],
+            )],
+        ));
+        let p = principal("p", &[], &[]);
+        let r = |id| res(ResourceType::ProcessDefinition, id, None);
+        assert_eq!(
+            a.authorize(&p, &Action::Read, &r(Some("order"))),
+            Decision::Allow
+        );
+        assert_eq!(
+            a.authorize(&p, &Action::Read, &r(Some("other"))),
+            Decision::Deny
+        );
+        assert_eq!(a.authorize(&p, &Action::Read, &r(None)), Decision::Deny);
+    }
+
+    #[test]
+    fn tenant_checks() {
+        let grants = vec![grant(
+            OwnerType::Principal,
+            "p",
+            ResourceType::Job,
+            &[],
+            &[Action::Work],
+        )];
+        let on = GrantsAuthorizer::new(&section(true, grants.clone()));
+        let off = GrantsAuthorizer::new(&section(false, grants));
+        let p = principal("p", &[], &["t1"]);
+        let t2 = res(ResourceType::Job, None, Some("t2"));
+        assert_eq!(on.authorize(&p, &Action::Work, &t2), Decision::Deny);
+        assert_eq!(off.authorize(&p, &Action::Work, &t2), Decision::Allow);
+        assert_eq!(
+            on.authorize(&p, &Action::Work, &res(ResourceType::Job, None, Some("t1"))),
+            Decision::Allow
+        );
+        assert_eq!(
+            on.authorize(&p, &Action::Work, &res(ResourceType::Job, None, None)),
+            Decision::Allow
+        );
+    }
+
+    /// The string-level specification the kernel path must agree with.
+    fn reference(s: &AuthorizationsSection, p: &Principal, a: Action, r: &Resource) -> Decision {
+        if s.multi_tenancy_checks_enabled
+            && let Some(t) = &r.tenant
+            && !p.tenants.contains(t)
+        {
+            return Decision::Deny;
+        }
+        let ok = s.grants.iter().any(|g| {
+            let owner = match g.owner_type {
+                OwnerType::Principal => p.id == g.owner_id,
+                OwnerType::Group => p.groups.contains(&g.owner_id),
+                OwnerType::Tenant => p.tenants.contains(&g.owner_id),
+            };
+            let id = g.resource_ids.is_empty()
+                || g.resource_ids
+                    .iter()
+                    .any(|i| i == "*" || Some(i) == r.id.as_ref());
+            owner && id && g.resource_type == r.kind && g.permissions.contains(&a)
+        });
+        if ok { Decision::Allow } else { Decision::Deny }
+    }
+
+    const NAMES: [&str; 3] = ["a", "b", "*"];
+
+    fn name() -> impl Strategy<Value = String> {
+        prop::sample::select(&NAMES[..]).prop_map(str::to_string)
+    }
+    fn owner_type() -> impl Strategy<Value = OwnerType> {
+        prop::sample::select(vec![
+            OwnerType::Principal,
+            OwnerType::Group,
+            OwnerType::Tenant,
+        ])
+    }
+    fn action() -> impl Strategy<Value = Action> {
+        prop::sample::select(&Action::ALL[..4])
+    }
+    fn rtype() -> impl Strategy<Value = ResourceType> {
+        prop::sample::select(&ResourceType::ALL[..3])
+    }
+    fn grant_s() -> impl Strategy<Value = GrantSection> {
+        (
+            owner_type(),
+            name(),
+            rtype(),
+            prop::collection::vec(name(), 0..3),
+            prop::collection::vec(action(), 0..3),
+        )
+            .prop_map(
+                |(owner_type, owner_id, resource_type, resource_ids, permissions)| GrantSection {
+                    owner_type,
+                    owner_id,
+                    resource_type,
+                    resource_ids,
+                    permissions,
+                },
+            )
+    }
+
+    proptest! {
+        #[test]
+        fn kernel_path_matches_reference(
+            tenants_on in any::<bool>(),
+            grants in prop::collection::vec(grant_s(), 0..5),
+            id in name(),
+            groups in prop::collection::vec(name(), 0..3),
+            ptenants in prop::collection::vec(name(), 0..3),
+            a in action(),
+            kind in rtype(),
+            rid in prop::option::of(name()),
+            rtenant in prop::option::of(name()),
+        ) {
+            let s = section(tenants_on, grants);
+            let mut p = Principal::new(id, PrincipalKind::User, "test");
+            p.groups = groups;
+            p.tenants = ptenants;
+            let r = Resource { kind, id: rid, tenant: rtenant };
+            prop_assert_eq!(
+                GrantsAuthorizer::new(&s).authorize(&p, &a, &r),
+                reference(&s, &p, a, &r)
+            );
+        }
     }
 }

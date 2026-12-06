@@ -406,10 +406,6 @@ mod tests {
                 "security.static-tokens.file",
             ),
             ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
-            (
-                "[security.authorizations]\nenabled = true\n",
-                "security.authorizations",
-            ),
         ] {
             let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
             assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");

@@ -27,6 +27,7 @@
 //! filling in its module's constructor, nowhere else.
 
 pub mod authorizer;
+pub mod authorizer_kernel;
 pub mod authz;
 pub mod basic;
 pub mod chain;

@@ -81,6 +81,7 @@ ALL_HARNESSES=(
   start_dispatch_exactly_once_with_in_flight_copies
   start_dispatch_dedup_kernels_total
   chain_decide_first_non_abstain
+  authorizer_decide_sound_and_complete
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -89,7 +90,7 @@ ALL_HARNESSES=(
 # depend on them).
 harness_crate() {
   case "$1" in
-    chain_decide_first_non_abstain) echo server/crates/nano-server-net ;;
+    chain_decide_first_non_abstain | authorizer_decide_sound_and_complete) echo server/crates/nano-server-net ;;
     *) echo engine-core ;;
   esac
 }

@@ -1,3 +1,48 @@
-# authorizations
+# Authorizations
 
-Part of https://github.com/nanobpm/nano-bpm/issues/2533. This page is a stub; the slice that implements the feature will write it. For the schema and the `from_config` seam, see [README.md](README.md).
+Part of https://github.com/nanobpm/nano-bpm/issues/2533. For the config file and the `from_config` seam, see [README.md](README.md).
+
+Authentication decides *who* is calling. Authorization decides what that caller may do. By default (`[security.authorizations]` absent, or `enabled = false`) every authenticated caller may do anything (`AllowAuthenticated`), which is today's behaviour.
+
+With `enabled = true` the gateway uses the **grants authorizer**, modelled on Camunda 8 `camunda.security.authorizations`. Anything that is not granted is refused with `403`, over REST and over Falcon (the WebSocket upgrade and each frame).
+
+```toml
+[security.authorizations]
+enabled = true
+multi-tenancy-checks-enabled = true
+
+# The token `default` may read cluster/system resources (topology, status, ...).
+[[security.authorizations.grants]]
+owner-type = "principal"        # principal | group | tenant
+owner-id = "default"
+resource-type = "SYSTEM"
+resource-ids = ["*"]            # "*" or empty = every id
+permissions = ["READ"]
+
+# Members of group `workers` may activate/complete jobs.
+[[security.authorizations.grants]]
+owner-type = "group"
+owner-id = "workers"
+resource-type = "JOB"
+permissions = ["WORK"]
+
+# Every principal in tenant `acme` may start one process.
+[[security.authorizations.grants]]
+owner-type = "tenant"
+owner-id = "acme"
+resource-type = "PROCESS_DEFINITION"
+resource-ids = ["order-process"]
+permissions = ["CREATE_PROCESS_INSTANCE", "READ"]
+```
+
+## Semantics
+
+- A grant applies to a principal when its owner matches: `principal` = the principal id (token name, username, OIDC subject or client id); `group` = one of the principal's groups; `tenant` = one of the principal's tenants.
+- A request is allowed when some applicable grant has the request's resource type, covers its resource id (`*`/empty covers every id; a grant listing specific ids does not cover a request whose id is unknown at the gate), and includes the action.
+- Resource types and permissions use the names of `ResourceType` / `Action` in `server/crates/nano-server-net/src/security/authz.rs` (SCREAMING_SNAKE_CASE). How each REST route and Falcon frame maps onto them is in `server/src/security_mapping.rs`. For example, `GET /v2/topology` and the Falcon upgrade are `READ` on `SYSTEM`.
+- `multi-tenancy-checks-enabled = true`: a resource that carries a tenant is refused unless the principal is a member of that tenant, whatever the grants say. Resources without a tenant at the gate are not tenant-checked.
+- Loopback callers are principals too: once authorizations are enabled, grant to principal `loopback` explicitly if local tools need access.
+
+## Implementation
+
+`authorizer.rs` is the collector: it resolves the principal and resource strings into dense inputs. `authorizer_kernel.rs` holds the pure, total decision `decide`, which has unit tests, an equivalence proptest against a string-level reference, and the Kani harness `authorizer_decide_sound_and_complete` (`formal/kani/check.sh authorizer_decide_sound_and_complete`).
