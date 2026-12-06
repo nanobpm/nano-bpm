@@ -82,3 +82,35 @@ test('report body does not blame the harness for a setup failure (#2437)', () =>
   assert.match(proof, /Repro: `formal\/kani\/check\.sh h`/);
   assert.match(proof, /defect in its bound/);
 });
+
+// Toolchain setup inside check.sh (cargo install / cargo kani setup, and the
+// Linux host prerequisites) runs in the proof step; a failure there must still
+// be recorded as setup-failed, not fall through to `no-result` (#2437).
+test('check.sh records setup-failed when toolchain setup fails (#2437)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kani-setup-'));
+  try {
+    const bin = join(dir, 'bin');
+    execFileSync('mkdir', ['-p', bin, join(dir, 'home')]);
+    // A cargo that always fails: on Linux the install step fails; elsewhere
+    // the Linux-prerequisite check fails first. Both are setup failures.
+    writeFileSync(join(bin, 'cargo'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const ff = join(dir, 'failure');
+    let rc = 0;
+    try {
+      execFileSync('bash', [join(root, 'formal/kani/check.sh'), 'escalation_plan_total_and_sound'], {
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: join(dir, 'home'), KANI_FAILURE_FILE: ff },
+        stdio: 'ignore',
+      });
+    } catch (e) {
+      rc = e.status;
+    }
+    assert.notEqual(rc, 0, 'check.sh must fail when setup fails');
+    assert.equal(readFileSync(ff, 'utf8').trim(), 'error escalation_plan_total_and_sound setup-failed');
+    assert.equal(
+      record({ OUTCOME: 'failure', PROOF_OUTCOME: 'failure', FAILURE_FILE: ff }),
+      'error escalation_plan_total_and_sound setup-failed',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
