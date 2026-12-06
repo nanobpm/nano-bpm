@@ -172,17 +172,35 @@ fn malformed_secret_file_refuses_startup_without_echoing_it() {
     let config = write_config(dir.path(), &secret_file);
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let output = command(&data, &config, reserve_port())
+    // Bounded: if the server wrongly starts instead of refusing, `output()`
+    // would block forever; poll for exit and kill it at the deadline instead.
+    let child = command(&data, &config, reserve_port())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .expect("run server");
-    assert!(!output.status.success());
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .spawn()
+        .expect("spawn server");
+    let mut gw = Gateway { child };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = gw.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server did not refuse a malformed secret file"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut out) = gw.child.stdout.take() {
+        std::io::Read::read_to_string(&mut out, &mut stdout).unwrap();
+    }
+    if let Some(mut err) = gw.child.stderr.take() {
+        std::io::Read::read_to_string(&mut err, &mut stderr).unwrap();
+    }
+    let all = format!("{}{}", stdout, stderr);
     assert!(!all.contains("unquoted-top-secret-value"), "{all}");
     assert!(all.contains("cluster-secret.toml"), "{all}");
 }
