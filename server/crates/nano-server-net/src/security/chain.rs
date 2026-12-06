@@ -102,9 +102,20 @@ impl ProviderChain {
         out
     }
 
-    /// Whether any provider's check of `req` may be CPU-expensive.
+    /// Whether evaluating the chain on `req` may run a CPU-expensive check.
+    /// Mirrors the short-circuit of [`Self::authenticate`]: a cheap provider
+    /// that decides (an exempt path, a loopback peer) before any expensive
+    /// one means the request never reaches the expensive check.
     pub fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
-        self.providers.iter().any(|p| p.is_expensive(req))
+        for p in &self.providers {
+            if p.is_expensive(req) {
+                return true;
+            }
+            if p.authenticate(req).is_some() {
+                return false;
+            }
+        }
+        false
     }
 
     /// Runs the chain: collect verdicts in order (stopping at the first
@@ -184,6 +195,29 @@ mod tests {
             Just(Verdict::Accept),
             Just(Verdict::Reject)
         ]
+    }
+
+    /// Expensive only if `basic` is reached: a cheap provider that decides
+    /// first (exempt path, loopback) keeps the fast path.
+    #[test]
+    fn is_expensive_respects_short_circuit() {
+        use crate::security::basic::{BasicProvider, UsersFile};
+        use crate::security::loopback::ExemptPaths;
+        let basic: Arc<dyn AuthProvider> =
+            Arc::new(BasicProvider::new(Arc::new(UsersFile::default())).unwrap());
+        let exempt: Arc<dyn AuthProvider> = Arc::new(ExemptPaths {
+            exempt: Box::new(|p| p == "/health"),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Basic YTpi".parse().unwrap());
+        let at = |path| RequestParts::new(&headers, None, path, None);
+        let chain = ProviderChain::new(vec![exempt.clone(), basic.clone()]);
+        assert!(!chain.is_expensive(&at("/health")));
+        assert!(chain.is_expensive(&at("/v2/topology")));
+        let accept = Arc::new(Fixed("cheap", Verdict::Accept));
+        assert!(!ProviderChain::new(vec![accept, basic.clone()]).is_expensive(&at("/x")));
+        let abstain = Arc::new(Fixed("cheap", Verdict::Abstain));
+        assert!(ProviderChain::new(vec![abstain, basic]).is_expensive(&at("/x")));
     }
 
     #[test]

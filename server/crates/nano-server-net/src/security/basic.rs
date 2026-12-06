@@ -123,6 +123,9 @@ pub struct BasicProvider {
     /// Verified against when the user is unknown, so unknown-user and
     /// wrong-password take the same time.
     dummy_hash: String,
+    /// The password verifier (always [`verify`] in production; a test spy
+    /// counts invocations deterministically instead of timing them).
+    verifier: fn(&str, &[u8]) -> bool,
 }
 
 /// Fixed salt for the dummy hash. It protects nothing (no real password is
@@ -137,7 +140,11 @@ impl BasicProvider {
             .hash_password(b"nanobpm-basic-dummy-password", &salt)
             .map_err(|_| err())?
             .to_string();
-        Ok(Self { store, dummy_hash })
+        Ok(Self {
+            store,
+            dummy_hash,
+            verifier: verify,
+        })
     }
 
     fn reject(reason: AuthFailureReason) -> Option<Result<Principal, AuthError>> {
@@ -154,9 +161,18 @@ fn is_complete_argon2id(hash: &str) -> bool {
     };
     h.algorithm == ARGON2ID_IDENT
         && h.version == Some(0x13)
-        && h.salt.is_some()
+        && h.salt.is_some_and(salt_long_enough)
         && h.hash.is_some()
         && argon2::Params::try_from(&h).is_ok()
+}
+
+/// `true` when `salt` decodes to at least Argon2's minimum salt length
+/// (8 bytes). PHC syntax accepts shorter salts that Argon2 then refuses to
+/// verify, which would lock the user out after a reload.
+fn salt_long_enough(salt: argon2::password_hash::Salt<'_>) -> bool {
+    let mut buf = [0u8; argon2::password_hash::Salt::MAX_LENGTH];
+    salt.decode_b64(&mut buf)
+        .is_ok_and(|b| b.len() >= argon2::MIN_SALT_LEN)
 }
 
 /// `true` when the raw header bytes name the Basic scheme, using the same
@@ -281,7 +297,7 @@ impl AuthProvider for BasicProvider {
         let user = self.store.find(&username);
         // Always exactly one argon2 verification, known user or not.
         let hash = user.as_ref().map_or(self.dummy_hash.as_str(), |u| &u.hash);
-        let ok = verify(hash, &password);
+        let ok = (self.verifier)(hash, &password);
         match user {
             Some(u) if ok => {
                 let mut p = Principal::new(u.username, PrincipalKind::User, NAME);
@@ -428,26 +444,32 @@ mod tests {
         assert!(auth(&p, Some(&basic("alice", "a:b:c"))).unwrap().is_ok());
     }
 
-    /// Unknown user and wrong password both run one argon2 verification with
-    /// the same (default) parameters, so their cost is the same order.
+    /// Unknown user and wrong password both run exactly one verification,
+    /// against a hash with the same (default) parameters, so their cost is
+    /// the same. Counted with a spy, not timed.
     #[test]
     fn unknown_user_costs_a_verification() {
-        let p = provider("s3cret");
-        let time = |h: &str| {
-            let t = Instant::now();
-            for _ in 0..3 {
-                let _ = auth(&p, Some(h));
-            }
-            t.elapsed()
+        thread_local! {
+            static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn spy(hash: &str, _: &[u8]) -> bool {
+            CALLS.with(|c| c.borrow_mut().push(hash.to_owned()));
+            false
+        }
+        let mut p = provider("s3cret");
+        p.verifier = spy;
+        let params_of = |h: &str| {
+            CALLS.with(|c| c.borrow_mut().clear());
+            assert!(auth(&p, Some(h)).unwrap().is_err());
+            let calls = CALLS.with(|c| c.borrow().clone());
+            assert_eq!(calls.len(), 1, "exactly one verification per attempt");
+            let h = PasswordHash::new(&calls[0]).unwrap();
+            assert_eq!(h.algorithm, ARGON2ID_IDENT);
+            h.params.to_string()
         };
-        let wrong = time(&basic("alice", "wrong"));
-        let unknown = time(&basic("nobody", "wrong"));
-        let (lo, hi) = if wrong < unknown {
-            (wrong, unknown)
-        } else {
-            (unknown, wrong)
-        };
-        assert!(hi < lo * 4, "wrong={wrong:?} unknown={unknown:?}");
+        let wrong = params_of(&basic("alice", "wrong"));
+        let unknown = params_of(&basic("nobody", "wrong"));
+        assert_eq!(wrong, unknown);
         // The dummy is a real argon2id hash with the parameters user hashes use.
         let dummy = PasswordHash::new(&p.dummy_hash).unwrap();
         let real = hash_secret("x").unwrap();
@@ -472,6 +494,13 @@ mod tests {
         let argon2i = h.replacen("$argon2id$", "$argon2i$", 1);
         let i = format!("[[user]]\nusername=\"a\"\nhash=\"{argon2i}\"\n");
         assert!(UsersFile::parse(i.as_bytes()).is_err());
+        // A salt shorter than Argon2's 8-byte minimum ("YWJj" = 3 bytes).
+        let mut parts: Vec<&str> = h.split('$').collect();
+        let n = parts.len();
+        parts[n - 2] = "YWJj";
+        let short = parts.join("$");
+        let short = format!("[[user]]\nusername=\"a\"\nhash=\"{short}\"\n");
+        assert!(UsersFile::parse(short.as_bytes()).is_err());
         // Syntactically PHC but incomplete or invalid argon2id hashes.
         let (prefix, _) = h.rsplit_once('$').unwrap();
         let (no_salt, _) = prefix.rsplit_once('$').unwrap();

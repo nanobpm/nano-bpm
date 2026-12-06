@@ -142,6 +142,21 @@ fn expensive_permits() -> Arc<tokio::sync::Semaphore> {
     .clone()
 }
 
+/// `503` with `Retry-After` when every password-verification slot is busy.
+fn overloaded() -> Response {
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "error": "overloaded",
+            "detail": "too many concurrent credential verifications; retry shortly",
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    resp
+}
+
 fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -173,9 +188,11 @@ async fn gate_layer(
     };
     let verdict = if expensive {
         // Password hashing must not run on an async worker: offload it to the
-        // blocking pool, bounded by a semaphore.
-        let Ok(permit) = expensive_permits().acquire_owned().await else {
-            return unauthorized(&gate.challenges());
+        // blocking pool, bounded by a semaphore. Admission is bounded too: no
+        // free permit means shed load now (503) rather than queue the request
+        // (and its connection) without limit.
+        let Ok(permit) = expensive_permits().try_acquire_owned() else {
+            return overloaded();
         };
         let headers = req.headers().clone();
         let method = req.method().clone();
@@ -254,5 +271,12 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(got, vec!["Bearer"]);
+    }
+
+    #[test]
+    fn overloaded_is_503_with_retry_after() {
+        let resp = overloaded();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
     }
 }
