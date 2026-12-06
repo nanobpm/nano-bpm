@@ -108,6 +108,7 @@ pub fn group_alive(pgid: u32) -> bool {
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let pid = self.child.id();
         #[cfg(unix)]
         // SAFETY: the server is a process-group leader (`process_group(0)`) and
