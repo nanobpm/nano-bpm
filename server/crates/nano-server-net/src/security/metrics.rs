@@ -47,9 +47,8 @@ pub fn record_success(principal: &Principal) {
         e.2 = e.2.saturating_add(1);
         return;
     }
-    let provider = capped(
-        distinct(c.success.iter().map(|e| e.0.as_str())),
-        MAX_PROVIDER_SERIES,
+    let provider = provider_label(
+        c.success.iter().map(|e| e.0.as_str()),
         &principal.provider,
     );
     let id = capped(c.success.len(), MAX_PRINCIPAL_SERIES, &principal.id);
@@ -67,15 +66,7 @@ pub fn record_success(principal: &Principal) {
 /// Counts one failed authentication.
 pub fn record_failure(provider: &str, reason: AuthFailureReason) {
     let mut c = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
-    let provider = if c.failure.iter().any(|e| e.0 == provider) {
-        provider.to_string()
-    } else {
-        capped(
-            distinct(c.failure.iter().map(|e| e.0.as_str())),
-            MAX_PROVIDER_SERIES,
-            provider,
-        )
-    };
+    let provider = provider_label(c.failure.iter().map(|e| e.0.as_str()), provider);
     if let Some(e) = c
         .failure
         .iter_mut()
@@ -87,14 +78,20 @@ pub fn record_failure(provider: &str, reason: AuthFailureReason) {
     }
 }
 
-fn distinct<'a>(it: impl Iterator<Item = &'a str>) -> usize {
+/// The provider label for `provider`: an already-tracked provider keeps its
+/// own name even once the cap is reached (only a *new* provider past the cap
+/// folds into [`OTHER`]), so a known provider's counts are never misattributed.
+fn provider_label<'a>(existing: impl Iterator<Item = &'a str>, provider: &str) -> String {
     let mut seen: Vec<&str> = Vec::new();
-    for s in it {
+    for s in existing {
+        if s == provider {
+            return provider.to_string();
+        }
         if !seen.contains(&s) {
             seen.push(s);
         }
     }
-    seen.len()
+    capped(seen.len(), MAX_PROVIDER_SERIES, provider)
 }
 
 fn escape(v: &str) -> String {
@@ -136,6 +133,16 @@ pub fn render() -> String {
 mod tests {
     use super::*;
     use crate::security::PrincipalKind;
+
+    #[test]
+    fn known_provider_keeps_its_label_at_the_cap() {
+        let mut existing: Vec<String> = (0..MAX_PROVIDER_SERIES).map(|i| format!("p{i}")).collect();
+        existing.push(OTHER.to_string());
+        let it = || existing.iter().map(String::as_str);
+        assert_eq!(provider_label(it(), "p3"), "p3");
+        assert_eq!(provider_label(it(), "new"), OTHER);
+        assert_eq!(provider_label(std::iter::empty(), "new"), "new");
+    }
 
     #[test]
     fn principal_series_are_bounded() {
