@@ -116,7 +116,8 @@ impl ClusterSecretSet {
 /// ```
 ///
 /// with blank lines and `#` comment lines allowed. Values are double-quoted
-/// basic strings without escapes (no `"` or `\`). `current` is required and
+/// basic strings of visible ASCII (0x21..=0x7E) without `"` or `\`, so
+/// every value round-trips through the cluster-secret HTTP header. `current` is required and
 /// non-empty; each key appears at most once. The error never quotes the file.
 pub fn parse_secret_file(bytes: &[u8]) -> Result<ClusterSecretSet, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
@@ -135,9 +136,18 @@ pub fn parse_secret_file(bytes: &[u8]) -> Result<ClusterSecretSet, String> {
         let inner = value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
-            .filter(|v| !v.contains('"') && !v.contains('\\'))
+            .filter(|v| {
+                // Header-safe: visible ASCII only, so the secret round-trips
+                // through the cluster-secret HTTP header (no NUL/control,
+                // space or non-ASCII byte that dialing or `to_str` rejects).
+                v.bytes()
+                    .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+            })
             .ok_or_else(|| {
-                format!("line {lineno}: value must be a double-quoted string without escapes")
+                format!(
+                    "line {lineno}: value must be a double-quoted string of visible ASCII \
+                     without `\"`, `\\` or spaces"
+                )
             })?;
         let slot = match key.trim() {
             "current" => &mut current,
@@ -369,6 +379,12 @@ mod tests {
             b"previous = \"a-secret-value\"\n",
             b"a-secret-value\n",
             b"\xff\xfe",
+            b"current = \"a-secret-value\x00\"\n",
+            b"current = \"a-secret-value\x07\"\n",
+            b"current = \"a-secret-value\tx\"\n",
+            b"current = \"a-secret-value x\"\n",
+            "current = \"a-secret-value\u{e9}\"\n".as_bytes(),
+            b"current = \"ok\"\nnext = \"a-secret-value\x01\"\n",
         ] {
             let err = parse_secret_file(bad).unwrap_err();
             assert!(!err.contains("a-secret-value"), "{err}");
@@ -382,7 +398,7 @@ mod tests {
         use super::parse_secret_file;
         for ok in [
             "current = \"c\"\n",
-            "  current=\"c-1 2\"  \n# x\nnext = \"n\"\n",
+            "  current=\"c-1_2\"  \n# x\nnext = \"n\"\n",
             "next = \"n\"\ncurrent = \"c\"\n",
         ] {
             let ours = parse_secret_file(ok.as_bytes()).unwrap();
