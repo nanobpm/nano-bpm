@@ -45,10 +45,14 @@ nanobpm security hash --kind token < new-token
 # sha256:…
 ```
 
-A token must be sendable as `Authorization: Bearer <token>`: the hash command
-(and `NANOBPM_API_TOKEN`) accept only the RFC 6750 token68 characters
-`A-Z a-z 0-9 - . _ ~ + /`, optionally followed by trailing `=`, with no
-whitespace or control characters, and refuse anything else.
+A token must be sendable as `Authorization: Bearer <token>`. Two rules apply:
+
+- **New tokens** (the hash command): only the RFC 6750 token68 characters
+  `A-Z a-z 0-9 - . _ ~ + /`, optionally followed by trailing `=`. Anything
+  else is refused.
+- **`NANOBPM_API_TOKEN`** (legacy env token): for compatibility it accepts any
+  visible ASCII (`0x21`-`0x7E`, e.g. `!` and `:` too), but no whitespace,
+  control or non-ASCII characters.
 
 `new-token` holds the plain token, so it is created owner-only (`umask 077`)
 and other local users cannot read it. Hand it to the client through your secret
@@ -99,4 +103,7 @@ changes apply within that period, without a restart:
 
 To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
 that holds the hash of the current env token, configure the file and restart
-once. Then rotate as above.
+once. Then rotate as above. If the env token is not token68 (it contains, say,
+`!` or `:`), the hash command refuses it: compute the hash directly instead
+(`printf %s "$NANOBPM_API_TOKEN" | sha256sum`, prefixed with `sha256:`), or
+rotate straight to a new token68 token.
