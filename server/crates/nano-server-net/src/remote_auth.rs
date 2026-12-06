@@ -204,7 +204,15 @@ pub(crate) fn origin_permits_loopback(allowed_origins: &[String], headers: &Head
     };
     let origin = origin.trim().trim_end_matches('/');
     let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or(origin);
-    authority_is_loopback(authority) || allowed_origins.iter().any(|o| o == "*" || o == origin)
+    authority_is_loopback(authority) || origin_is_allow_listed(allowed_origins, origin)
+}
+
+/// Whether a normalised `origin` (trimmed, no trailing `/`) is in the
+/// operator's CORS allow-list (`NANOBPM_CORS_ORIGINS`; `*` = any). The one
+/// matcher every provider uses, so the allow-list means the same thing
+/// everywhere.
+pub(crate) fn origin_is_allow_listed(allowed_origins: &[String], origin: &str) -> bool {
+    allowed_origins.iter().any(|o| o == "*" || o == origin)
 }
 
 /// What [`decide`] concluded about one request.

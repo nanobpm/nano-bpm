@@ -36,7 +36,7 @@ pub fn build_providers(
         inputs.api_token_env.as_deref(),
     )?;
     let oidc = oidc::from_config(&cfg.oidc, files)?;
-    let basic = basic::from_config(&cfg.basic, files)?;
+    let basic = basic::from_config(&cfg.basic, files, &inputs.loopback.allowed_origins)?;
 
     let order = cfg.provider_order();
     for (name, configured) in [

@@ -126,6 +126,10 @@ pub struct BasicProvider {
     /// The password verifier (always [`verify`] in production; a test spy
     /// counts invocations deterministically instead of timing them).
     verifier: fn(&str, &[u8]) -> bool,
+    /// Browser origins the operator allowed cross-origin
+    /// (`NANOBPM_CORS_ORIGINS`; `*` = any), the same list the loopback
+    /// provider honours. A Basic request from such an origin is admitted.
+    allowed_origins: Vec<String>,
 }
 
 /// Fixed salt for the dummy hash. It protects nothing (no real password is
@@ -144,7 +148,16 @@ impl BasicProvider {
             store,
             dummy_hash,
             verifier: verify,
+            allowed_origins: Vec::new(),
         })
+    }
+
+    /// Admits Basic-authenticated requests from these operator-allowed
+    /// cross-origin browser origins (`NANOBPM_CORS_ORIGINS`).
+    #[must_use]
+    pub fn with_allowed_origins(mut self, allowed_origins: Vec<String>) -> Self {
+        self.allowed_origins = allowed_origins;
+        self
     }
 
     fn reject(reason: AuthFailureReason) -> Option<Result<Principal, AuthError>> {
@@ -294,7 +307,7 @@ impl AuthProvider for BasicProvider {
         let Some((username, password)) = parse_basic(value)? else {
             return Self::reject(AuthFailureReason::Malformed);
         };
-        if !browser_origin_permitted(req) {
+        if !browser_origin_permitted(req, &self.allowed_origins) {
             return Self::reject(AuthFailureReason::InvalidCredential);
         }
         let user = self.store.find(&username);
@@ -329,10 +342,23 @@ impl AuthProvider for BasicProvider {
 ///   authority equals the request's `Host` (or `:authority`), and whose scheme
 ///   matches `X-Forwarded-Proto` when a TLS-terminating proxy sets it.
 ///
+/// An `Origin` in the operator's CORS allow-list (`allowed_origins`,
+/// `NANOBPM_CORS_ORIGINS`; `*` = any) is admitted whatever its
+/// `Sec-Fetch-Site`: the operator explicitly trusts that browser app.
+///
 /// Native clients send neither header and are unaffected; anything
 /// unreadable fails closed.
-fn browser_origin_permitted(req: &RequestParts<'_>) -> bool {
+fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: &[String]) -> bool {
     use axum::http::header;
+    if let Some(origin) = req.headers.get(header::ORIGIN) {
+        let Ok(origin) = origin.to_str() else {
+            return false;
+        };
+        let origin = origin.trim().trim_end_matches('/');
+        if crate::remote_auth::origin_is_allow_listed(allowed_origins, origin) {
+            return true;
+        }
+    }
     if let Some(site) = req.headers.get("sec-fetch-site") {
         let Ok(site) = site.to_str() else {
             return false;
@@ -377,13 +403,16 @@ fn browser_origin_permitted(req: &RequestParts<'_>) -> bool {
 pub fn from_config(
     section: &BasicSection,
     files: &WatchedFileFactory,
+    allowed_origins: &[String],
 ) -> Result<Option<Arc<BasicProvider>>, ConfigError> {
     let Some(path) = &section.file else {
         return Ok(None);
     };
     let file = files.watch(path.clone(), UsersFile::parse)?;
     let store: Arc<dyn UserStore> = Arc::new(FileUserStore { file });
-    Ok(Some(Arc::new(BasicProvider::new(store)?)))
+    Ok(Some(Arc::new(
+        BasicProvider::new(store)?.with_allowed_origins(allowed_origins.to_vec()),
+    )))
 }
 
 /// Hashes a password for the users file (`security hash --kind password`):
@@ -553,6 +582,38 @@ mod tests {
                 .is_ok()
         );
         assert!(ws_auth(&p, &[host]).unwrap().is_ok());
+    }
+
+    #[test]
+    fn cors_allow_listed_origin_is_admitted() {
+        let host = ("host", "engine.example:8080");
+        let cross = [
+            host,
+            ("origin", "https://app.example"),
+            ("sec-fetch-site", "cross-site"),
+        ];
+        let listed = provider("s3cret").with_allowed_origins(vec!["https://app.example".into()]);
+        assert!(ws_auth(&listed, &cross).unwrap().is_ok());
+        // Trailing slash normalises; an unlisted origin is still refused.
+        let slash = [host, ("origin", "https://app.example/")];
+        assert!(ws_auth(&listed, &slash).unwrap().is_ok());
+        let other = [host, ("origin", "https://evil.example")];
+        assert!(ws_auth(&listed, &other).unwrap().is_err());
+        // An allow-listed origin does not excuse a bad password.
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", basic("alice", "wrong").parse().unwrap());
+        headers.insert("origin", "https://app.example".parse().unwrap());
+        assert!(
+            listed
+                .authenticate(&RequestParts::new(&headers, None, "/", None))
+                .unwrap()
+                .is_err()
+        );
+        // `*` (an explicit operator choice) admits any origin.
+        let any = provider("s3cret").with_allowed_origins(vec!["*".into()]);
+        assert!(ws_auth(&any, &other).unwrap().is_ok());
+        // Without an allow-list the same request is refused.
+        assert!(ws_auth(&provider("s3cret"), &cross).unwrap().is_err());
     }
 
     #[test]
@@ -746,12 +807,16 @@ mod tests {
     #[test]
     fn from_config_seam() {
         let f = WatchedFileFactory::new(Duration::from_millis(20));
-        assert!(from_config(&BasicSection::default(), &f).unwrap().is_none());
+        assert!(
+            from_config(&BasicSection::default(), &f, &[])
+                .unwrap()
+                .is_none()
+        );
         let missing = BasicSection {
             file: Some("/nonexistent/users.toml".into()),
         };
         assert!(matches!(
-            from_config(&missing, &f).unwrap_err(),
+            from_config(&missing, &f, &[]).unwrap_err(),
             ConfigError::File { .. }
         ));
     }
@@ -767,7 +832,7 @@ mod tests {
         let section = BasicSection {
             file: Some(path.clone()),
         };
-        let p = from_config(&section, &f).unwrap().unwrap();
+        let p = from_config(&section, &f, &[]).unwrap().unwrap();
         assert!(
             auth(&p, Some(&basic("alice", "old-password")))
                 .unwrap()
