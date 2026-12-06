@@ -758,7 +758,7 @@ fn median(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
         .iter()
         .map(|v| want_num(v, "median"))
         .collect::<Result<_, _>>()?;
-    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    nums.sort_by(f64::total_cmp);
     let mid = nums.len() / 2;
     Ok(match (nums.len() % 2 == 1, mid.checked_sub(1)) {
         (true, _) => nums.get(mid).copied().map_or(FeelVal::Null, FeelVal::num),
@@ -881,34 +881,71 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
 }
 
 fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
-    let mut list = want_list(&arg(args, 0), "sort")?;
-    match args.get(1) {
+    let list = want_list(&arg(args, 0), "sort")?;
+    let sorted = match args.get(1) {
         Some(FeelVal::Function(f)) => {
             let f = f.clone();
-            let mut cmp_err = None;
-            list.sort_by(|a, b| {
-                if cmp_err.is_some() {
-                    return std::cmp::Ordering::Equal;
+            merge_sort(list, |a, b| {
+                // The comparator receives deep copies of both items: charge
+                // them, whether or not the body reads them (#2390).
+                ctx.budget.charge_copy(a)?;
+                ctx.budget.charge_copy(b)?;
+                let r = super::eval::apply(&f, vec![a.clone(), b.clone()], ctx)?;
+                Ok(matches!(r, FeelVal::Bool(true)))
+            })?
+        }
+        _ => merge_sort(list, |a, b| {
+            // A comparison costs a step plus the bytes a string compare may
+            // scan (#2390).
+            let scan = match (a, b) {
+                (FeelVal::Str(x), FeelVal::Str(y)) => x.len().min(y.len()),
+                _ => 0,
+            };
+            ctx.budget.work(scan.saturating_add(1))?;
+            Ok(super::eval::compare(a, b) == Some(std::cmp::Ordering::Less))
+        })?,
+    };
+    Ok(FeelVal::List(sorted))
+}
+
+/// A stable, bottom-up merge sort driven by a fallible "`a` sorts before `b`"
+/// predicate. Unlike `slice::sort_by` it is total for any predicate (a FEEL
+/// comparator need not be a total order, and `sort_by` may panic on one), and
+/// it stops at the first error, so a budget error aborts the sort at once
+/// (#2390).
+fn merge_sort<F>(items: Vec<FeelVal>, mut before: F) -> Result<Vec<FeelVal>, FeelError>
+where
+    F: FnMut(&FeelVal, &FeelVal) -> Result<bool, FeelError>,
+{
+    let mut runs: Vec<Vec<FeelVal>> = items.into_iter().map(|v| vec![v]).collect();
+    while runs.len() > 1 {
+        let mut merged = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut it = runs.into_iter();
+        while let Some(left) = it.next() {
+            let Some(right) = it.next() else {
+                merged.push(left);
+                break;
+            };
+            let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
+            let mut l = left.into_iter().peekable();
+            let mut r = right.into_iter().peekable();
+            loop {
+                let take_right = match (l.peek(), r.peek()) {
+                    (Some(a), Some(b)) => before(b, a)?,
+                    (Some(_), None) => false,
+                    (None, Some(_)) => true,
+                    (None, None) => break,
+                };
+                let next = if take_right { r.next() } else { l.next() };
+                if let Some(v) = next {
+                    out.push(v);
                 }
-                match super::eval::apply(&f, vec![a.clone(), b.clone()], ctx) {
-                    Ok(FeelVal::Bool(true)) => std::cmp::Ordering::Less,
-                    Ok(FeelVal::Bool(false)) => std::cmp::Ordering::Greater,
-                    Ok(_) => std::cmp::Ordering::Equal,
-                    Err(e) => {
-                        cmp_err = Some(e);
-                        std::cmp::Ordering::Equal
-                    }
-                }
-            });
-            if let Some(e) = cmp_err {
-                return Err(e);
             }
+            merged.push(out);
         }
-        _ => {
-            list.sort_by(|a, b| super::eval::compare(a, b).unwrap_or(std::cmp::Ordering::Equal));
-        }
+        runs = merged;
     }
-    Ok(FeelVal::List(list))
+    Ok(runs.into_iter().next().unwrap_or_default())
 }
 
 fn partition(args: &[FeelVal]) -> Result<FeelVal, FeelError> {

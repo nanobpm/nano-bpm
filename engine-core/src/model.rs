@@ -32,6 +32,16 @@ pub type ElementId = String;
 /// log/state types that embed a `Value` keep compiling despite the `f64` payload.
 /// This is sound because the evaluator never produces `NaN` (FEEL maps invalid
 /// arithmetic to `Null`), so reflexivity holds for every value we actually store.
+/// The deepest [`Value`] the engine stores (#2390). Every stored value is
+/// journaled and snapshotted as JSON, and the decoder refuses input nested
+/// past serde_json's recursion limit (128). A value level costs two JSON
+/// levels in the externally tagged encoding (`{"List":[`), plus the record
+/// and state framing around it, so a deeper value would be written and then
+/// fail replay. Every way a value enters the engine is held to this bound:
+/// command payloads (checked before planning) and FEEL results (checked at
+/// the FEEL API boundary).
+pub const MAX_STORED_VALUE_DEPTH: usize = 48;
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
@@ -61,6 +71,27 @@ impl Value {
             Value::Double(d) => Some(*d),
             _ => None,
         }
+    }
+
+    /// Whether this value nests deeper than `max` levels (a scalar is depth
+    /// 1, each enclosing list or context adds one). Iterative, with an
+    /// explicit stack that stops once `max` is passed, so the check itself
+    /// can neither overflow the stack nor walk more than the allowed depth
+    /// (#2390).
+    pub fn depth_exceeds(&self, max: usize) -> bool {
+        let mut stack: Vec<(&Value, usize)> = vec![(self, 1)];
+        while let Some((v, depth)) = stack.pop() {
+            if depth > max {
+                return true;
+            }
+            let next = depth.saturating_add(1);
+            match v {
+                Value::List(items) => stack.extend(items.iter().map(|i| (i, next))),
+                Value::Map(entries) => stack.extend(entries.values().map(|i| (i, next))),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// A cheap O(n) estimate of this value's heap payload in bytes. Counts string

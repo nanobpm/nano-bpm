@@ -57,7 +57,7 @@ use crate::model::Value;
 /// A single leading `=` (the Zeebe FEEL marker) is stripped so callers can pass
 /// the raw model attribute (`=amount > 10`, `=jobType`) directly.
 pub fn eval(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<Value, FeelError> {
-    Ok(evaluate(expr, ctx)?.into_value())
+    evaluate(expr, ctx)?.into_stored_value()
 }
 
 /// Evaluates a FEEL expression, returning the [`Value`] **and** the Zeebe
@@ -78,7 +78,7 @@ pub(crate) fn eval_typed(
         value::FeelVal::List(items) => items.iter().map(feel_kind).collect(),
         _ => Vec::new(),
     };
-    Ok((v.into_value(), kind, item_kinds))
+    Ok((v.into_stored_value()?, kind, item_kinds))
 }
 
 /// The Zeebe `ResultType` name of a native FEEL value.
@@ -594,7 +594,7 @@ pub fn eval_with_provenance(
     let src = strip_marker(expr);
     let tokens = lexer::tokenize(src)?;
     let node = parser::parse(tokens)?;
-    let value = eval::evaluate(&node, ctx)?.into_value();
+    let value = eval::evaluate(&node, ctx)?.into_stored_value()?;
 
     let trusted: BTreeSet<String> = trusted_roots.into_iter().collect();
     // Trusted attribution is an occurrence MULTISET, reconciled against the

@@ -176,6 +176,7 @@ impl EngineError {
             | E::AgentInstanceAlreadyCompleted { .. }
             | E::AgentInstanceLimitExceeded { .. }
             | E::BusinessIdInvalid { .. }
+            | E::ValueTooDeep { .. }
             | E::TaskListenerJobWithVariables { .. }
             | E::TaskListenerDenyWithCorrections { .. }
             | E::TaskListenerDenyNotSupported { .. }

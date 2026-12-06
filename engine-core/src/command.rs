@@ -2039,6 +2039,128 @@ impl Command {
         }
     }
 
+    /// Visits every runtime [`Value`] this command carries (variables,
+    /// instruction variables, cluster-variable values and metadata). The
+    /// match is exhaustive with no catch-all, so a new variant must decide
+    /// here whether it carries values — the input-bounds check
+    /// ([`Command::payload_value_too_deep`]) cannot silently miss it (#2390).
+    pub fn for_each_value(&self, f: &mut dyn FnMut(&Value)) {
+        let vars = |variables: &BTreeMap<String, Value>, f: &mut dyn FnMut(&Value)| {
+            for v in variables.values() {
+                f(v);
+            }
+        };
+        match self {
+            Command::CreateInstance { variables, .. }
+            | Command::EvaluateDecision { variables, .. }
+            | Command::CompleteJob { variables, .. }
+            | Command::CompleteUserTask { variables, .. }
+            | Command::ThrowJobError { variables, .. }
+            | Command::SetVariables { variables, .. }
+            | Command::CorrelateMessage { variables, .. }
+            | Command::BroadcastSignal { variables, .. }
+            | Command::EvaluateConditionalStartEvents { variables, .. }
+            | Command::CorrelateMessageSubscription { variables, .. }
+            | Command::DispatchStartInstance { variables, .. } => vars(variables, f),
+            Command::CreateClusterVariable {
+                value, metadata, ..
+            }
+            | Command::UpdateClusterVariable {
+                value, metadata, ..
+            } => {
+                f(value);
+                vars(metadata, f);
+            }
+            Command::ModifyInstance {
+                activate_instructions,
+                move_instructions,
+                ..
+            } => {
+                for a in activate_instructions {
+                    vars(&a.variables, f);
+                    for vi in &a.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+                for m in move_instructions {
+                    for vi in &m.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+            }
+            Command::ActivateAdHocActivities {
+                activate_elements, ..
+            } => {
+                for a in activate_elements {
+                    vars(&a.variables, f);
+                }
+            }
+            // No runtime values: definitions and deployment records (bounded
+            // by the install frame cap), keys, names, flags and job/agent
+            // metadata.
+            Command::DeployProcess { .. }
+            | Command::DeployResources { .. }
+            | Command::DeployDecisionRequirements { .. }
+            | Command::DeployForms { .. }
+            | Command::DeployGenericResources { .. }
+            | Command::DeployBundle { .. }
+            | Command::DeleteDecisionInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
+            | Command::DeleteClusterVariable { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+            | Command::ExpireJobs { .. }
+            | Command::ExpireJobsByDurability { .. }
+            | Command::TriggerTimers { .. }
+            | Command::FailJob { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJob { .. }
+            | Command::ResolveIncident { .. }
+            | Command::OpenMessageSubscription { .. }
+            | Command::AcknowledgeMessageCorrelation { .. }
+            | Command::ResumeMessageSubscription { .. }
+            | Command::ConfirmMessageSubscriptionResume { .. }
+            | Command::SettleMessageCorrelationReceipt { .. }
+            | Command::CloseMessageSubscription { .. }
+            | Command::CancelInstance { .. }
+            | Command::SuspendInstance { .. }
+            | Command::ResumeInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
+            | Command::MigrateInstance { .. }
+            | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
+            | Command::CreateAgentInstance { .. }
+            | Command::UpdateAgentInstance { .. }
+            | Command::CompleteAgentInstance { .. }
+            | Command::QuarantineOffheapOrphan { .. }
+            | Command::QuarantineColdOrphan { .. }
+            | Command::SetLenientCompletion { .. }
+            | Command::ActivateDeploymentInstallStaging { .. }
+            | Command::RecoverStrandedCompletions { .. } => {}
+        }
+    }
+
+    /// Whether any value this command carries nests deeper than
+    /// [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390).
+    pub fn payload_value_too_deep(&self) -> bool {
+        let mut too_deep = false;
+        self.for_each_value(&mut |v| {
+            too_deep = too_deep || v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH);
+        });
+        too_deep
+    }
+
     /// A cheap upper-ish estimate of this command's serialized payload size in
     /// bytes, dominated by any carried `variables` map. Used by the Raft propose
     /// batcher to bound a coalesced log entry by bytes (not just command count):

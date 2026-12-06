@@ -169,6 +169,14 @@ impl Engine {
         now: u64,
         terminal_deadlines: Option<&BTreeMap<Key, u64>>,
     ) -> Result<(Vec<Event>, VecDeque<Step>), EngineError> {
+        // A value nested past the stored-depth bound would be journaled and
+        // then fail to decode on replay: refuse it before anything runs
+        // (#2390).
+        if command.payload_value_too_deep() {
+            return Err(EngineError::ValueTooDeep {
+                max: crate::model::MAX_STORED_VALUE_DEPTH,
+            });
+        }
         self.terminal_deadline_stamps.clear();
         if let Some(stamps) = terminal_deadlines {
             self.terminal_deadline_stamps

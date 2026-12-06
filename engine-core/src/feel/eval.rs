@@ -335,6 +335,14 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Refuses an expression source longer than the element budget before it is
+/// lexed, so an oversized expression costs no more than an evaluation may
+/// allocate (#2390).
+pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
+    let mut budget = Budget::default();
+    budget.charge(src.len())
+}
+
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);

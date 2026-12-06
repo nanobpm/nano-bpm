@@ -640,3 +640,87 @@ fn failed_regex_compilation_is_charged_even_when_suppressed() {
         assert!(e.contains("budget") || e.contains("steps"), "{f}: {e}");
     }
 }
+
+// --- #2390 budget audit: one adversarial test per gap closed. ---
+
+/// Elapsed wall time of an evaluation, as a coarse guard that a pathological
+/// input fails fast instead of running unbounded uncharged work.
+fn timed(expr: &'static str, vars: BTreeMap<String, Value>) -> (Result<Value, FeelError>, u128) {
+    on_worker_stack(move || {
+        let t = std::time::Instant::now();
+        let r = eval(expr, &vars);
+        (r, t.elapsed().as_millis())
+    })
+}
+
+#[test]
+fn sort_comparator_arguments_are_charged_to_the_element_budget() {
+    // Each comparison hands deep copies of both items to the lambda; those
+    // copies must be charged, not only the ones the body happens to read.
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..5_000).map(Value::Int).collect()),
+    );
+    let (r, _) = timed(
+        "sort(for i in 1..1000 return x, function(a, b) true)",
+        vars,
+    );
+    let err = r.unwrap_err().0;
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn sort_with_a_non_total_order_never_panics() {
+    // `sort_by` may panic on a comparator that is not a total order; FEEL
+    // hands user comparators and mixed-type lists to it (#2390).
+    let items: Vec<String> = (0..2000).map(|i| ((i * 7919) % 2000).to_string()).collect();
+    let list = items.join(", ");
+    for expr in [
+        format!("sort([{list}], function(a, b) true)"),
+        format!("sort([{list}], function(a, b) a < b or b > 1500)"),
+        format!(
+            "sort([{}])",
+            (0..2000)
+                .map(|i| if i % 2 == 0 { i.to_string() } else { format!("\"{i}\"") })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let r = std::panic::catch_unwind(|| run(expr.clone()));
+        assert!(r.is_ok(), "panicked: {expr}");
+    }
+}
+
+#[test]
+fn sort_default_comparisons_are_charged_to_the_step_budget() {
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_string(), Value::Str("a".repeat(4_000)));
+    let (r, _) = timed("sort(for i in 1..1000 return s + string(i))", vars);
+    let err = r.unwrap_err().0;
+    assert!(err.contains("steps"), "{err}");
+}
+
+#[test]
+fn time_offset_parsing_is_linear_in_the_input() {
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "t".to_string(),
+        Value::Str(format!("00:00:00{}", "-".repeat(1_000_000))),
+    );
+    let (r, ms) = timed("time(t)", vars.clone());
+    assert!(matches!(r, Ok(Value::Null)) || r.is_err(), "{r:?}");
+    assert!(ms < 500, "time() took {ms} ms");
+    let (r, ms) = timed("date and time(\"2024-01-01T\" + t)", vars);
+    assert!(matches!(r, Ok(Value::Null)) || r.is_err(), "{r:?}");
+    assert!(ms < 500, "date and time() took {ms} ms");
+}
+
+#[test]
+fn expression_source_is_charged_to_the_element_budget() {
+    // Lexing and parsing run before the evaluation budget exists; the source
+    // length must still be bounded by it.
+    let expr = "1 ".repeat(MAX_EVAL_ELEMENTS as usize / 2 + 1);
+    let err = err_of(expr);
+    assert!(err.contains("allocated elements"), "{err}");
+}

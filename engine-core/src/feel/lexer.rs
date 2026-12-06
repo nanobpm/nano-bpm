@@ -32,6 +32,10 @@ pub enum Tok {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, FeelError> {
+    // Every FEEL entry point lexes first, before the evaluation budget
+    // exists: bound the source by the element budget here, once, so no
+    // caller can skip it (#2390).
+    super::eval::check_source_len(src)?;
     let chars: Vec<char> = src.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;

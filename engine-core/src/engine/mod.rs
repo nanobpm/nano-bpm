@@ -876,6 +876,10 @@ pub enum EngineError {
     /// (1..=[`BUSINESS_ID_MAX_CHARS`] characters) — 400. Enforced in the
     /// engine so every surface (REST, Falcon, wasm) shares one check.
     BusinessIdInvalid { chars: usize },
+    /// A command carried a value nested deeper than
+    /// [`crate::model::MAX_STORED_VALUE_DEPTH`] — 400. Such a value would be
+    /// journaled and then fail to decode on replay (#2390).
+    ValueTooDeep { max: usize },
     /// `CompleteJob` tried to assign a business id differing from the one the
     /// instance already carries; assignment is single and irreversible (409).
     BusinessIdAlreadyAssigned { instance_key: Key },
@@ -1491,6 +1495,10 @@ impl std::fmt::Display for EngineError {
                 f,
                 "invalid business id: must be 1 to {BUSINESS_ID_MAX_CHARS} characters, got {chars}"
             ),
+            EngineError::ValueTooDeep { max } => write!(
+                f,
+                "invalid variables: a value nests deeper than the maximum of {max} levels"
+            ),
             EngineError::BusinessIdAlreadyAssigned { instance_key } => write!(
                 f,
                 "cannot assign a business id to process instance {instance_key}: it already has a different business id assigned"
@@ -1920,6 +1928,7 @@ impl EngineError {
             | EngineError::JobNotActivated { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }
+            | EngineError::ValueTooDeep { .. }
             | EngineError::BusinessIdAlreadyAssigned { .. }
             | EngineError::IncidentNotFound { .. }
             | EngineError::IncidentNotResolvable { .. }
