@@ -347,7 +347,16 @@ export function sqlitePath(
   root: string,
   opts?: { contained?: boolean },
 ): string {
-  let p = url.startsWith("file:") ? url.slice("file:".length) : url;
+  // Contained mode is how an Urban app reaches this gateway (issue #2369), so
+  // it normalises URLs the way the Urban toolkit's resolver does: strip a
+  // `sqlite:` or `file:` scheme and its optional `//`. Legacy mode keeps the
+  // historical `file:`-only stripping so existing embedded filenames open
+  // unchanged.
+  let p = opts?.contained
+    ? url.replace(/^(?:sqlite|file):(?:\/\/)?/, "")
+    : url.startsWith("file:")
+    ? url.slice("file:".length)
+    : url;
   if (p === "" || p === ":memory:") return ":memory:";
   while (p.startsWith("./")) p = p.slice(2);
   if (opts?.contained) return containedSqlitePath(url, p, root);

@@ -1597,9 +1597,14 @@ mod tests {
         let l = Arc::new(lease(&lim, &dir).unwrap());
         let started = dir.join("started");
         let mut cmd = tokio::process::Command::new("sh");
+        // The child stays alive behind an explicit release gate until
+        // retirement has returned, so scheduling delays cannot let it exit
+        // early and turn the WouldBlock assertion into a race.
+        let release = dir.join("release");
         cmd.arg("-c").arg(format!(
-            "touch '{}'; sleep 1; echo '{{}}'",
-            started.display()
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo '{{}}'",
+            started.display(),
+            release.display()
         ));
         let (lim2, l2) = (lim.clone(), l.clone());
         let op = tokio::spawn(async move {
@@ -1608,7 +1613,12 @@ mod tests {
             })
             .await
         });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let (lim3, d3) = (lim.clone(), dir.clone());
@@ -1621,6 +1631,7 @@ mod tests {
             matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "retirement proceeded under a running embedded gateway"
         );
+        std::fs::write(&release, b"").unwrap();
         let _ = op.await.unwrap();
         drop(retire_project_worker_blocking(&lim, &dir).unwrap());
     }

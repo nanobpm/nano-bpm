@@ -7,6 +7,7 @@
 // roundtrip (exec/query/tx/schema) against a temp manifest+db.
 
 import { test } from "node:test";
+import { statSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import {
   assertEquals,
@@ -105,6 +106,35 @@ test("sqlitePath contained mode refuses absolute, .. and symlink escapes", async
     assertEquals(sqlitePath("file:./app.db", root, { contained: true }), `${root}/app.db`);
     assertEquals(sqlitePath("file:./db/new/a.db", root, { contained: true }), `${root}/db/new/a.db`);
     assertEquals(sqlitePath(":memory:", root, { contained: true }), ":memory:");
+    // Urban URL forms (issue #2369): contained mode is the Urban path, so
+    // `sqlite:` / `file:` with an optional `//` open the in-tree database the
+    // Urban runtime uses — an existing one, not a new `sqlite:app.db` file.
+    await writeTextFile(`${root}/app.db`, "");
+    for (const url of ["sqlite:app.db", "sqlite:./app.db", "sqlite://app.db", "sqlite://./app.db", "file://./app.db"]) {
+      const got = sqlitePath(url, root, { contained: true });
+      assertEquals(got, `${root}/app.db`);
+      if (!statSync(got).isFile()) throw new Error(`${url} did not resolve to the existing database`);
+    }
+    for (const url of [`sqlite:${outside}/abs.db`, `sqlite://${outside}/abs.db`, `file://${outside}/abs.db`]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
+    for (const url of ["sqlite:../up.db", "sqlite://../up.db"]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
+    // Legacy mode keeps its historical filenames for `sqlite:` urls.
+    assertEquals(sqlitePath("sqlite:app.db", root), `${root}/sqlite:app.db`);
     // Legacy (default) mode is unchanged for the same urls.
     assertEquals(sqlitePath("file:../up.db", root), `${root}/../up.db`);
     assertEquals(sqlitePath("file:./linked/sym.db", root), `${root}/linked/sym.db`);

@@ -4245,7 +4245,7 @@ async fn pipe_data_gateway(
 /// `still_valid` is rechecked after the admission waits and immediately
 /// before spawning (issue #2369): a project deleted/renamed while this request
 /// was queued fails with [`DataError::NoProject`] and spawns nothing.
-async fn pipe_data_gateway_limited<G>(
+async fn pipe_data_gateway_limited<G: Send + 'static>(
     limiter: &DataGatewayLimiter,
     mut cmd: Command,
     request: &serde_json::Value,
@@ -4266,7 +4266,7 @@ async fn pipe_data_gateway_limited<G>(
     // exited (issue #2369): for a leased project it registers this op with the
     // project's worker slot, so a delete/rename drains (or fails closed on)
     // this in-flight gateway instead of moving the directory under it.
-    let Some(_hold) = admit() else {
+    let Some(hold) = admit() else {
         return Err(DataError::NoProject);
     };
 
@@ -4283,10 +4283,21 @@ async fn pipe_data_gateway_limited<G>(
 
     let body = serde_json::to_vec(request)
         .map_err(|e| DataError::Gateway(format!("serialize request: {e}")))?;
-    let mut child = cmd
+    let spawned = cmd
         .spawn()
         .map_err(|e| DataError::Gateway(format!("spawn data gateway: {e}")))?;
-    // Declared after `_permit`, so on cancellation (this future dropped) the
+    // The child and its lifecycle hold travel together (issue #2369): the
+    // hold is released only once the child is confirmed exited, even when
+    // this future is cancelled or the bounded reap below gives up — see
+    // [`HeldGatewayChild`].
+    let mut held = HeldGatewayChild {
+        child: Some(spawned),
+        hold: Some(hold),
+    };
+    let Some(child) = held.child.as_mut() else {
+        return Err(DataError::Gateway("data gateway child missing".into()));
+    };
+    // Declared after `_permit` and `held`, so on cancellation (this future dropped) the
     // tree is SIGKILLed *before* the permit is released. On Windows the guard
     // also owns the `Child` and the permit through the blocking `taskkill /T`
     // wait, so the wrapper cannot be reaped by `kill_on_drop` before taskkill
@@ -4300,7 +4311,7 @@ async fn pipe_data_gateway_limited<G>(
     // leader while still holding the permit.
     let res = tokio::time::timeout(
         limiter.timeout,
-        run_data_gateway_child(&mut child, stdin, stdout, stderr, body),
+        run_data_gateway_child(child, stdin, stdout, stderr, body),
     )
     .await;
     let out = match res {
@@ -4313,13 +4324,13 @@ async fn pipe_data_gateway_limited<G>(
             // stdin write error): the child may still be running, so kill the
             // whole tree and wait for the leader before releasing the slot —
             // the same cleanup the timeout arm performs.
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(e);
         }
         Err(_) => {
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(DataError::Gateway(format!(
                 "data gateway timed out after {:?}",
                 limiter.timeout
@@ -4327,6 +4338,53 @@ async fn pipe_data_gateway_limited<G>(
         }
     };
     parse_data_gateway_output(out)
+}
+
+/// Owns a spawned gateway child together with its project lifecycle hold
+/// (issue #2369). Dropping it while the child may still be alive — the caller
+/// was cancelled, or a bounded reap gave up — moves both into a background
+/// reaper that keeps killing and waiting until the child has exited, and only
+/// then releases the hold. A project retirement draining the hold therefore
+/// never observes the op as finished while its child still runs (it fails
+/// closed instead), on every platform: [`GatewayTreeGuard`]'s drop only
+/// signals the tree and never waits for exit.
+struct HeldGatewayChild<G: Send + 'static> {
+    child: Option<tokio::process::Child>,
+    hold: Option<G>,
+}
+
+impl<G: Send + 'static> Drop for HeldGatewayChild<G> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Already reaped (the normal path): release the hold at once.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let hold = self.hold.take();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to wait on (shutdown): best-effort kill only.
+            let _ = child.start_kill();
+            return;
+        };
+        rt.spawn(async move {
+            loop {
+                let _ = child.start_kill();
+                if tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait())
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tracing::error!(
+                    pid = ?child.id(),
+                    "data gateway: child still alive after kill; keeping its project hold"
+                );
+            }
+            drop(hold);
+        });
+    }
 }
 
 /// Kills a data gateway's whole process tree (group on Unix, `taskkill /T` on
@@ -12976,6 +13034,71 @@ mod tests {
                 "{op}"
             );
         }
+    }
+
+    /// #2369: cancelling an in-flight gateway op must not release its
+    /// project lifecycle hold until the child has exited — otherwise a
+    /// retirement observes zero waiters and moves the directory under a
+    /// still-running writer. The probe hold records, when dropped, whether the
+    /// child's pid is still present (alive or an unreaped zombie).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_gateway_keeps_hold_until_child_exits() {
+        struct Probe {
+            pidfile: PathBuf,
+            alive_at_drop: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let pid: i32 = std::fs::read_to_string(&self.pidfile)
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                    .unwrap_or(0);
+                // SAFETY: signal 0 only probes for the pid's existence.
+                let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+                *self.alive_at_drop.lock().unwrap() = Some(alive);
+            }
+        }
+        let dir = ext_app_dir("cancel-hold-2369");
+        let pidfile = dir.join("pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let alive_at_drop = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", pidfile.display()));
+        let (pf, ad) = (pidfile.clone(), alive_at_drop.clone());
+        let op = tokio::spawn(async move {
+            let limiter = DataGatewayLimiter::new(1, 0);
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                Some(Probe {
+                    pidfile: pf.clone(),
+                    alive_at_drop: ad.clone(),
+                })
+            })
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_to_string(&pidfile).map_or(true, |t| !t.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        op.abort();
+        let _ = op.await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let alive = loop {
+            if let Some(a) = *alive_at_drop.lock().unwrap() {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "hold never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            !alive,
+            "hold released while the cancelled gateway child still existed"
+        );
     }
 
     #[tokio::test]
