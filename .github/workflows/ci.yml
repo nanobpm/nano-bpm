@@ -526,6 +526,8 @@ jobs:
         run: node --test scripts/rust-toolchain-pin.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
+      - name: Codegen postprocess fails closed on infallible FromStr
+        run: node --test scripts/postprocess-infallible.test.mjs
       - name: Every Linux Rust job provisions mold (#1964)
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
