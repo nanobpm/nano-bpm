@@ -886,10 +886,7 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
 
 /// `median`'s sort under the #2390 bounds: charged per comparison like
 /// `sort`, and total (`f64::total_cmp`, merge sort).
-fn median_sort_bounded(
-    nums: Vec<f64>,
-    ctx: &mut super::eval::Ctx,
-) -> Result<Vec<f64>, FeelError> {
+fn median_sort_bounded(nums: Vec<f64>, ctx: &mut super::eval::Ctx) -> Result<Vec<f64>, FeelError> {
     ctx.budget.charge(sort_scratch(nums.len()))?;
     merge_sort(nums, |a, b| {
         ctx.budget.work(1)?;

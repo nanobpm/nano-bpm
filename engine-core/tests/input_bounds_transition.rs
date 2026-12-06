@@ -140,10 +140,7 @@ fn incident_count(events: &[Event]) -> usize {
 fn legacy_entries_apply_identically_on_old_and_new_replicas() {
     let (old, new) = on_worker_stack(|| {
         let log = marked(InputBounds::Legacy);
-        (
-            replay(&log, Some(InputBounds::Legacy)),
-            replay(&log, None),
-        )
+        (replay(&log, Some(InputBounds::Legacy)), replay(&log, None))
     });
     assert_eq!(old, new);
     // And they keep the previous release's outcomes: every command succeeds
@@ -160,10 +157,7 @@ fn legacy_entries_apply_identically_on_old_and_new_replicas() {
 fn bounded_entries_apply_the_new_limits() {
     let (a, b) = on_worker_stack(|| {
         let log = marked(InputBounds::Bounded);
-        (
-            replay(&log, None),
-            replay(&log, Some(InputBounds::Bounded)),
-        )
+        (replay(&log, None), replay(&log, Some(InputBounds::Bounded)))
     });
     assert_eq!(a, b);
     let incidents: Vec<usize> = a[4..7]

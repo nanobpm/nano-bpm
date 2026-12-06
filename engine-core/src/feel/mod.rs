@@ -47,8 +47,8 @@ mod bounds_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use env::{with_env, with_host_env, EvalEnv};
 pub(crate) use env::bounded;
+pub use env::{with_env, with_host_env, EvalEnv};
 pub use error::FeelError;
 
 use crate::model::Value;
