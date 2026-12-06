@@ -540,14 +540,11 @@ mod tests {
     #[test]
     fn every_stub_refuses_startup_naming_its_key() {
         let files = WatchedFileFactory::default();
-        for (toml, key) in [(
-            "[security.static-tokens]\nfile = \"/t\"\n",
-            "security.static-tokens.file",
-        )] {
-            let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
-            assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
-            assert!(err.to_string().contains(key));
-        }
+        let toml = "[security.static-tokens]\nfile = \"/t\"\n";
+        let key = "security.static-tokens.file";
+        let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
+        assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
+        assert!(err.to_string().contains(key));
     }
 
     #[test]
