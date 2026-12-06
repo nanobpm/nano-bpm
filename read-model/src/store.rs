@@ -6043,7 +6043,13 @@ fn project_engine_state(
     //    reseed cannot resurrect a version the engine already deleted.
     insert_deletion_tombstones(tx, state)?;
     // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry.
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
     if state.staged_deployment_install_marked {
         stage_install_records(
             tx,
@@ -23219,6 +23225,66 @@ mod staged_install_marker_tests {
         );
         store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(&store), ["a", "b"]);
+    }
+
+    fn staged_rows(store: &ReadStore) -> Vec<String> {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record FROM staged_deployment_install ORDER BY unit, seq, idx")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn a_reseed_over_already_staged_batches_stages_every_record_exactly_once() {
+        let recs = records();
+        assert!(recs.len() >= 2, "need two records to split");
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = stage(
+            &mut p1,
+            recs[..1].to_vec(),
+            InstallStage::MarkedBegin { unit: 2 },
+        );
+        journal.extend(stage(
+            &mut p1,
+            recs[1..].to_vec(),
+            InstallStage::MarkedContinue { unit: 2, seq: 1 },
+        ));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(p1.state()).unwrap();
+        let expected: Vec<String> = recs
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect();
+        assert_eq!(
+            staged_rows(&store),
+            expected,
+            "every record staged exactly once, in order"
+        );
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 2, seq: 2 },
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
+        assert!(staged_rows(&store).is_empty());
+    }
+
+    #[test]
+    fn a_reseed_from_an_unmarked_state_clears_stale_staged_rows() {
+        let recs = records();
+        let mut p1 = Engine::with_partition(1);
+        let journal = stage(&mut p1, recs, InstallStage::MarkedBegin { unit: 3 });
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert!(!staged_rows(&store).is_empty());
+        store
+            .seed_from_engine_state(Engine::with_partition(1).state())
+            .unwrap();
+        assert!(staged_rows(&store).is_empty());
     }
 
     #[test]
