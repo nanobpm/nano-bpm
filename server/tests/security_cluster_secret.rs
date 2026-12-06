@@ -17,33 +17,18 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::server_command;
+use server_guard::ServerGuard;
 
 const OLD: &str = "rotation-old-cluster-secret";
 const NEW: &str = "rotation-new-cluster-secret";
-
-struct Gateway {
-    child: Child,
-}
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.child.id())])
-                .status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn reserve_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -156,7 +141,7 @@ fn two_secrets_are_valid_during_rotation_and_the_old_one_is_revoked_without_rest
     std::fs::create_dir_all(&data).unwrap();
     let port = reserve_port();
     let child = command(&data, &config, port).spawn().expect("spawn server");
-    let _gw = Gateway { child };
+    let _gw = ServerGuard::new(child);
     wait_ready(port);
 
     assert!(admitted(port, OLD), "current secret");
@@ -192,10 +177,10 @@ fn malformed_secret_file_refuses_startup_without_echoing_it() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn server");
-    let mut gw = Gateway { child };
+    let mut gw = ServerGuard::new(child);
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
-        if let Some(status) = gw.child.try_wait().unwrap() {
+        if let Some(status) = gw.exited() {
             break status;
         }
         assert!(
@@ -207,10 +192,10 @@ fn malformed_secret_file_refuses_startup_without_echoing_it() {
     assert!(!status.success());
     let mut stdout = String::new();
     let mut stderr = String::new();
-    if let Some(mut out) = gw.child.stdout.take() {
+    if let Some(mut out) = gw.child_mut().stdout.take() {
         std::io::Read::read_to_string(&mut out, &mut stdout).unwrap();
     }
-    if let Some(mut err) = gw.child.stderr.take() {
+    if let Some(mut err) = gw.child_mut().stderr.take() {
         std::io::Read::read_to_string(&mut err, &mut stderr).unwrap();
     }
     let all = format!("{}{}", stdout, stderr);

@@ -1,0 +1,131 @@
+//! A spawned server process that can never outlive its test (#2567).
+//!
+//! Included with `mod server_guard;` by the real-binary harnesses that use it,
+//! so harnesses that do not are not compiled with an unused module.
+//!
+//! [`ServerGuard`] closes two leak/stray-kill classes at once:
+//!
+//! * **No server outlives its test.** `Drop` SIGKILLs the server's whole process
+//!   group (the server and anything it spawned), reaps it, and then *checks*
+//!   that the group is gone. A survivor fails the test by name instead of piling
+//!   up on the runner, which is the failure the hosted runner was being lost to.
+//! * **Never signal a recycled pid.** The usual pattern (`try_wait()` reaps the
+//!   exited server, then `Drop` runs `kill -KILL -<pid>`) signals a process
+//!   group by a pid the kernel has already released and may hand to an
+//!   unrelated process group. [`ServerGuard::exited`] only *peeks* at the exit
+//!   (`waitid(WNOWAIT)`), so the zombie keeps holding the pid until `Drop` has
+//!   sent the group kill, and only then reaps it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helper module: clippy.toml allow-unwrap-in-tests does not cover \
+non-#[test] code under tests/"
+)]
+
+use std::process::{Child, ExitStatus};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+/// How long `Drop` waits for the killed process group to disappear.
+#[cfg(unix)]
+const GROUP_GONE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A server child spawned by `common::server_command()` (its own process-group
+/// leader). Killed with its group, reaped, and checked gone on drop.
+pub struct ServerGuard {
+    child: Child,
+}
+
+impl ServerGuard {
+    pub fn new(child: Child) -> Self {
+        Self { child }
+    }
+
+    /// The exit status if the server has exited, WITHOUT reaping it, so its pid
+    /// (and process-group id) cannot be recycled before `Drop` signals it.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // SAFETY: `info` is a plain-old-data out-parameter; WNOWAIT leaves
+            // the child waitable, so `Child::wait` still reaps it later.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(rc, 0, "waitid: {}", std::io::Error::last_os_error());
+            // SAFETY: `si_pid`/`si_status` are valid to read after a
+            // successful WEXITED waitid; pid 0 means "not exited yet".
+            let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+            if pid == 0 {
+                return None;
+            }
+            let raw = if info.si_code == libc::CLD_EXITED {
+                (status & 0xff) << 8
+            } else {
+                status & 0x7f
+            };
+            Some(ExitStatus::from_raw(raw))
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.try_wait().unwrap()
+        }
+    }
+
+    /// The server's pid, which is also its process-group id.
+    #[allow(
+        dead_code,
+        reason = "used by only some of the harnesses including this module"
+    )]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The child, e.g. to take its piped stdout/stderr.
+    #[allow(
+        dead_code,
+        reason = "used by only some of the harnesses including this module"
+    )]
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+/// Whether any process is still in process group `pgid`.
+#[cfg(unix)]
+pub fn group_alive(pgid: u32) -> bool {
+    // SAFETY: signal 0 only checks for existence/permission; it sends nothing.
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        #[cfg(unix)]
+        // SAFETY: the server is a process-group leader (`process_group(0)`) and
+        // is not reaped yet, so `pid` still names its group, not a recycled one.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + GROUP_GONE_DEADLINE;
+            while group_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if group_alive(pid) && !std::thread::panicking() {
+                panic!("server process group {pid} still has live processes after the test");
+            }
+        }
+    }
+}

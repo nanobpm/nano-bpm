@@ -15,11 +15,12 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+mod server_guard;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::server_command;
@@ -27,25 +28,9 @@ use nano_server_net::cluster_tls::{ClusterTlsPaths, client_config, rustls};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
+use server_guard::ServerGuard;
 
 const SECRET: &str = "mtls-e2e-cluster-secret";
-
-struct Gateway {
-    child: Child,
-}
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.child.id())])
-                .status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn reserve_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -92,7 +77,7 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
     (c, k)
 }
 
-fn boot(dir: &Path, config_toml: Option<String>) -> (Gateway, u16) {
+fn boot(dir: &Path, config_toml: Option<String>) -> (ServerGuard, u16) {
     let port = reserve_port();
     let internal = reserve_port();
     let nodes = format!(
@@ -119,9 +104,7 @@ fn boot(dir: &Path, config_toml: Option<String>) -> (Gateway, u16) {
         std::fs::write(&path, toml).unwrap();
         cmd.env("NANOBPM_CONFIG", path);
     }
-    let gw = Gateway {
-        child: cmd.spawn().expect("spawn server binary"),
-    };
+    let gw = ServerGuard::new(cmd.spawn().expect("spawn server binary"));
     (gw, internal)
 }
 
@@ -229,13 +212,34 @@ fn cluster_mtls_off_by_default_keeps_plaintext() {
     assert_eq!(eventually(|| plain_upgrade(internal2)), Some(401));
 }
 
+/// Defect-class guard (#2567): a real-binary test must never leave its server
+/// (or anything the server spawned) running. Dropping the guard of a LIVE
+/// server kills its whole process group; `ServerGuard::drop` itself panics if
+/// the group survives, and this asserts it from outside too.
+#[test]
+fn dropping_the_guard_leaves_no_server_process_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gw, internal) = boot(dir.path(), None);
+    assert_eq!(eventually(|| plain_upgrade(internal)), Some(401));
+    #[cfg(unix)]
+    {
+        let pgid = gw.id();
+        assert!(server_guard::group_alive(pgid), "server is running");
+        drop(gw);
+        assert!(
+            !server_guard::group_alive(pgid),
+            "server process group {pgid} outlived its guard"
+        );
+    }
+}
+
 #[test]
 fn cluster_mtls_enabled_without_files_refuses_startup() {
     let dir = tempfile::tempdir().unwrap();
     let (mut gw, _) = boot(dir.path(), Some("[cluster.mtls]\nenabled = true\n".into()));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(status) = gw.child.try_wait().unwrap() {
+        if let Some(status) = gw.exited() {
             assert!(!status.success());
             return;
         }

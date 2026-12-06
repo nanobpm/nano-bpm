@@ -1702,6 +1702,16 @@ jobs:
         with:
           name: server-tests-build-spec
           path: build/spec
+      # Host state before Test (#2567): when the runner is lost mid-Test the
+      # job log blob and the resource-monitor upload are lost with it, but a
+      # step that already completed keeps its log. Record the baseline here.
+      - name: Host state before Test
+        run: |
+          nproc
+          free -m
+          df -h / "$RUNNER_TEMP"
+          ulimit -a
+          ps -eo pid,ppid,pgid,rss,pcpu,etimes,args --sort=-rss | head -n 25
       - name: Test
         working-directory: server
         # Run with nextest so the heavy, timing-sensitive integration tests
