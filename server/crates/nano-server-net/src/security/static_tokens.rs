@@ -11,7 +11,7 @@
 //! `hash` is either `sha256:<64 hex>` (what [`hash_secret`] emits) or an
 //! argon2 PHC string (`$argon2id$...`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use serde::Deserialize;
@@ -35,7 +35,7 @@ pub const SHA256_PREFIX: &str = "sha256:";
 #[derive(Clone, PartialEq, Eq)]
 enum TokenHash {
     Sha256([u8; 32]),
-    /// A validated argon2 PHC string.
+    /// A validated, cost-bounded argon2 PHC string.
     Argon2(String),
 }
 
@@ -58,11 +58,52 @@ impl std::fmt::Debug for NamedToken {
     }
 }
 
+/// At most this many entries may use an argon2 hash. An unknown bearer is
+/// checked against every entry, so each argon2 entry adds one full argon2
+/// evaluation to the cost of every rejected request; the cap bounds what an
+/// anonymous client can make the server spend. Prefer `sha256:` hashes
+/// (what `hash_secret` emits) for high-entropy API tokens.
+pub const MAX_ARGON2_TOKENS: usize = 4;
+/// Upper bound on an argon2 entry's memory cost, in KiB (64 MiB).
+pub const MAX_ARGON2_M_COST_KIB: u32 = 64 * 1024;
+/// Upper bound on an argon2 entry's time cost (iterations).
+pub const MAX_ARGON2_T_COST: u32 = 4;
+/// Upper bound on an argon2 entry's parallelism.
+pub const MAX_ARGON2_P_COST: u32 = 4;
+
 /// The parsed tokens file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct TokenSet {
     tokens: Vec<NamedToken>,
+    /// SHA-256 digests of presented tokens already verified against an
+    /// argon2 entry, with that entry's index. A valid client pays argon2
+    /// once per loaded set; a reload builds a fresh set, so revocation
+    /// drops the cache with it. Bounded: at most one digest per argon2
+    /// entry is ever stored (only successful verifies are cached).
+    argon2_verified: Mutex<Vec<([u8; 32], usize)>>,
 }
+
+impl TokenSet {
+    fn new(tokens: Vec<NamedToken>) -> Self {
+        Self {
+            tokens,
+            argon2_verified: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Clone for TokenSet {
+    fn clone(&self) -> Self {
+        Self::new(self.tokens.clone())
+    }
+}
+
+impl PartialEq for TokenSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.tokens == other.tokens
+    }
+}
+impl Eq for TokenSet {}
 
 impl TokenSet {
     /// The token names, in file order.
@@ -111,6 +152,13 @@ fn parse_hash(s: &str) -> Option<TokenHash> {
     if !phc.algorithm.as_str().starts_with("argon2") {
         return None;
     }
+    let params = argon2::Params::try_from(&phc).ok()?;
+    if params.m_cost() > MAX_ARGON2_M_COST_KIB
+        || params.t_cost() > MAX_ARGON2_T_COST
+        || params.p_cost() > MAX_ARGON2_P_COST
+    {
+        return None;
+    }
     Some(TokenHash::Argon2(s.to_string()))
 }
 
@@ -126,7 +174,19 @@ pub fn parse_tokens_file(bytes: &[u8]) -> Result<TokenSet, String> {
         if tokens.iter().any(|t| t.name == e.name) {
             return Err(format!("token #{i}: duplicate name"));
         }
-        let hash = parse_hash(&e.hash).ok_or_else(|| format!("token #{i}: unrecognised hash"))?;
+        let hash = parse_hash(&e.hash)
+            .ok_or_else(|| format!("token #{i}: unrecognised or over-cost hash"))?;
+        if matches!(hash, TokenHash::Argon2(_))
+            && tokens
+                .iter()
+                .filter(|t| matches!(t.hash, TokenHash::Argon2(_)))
+                .count()
+                >= MAX_ARGON2_TOKENS
+        {
+            return Err(format!(
+                "token #{i}: more than {MAX_ARGON2_TOKENS} argon2 entries"
+            ));
+        }
         tokens.push(NamedToken {
             name: e.name,
             groups: e.groups,
@@ -134,7 +194,7 @@ pub fn parse_tokens_file(bytes: &[u8]) -> Result<TokenSet, String> {
             hash,
         });
     }
-    Ok(TokenSet { tokens })
+    Ok(TokenSet::new(tokens))
 }
 
 #[derive(Debug, Clone)]
@@ -153,14 +213,12 @@ impl StaticTokensProvider {
     /// A provider holding the single token `default`.
     pub fn single(secret: &str) -> Self {
         Self {
-            source: Source::Fixed(Arc::new(TokenSet {
-                tokens: vec![NamedToken {
-                    name: DEFAULT_TOKEN_NAME.into(),
-                    groups: Vec::new(),
-                    tenants: Vec::new(),
-                    hash: TokenHash::Sha256(Sha256::digest(secret.as_bytes()).into()),
-                }],
-            })),
+            source: Source::Fixed(Arc::new(TokenSet::new(vec![NamedToken {
+                name: DEFAULT_TOKEN_NAME.into(),
+                groups: Vec::new(),
+                tenants: Vec::new(),
+                hash: TokenHash::Sha256(Sha256::digest(secret.as_bytes()).into()),
+            }]))),
         }
     }
 
@@ -182,16 +240,44 @@ impl StaticTokensProvider {
 
 /// Finds the token matching `presented`. Every entry is checked (no early
 /// exit), so timing does not reveal which, if any, matched. The stored
-/// digest is compared through the canonical [`crate::secret_eq`].
+/// digest is compared through the canonical [`crate::secret_eq`]. Argon2
+/// entries consult the set's verified-digest cache first, so a valid
+/// client pays argon2 once; argon2 work per rejected request is bounded by
+/// [`MAX_ARGON2_TOKENS`] and the per-entry cost caps.
 fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> Option<&'a NamedToken> {
     let token_digest: [u8; 32] = Sha256::digest(token).into();
+    let cached: Option<usize> = {
+        let cache = set
+            .argon2_verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut hit = None;
+        for (d, i) in cache.iter() {
+            if crate::secret_eq(&token_digest, d) && hit.is_none() {
+                hit = Some(*i);
+            }
+        }
+        hit
+    };
     let mut matched: Option<&NamedToken> = None;
-    for t in &set.tokens {
+    for (i, t) in set.tokens.iter().enumerate() {
         let ok = match &t.hash {
             TokenHash::Sha256(h) => crate::secret_eq(&token_digest, h),
-            TokenHash::Argon2(phc) => PasswordHash::new(phc)
-                .map(|p| Argon2::default().verify_password(token, &p).is_ok())
-                .unwrap_or(false),
+            TokenHash::Argon2(_) if cached.is_some() => cached == Some(i),
+            TokenHash::Argon2(phc) => {
+                let ok = PasswordHash::new(phc)
+                    .map(|p| Argon2::default().verify_password(token, &p).is_ok())
+                    .unwrap_or(false);
+                if ok {
+                    let mut cache = set
+                        .argon2_verified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cache.retain(|(_, j)| *j != i);
+                    cache.push((token_digest, i));
+                }
+                ok
+            }
         };
         if ok && matched.is_none() {
             matched = Some(t);
@@ -416,7 +502,57 @@ mod tests {
             source: Source::Fixed(Arc::new(parse_tokens_file(toml.as_bytes()).unwrap())),
         };
         assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
+        // Second call is served from the verified-digest cache.
+        assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
+        assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
         assert!(bearer(&p, BETA).is_err());
+        // Failures are never cached (the cache stays bounded).
+        assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
+    }
+
+    fn argon2_phc(secret: &str, params: argon2::Params) -> String {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password(secret.as_bytes(), &salt)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn argon2_entries_are_bounded_in_count_and_cost() {
+        let cheap = || argon2::Params::new(8, 1, 1, None).unwrap();
+        let mut toml = String::new();
+        for n in 0..MAX_ARGON2_TOKENS {
+            let phc = argon2_phc(&format!("{ALPHA}{n}"), cheap());
+            toml.push_str(&format!("[[token]]\nname = \"a{n}\"\nhash = \"{phc}\"\n"));
+        }
+        assert!(parse_tokens_file(toml.as_bytes()).is_ok());
+        let phc = argon2_phc(BETA, cheap());
+        toml.push_str(&format!("[[token]]\nname = \"extra\"\nhash = \"{phc}\"\n"));
+        assert!(
+            parse_tokens_file(toml.as_bytes())
+                .unwrap_err()
+                .contains("argon2 entries")
+        );
+
+        // Over-cost parameters are rejected (checked by parsing, not hashing,
+        // so the test does not itself pay the cost).
+        for (m, t, p) in [
+            (MAX_ARGON2_M_COST_KIB + 1, 1, 1),
+            (8 * (MAX_ARGON2_P_COST + 1), MAX_ARGON2_T_COST + 1, 1),
+            (8 * (MAX_ARGON2_P_COST + 1), 1, MAX_ARGON2_P_COST + 1),
+        ] {
+            let phc = format!(
+                "$argon2id$v=19$m={m},t={t},p={p}$MDEyMzQ1Njc4OWFiY2RlZg$\
+                 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            );
+            let toml = format!("[[token]]\nname = \"x\"\nhash = \"{phc}\"\n");
+            assert!(
+                parse_tokens_file(toml.as_bytes()).is_err(),
+                "m={m} t={t} p={p} accepted"
+            );
+        }
     }
 
     #[test]
