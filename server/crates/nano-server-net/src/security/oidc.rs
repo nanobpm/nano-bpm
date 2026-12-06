@@ -11,7 +11,8 @@
 //!   `additional-jwks-uris`, and cached. A token whose `kid` is not in the
 //!   cache triggers exactly one refetch, rate limited per issuer to one every
 //!   [`REFETCH_MIN_INTERVAL`]; each fetch is bounded by [`FETCH_TIMEOUT`].
-//! - **Validation.** Signature, `exp`/`nbf` (with [`LEEWAY_SECS`] leeway),
+//! - **Validation.** Signature, `exp`/`nbf` (with [`LEEWAY_SECS`] leeway;
+//!   a present `nbf` that is not a non-negative number is malformed),
 //!   `iss`, and `aud` (when `audiences` is set). Only asymmetric algorithms
 //!   (RS*, PS*, ES*, EdDSA) are accepted; `none` and HS* are rejected.
 //! - **Mapping.** `client-id-claim` (default `azp`) present -> a
@@ -98,10 +99,8 @@ impl HttpJwksSource {
                     .json()
                     .await
                     .map_err(|e| format!("discovery {url}: {e}"))?;
-                doc.get("jwks_uri")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("discovery {url}: no jwks_uri"))?
-                    .to_string()
+                jwks_uri_from_discovery(&doc, &self.issuer)
+                    .map_err(|e| format!("discovery {url}: {e}"))?
             }
         };
         let mut keys = Vec::new();
@@ -143,6 +142,55 @@ impl JwksSource for HttpJwksSource {
             .unwrap_or_else(|_| Err("jwks fetch thread panicked".to_string()))
         })
     }
+}
+
+/// The `jwks_uri` of a discovery document, trusted only when the document's
+/// `issuer` is exactly the configured issuer (OIDC Discovery 1.0 §4.3): a
+/// redirected or misrouted discovery must not plant another tenant's keys.
+fn jwks_uri_from_discovery(doc: &serde_json::Value, issuer: &str) -> Result<String, String> {
+    match doc.get("issuer").and_then(|v| v.as_str()) {
+        Some(i) if i == issuer => {}
+        Some(i) => return Err(format!("issuer `{i}` does not match `{issuer}`")),
+        None => return Err("no issuer".to_string()),
+    }
+    doc.get("jwks_uri")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "no jwks_uri".to_string())
+}
+
+/// `false` when the key's own `use` / `key_ops` metadata rules out
+/// signature verification (RFC 7517 §4.2, §4.3). Absent metadata allows it.
+fn jwk_allows_verify(jwk: &Jwk) -> bool {
+    use jsonwebtoken::jwk::{KeyOperations, PublicKeyUse};
+    let use_ok = match &jwk.common.public_key_use {
+        None | Some(PublicKeyUse::Signature) => true,
+        Some(_) => false,
+    };
+    let ops_ok = match &jwk.common.key_operations {
+        None => true,
+        Some(ops) => ops.iter().any(|o| matches!(o, KeyOperations::Verify)),
+    };
+    use_ok && ops_ok
+}
+
+/// `nbf` check that does not skip values the library cannot parse as `u64`:
+/// absent passes; a finite non-negative number (fractions allowed) must not
+/// be later than `now + leeway`; any other shape is malformed.
+fn check_nbf(claims: &Claims, now: u64) -> Result<(), AuthFailureReason> {
+    let Some(v) = claims.get("nbf") else {
+        return Ok(());
+    };
+    let Some(n) = v
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0 && *n <= u64::MAX as f64)
+    else {
+        return Err(AuthFailureReason::Malformed);
+    };
+    if n > now.saturating_add(LEEWAY_SECS) as f64 {
+        return Err(AuthFailureReason::Expired);
+    }
+    Ok(())
 }
 
 /// `true` for an `https` URL, or an `http` URL on a loopback host (local test
@@ -315,6 +363,9 @@ impl Issuer {
         {
             return reject(AuthFailureReason::InvalidCredential);
         }
+        if !jwk_allows_verify(&jwk) {
+            return reject(AuthFailureReason::UnknownKey);
+        }
         let Ok(key) = DecodingKey::from_jwk(&jwk) else {
             return reject(AuthFailureReason::UnknownKey);
         };
@@ -334,7 +385,10 @@ impl Issuer {
         }
         match jsonwebtoken::decode::<Claims>(token, &key, &v) {
             Ok(d) if !self.audience_ok(&d.claims) => reject(AuthFailureReason::WrongAudience),
-            Ok(d) => self.map_principal(d.claims),
+            Ok(d) => match check_nbf(&d.claims, jsonwebtoken::get_current_timestamp()) {
+                Err(r) => reject(r),
+                Ok(()) => self.map_principal(d.claims),
+            },
             Err(e) => reject(reason_for(e.kind())),
         }
     }
@@ -423,21 +477,18 @@ fn reason_for(kind: &ErrorKind) -> AuthFailureReason {
 /// Reads `iss` without verifying anything; `None` when the payload does not
 /// decode as JWT claims. Only used to pick the issuer that then verifies.
 fn unverified_issuer(token: &str) -> Option<String> {
-    // Swap in a fixed, decodable header (`{"alg":"HS256"}`) so the payload is
-    // read independently of the real header: a token whose header is invalid
-    // or disallowed (`alg=none`) still names its issuer, and is then rejected
-    // by that issuer instead of falling through to a later provider.
-    let mut parts = token.split('.');
-    let (_, payload, sig) = (parts.next()?, parts.next()?, parts.next()?);
-    let token = format!("eyJhbGciOiJIUzI1NiJ9.{payload}.{sig}");
-    let mut v = Validation::default();
-    v.insecure_disable_signature_validation();
-    v.validate_exp = false;
-    v.validate_nbf = false;
-    v.validate_aud = false;
-    v.required_spec_claims.clear();
-    let data = jsonwebtoken::decode::<Claims>(&token, &DecodingKey::from_secret(&[]), &v).ok()?;
-    data.claims
+    // Read the raw payload JSON directly, independent of the header and of
+    // the library's typed claim parsing: a token whose header is invalid
+    // (`alg=none`) or whose other claims are malformed (e.g. an array `nbf`)
+    // still names its issuer, and is then rejected by that issuer instead of
+    // falling through to a later provider.
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: Claims = serde_json::from_slice(&bytes).ok()?;
+    claims
         .get("iss")
         .and_then(|v| v.as_str())
         .map(str::to_string)

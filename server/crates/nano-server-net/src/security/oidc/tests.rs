@@ -619,3 +619,86 @@ fn concurrent_waiters_on_a_slow_fetch_do_not_stall_the_runtime() {
     });
     assert!(ticks >= 10, "runtime stalled: only {ticks} ticks");
 }
+
+#[test]
+fn discovery_issuer_must_match_the_configured_issuer() {
+    let iss = "https://idp-a.example";
+    let ok = json!({"issuer": iss, "jwks_uri": "https://idp-a.example/keys"});
+    assert_eq!(
+        jwks_uri_from_discovery(&ok, iss).unwrap(),
+        "https://idp-a.example/keys"
+    );
+    for bad in [
+        json!({"issuer": "https://other.example", "jwks_uri": "https://other.example/keys"}),
+        json!({"issuer": "https://idp-a.example/", "jwks_uri": "https://idp-a.example/keys"}),
+        json!({"jwks_uri": "https://idp-a.example/keys"}),
+        json!({"issuer": null, "jwks_uri": "https://idp-a.example/keys"}),
+        json!({"issuer": iss}),
+        json!({"issuer": iss, "jwks_uri": 7}),
+    ] {
+        assert!(jwks_uri_from_discovery(&bad, iss).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn keys_whose_usage_disallows_verification_are_refused() {
+    for (extra, ok) in [
+        (json!({"use": "enc"}), false),
+        (json!({"key_ops": ["encrypt"]}), false),
+        (json!({"key_ops": ["sign"]}), false),
+        (json!({"key_ops": []}), false),
+        (json!({"use": "enc", "key_ops": ["verify"]}), false),
+        (json!({"use": "sig"}), true),
+        (json!({"key_ops": ["verify"]}), true),
+        (json!({}), true),
+    ] {
+        let key = Key::new("k1");
+        let mut v = serde_json::to_value(&key.jwk).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("use");
+        o.remove("alg");
+        for (k, x) in extra.as_object().unwrap() {
+            o.insert(k.clone(), x.clone());
+        }
+        let jwk: Jwk = serde_json::from_value(v).unwrap();
+        let src = Fixed::new(vec![jwk]);
+        let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src))]);
+        let r = p.authenticate_token(&key.sign(&claims(ISS_A))).unwrap();
+        assert_eq!(r.is_ok(), ok, "{extra}");
+    }
+}
+
+#[test]
+fn malformed_nbf_is_rejected_and_fractional_nbf_is_honoured() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let future = now() + LEEWAY_SECS + 600;
+    for bad in [
+        json!(future.to_string()),
+        json!(null),
+        json!(-1),
+        json!(1e30),
+        json!(true),
+        json!([future]),
+    ] {
+        let mut c = claims(ISS_A);
+        c["nbf"] = bad.clone();
+        assert!(
+            p.authenticate_token(&key.sign(&c))
+                .unwrap_or_else(|| panic!("{bad} abstained"))
+                .is_err(),
+            "{bad}"
+        );
+    }
+    let mut c = claims(ISS_A);
+    c["nbf"] = json!(future as f64 + 0.5);
+    assert_eq!(
+        reason(p.authenticate_token(&key.sign(&c))),
+        AuthFailureReason::Expired
+    );
+    c["nbf"] = json!(now() as f64 - 10.5);
+    assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
+    let mut c = claims(ISS_A);
+    c.as_object_mut().unwrap().remove("nbf");
+    assert!(p.authenticate_token(&key.sign(&c)).unwrap().is_ok());
+}

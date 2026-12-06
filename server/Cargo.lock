@@ -1545,6 +1545,7 @@ version = "0.0.16"
 dependencies = [
  "argon2",
  "axum",
+ "base64",
  "jsonwebtoken",
  "proptest",
  "rcgen",
