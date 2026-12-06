@@ -133,13 +133,19 @@ const QUERY_ROUTES: &[&str] = &[
 /// Whether `path` (under `/v2`) is exactly one of the [`QUERY_ROUTES`]; a
 /// `{}` template segment matches any non-empty segment.
 fn is_query_route(path: &str) -> bool {
-    let segs: Vec<&str> = path.trim_start_matches("/v2/").split('/').collect();
+    // Allocation-free: this runs on every POST, so zip the segment iterators
+    // instead of collecting them.
+    let path = path.trim_start_matches("/v2/");
     QUERY_ROUTES.iter().any(|tpl| {
-        let t: Vec<&str> = tpl.trim_start_matches('/').split('/').collect();
-        t.len() == segs.len()
-            && t.iter()
-                .zip(&segs)
-                .all(|(t, s)| if *t == "{}" { !s.is_empty() } else { t == s })
+        let mut t = tpl.trim_start_matches('/').split('/');
+        let mut s = path.split('/');
+        loop {
+            match (t.next(), s.next()) {
+                (None, None) => return true,
+                (Some(t), Some(s)) if (t == "{}" && !s.is_empty()) || t == s => {}
+                _ => return false,
+            }
+        }
     })
 }
 
@@ -546,9 +552,24 @@ mod tests {
     fn rest_mutations_agree_with_their_falcon_twins() {
         use ResourceType as R;
         let cases = [
-            (Method::POST, "/v2/resources/1/deletion", Action::Delete, R::Resource),
-            (Method::POST, "/v2/jobs/batch-update", Action::Update, R::Job),
-            (Method::DELETE, "/v2/user-tasks/1/assignee", Action::Work, R::UserTask),
+            (
+                Method::POST,
+                "/v2/resources/1/deletion",
+                Action::Delete,
+                R::Resource,
+            ),
+            (
+                Method::POST,
+                "/v2/jobs/batch-update",
+                Action::Update,
+                R::Job,
+            ),
+            (
+                Method::DELETE,
+                "/v2/user-tasks/1/assignee",
+                Action::Work,
+                R::UserTask,
+            ),
             (
                 Method::POST,
                 "/v2/element-instances/ad-hoc-activities/1/activation",
