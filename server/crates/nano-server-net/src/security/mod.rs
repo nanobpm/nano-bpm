@@ -255,4 +255,24 @@ pub trait AuthProvider: Send + Sync {
     fn serves_remote(&self) -> bool {
         true
     }
+    /// The `WWW-Authenticate` challenge this provider advertises on a `401`
+    /// (e.g. `Basic realm="nano"`), if any.
+    fn challenge(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether authenticating `req` may be CPU-expensive (a password hash
+    /// verification). The gate then runs the check off the async workers on a
+    /// bounded blocking pool.
+    fn is_expensive(&self, _req: &RequestParts<'_>) -> bool {
+        false
+    }
+    /// Whether [`Self::authenticate`] would decide `req` (return `Some`),
+    /// answered WITHOUT verifying the credential. The chain's cost preflight
+    /// uses it so a credential is never verified twice per request. The
+    /// default runs `authenticate`, which is only correct for providers whose
+    /// check is cheap and side-effect free; a provider that verifies
+    /// signatures or hashes must override it with its routing decision alone.
+    fn claims(&self, req: &RequestParts<'_>) -> bool {
+        self.authenticate(req).is_some()
+    }
 }

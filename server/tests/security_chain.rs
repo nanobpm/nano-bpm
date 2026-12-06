@@ -54,10 +54,9 @@ fn token_decisions_match_over_rest_and_falcon() {
 /// A present-but-unsupported section refuses startup and names its key.
 #[test]
 fn unsupported_section_refuses_startup_naming_the_key() {
-    for (toml, key) in [
-        ("[security.basic]\nfile = \"/nope\"\n", "security.basic"),
-        ("[cluster.mtls]\nenabled = true\n", "cluster.mtls"),
-    ] {
+    // Each sibling drops its own row when it enables its section.
+    let cases: &[(&str, &str)] = &[("[cluster.mtls]\nenabled = true\n", "cluster.mtls")];
+    for &(toml, key) in cases {
         let dir =
             std::env::temp_dir().join(format!("nano-sec-chain-{}-{}", std::process::id(), key));
         std::fs::create_dir_all(&dir).unwrap();
@@ -100,9 +99,28 @@ fn security_hash_cli_dispatches() {
             .unwrap();
         let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // Both modules are stubs in the scaffold: each names itself.
-        assert!(!out.status.success(), "{kind}");
-        assert!(stderr.contains("security hash"), "{kind}: {stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!stderr.contains("a-secret"), "secret leaked: {stderr}");
+        assert!(!stdout.contains("a-secret"), "secret leaked: {stdout}");
+        if kind == "password" {
+            // `basic` (phase 4): an argon2id PHC hash of the trimmed secret.
+            assert!(out.status.success(), "{kind}: {stderr}");
+            let hash = stdout.trim();
+            assert!(hash.starts_with("$argon2id$"), "{hash}");
+            use nano_server_net::security::basic::{BasicProvider, UsersFile};
+            use nano_server_net::security::{AuthProvider as _, RequestParts};
+            let users = format!("[[user]]\nusername = \"u\"\nhash = \"{hash}\"\n");
+            let users = UsersFile::parse(users.as_bytes()).unwrap();
+            let provider = BasicProvider::new(std::sync::Arc::new(users)).unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            // base64("u:a-secret")
+            headers.insert("authorization", "Basic dTphLXNlY3JldA==".parse().unwrap());
+            let req = RequestParts::new(&headers, None, "/", None);
+            assert!(provider.authenticate(&req).unwrap().is_ok());
+        } else {
+            // Still a stub in the scaffold: it names itself.
+            assert!(!out.status.success(), "{kind}");
+            assert!(stderr.contains("security hash"), "{kind}: {stderr}");
+        }
     }
 }
