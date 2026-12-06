@@ -294,6 +294,9 @@ impl AuthProvider for BasicProvider {
         let Some((username, password)) = parse_basic(value)? else {
             return Self::reject(AuthFailureReason::Malformed);
         };
+        if !websocket_origin_permitted(req) {
+            return Self::reject(AuthFailureReason::InvalidCredential);
+        }
         let user = self.store.find(&username);
         // Always exactly one argon2 verification, known user or not.
         let hash = user.as_ref().map_or(self.dummy_hash.as_str(), |u| &u.hash);
@@ -308,6 +311,45 @@ impl AuthProvider for BasicProvider {
             _ => Self::reject(AuthFailureReason::InvalidCredential),
         }
     }
+}
+
+/// Whether a Basic-authenticated request may proceed given its `Origin`.
+///
+/// Browsers attach cached Basic credentials to cross-origin WebSocket
+/// upgrades, and CORS does not protect WebSockets, so an untrusted page could
+/// act as the logged-in user. A WebSocket upgrade that carries an `Origin` is
+/// therefore admitted only when that origin's authority equals the request's
+/// own `Host` (or `:authority`): same-origin. Native clients send no `Origin`
+/// and are unaffected; an unreadable `Origin` fails closed.
+fn websocket_origin_permitted(req: &RequestParts<'_>) -> bool {
+    use axum::http::header;
+    let is_ws = req
+        .headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("websocket"))
+        });
+    if !is_ws {
+        return true;
+    }
+    let Some(origin) = req.headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let origin = origin.trim().trim_end_matches('/');
+    let Some((_, origin_authority)) = origin.split_once("://") else {
+        return false; // `null` or any non-URL origin: never same-origin.
+    };
+    let host = req
+        .headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or(req.uri_authority);
+    host.is_some_and(|h| h.trim().eq_ignore_ascii_case(origin_authority))
 }
 
 /// THE PLUG-IN SEAM for `basic`. No `file` = `Ok(None)`; a file is loaded
@@ -387,6 +429,58 @@ mod tests {
 
     fn reason(r: Option<Result<Principal, AuthError>>) -> AuthFailureReason {
         r.unwrap().unwrap_err().reason
+    }
+
+    fn ws_auth(
+        p: &BasicProvider,
+        pairs: &[(&'static str, &str)],
+    ) -> Option<Result<Principal, AuthError>> {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", basic("alice", "s3cret").parse().unwrap());
+        for (k, v) in pairs {
+            headers.insert(*k, v.parse().unwrap());
+        }
+        p.authenticate(&RequestParts::new(&headers, None, "/falcon", None))
+    }
+
+    #[test]
+    fn cross_origin_websocket_upgrade_is_refused() {
+        let p = provider("s3cret");
+        let ws = ("upgrade", "websocket");
+        let host = ("host", "engine.example:8080");
+        // Untrusted page: refused despite valid credentials.
+        let evil = ws_auth(&p, &[ws, host, ("origin", "https://evil.example")]);
+        assert_eq!(reason(evil), AuthFailureReason::InvalidCredential);
+        // Opaque `null` origin (sandboxed iframe, file://) is refused.
+        assert!(
+            ws_auth(&p, &[ws, host, ("origin", "null")])
+                .unwrap()
+                .is_err()
+        );
+        // Same port mismatch is a different origin.
+        let other_port = ws_auth(&p, &[ws, host, ("origin", "http://engine.example:9999")]);
+        assert!(other_port.unwrap().is_err());
+        // No Host to compare against: fail closed.
+        let no_host = ws_auth(&p, &[ws, ("origin", "http://engine.example:8080")]);
+        assert!(no_host.unwrap().is_err());
+        // Same origin (case-insensitive host) is admitted.
+        let same = ws_auth(
+            &p,
+            &[
+                ("upgrade", "WebSocket"),
+                host,
+                ("origin", "http://Engine.example:8080/"),
+            ],
+        );
+        assert_eq!(same.unwrap().unwrap().id, "alice");
+        // Native client without Origin is admitted.
+        assert!(ws_auth(&p, &[ws, host]).unwrap().is_ok());
+        // A non-upgrade REST request is not affected by Origin here.
+        assert!(
+            ws_auth(&p, &[host, ("origin", "https://evil.example")])
+                .unwrap()
+                .is_ok()
+        );
     }
 
     #[test]
