@@ -104,6 +104,14 @@ changes apply within that period, without a restart:
 To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
 that holds the hash of the current env token, configure the file and restart
 once. Then rotate as above. If the env token is not token68 (it contains, say,
-`!` or `:`), the hash command refuses it: compute the hash directly instead
-(`printf %s "$NANOBPM_API_TOKEN" | sha256sum`, prefixed with `sha256:`), or
-rotate straight to a new token68 token.
+`!` or `:`), the hash command refuses it: compute the hash directly instead,
+or rotate straight to a new token68 token. This prints exactly the value the
+server parses (`shasum` works on macOS and Linux; `sha256sum` appends `  -`,
+which the server rejects):
+
+```sh
+printf 'sha256:%s\n' "$(printf %s "$NANOBPM_API_TOKEN" | shasum -a 256 | cut -d' ' -f1)"
+```
+
+The server trims surrounding whitespace from the env token before hashing, so
+the value you hash must already be trimmed.
