@@ -396,6 +396,12 @@ impl AuthProvider for StaticTokensProvider {
         NAME
     }
 
+    /// Routing only: `authenticate` decides every Bearer request, so the
+    /// gate's cost preflight must not run the (argon2) scan a second time.
+    fn claims(&self, req: &RequestParts<'_>) -> bool {
+        req.bearer().is_some()
+    }
+
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let presented = req.bearer()?;
         // The Bearer scheme with no token is a malformed credential, not an
@@ -429,17 +435,35 @@ impl AuthProvider for StaticTokensProvider {
 }
 
 /// Validates the `NANOBPM_API_TOKEN` value: blank = unset; shorter than
-/// [`MIN_API_TOKEN_LEN`] = error (never echoing the token).
+/// [`MIN_API_TOKEN_LEN`] = error (never echoing the token). For backward
+/// compatibility a legacy env token only has to be header-carriable
+/// ([`check_header_token`]), not token68: values that authenticated before
+/// this check existed keep working. Newly hashed secrets use token68.
 pub fn token_from_env_value(env: Option<&str>) -> Result<Option<String>, ConfigError> {
     let token = crate::remote_auth::validate_api_token(env).map_err(ConfigError::Invalid)?;
     if let Some(t) = &token {
-        check_token68(t).map_err(|rule| {
+        check_header_token(t).map_err(|rule| {
             ConfigError::Invalid(format!(
                 "{API_TOKEN_ENV} is not a valid bearer token: {rule}"
             ))
         })?;
     }
     Ok(token)
+}
+
+/// The rule a legacy `NANOBPM_API_TOKEN` must satisfy.
+pub const HEADER_TOKEN_RULE: &str = "a token must use only visible ASCII characters \
+     (no whitespace, control or non-ASCII characters) so it can be sent in an \
+     Authorization header";
+
+/// Checks `secret` survives `Authorization: Bearer <secret>` parsing intact:
+/// visible ASCII only (0x21..=0x7E). `Err` never echoes the secret.
+pub fn check_header_token(secret: &str) -> Result<(), &'static str> {
+    if !secret.is_empty() && secret.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        Ok(())
+    } else {
+        Err(HEADER_TOKEN_RULE)
+    }
 }
 
 /// The rule a bearer secret must satisfy (RFC 6750 `b64token` / token68).
@@ -551,9 +575,57 @@ mod tests {
             assert!(err.contains("token68"), "{err}");
             assert!(!err.contains(long), "never echoes the secret: {err}");
         }
-        let err = token_from_env_value(Some(&format!("{long} {long}"))).unwrap_err();
-        assert!(err.to_string().contains("token68"), "{err}");
-        assert!(!err.to_string().contains(long));
+        for bad in [
+            format!("{long} {long}"),
+            format!("{long}\t{long}"),
+            format!("{long}\u{7f}"),
+            format!("{long}é"),
+        ] {
+            let err = token_from_env_value(Some(&bad)).unwrap_err().to_string();
+            assert!(err.contains("visible ASCII"), "{err}");
+            assert!(!err.contains(long), "never echoes the secret: {err}");
+        }
+    }
+
+    /// Legacy env tokens that passed the old length-only check and the
+    /// bearer parser still start the server and authenticate.
+    #[test]
+    fn legacy_env_tokens_stay_valid() {
+        for legacy in [
+            "0123456789abcdef0123456789abcdef!",
+            "0123456789abcdef0123456789abcdef:\"@#",
+            "0123456789abcdef=0123456789abcdef",
+        ] {
+            let t = token_from_env_value(Some(legacy)).unwrap().unwrap();
+            let p = StaticTokensProvider::single(&t);
+            let ok = auth(&p, Some(&format!("Bearer {legacy}"))).unwrap();
+            assert!(ok.is_ok(), "{legacy}");
+        }
+    }
+
+    /// The cost preflight routes without verifying: `claims` is true for any
+    /// Bearer and must not consume an argon2 verification.
+    #[test]
+    fn claims_routes_without_verifying() {
+        let p = StaticTokensProvider::single(TOKEN);
+        let parts = |h: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(h) = h {
+                headers.insert("authorization", h.parse().unwrap());
+            }
+            headers
+        };
+        for (h, want) in [
+            (Some("Bearer unknown-token"), true),
+            (Some("Bearer"), true),
+            (Some("Basic dXNlcjpwYXNz"), false),
+            (None, false),
+        ] {
+            let headers = parts(h);
+            let req = RequestParts::new(&headers, None, "/", None);
+            assert_eq!(p.claims(&req), want, "{h:?}");
+            assert_eq!(p.claims(&req), p.authenticate(&req).is_some(), "{h:?}");
+        }
     }
 
     fn auth(p: &StaticTokensProvider, h: Option<&str>) -> Option<Result<Principal, AuthError>> {
