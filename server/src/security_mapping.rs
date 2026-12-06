@@ -229,8 +229,11 @@ const ADMIN_CONSOLE_GETS: &[&str] = &[
 /// Console subtrees where every method, GET included, needs `CONSOLE/ADMIN`.
 /// The app-view proxy forwards any request (and WebSocket upgrades, a
 /// bidirectional bridge) to a user app, so a GET there can have arbitrary
-/// side effects and is never a mere console read.
-const ADMIN_CONSOLE_PREFIXES: &[&str] = &["console/app-view"];
+/// side effects and is never a mere console read. The gateway proxy is the
+/// same class: a server-side HTTP client that forwards any method to another
+/// gateway (whose own app-view or side-effecting GETs it can reach), so a GET
+/// through it must not be granted on `CONSOLE/READ` either.
+const ADMIN_CONSOLE_PREFIXES: &[&str] = &["console/app-view", "console/api/gateway-proxy"];
 
 fn is_admin_console_get(path: &str) -> bool {
     let trimmed = path.trim_start_matches('/');
@@ -439,6 +442,9 @@ mod tests {
                 "/console/app-view/Workforce/",
                 "/console/app-view/Workforce/app/api/x",
                 "/console/app-view/Workforce/ws",
+                "/console/api/gateway-proxy",
+                "/console/api/gateway-proxy/v2/topology",
+                "/console/api/gateway-proxy/console/app-view/W/app/api/x/",
             ] {
                 assert_eq!(
                     rest(&m, p),
@@ -448,10 +454,13 @@ mod tests {
             }
         }
         // A sibling whose name merely starts with the prefix stays a read.
-        assert_eq!(
-            rest(&Method::GET, "/console/app-viewer"),
-            Some((Action::Read, Resource::of(ResourceType::Console)))
-        );
+        for p in ["/console/app-viewer", "/console/api/gateway-proxyx"] {
+            assert_eq!(
+                rest(&Method::GET, p),
+                Some((Action::Read, Resource::of(ResourceType::Console))),
+                "{p}"
+            );
+        }
     }
 
     #[test]
