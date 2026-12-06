@@ -479,6 +479,12 @@ jobs:
         # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
         # its tests pin the render, the boundary-line wording and the guard.
         run: node --test scripts/release-notes.test.mjs
+      - name: Release pre-flight derives every credential (#2522)
+        # scripts/release-preflight.mjs derives the variables/secrets the
+        # release workflows need from the workflow files and checks they exist
+        # before release-tags pushes a tag. Fails if a vars./secrets. reference
+        # is dynamic or otherwise invisible to that derivation.
+        run: node --test scripts/release-preflight.test.mjs
       - name: Allowlist introduced_in is derived, not guessed (#1801)
         # Every divergence-allowlist entry's introduced_in must be the NEXT
         # gateway release (derived from the latest v* tag + the pending
