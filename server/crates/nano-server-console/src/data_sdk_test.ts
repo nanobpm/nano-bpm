@@ -18,6 +18,7 @@ import {
 } from "./test_support.ts";
 import {
   isReadStatement,
+  isWithinResolved,
   openDataSource,
   resolveEnvTemplate,
   resolveSource,
@@ -673,4 +674,22 @@ test("openDataSource: a write contended by another connection's lock waits, then
   db.close();
   await remove(root);
   assertEquals(rows.map((x) => x.who), ["holder", "writer"]);
+});
+
+// Review on #2574: the containment prefix check must use platform path
+// semantics, so Windows separators/drives neither reject in-project paths nor
+// admit outside ones.
+test("isWithinResolved is platform-aware (posix and win32)", async () => {
+  const path = await import("node:path");
+  const w = path.win32;
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj\\db\\a.db", w), true);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj", w), true);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj2\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\other\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "D:\\proj\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj\\..foo.db", w), true);
+  const p = path.posix;
+  assertEquals(isWithinResolved("/proj", "/proj/db/a.db", p), true);
+  assertEquals(isWithinResolved("/proj", "/proj2/a.db", p), false);
+  assertEquals(isWithinResolved("/proj", "/other", p), false);
 });

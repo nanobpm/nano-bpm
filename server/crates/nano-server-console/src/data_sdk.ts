@@ -369,7 +369,7 @@ function containedSqlitePath(url: string, rel: string, root: string): string {
   if (rel.split(/[\\/]/).some((seg) => seg === "..")) {
     refuse("'..' path segments are not allowed");
   }
-  const full = `${root.replace(/\/+$/, "")}/${rel}`;
+  const full = nodePath.join(root, rel);
   if (!pathStaysWithin(root, full)) {
     refuse("the path resolves through a symlink to a location outside the project");
   }
@@ -398,15 +398,31 @@ function pathStaysWithin(base: string, path: string): boolean {
     if (exists) {
       try {
         const c = realpathSync(probe);
-        return c === canonBase || c.startsWith(canonBase.endsWith("/") ? canonBase : `${canonBase}/`);
+        return isWithinResolved(canonBase, c);
       } catch {
         return false; // dangling symlink or unreadable ancestor
       }
     }
-    const slash = probe.lastIndexOf("/");
-    if (slash <= 0) return false;
-    probe = probe.slice(0, slash);
+    // Platform-aware parent: splits on `\\` as well as `/` on Windows, so
+    // an ancestor such as an outward-pointing junction is never skipped.
+    const parent = nodePath.dirname(probe);
+    if (parent === probe) return false;
+    probe = parent;
   }
+}
+
+/// True when the already-resolved `child` equals or lies under the resolved
+/// `base`, using platform path semantics (`path` defaults to the host's; tests
+/// pass `path.win32` / `path.posix`). Exported for tests.
+export function isWithinResolved(
+  base: string,
+  child: string,
+  path: typeof nodePath.posix = nodePath,
+): boolean {
+  const r = path.relative(base, child);
+  if (r === "") return true;
+  if (path.isAbsolute(r)) return false; // different drive on Windows
+  return r !== ".." && !r.startsWith(`..${path.sep}`);
 }
 
 // --- SQLite driver (core) --------------------------------------------------
@@ -414,6 +430,7 @@ function pathStaysWithin(base: string, path: string): boolean {
 import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
+import * as nodePath from "node:path";
 
 /// Statements a datasource connection may never run (issue #2299): reaching
 /// another database file (`ATTACH`, which also backs `VACUUM INTO`) and
