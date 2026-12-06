@@ -985,6 +985,45 @@ mod tests {
         assert!(parse_tokens_file(b"").unwrap().names().is_empty());
     }
 
+    /// A reload replaces the whole set, and with it the verified-digest
+    /// cache: an argon2 bearer already served from the cache must be revoked
+    /// once its entry is removed from the file.
+    #[test]
+    fn file_reload_revokes_cached_argon2_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.toml");
+        let params = argon2::Params::new(8, 1, 1, None).unwrap();
+        let argon = format!(
+            "[[token]]\nname = \"argon\"\nhash = \"{}\"\n",
+            argon2_phc(ALPHA, params)
+        );
+        publish(&path, format!("{argon}{}", entry("beta", BETA, ""))).unwrap();
+        let files = WatchedFileFactory::new(std::time::Duration::from_millis(20));
+        let section = StaticTokensSection {
+            file: Some(path.clone()),
+        };
+        let p = from_config_with_env(&section, &files, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
+        // Served from the cache now.
+        assert_eq!(bearer(&p, ALPHA).unwrap().id, "argon");
+        assert_eq!(p.snapshot().argon2_verified.lock().unwrap().len(), 1);
+
+        publish(&path, entry("beta", BETA, "")).unwrap();
+        let Source::File(w) = &p.source else {
+            panic!("file-backed")
+        };
+        // Either this call or the poller applies the new file; both swap the set.
+        assert_ne!(
+            w.reload_now(),
+            super::super::reload::ReloadOutcome::KeptLastGood
+        );
+        assert!(bearer(&p, ALPHA).is_err());
+        assert!(p.snapshot().argon2_verified.lock().unwrap().is_empty());
+        assert_eq!(bearer(&p, BETA).unwrap().id, "beta");
+    }
+
     #[tracing_test::traced_test]
     #[test]
     fn file_hot_reload_revokes_and_keeps_last_good() {
