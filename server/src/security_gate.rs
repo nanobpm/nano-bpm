@@ -133,9 +133,17 @@ impl SecurityGate {
     }
 }
 
+impl SecurityGate {
+    /// The one exemption predicate shared by `check` and `is_expensive`, so the
+    /// admission decision cannot drift from the authentication decision.
+    fn is_metrics_exempt(&self, req: &RequestParts<'_>) -> bool {
+        self.metrics_exempt && req.path == "/metrics"
+    }
+}
+
 impl RequestGate for SecurityGate {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict {
-        if self.metrics_exempt && req.path == "/metrics" {
+        if self.is_metrics_exempt(req) {
             return GateVerdict::Allow(Principal::new(
                 "metrics",
                 PrincipalKind::Anonymous,
@@ -173,7 +181,9 @@ impl RequestGate for SecurityGate {
     }
 
     fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
-        self.chain.is_expensive(req)
+        // An exempt request skips the chain in `check`, so it never verifies a
+        // password and must not take (or be shed for want of) a permit.
+        !self.is_metrics_exempt(req) && self.chain.is_expensive(req)
     }
 }
 
@@ -560,6 +570,36 @@ mod tests {
             g.check(&Method::GET, &req),
             GateVerdict::Unauthorized(_)
         ));
+    }
+
+    /// An exempt `/metrics` request never reaches the chain, so it must not
+    /// take a password-verification permit either: a Basic header on it would
+    /// otherwise be shed with `503` while verification slots are exhausted.
+    #[test]
+    fn exempt_metrics_is_never_expensive() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("users.toml");
+        std::fs::write(&users, "").unwrap();
+        let toml = format!(
+            "[security]\nproviders = [\"loopback\", \"basic\"]\n\n[security.basic]\nfile = {:?}\n\n[security.metrics]\nexempt = {{}}\n",
+            users.display().to_string()
+        );
+        let files = WatchedFileFactory::default();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic YWxpY2U6cHc=".parse().unwrap(),
+        );
+        let remote: IpAddr = [10, 0, 0, 1].into();
+        let metrics = RequestParts::new(&headers, Some(remote), "/metrics", None);
+        let other = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        let exempt =
+            SecurityGate::build(&parse(&toml.replace("{}", "true")), &files, inputs(None)).unwrap();
+        assert!(!exempt.is_expensive(&metrics));
+        assert!(exempt.is_expensive(&other));
+        let gated = SecurityGate::build(&parse(&toml.replace("{}", "false")), &files, inputs(None))
+            .unwrap();
+        assert!(gated.is_expensive(&metrics));
     }
 
     #[test]
