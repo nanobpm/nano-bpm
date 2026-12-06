@@ -8852,6 +8852,68 @@ mod tests {
 
     use super::*;
 
+    /// #2369: dropping a [`HeldGatewayChild`] whose child is still running
+    /// (the op was cancelled) must keep that child counted in the limiter's
+    /// live-process budget until it has exited, so
+    /// [`DataGatewayLimiter::await_teardown_capacity`] cannot admit a
+    /// replacement beyond `concurrency`; the project hold is released only
+    /// after exit, when the count returns to 0.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_gateway_child_drop_counts_reaping_until_child_exits() {
+        use futures_util::FutureExt as _;
+
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let hold = std::sync::Arc::new(());
+        drop(HeldGatewayChild {
+            child: Some(child),
+            hold: Some(hold.clone()),
+            limiter_reaping: &limiter,
+        });
+        // The ticket is taken synchronously in drop, before an op's permit
+        // could be released. On the current-thread runtime the reaper task
+        // has not run yet, so the child is certainly still alive here.
+        assert_eq!(limiter.reaping.count.load(Ordering::Acquire), 1);
+        assert_eq!(std::sync::Arc::strong_count(&hold), 2, "hold kept");
+        {
+            // One running op + one reaping child exceeds concurrency 1, so a
+            // replacement must not be admitted (single poll, no yield).
+            let _permit = limiter
+                .acquire()
+                .now_or_never()
+                .expect("ready")
+                .expect("permit");
+            assert!(
+                limiter.await_teardown_capacity().now_or_never().is_none(),
+                "a reaping gateway child must count against the live budget"
+            );
+        }
+        // The background reaper kills and waits; the count falls to 0 and the
+        // hold is released only then.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limiter.reaping.count.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reaping ticket never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&hold), 1, "hold released");
+        // With the child gone the budget admits the next op again.
+        let _permit = limiter.acquire().await.expect("permit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            limiter.await_teardown_capacity(),
+        )
+        .await
+        .expect("capacity after reap");
+    }
+
     /// `file_url_arg` yields a `file://` URL (never a raw path), so Node's ESM
     /// loader accepts it on Windows where a bare `C:\...` argument would be
     /// parsed as URL scheme `c:` (ERR_UNSUPPORTED_ESM_URL_SCHEME).
