@@ -72,8 +72,18 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
             _ => Action::Delete,
         };
     }
-    if *method == Method::POST && (last == "search" || last == "statistics") {
-        return Action::Read;
+    // POST query routes are reads: `search`, `lookup`, and every
+    // `statistics` route, including nested ones such as
+    // `/v2/jobs/statistics/time-series` or `/v2/process-instances/{key}/statistics/wait-states`.
+    // `statistics` is only honoured right after the collection or after
+    // `{collection}/{key}`, the two places the API registers it.
+    if *method == Method::POST {
+        let mut segs = path.trim_start_matches("/v2/").split('/').skip(1);
+        let first = segs.next().unwrap_or_default();
+        let second = segs.next().unwrap_or_default();
+        if last == "search" || last == "lookup" || first == "statistics" || second == "statistics" {
+            return Action::Read;
+        }
     }
     match (kind, last) {
         (ResourceType::ProcessInstance, "process-instances") if *method == Method::POST => {
@@ -87,6 +97,7 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         (ResourceType::Message, "publication" | "correlation") => Action::Correlate,
         (ResourceType::Signal, _) => Action::Correlate,
         (ResourceType::Decision, "evaluation" | "evaluate") => Action::Evaluate,
+        (ResourceType::Incident, "resolution") => Action::Update,
         _ if *method == Method::POST => Action::Create,
         _ => Action::Update,
     }
@@ -322,6 +333,52 @@ mod tests {
             assert_eq!(rest(&m, p), Some((a, Resource::of(k))), "{m} {p}");
         }
         assert_eq!(rest(&Method::GET, "/v2/no-such-collection"), None);
+    }
+
+    /// POST read-style and update-style routes that are not plain creates
+    /// (review of https://github.com/nanobpm/nano-bpm/pull/2558): every
+    /// registered POST route whose action is not `Create` is pinned here.
+    #[test]
+    fn post_routes_map_to_their_real_action() {
+        use ResourceType as R;
+        let cases = [
+            ("/v2/user-tasks/1/lookup", Action::Read, R::UserTask),
+            ("/v2/jobs/statistics/time-series", Action::Read, R::Job),
+            ("/v2/jobs/statistics/global", Action::Read, R::Job),
+            (
+                "/v2/incidents/statistics/process-instances-by-error",
+                Action::Read,
+                R::Incident,
+            ),
+            (
+                "/v2/process-definitions/1/statistics/element-instances",
+                Action::Read,
+                R::ProcessDefinition,
+            ),
+            (
+                "/v2/process-instances/1/statistics/wait-states",
+                Action::Read,
+                R::ProcessInstance,
+            ),
+            ("/v2/incidents/1/resolution", Action::Update, R::Incident),
+        ];
+        for (p, a, k) in cases {
+            assert_eq!(
+                rest(&Method::POST, p),
+                Some((a, Resource::of(k))),
+                "POST {p}"
+            );
+        }
+        // Incident resolution agrees with Falcon.
+        let frame = ClientFrame::ResolveIncident {
+            corr: 1,
+            incident_key: "1".into(),
+            operation_reference: None,
+        };
+        assert_eq!(
+            Some(falcon(&frame)),
+            rest(&Method::POST, "/v2/incidents/1/resolution")
+        );
     }
 
     #[test]

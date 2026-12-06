@@ -448,12 +448,14 @@ pub async fn run(
         }
     };
     // Non-loopback exposure needs NANOBPM_API_TOKEN, and remote peers must
-    // present it (issue #2299) — the same layer as the gateway.
-    let token = match nano_server_net::remote_auth::resolve_api_token(
+    // present it (issue #2299) — the same layer as the gateway. A configured
+    // gate replaces that layer, so the env-token check is skipped then.
+    let token = match env_token_for(
         listen_ip,
         std::env::var(nano_server_net::remote_auth::API_TOKEN_ENV)
             .ok()
             .as_deref(),
+        gate.is_some(),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -513,8 +515,32 @@ pub async fn run(
     }
 }
 
+/// The env-only API token the remote-auth layer needs. With a configured
+/// security gate (`has_gate`) that layer is not installed, so no env token is
+/// required, whatever the listen address.
+fn env_token_for(
+    listen_ip: std::net::IpAddr,
+    env: Option<&str>,
+    has_gate: bool,
+) -> Result<Option<String>, String> {
+    if has_gate {
+        return Ok(None);
+    }
+    nano_server_net::remote_auth::resolve_api_token(listen_ip, env)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn configured_gate_skips_env_token_requirement_on_non_loopback() {
+        let any: std::net::IpAddr = std::net::Ipv4Addr::UNSPECIFIED.into();
+        assert_eq!(super::env_token_for(any, None, true), Ok(None));
+        // Without a gate the env-only layer still fails closed.
+        assert!(super::env_token_for(any, None, false).is_err());
+        let lo: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        assert_eq!(super::env_token_for(lo, None, false), Ok(None));
+    }
+
     use super::super::{MetricsDto, RecoveryDto};
     use super::*;
 
