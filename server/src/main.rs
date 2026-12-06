@@ -37700,6 +37700,71 @@ fn listen_ip_or_exit() -> std::net::IpAddr {
     }
 }
 
+/// Builds the gateway's security gate from the loaded config (or exits with
+/// the startup error). The single construction both the gateway and the
+/// standalone console use, so neither can bypass the configured providers.
+fn build_security_gate_or_exit(
+    security_config: &crate::config_file::Loaded,
+    listen_ip: std::net::IpAddr,
+) -> std::sync::Arc<crate::security_gate::SecurityGate> {
+    use nano_server_net::remote_auth::resolve_api_token;
+    // Env-only: today's check (token length + fail closed). With a config
+    // file, other providers may serve remote callers, so the fail-closed
+    // decision is `SecurityGate::check_bind` and this only validates the
+    // token's length.
+    let token_check_ip = if security_config.path.is_some() {
+        std::net::IpAddr::from([127, 0, 0, 1])
+    } else {
+        listen_ip
+    };
+    let token = match resolve_api_token(token_check_ip, security_config.env.api_token.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    match crate::security_gate::SecurityGate::build(
+        &security_config.file,
+        &security_config.files,
+        crate::security_gate::GateInputs {
+            api_token_env: token,
+            loopback: nano_server_net::security::loopback::LoopbackProvider {
+                allowed_origins: {
+                    use nano_server_runtime::net_exposure::{
+                        CORS_ORIGINS_ENV, CorsPolicy, resolve_cors,
+                    };
+                    match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+                        CorsPolicy::Off => Vec::new(),
+                        CorsPolicy::Any => vec!["*".to_string()],
+                        CorsPolicy::Origins(list) => list,
+                    }
+                },
+                allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                    std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+            },
+            exempt: remote_auth_exempt,
+            cluster_secrets: nano_falcon_protocol::cluster_secrets(),
+            cluster_header: falcon::CLUSTER_SECRET_HEADER,
+        },
+    )
+    .and_then(|g| {
+        g.check_bind(listen_ip)
+            .map_err(nano_server_net::security::ConfigError::Invalid)?;
+        Ok(g)
+    }) {
+        Ok(g) => std::sync::Arc::new(g),
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
 /// probe, and the webhook ingresses, which authenticate producers with their
 /// own per-trigger secret.
@@ -37810,7 +37875,15 @@ async fn main() {
     // setup — and serve until shutdown.
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
-        nano_server_console::standalone::run(obs_config.standalone_console_peers.clone()).await;
+        // A security config file applies here too: build (and validate) the
+        // configured gate before branching, or its providers would be
+        // silently bypassed. Env-only keeps the console's own remote auth.
+        let gate = security_config.path.is_some().then(|| {
+            build_security_gate_or_exit(&security_config, listen_ip_or_exit())
+                as std::sync::Arc<dyn nano_server_net::security::gate::RequestGate>
+        });
+        nano_server_console::standalone::run(obs_config.standalone_console_peers.clone(), gate)
+            .await;
         return;
     }
     // Enable jemalloc's background page-decay thread where supported (Linux), so
@@ -39126,63 +39199,7 @@ async fn main() {
     // reachable from the network unauthenticated.
     let listen_ip = listen_ip_or_exit();
     {
-        use nano_server_net::remote_auth::resolve_api_token;
-        // Env-only: today's check (token length + fail closed). With a config
-        // file, other providers may serve remote callers, so the fail-closed
-        // decision is `SecurityGate::check_bind` and this only validates the
-        // token's length.
-        let token_check_ip = if security_config.path.is_some() {
-            std::net::IpAddr::from([127, 0, 0, 1])
-        } else {
-            listen_ip
-        };
-        let token =
-            match resolve_api_token(token_check_ip, security_config.env.api_token.as_deref()) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(2);
-                }
-            };
-        let gate = match crate::security_gate::SecurityGate::build(
-            &security_config.file,
-            &security_config.files,
-            crate::security_gate::GateInputs {
-                api_token_env: token,
-                loopback: nano_server_net::security::loopback::LoopbackProvider {
-                    allowed_origins: {
-                        use nano_server_runtime::net_exposure::{
-                            CORS_ORIGINS_ENV, CorsPolicy, resolve_cors,
-                        };
-                        match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
-                            CorsPolicy::Off => Vec::new(),
-                            CorsPolicy::Any => vec!["*".to_string()],
-                            CorsPolicy::Origins(list) => list,
-                        }
-                    },
-                    allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
-                        std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
-                            .ok()
-                            .as_deref(),
-                    ),
-                },
-                exempt: remote_auth_exempt,
-                cluster_secrets: nano_falcon_protocol::cluster_secrets(),
-                cluster_header: falcon::CLUSTER_SECRET_HEADER,
-            },
-        )
-        .and_then(|g| {
-            g.check_bind(listen_ip)
-                .map_err(nano_server_net::security::ConfigError::Invalid)?;
-            Ok(g)
-        }) {
-            Ok(g) => std::sync::Arc::new(g),
-            Err(e) => {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
-        };
+        let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
         app = nano_server_net::security::gate::apply_gate(app, gate);
     }

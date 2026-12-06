@@ -1040,6 +1040,17 @@ async fn writer_task(
     let _ = sink.close().await;
 }
 
+/// The 403 for a parsed frame refused before dispatch. Keeps the frame's
+/// correlation id so the caller can match the denial to its pending request
+/// (`0` is reserved for uncorrelated frames and unparseable input).
+fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    ServerFrame::CommandResult {
+        corr: frame.corr(),
+        status: 403,
+        body: Some(Value::String(reason.to_string())),
+    }
+}
+
 async fn reader_loop(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
     server: &ServerImpl,
@@ -1081,24 +1092,17 @@ async fn reader_loop(
                 // authenticated `/cluster` channel instead.
                 if channel == Channel::Client && !frame.is_public() {
                     crate::metrics::record_stream_frame("rejected_peer_frame");
-                    conn.send(ServerFrame::CommandResult {
-                        corr: 0,
-                        status: 403,
-                        body: Some(Value::String(
-                            "frame type not permitted on the client channel".to_string(),
-                        )),
-                    });
+                    conn.send(reject_frame(
+                        &frame,
+                        "frame type not permitted on the client channel",
+                    ));
                     continue;
                 }
                 if let Some(p) = principal
                     && !crate::security_gate::authorize_frame(p, &frame)
                 {
                     crate::metrics::record_stream_frame("rejected_forbidden");
-                    conn.send(ServerFrame::CommandResult {
-                        corr: 0,
-                        status: 403,
-                        body: Some(Value::String("forbidden".to_string())),
-                    });
+                    conn.send(reject_frame(&frame, "forbidden"));
                     continue;
                 }
                 handle_client_frame(server, registry, conn, default_worker, frame, channel).await;
@@ -5562,6 +5566,34 @@ mod limits_tests {
             })
             .await
             .expect("disconnect must cancel the wait and free its permit");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reject_frame_tests {
+    use nano_falcon_protocol::ReadKind;
+
+    use super::*;
+
+    /// A denied, correlated frame keeps its correlation id on the 403; only an
+    /// uncorrelated frame gets `0`.
+    #[test]
+    fn denial_preserves_the_correlation_id() {
+        let frame = ClientFrame::GetByKey {
+            corr: 42,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        match reject_frame(&frame, "forbidden") {
+            ServerFrame::CommandResult { corr, status, .. } => {
+                assert_eq!((corr, status), (42, 403));
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+        match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
+            ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
+            other => panic!("unexpected frame {other:?}"),
         }
     }
 }

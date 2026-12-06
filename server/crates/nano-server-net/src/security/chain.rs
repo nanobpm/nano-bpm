@@ -230,15 +230,24 @@ mod kani_harness {
         let n: usize = kani::any();
         kani::assume(n <= v.len());
         let slice = &v[..n];
+        let (i, expected) = match decide(slice) {
+            ChainDecision::Accept(i) => (i, Verdict::Accept),
+            ChainDecision::Reject(i) => (i, Verdict::Reject),
+            ChainDecision::NoMatch => (usize::MAX, Verdict::Abstain),
+        };
         match decide(slice) {
-            ChainDecision::Accept(i) | ChainDecision::Reject(i) => {
+            ChainDecision::Accept(_) | ChainDecision::Reject(_) => {
                 assert!(i < n);
+                // The decision carries the selected verdict's polarity: a
+                // Reject is never reported as an Accept, nor the reverse.
+                assert!(slice[i] == expected);
                 let mut j = 0;
                 while j < i {
                     assert!(slice[j] == Verdict::Abstain);
                     j += 1;
                 }
                 kani::cover!(i > 0);
+                kani::cover!(expected == Verdict::Reject);
             }
             ChainDecision::NoMatch => {
                 let mut j = 0;

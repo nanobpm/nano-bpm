@@ -418,7 +418,12 @@ pub fn router(cluster: Arc<RemoteCluster>) -> Router {
 
 /// Entry point for standalone-console mode. Binds `PORT` and serves the router;
 /// never starts the engine, journal, or Raft. Returns when the server stops.
-pub async fn run(peers: Vec<String>) {
+/// `gate`: the configured security gate (a security config file is present);
+/// it replaces the env-only remote-auth layer so configured providers apply.
+pub async fn run(
+    peers: Vec<String>,
+    gate: Option<Arc<dyn nano_server_net::security::gate::RequestGate>>,
+) {
     let cluster = Arc::new(RemoteCluster::new(peers));
     let peer_list = cluster.seeds.join(", ");
     // Same local-operator boundary as the gateway console (issue #2299).
@@ -456,20 +461,23 @@ pub async fn run(peers: Vec<String>) {
             std::process::exit(2);
         }
     };
-    let app = nano_server_net::remote_auth::apply_remote_auth(
-        app,
-        nano_server_net::remote_auth::RemoteAuth {
-            token: token.map(Arc::from),
-            cluster_secret: None,
-            exempt: crate::local_operator::is_webhook_ingress_path,
-            allowed_origins: Vec::new(),
-            allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
-                std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
-        },
-    );
+    let app = match gate {
+        Some(gate) => nano_server_net::security::gate::apply_gate(app, gate),
+        None => nano_server_net::remote_auth::apply_remote_auth(
+            app,
+            nano_server_net::remote_auth::RemoteAuth {
+                token: token.map(Arc::from),
+                cluster_secret: None,
+                exempt: crate::local_operator::is_webhook_ingress_path,
+                allowed_origins: Vec::new(),
+                allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                    std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+            },
+        ),
+    };
     let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

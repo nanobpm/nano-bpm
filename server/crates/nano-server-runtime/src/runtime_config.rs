@@ -172,20 +172,30 @@ impl ObservabilityConfig {
     }
 }
 
-/// Extracts `--config <path>` (or falls back to `NANOBPMN_CONFIG`). A value
-/// glued with `=` (`--config=path`) is also accepted.
+/// Whether a `--config` value names the TOML security config file (epic
+/// #2533) rather than this YAML runtime config. The single rule both
+/// `--config` consumers share, so one flag can carry both files.
+pub fn is_security_config_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+}
+
+/// Extracts the first non-TOML `--config <path>` (or falls back to
+/// `NANOBPMN_CONFIG`). A value glued with `=` (`--config=path`) is also
+/// accepted. A `.toml` value is the security config and is skipped.
 fn config_path(args: &[String]) -> Option<String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if let Some(rest) = a.strip_prefix("--config") {
-            if let Some(inline) = rest.strip_prefix('=') {
-                return Some(inline.to_string());
-            }
-            if rest.is_empty()
-                && let Some(next) = it.next()
-            {
-                return Some(next.clone());
-            }
+        let value = if a == "--config" {
+            it.next().map(String::as_str)
+        } else {
+            a.strip_prefix("--config=")
+        };
+        if let Some(v) = value
+            && !is_security_config_path(v)
+        {
+            return Some(v.to_string());
         }
     }
     std::env::var("NANOBPMN_CONFIG")
@@ -471,6 +481,22 @@ mod tests {
             config_path(&args(&["--config=/y.yaml"])),
             Some("/y.yaml".to_string())
         );
+    }
+
+    /// A TOML `--config` is the security file: it must neither be parsed as
+    /// YAML nor mask the runtime YAML (from a second flag or the env).
+    #[test]
+    fn config_path_skips_the_toml_security_file() {
+        assert_eq!(
+            config_path(&args(&["--config", "/s.toml", "--config", "/r.yaml"])),
+            Some("/r.yaml".to_string())
+        );
+        assert_eq!(
+            config_path(&args(&["--config=/S.TOML", "--config=/r.yaml"])),
+            Some("/r.yaml".to_string())
+        );
+        assert!(is_security_config_path("/s.toml"));
+        assert!(!is_security_config_path("/r.yaml"));
     }
 
     // --- console profile ----------------------------------------------------

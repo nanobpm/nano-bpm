@@ -9,7 +9,7 @@
 //! the generated `/v2` router and by `main.rs` and proves each maps.
 
 use axum::http::Method;
-use nano_falcon_protocol::ClientFrame;
+use nano_falcon_protocol::{ClientFrame, ReadKind};
 use nano_server_net::security::authz::{Action, Resource, ResourceType};
 
 /// Maps a `/v2` collection segment to its resource type.
@@ -60,8 +60,19 @@ fn collection(segment: &str) -> Option<ResourceType> {
 /// The action of a `/v2` request on resource type `kind`.
 fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     let last = path.rsplit('/').next().unwrap_or_default();
-    if *method == Method::GET || *method == Method::HEAD || last == "search" || last == "statistics"
-    {
+    // The HTTP method decides first: a trailing segment may be a user-chosen
+    // identifier (`DELETE /v2/users/statistics` deletes the user `statistics`),
+    // so action suffixes are only consulted for POST/PUT/PATCH.
+    if *method == Method::GET || *method == Method::HEAD {
+        return Action::Read;
+    }
+    if *method == Method::DELETE {
+        return match kind {
+            ResourceType::ProcessInstance => Action::DeleteProcessInstance,
+            _ => Action::Delete,
+        };
+    }
+    if *method == Method::POST && (last == "search" || last == "statistics") {
         return Action::Read;
     }
     match (kind, last) {
@@ -70,16 +81,12 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         }
         (ResourceType::ProcessInstance, "cancellation") => Action::CancelProcessInstance,
         (ResourceType::ProcessInstance, "deletion") => Action::DeleteProcessInstance,
-        (ResourceType::ProcessInstance, _) if *method == Method::DELETE => {
-            Action::DeleteProcessInstance
-        }
         (ResourceType::ProcessInstance, _) => Action::UpdateProcessInstance,
         (ResourceType::Job, "activation" | "completion" | "failure" | "error") => Action::Work,
         (ResourceType::UserTask, "completion" | "assignment" | "claim") => Action::Work,
         (ResourceType::Message, "publication" | "correlation") => Action::Correlate,
         (ResourceType::Signal, _) => Action::Correlate,
         (ResourceType::Decision, "evaluation" | "evaluate") => Action::Evaluate,
-        _ if *method == Method::DELETE => Action::Delete,
         _ if *method == Method::POST => Action::Create,
         _ => Action::Update,
     }
@@ -124,6 +131,19 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     }
 }
 
+/// The resource a by-key read targets. Exhaustive: a new [`ReadKind`] must
+/// be mapped here (it selects the entity `read_by_key_local` returns).
+fn read_kind_resource(kind: ReadKind) -> ResourceType {
+    use ResourceType as R;
+    match kind {
+        ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory => R::ProcessInstance,
+        ReadKind::Incident => R::Incident,
+        ReadKind::UserTask => R::UserTask,
+        ReadKind::Variable => R::Variable,
+        ReadKind::ElementInstance => R::ElementInstance,
+    }
+}
+
 /// Maps one Falcon frame. Exhaustive: a new frame must be mapped here.
 pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
     use ClientFrame as F;
@@ -139,9 +159,10 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::CreateInstance { .. } | F::ForwardCreate { .. } => {
             (Action::CreateProcessInstance, R::ProcessInstance)
         }
-        F::AwaitInstance { .. } | F::GetByKey { .. } | F::ListDefinitionInstances { .. } => {
+        F::AwaitInstance { .. } | F::ListDefinitionInstances { .. } => {
             (Action::Read, R::ProcessInstance)
         }
+        F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
         F::PublishMessage { .. } => (Action::Correlate, R::Message),
@@ -311,5 +332,98 @@ mod tests {
             falcon(&frame),
             (Action::Read, Resource::of(ResourceType::System))
         );
+    }
+
+    /// A trailing identifier that collides with an action suffix never
+    /// overrides the HTTP method (users/tenants/groups have free-form ids).
+    #[test]
+    fn identifiers_matching_action_suffixes_follow_the_method() {
+        let cases = [
+            (
+                Method::DELETE,
+                "/v2/users/statistics",
+                Action::Delete,
+                ResourceType::User,
+            ),
+            (
+                Method::DELETE,
+                "/v2/users/search",
+                Action::Delete,
+                ResourceType::User,
+            ),
+            (
+                Method::PUT,
+                "/v2/users/search",
+                Action::Update,
+                ResourceType::User,
+            ),
+            (
+                Method::PATCH,
+                "/v2/tenants/statistics",
+                Action::Update,
+                ResourceType::Tenant,
+            ),
+            (
+                Method::DELETE,
+                "/v2/groups/completion",
+                Action::Delete,
+                ResourceType::Group,
+            ),
+            (
+                Method::DELETE,
+                "/v2/process-instances/cancellation",
+                Action::DeleteProcessInstance,
+                ResourceType::ProcessInstance,
+            ),
+            (
+                Method::DELETE,
+                "/v2/signals/x",
+                Action::Delete,
+                ResourceType::Signal,
+            ),
+            (
+                Method::POST,
+                "/v2/users/search",
+                Action::Read,
+                ResourceType::User,
+            ),
+            (
+                Method::POST,
+                "/v2/users/statistics",
+                Action::Read,
+                ResourceType::User,
+            ),
+        ];
+        for (m, p, a, k) in cases {
+            assert_eq!(rest(&m, p), Some((a, Resource::of(k))), "{m} {p}");
+        }
+    }
+
+    /// `GetByKey` is authorized against the entity its `ReadKind` selects.
+    #[test]
+    fn get_by_key_maps_each_read_kind_to_its_resource() {
+        let cases = [
+            (ReadKind::ProcessInstance, ResourceType::ProcessInstance),
+            (
+                ReadKind::ProcessInstanceHistory,
+                ResourceType::ProcessInstance,
+            ),
+            (ReadKind::Incident, ResourceType::Incident),
+            (ReadKind::UserTask, ResourceType::UserTask),
+            (ReadKind::Variable, ResourceType::Variable),
+            (ReadKind::ElementInstance, ResourceType::ElementInstance),
+        ];
+        for (kind, res) in cases {
+            let frame = ClientFrame::GetByKey {
+                corr: 1,
+                kind,
+                key: 7,
+            };
+            assert_eq!(
+                falcon(&frame),
+                (Action::Read, Resource::of(res)),
+                "{kind:?}"
+            );
+        }
     }
 }

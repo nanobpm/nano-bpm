@@ -41,9 +41,7 @@ pub fn config_path(args: &[String], env: Option<&str>) -> Option<PathBuf> {
             a.strip_prefix("--config=")
         };
         if let Some(v) = value
-            && Path::new(v)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            && nano_server_runtime::runtime_config::is_security_config_path(v)
         {
             return Some(PathBuf::from(v));
         }

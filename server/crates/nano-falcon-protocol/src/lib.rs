@@ -1643,6 +1643,65 @@ fn is_zero_attempt(v: &u64) -> bool {
 }
 
 impl ClientFrame {
+    /// The frame's correlation id, echoed on its `CommandResult`; `0` for an
+    /// uncorrelated frame. Exhaustive, so a new frame must declare whether it
+    /// is correlated (a rejection must keep the id or the caller times out).
+    pub fn corr(&self) -> u64 {
+        match self {
+            Self::CreateInstance { corr, .. } => *corr,
+            Self::CompleteJob { corr, .. } => *corr,
+            Self::FailJob { corr, .. } => *corr,
+            Self::ThrowError { corr, .. } => *corr,
+            Self::AwaitInstance { corr, .. } => *corr,
+            Self::Deploy { corr, .. } => *corr,
+            Self::InstallDeployment { corr, .. } => *corr,
+            Self::InstallDeploymentIntoPartition { corr, .. } => *corr,
+            Self::PublishMessage { corr, .. } => *corr,
+            Self::BroadcastSignal { corr, .. } => *corr,
+            Self::CancelInstance { corr, .. } => *corr,
+            Self::SuspendInstance { corr, .. } => *corr,
+            Self::DeleteInstanceHistory { corr, .. } => *corr,
+            Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
+            Self::ListDefinitionInstances { corr, .. } => *corr,
+            Self::DeleteResource { corr, .. } => *corr,
+            Self::ResumeInstance { corr, .. } => *corr,
+            Self::MigrateInstance { corr, .. } => *corr,
+            Self::ModifyInstance { corr, .. } => *corr,
+            Self::RouteSubscription { corr, .. } => *corr,
+            Self::AwaitPendingOpens { corr, .. } => *corr,
+            Self::UpdateJobRetries { corr, .. } => *corr,
+            Self::UpdateJobTimeout { corr, .. } => *corr,
+            Self::UpdateJob { corr, .. } => *corr,
+            Self::ForwardAgentInstance { corr, .. } => *corr,
+            Self::ResolveIncident { corr, .. } => *corr,
+            Self::SetVariables { corr, .. } => *corr,
+            Self::ActivateJobs { corr, .. } => *corr,
+            Self::ForwardCreate { corr, .. } => *corr,
+            Self::GetByKey { corr, .. } => *corr,
+            Self::ForwardUserTask { corr, .. } => *corr,
+            Self::ForwardAdHocActivation { corr, .. } => *corr,
+            Self::Raft { corr, .. } => *corr,
+            Self::PromoteSync { corr, .. } => *corr,
+            Self::ApplyClusterVariable { corr, .. } => *corr,
+            Self::ApplyResourceDeletion { corr, .. } => *corr,
+            Self::ApplyResourceDeletionFence { corr, .. } => *corr,
+            Self::Subscribe { .. }
+            | Self::JobCredits { .. }
+            | Self::Heartbeat
+            | Self::LeaseDigest { .. }
+            | Self::RetirementDigest { .. }
+            | Self::RetirementWatermark { .. }
+            | Self::Promote { .. }
+            | Self::SetSlaMode { .. }
+            | Self::PressureReport { .. }
+            | Self::SolicitPromotions { .. }
+            | Self::RequestHandoff { .. }
+            | Self::HandoffAck { .. }
+            | Self::HandoffComplete { .. }
+            | Self::HandoffFailed { .. } => 0,
+        }
+    }
+
     /// Whether this frame belongs to the **public client protocol** (the surface
     /// documented in `docs/falcon.asyncapi.yaml`) and is therefore permitted on
     /// the client-facing `/falcon` channel.
@@ -1847,4 +1906,19 @@ pub fn cluster_secret_from_env() -> Option<String> {
     cluster_secrets()
         .map(|s| s.current_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod corr_tests {
+    use super::*;
+
+    #[test]
+    fn corr_reports_the_correlation_id_of_correlated_frames() {
+        let f: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "getByKey", "corr": 42, "kind": "incident", "key": 1
+        }))
+        .unwrap();
+        assert_eq!(f.corr(), 42);
+        assert_eq!(ClientFrame::Heartbeat.corr(), 0);
+    }
 }

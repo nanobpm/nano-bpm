@@ -10,7 +10,7 @@
 //! logged. The thread exits once every handle to the file is dropped.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -77,6 +77,7 @@ impl WatchedFileFactory {
         let inner = Arc::new(Inner {
             path,
             parse: Box::new(parse),
+            reload_lock: Mutex::new(()),
             state: RwLock::new(State {
                 value: Arc::new(value),
                 digest: Sha256::digest(&bytes).into(),
@@ -85,9 +86,15 @@ impl WatchedFileFactory {
         });
         let weak = Arc::downgrade(&inner);
         let period = self.poll_period;
-        let _ = std::thread::Builder::new()
+        // A watcher that failed to start would leave the file permanently
+        // static (revocations never applied), so that is a startup error.
+        std::thread::Builder::new()
             .name("nano-watched-file".into())
-            .spawn(move || poll_loop(weak, period));
+            .spawn(move || poll_loop(weak, period))
+            .map_err(|e| ConfigError::File {
+                path: inner.path.clone(),
+                detail: format!("cannot start the reload watcher ({})", e.kind()),
+            })?;
         Ok(WatchedFile { inner })
     }
 }
@@ -101,6 +108,10 @@ struct State<T> {
 struct Inner<T> {
     path: PathBuf,
     parse: Box<ParseFn<T>>,
+    /// Serializes the whole read/parse/publish of a reload, so an older reload
+    /// can never overwrite a newer published value (restoring revoked
+    /// credentials). Snapshot readers only take `state`, never this lock.
+    reload_lock: Mutex<()>,
     state: RwLock<State<T>>,
 }
 
@@ -166,6 +177,7 @@ impl<T> WatchedFile<T> {
 }
 
 fn reload<T>(inner: &Inner<T>) -> ReloadOutcome {
+    let _serial = inner.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = match std::fs::read(&inner.path) {
         Ok(b) => b,
         Err(e) => {
@@ -307,5 +319,54 @@ mod tests {
         assert!(logs_contain("unreadable"));
         assert!(!logs_contain(SECRET));
         assert!(!logs_contain("bad line"));
+    }
+
+    /// A reload that read old contents and is still parsing must not overwrite
+    /// a newer reload's published value: the whole reload is serialized.
+    #[test]
+    fn concurrent_reloads_never_publish_stale_contents() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        write(&path, "value=init");
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let f = WatchedFileFactory::new(MAX_POLL_PERIOD)
+            .watch(&path, move |b: &[u8]| {
+                let v = parse_kv(b)?;
+                if v == "old" {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                Ok(v)
+            })
+            .unwrap();
+        write(&path, "value=old");
+        let a = {
+            let f = f.clone();
+            std::thread::spawn(move || f.reload_now())
+        };
+        // A has read "old" and is parked mid-parse.
+        entered_rx.recv().unwrap();
+        write(&path, "value=new");
+        let (done_tx, done_rx) = mpsc::channel();
+        let b = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let r = f.reload_now();
+                let _ = done_tx.send(());
+                r
+            })
+        };
+        // Serialized, B cannot finish while A holds the reload; unserialized,
+        // B publishes "new" here and A would then overwrite it with "old".
+        let b_finished_early = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        release_tx.send(()).unwrap();
+        assert_eq!(a.join().unwrap(), ReloadOutcome::Reloaded);
+        assert_eq!(b.join().unwrap(), ReloadOutcome::Reloaded);
+        assert!(!b_finished_early, "reload B ran concurrently with reload A");
+        assert_eq!(*f.snapshot(), "new");
     }
 }
