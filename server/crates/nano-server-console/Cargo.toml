@@ -30,7 +30,6 @@ crc32fast = "1"
 dunce = "1"
 flate2 = "1.1.9"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
-headers = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

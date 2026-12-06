@@ -323,7 +323,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -387,7 +387,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
@@ -430,7 +430,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
@@ -524,6 +524,10 @@ jobs:
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
         run: node --test scripts/rust-toolchain-pin.test.mjs
+      - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
+        run: node --test scripts/cargo-build-dir-layout.test.mjs
+      - name: Codegen postprocess fails closed on infallible FromStr
+        run: node --test scripts/postprocess-infallible.test.mjs
       - name: Every Linux Rust job provisions mold (#1964)
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
@@ -608,7 +612,7 @@ jobs:
           node --test scripts/release-supply-chain.test.mjs
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -763,7 +767,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -1252,7 +1256,7 @@ jobs:
           key: lean-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
@@ -1376,7 +1380,7 @@ jobs:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -1436,7 +1440,7 @@ jobs:
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
@@ -1518,7 +1522,7 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
@@ -1615,7 +1619,7 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
