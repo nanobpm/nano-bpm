@@ -164,9 +164,14 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         return Action::Admin;
     }
     if *method == Method::DELETE {
-        return match kind {
-            ResourceType::ProcessInstance => Action::DeleteProcessInstance,
-            _ => Action::Delete,
+        return match (kind, last) {
+            // Unassigning a user task is the same work action as assigning
+            // it (and as the Falcon `ForwardUserTask` frame).
+            (ResourceType::UserTask, "assignee") => Action::Work,
+            _ => match kind {
+                ResourceType::ProcessInstance => Action::DeleteProcessInstance,
+                _ => Action::Delete,
+            },
         };
     }
     match (kind, last) {
@@ -182,6 +187,9 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         (ResourceType::Signal, _) => Action::Correlate,
         (ResourceType::Decision, "evaluation" | "evaluate") => Action::Evaluate,
         (ResourceType::Incident, "resolution") => Action::Update,
+        // `POST /v2/resources/{key}/deletion` deletes, like Falcon `DeleteResource`.
+        (ResourceType::Resource, "deletion") => Action::Delete,
+        (ResourceType::Job, "batch-update") => Action::Update,
         // Suspending/resuming modifies existing definitions: same action as
         // the Falcon `SetProcessDefinitionSuspension` frame.
         (ResourceType::ProcessDefinition, "suspension" | "resumption") => Action::Update,
@@ -200,7 +208,17 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     if let Some(rest) = path.strip_prefix("/v2/") {
         let segment = rest.split('/').next().unwrap_or_default();
         let kind = collection(segment)?;
-        return Some((rest_action(method, kind, path), Resource::of(kind)));
+        let action = rest_action(method, kind, path);
+        // Mutating an element instance (ad-hoc activation, local variables)
+        // changes its process instance: the same `(Action, Resource)` as the
+        // Falcon `ForwardAdHocActivation` / `SetVariables` frames.
+        if kind == ResourceType::ElementInstance && action != Action::Read {
+            return Some((
+                Action::UpdateProcessInstance,
+                Resource::of(ResourceType::ProcessInstance),
+            ));
+        }
+        return Some((action, Resource::of(kind)));
     }
     let first = path
         .trim_start_matches('/')
@@ -519,6 +537,37 @@ mod tests {
         assert_eq!(
             Some(falcon(&frame)),
             rest(&Method::POST, "/v2/incidents/1/resolution")
+        );
+    }
+
+    /// REST routes with a Falcon twin need the same permission on both
+    /// surfaces (review of https://github.com/nanobpm/nano-bpm/pull/2558).
+    #[test]
+    fn rest_mutations_agree_with_their_falcon_twins() {
+        use ResourceType as R;
+        let cases = [
+            (Method::POST, "/v2/resources/1/deletion", Action::Delete, R::Resource),
+            (Method::POST, "/v2/jobs/batch-update", Action::Update, R::Job),
+            (Method::DELETE, "/v2/user-tasks/1/assignee", Action::Work, R::UserTask),
+            (
+                Method::POST,
+                "/v2/element-instances/ad-hoc-activities/1/activation",
+                Action::UpdateProcessInstance,
+                R::ProcessInstance,
+            ),
+            (
+                Method::PUT,
+                "/v2/element-instances/1/variables",
+                Action::UpdateProcessInstance,
+                R::ProcessInstance,
+            ),
+        ];
+        for (m, p, a, k) in cases {
+            assert_eq!(rest(&m, p), Some((a, Resource::of(k))), "{m} {p}");
+        }
+        assert_eq!(
+            rest(&Method::GET, "/v2/element-instances/1"),
+            Some((Action::Read, Resource::of(R::ElementInstance)))
         );
     }
 
