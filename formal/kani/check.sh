@@ -80,7 +80,19 @@ ALL_HARNESSES=(
   start_dispatch_below_latch_journals_nothing_new
   start_dispatch_exactly_once_with_in_flight_copies
   start_dispatch_dedup_kernels_total
+  chain_decide_first_non_abstain
 )
+# Harnesses outside engine-core, mapped to their crate dir (relative to the
+# repo root). Every other harness runs in engine-core. A `server/` workspace
+# member needs the gitignored codegen crates for `cargo metadata`, so those run
+# under scripts/with-fmt-stubs.sh (parse-only stubs; the crate does not
+# depend on them).
+harness_crate() {
+  case "$1" in
+    chain_decide_first_non_abstain) echo server/crates/nano-server-net ;;
+    *) echo engine-core ;;
+  esac
+}
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.
 if [[ "${1:-}" == --list ]]; then
@@ -116,8 +128,11 @@ if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit
   cargo kani setup
 fi
 
-cd "$root/engine-core"
 for h in "${HARNESSES[@]}"; do
+  crate="$(harness_crate "$h")"
+  cd "$root/$crate"
+  wrap=()
+  [[ "$crate" == server/* ]] && wrap=("$root/scripts/with-fmt-stubs.sh")
   echo "::group::kani $h"
   start=$(date +%s)
   log="$(mktemp)"
@@ -133,7 +148,7 @@ for h in "${HARNESSES[@]}"; do
   # `memory` record instead of taking the runner down unreported.
   peakfile="$(mktemp)"
   "$here/memguard.sh" "$cap_kb" "$peakfile" -- \
-    timeout "$HARNESS_TIMEOUT" "${timer[@]}" cargo kani "${UNWIND_ARGS[@]}" --harness "$h" 2>&1 | tee "$log" || rc=$?
+    timeout "$HARNESS_TIMEOUT" "${timer[@]}" "${wrap[@]}" cargo kani "${UNWIND_ARGS[@]}" --harness "$h" 2>&1 | tee "$log" || rc=$?
   sampled_kb="$(cat "$peakfile" 2>/dev/null || echo 0)"
   rm -f "$peakfile"
   # A kernel-limit refusal (RLIMIT_DATA -> ENOMEM) exits with the tool's own
