@@ -11,21 +11,30 @@ use super::*;
 fn install_stage_step_total_and_exact() {
     let unit: u64 = kani::any();
     let seq: u64 = kani::any();
-    let stage = match kani::any::<u8>() % 4 {
+    let stage = match kani::any::<u8>() % 7 {
         0 => InstallStage::Publish,
         1 => InstallStage::Begin { unit },
         2 => InstallStage::Continue { unit, seq },
-        _ => InstallStage::Commit { unit, seq },
+        3 => InstallStage::Commit { unit, seq },
+        4 => InstallStage::MarkedBegin { unit },
+        5 => InstallStage::MarkedContinue { unit, seq },
+        _ => InstallStage::MarkedCommit { unit, seq },
     };
     let has_staged: bool = kani::any();
     let staged_unit: u64 = kani::any();
     let staged_seq: u64 = kani::any();
-    let step = install_step(stage, has_staged, staged_unit, staged_seq);
+    let staged_marked: bool = kani::any();
+    let step = install_step(stage, has_staged, staged_unit, staged_seq, staged_marked);
     let same = has_staged && staged_unit == unit;
-    let matches = same && staged_seq.checked_add(1) == Some(seq);
-    let commit = matches!(stage, InstallStage::Commit { .. });
-    let begin = matches!(stage, InstallStage::Begin { .. });
-    let cont = matches!(stage, InstallStage::Continue { .. });
+    let matches = same
+        && stage.is_marked() == staged_marked
+        && staged_seq.checked_add(1) == Some(seq);
+    let commit = matches!(stage, InstallStage::Commit { .. } | InstallStage::MarkedCommit { .. });
+    let begin = matches!(stage, InstallStage::Begin { .. } | InstallStage::MarkedBegin { .. });
+    let cont = matches!(
+        stage,
+        InstallStage::Continue { .. } | InstallStage::MarkedContinue { .. }
+    );
     assert!(step.publish_staged == (commit && matches));
     assert!(step.discard_staged == (begin && has_staged && !same));
     assert!(step.stage_carried == ((begin && !same) || (cont && matches)));
@@ -36,6 +45,7 @@ fn install_stage_step_total_and_exact() {
     kani::cover!(step.discard_staged);
     kani::cover!(commit && !matches && has_staged);
     kani::cover!(begin && same);
+    kani::cover!(step.publish_staged && stage.is_marked());
 }
 
 /// The staged-unit byte bound (#2387) is total and exact: it never
