@@ -5566,3 +5566,62 @@ fn deep_adhoc_activation_variables_in_a_job_result_are_refused() {
         }
     );
 }
+
+/// #2390: the multi-instance `outputElement` is stored one level down, inside
+/// the output collection, so an element at the stored-depth limit is refused
+/// (an incident) rather than composed into a collection the engine itself
+/// could not read back; one level shallower is accepted.
+#[test]
+fn multi_instance_output_element_is_bounded_by_the_composed_collection_depth() {
+    for (extra, expect_incident) in [(0usize, true), (1, false)] {
+        let mut deep = Value::Int(1);
+        for _ in (1 + extra)..crate::model::MAX_STORED_VALUE_DEPTH {
+            deep = Value::List(vec![deep]);
+        }
+        let def = ProcessBuilder::new("mi-deep")
+            .start_event("start")
+            .service_task("each", "handle")
+            .with_multi_instance(
+                "each",
+                crate::model::MultiInstance {
+                    input_collection: "=items".to_string(),
+                    input_element: Some("item".to_string()),
+                    output_collection: Some("results".to_string()),
+                    // Not a bare variable: that form seeds a child-local `null` (#1518).
+                    output_element: Some("=[deep][1]".to_string()),
+                    completion_condition: None,
+                    cancel_remaining_instances: false,
+                    sequential: false,
+                },
+            )
+            .end_event("done")
+            .connect("start", "each")
+            .connect("each", "done")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "mi-deep",
+                vars(&[("items", Value::List(vec![Value::Int(1)])), ("deep", deep)]),
+            ))
+            .unwrap();
+        let jobs = engine.activate_jobs("handle", "W", 10, 1_000, 0);
+        assert_eq!(jobs.len(), 1);
+        engine
+            .apply_command(Command::complete_job_with(jobs[0].key, BTreeMap::new()))
+            .unwrap();
+        let active = engine.active_incidents();
+        if expect_incident {
+            assert_eq!(active.len(), 1, "{active:?}");
+            assert!(
+                active[0].reason.contains("maximum stored depth"),
+                "{:?}",
+                active[0].reason
+            );
+        } else {
+            assert!(active.is_empty(), "{active:?}");
+        }
+    }
+}

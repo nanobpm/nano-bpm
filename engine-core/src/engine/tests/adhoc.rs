@@ -5201,3 +5201,75 @@ fn a_local_variable_write_before_the_release_keeps_the_retained_output() {
         "the release-specific marker consumes it"
     );
 }
+
+/// #2390: an ad-hoc `outputElement` is appended one level down, inside the
+/// container's `outputCollection`, so a tool result at the stored-depth limit
+/// raises an incident instead of composing an unreadable collection; one level
+/// shallower is accepted.
+#[test]
+fn adhoc_output_element_is_bounded_by_the_composed_collection_depth() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="Host">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=[result][1]" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="toolA">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="tool" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Host" />
+          <bpmn:sequenceFlow id="f2" sourceRef="Host" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    for (extra, expect_incident) in [(0usize, true), (1, false)] {
+        let mut deep = Value::Int(1);
+        for _ in (1 + extra)..crate::model::MAX_STORED_VALUE_DEPTH {
+            deep = Value::List(vec![deep]);
+        }
+        let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with("p", vars(&[])))
+            .unwrap();
+        let agents = engine.activate_jobs("agent-worker", "W", 10, 1_000, 0);
+        assert_eq!(agents.len(), 1);
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agents[0].key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("toolA")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let tools = engine.activate_jobs("tool", "W", 10, 1_000, 0);
+        assert_eq!(tools.len(), 1);
+        engine
+            .apply_command(Command::complete_job_with(
+                tools[0].key,
+                BTreeMap::from([("result".to_string(), deep)]),
+            ))
+            .unwrap();
+        let active = engine.active_incidents();
+        if expect_incident {
+            assert_eq!(active.len(), 1, "{active:?}");
+            assert!(
+                active[0].reason.contains("maximum stored depth"),
+                "{:?}",
+                active[0].reason
+            );
+        } else {
+            assert!(active.is_empty(), "{active:?}");
+        }
+    }
+}

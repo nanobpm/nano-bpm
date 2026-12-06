@@ -1206,7 +1206,7 @@ impl Engine {
         // never a silent `null` slot (#1398). Resolution re-drives the child's
         // completion against the same preserved overlay.
         let output = match (output_element.as_deref(), &post_view) {
-            (Some(expr), Some(view)) => match expression::evaluate_feel(expr, view) {
+            (Some(expr), Some(view)) => match expression::evaluate_collection_element(expr, view) {
                 Ok(evaluated) => Some(evaluated.value),
                 Err(failure) => {
                     let event = self.expression_incident(

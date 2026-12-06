@@ -767,9 +767,12 @@ pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, 
             // The budget follows the call so recursion cannot reset it.
             body_ctx.budget = std::mem::take(&mut ctx.budget);
             body_ctx.push((**closure).clone());
+            // Arguments are MOVED into the frame, never deep-copied again:
+            // the caller already owns (and has charged) them (#2390).
             let mut frame = BTreeMap::new();
-            for (i, p) in params.iter().enumerate() {
-                frame.insert(p.clone(), args.get(i).cloned().unwrap_or(FeelVal::Null));
+            let mut rest = args.into_iter();
+            for p in params.iter() {
+                frame.insert(p.clone(), rest.next().unwrap_or(FeelVal::Null));
             }
             body_ctx.push(frame);
             let result = eval_node(body, &mut body_ctx);

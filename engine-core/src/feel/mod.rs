@@ -33,7 +33,7 @@
 
 mod ast;
 mod builtins;
-mod env;
+pub(crate) mod env;
 mod error;
 mod eval;
 mod lexer;

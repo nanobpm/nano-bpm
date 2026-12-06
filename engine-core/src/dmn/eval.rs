@@ -118,7 +118,27 @@ fn eval_decision(
         eval_decision(drg, required, ctx, evaluated, done, on_stack)?;
     }
 
-    let result = eval_logic(decision, ctx, evaluated);
+    let result = eval_logic(decision, ctx, evaluated).and_then(|output| {
+        // Hit-policy aggregation composes rule outputs into new nesting
+        // levels: bound the decision output the engine will store (#2390).
+        // Legacy entries keep the previous behaviour.
+        if crate::feel::env::bounded() && output.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH)
+        {
+            // eval_logic already audited this decision; replace that entry
+            // with the failed one pushed below.
+            evaluated.pop();
+            Err(EvaluationFailure {
+                message: format!(
+                    "the output of decision '{}' nests deeper than the maximum stored depth of {}",
+                    decision.id,
+                    crate::model::MAX_STORED_VALUE_DEPTH
+                ),
+                failed_decision_id: decision.id.clone(),
+            })
+        } else {
+            Ok(output)
+        }
+    });
     on_stack.remove(decision_id);
 
     match result {

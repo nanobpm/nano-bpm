@@ -335,3 +335,34 @@ fn requirement_cycle_audits_the_failed_decision() {
     let result = evaluate(&drg, "a", &ctx(&[]));
     assert_trail_ends_with_failed(&result);
 }
+
+/// #2390: a COLLECT table wraps each rule output in a new list level, so a
+/// rule output at the stored-depth limit would compose a decision output the
+/// engine cannot store. The decision fails instead, auditing itself last.
+#[test]
+fn collect_aggregation_past_the_stored_depth_fails_the_decision() {
+    let mut deep = Value::Int(1);
+    for _ in 1..crate::model::MAX_STORED_VALUE_DEPTH {
+        deep = Value::List(vec![deep]);
+    }
+    assert!(!deep.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH));
+    let drg = parse_dmn(&single_input_table("COLLECT", &rule("&gt; 5", "deep"), "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("deep", deep.clone())]),
+    );
+    assert!(result.is_failure(), "{:?}", result.decision_output);
+    assert_eq!(result.evaluated_decisions.len(), 1);
+    // One level shallower composes exactly to the limit and is accepted.
+    let shallower = match deep {
+        Value::List(mut v) => v.remove(0),
+        _ => unreachable!(),
+    };
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("deep", shallower)]),
+    );
+    assert!(!result.is_failure());
+}

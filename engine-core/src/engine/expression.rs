@@ -215,6 +215,27 @@ pub(crate) fn evaluate_feel(
     }
 }
 
+/// Evaluates an `outputElement` whose result is stored one level down,
+/// inside an output collection (multi-instance and ad-hoc subprocess). The
+/// COMPOSED collection is what the engine stores, so the element is bounded
+/// one level below [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390); legacy
+/// entries keep the previous behaviour.
+pub(crate) fn evaluate_collection_element(
+    expr: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Result<Evaluated, Failure> {
+    let evaluated = evaluate_feel(expr, vars)?;
+    let max = crate::model::MAX_STORED_VALUE_DEPTH;
+    if crate::feel::env::bounded() && evaluated.value.depth_exceeds(max.saturating_sub(1)) {
+        return Err(Failure::extract_value(format!(
+            "Expected to evaluate expression '{}', but failed: the output collection \
+             nesting would exceed the maximum stored depth of {max}",
+            expr.trim()
+        )));
+    }
+    Ok(evaluated)
+}
+
 /// Zeebe `evaluateBooleanExpression`: the result must be a `BOOLEAN` (a `null`
 /// result is a failure — a completion condition is never "silently false").
 pub(crate) fn evaluate_bool(expr: &str, vars: &BTreeMap<String, Value>) -> Result<bool, Failure> {
