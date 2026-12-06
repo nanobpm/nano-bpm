@@ -431,7 +431,32 @@ impl AuthProvider for StaticTokensProvider {
 /// Validates the `NANOBPM_API_TOKEN` value: blank = unset; shorter than
 /// [`MIN_API_TOKEN_LEN`] = error (never echoing the token).
 pub fn token_from_env_value(env: Option<&str>) -> Result<Option<String>, ConfigError> {
-    crate::remote_auth::validate_api_token(env).map_err(ConfigError::Invalid)
+    let token = crate::remote_auth::validate_api_token(env).map_err(ConfigError::Invalid)?;
+    if let Some(t) = &token {
+        check_token68(t).map_err(|rule| {
+            ConfigError::Invalid(format!(
+                "{API_TOKEN_ENV} is not a valid bearer token: {rule}"
+            ))
+        })?;
+    }
+    Ok(token)
+}
+
+/// The rule a bearer secret must satisfy (RFC 6750 `b64token` / token68).
+pub const TOKEN68_RULE: &str = "a token must be non-empty and use only the RFC 6750 token68 \
+     characters A-Z a-z 0-9 - . _ ~ + / (optionally followed by trailing '='), with no \
+     whitespace or control characters";
+
+/// Checks `secret` can be sent as `Authorization: Bearer <secret>`: the RFC
+/// 6750 token68 grammar `1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" /
+/// "/" ) *"="`. `Err` carries [`TOKEN68_RULE`]; it never echoes the secret.
+pub fn check_token68(secret: &str) -> Result<(), &'static str> {
+    let body = secret.trim_end_matches('=');
+    let ok = !body.is_empty()
+        && body.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        });
+    if ok { Ok(()) } else { Err(TOKEN68_RULE) }
 }
 
 /// THE PLUG-IN SEAM for `static-tokens`. Reads `NANOBPM_API_TOKEN` from the
@@ -466,6 +491,8 @@ pub fn from_config_with_env(
 pub fn hash_secret(secret: &str) -> Result<String, ConfigError> {
     // Same normalisation as the bearer parser and the env-token validator.
     let secret = secret.trim();
+    check_token68(secret)
+        .map_err(|rule| ConfigError::Invalid(format!("security hash --kind token: {rule}")))?;
     if secret.chars().count() < MIN_API_TOKEN_LEN {
         return Err(ConfigError::Invalid(format!(
             "security hash --kind token: a token must be at least {MIN_API_TOKEN_LEN} characters"
@@ -487,6 +514,47 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn token68_accepts_bearer_safe_secrets() {
+        for ok in [
+            TOKEN,
+            "AZaz09-._~+/AZaz09-._~+/AZaz09-._~+/",
+            "abcdefghijklmnopqrstuvwxyz012345==",
+            "a=",
+        ] {
+            assert_eq!(check_token68(ok), Ok(()), "{ok}");
+        }
+        let h = hash_secret("AZaz09-._~+/AZaz09-._~+/AZaz09-._~+/=\n").unwrap();
+        assert!(h.starts_with(SHA256_PREFIX));
+    }
+
+    #[test]
+    fn token68_rejects_secrets_unusable_as_bearer() {
+        let long = "0123456789abcdef0123456789abcdef";
+        for bad in [
+            String::new(),
+            "=".to_string(),
+            "====".to_string(),
+            format!("{long} {long}"),
+            format!("{long}\t{long}"),
+            format!("{long}\u{7}"),
+            format!("{long}\u{7f}"),
+            format!("{long}=x"),
+            format!("{long}!"),
+            format!("{long}:"),
+            format!("{long}\""),
+            format!("{long}é"),
+        ] {
+            assert_eq!(check_token68(&bad), Err(TOKEN68_RULE), "{bad:?}");
+            let err = hash_secret(&bad).unwrap_err().to_string();
+            assert!(err.contains("token68"), "{err}");
+            assert!(!err.contains(long), "never echoes the secret: {err}");
+        }
+        let err = token_from_env_value(Some(&format!("{long} {long}"))).unwrap_err();
+        assert!(err.to_string().contains("token68"), "{err}");
+        assert!(!err.to_string().contains(long));
+    }
 
     fn auth(p: &StaticTokensProvider, h: Option<&str>) -> Option<Result<Principal, AuthError>> {
         let mut headers = HeaderMap::new();

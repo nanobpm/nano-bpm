@@ -45,6 +45,11 @@ nanobpm security hash --kind token < new-token
 # sha256:…
 ```
 
+A token must be sendable as `Authorization: Bearer <token>`: the hash command
+(and `NANOBPM_API_TOKEN`) accept only the RFC 6750 token68 characters
+`A-Z a-z 0-9 - . _ ~ + /`, optionally followed by trailing `=`, with no
+whitespace or control characters, and refuse anything else.
+
 `new-token` holds the plain token, so it is created owner-only (`umask 077`)
 and other local users cannot read it. Hand it to the client through your secret
 store, then delete it (`shred -u new-token` or `rm new-token`). Never commit it
