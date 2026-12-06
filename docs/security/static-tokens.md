@@ -1,3 +1,79 @@
 # static-tokens
 
-Part of https://github.com/nanobpm/nano-bpm/issues/2533. This page is a stub; the slice that implements the feature will write it. For the schema and the `from_config` seam, see [README.md](README.md).
+Part of https://github.com/nanobpm/nano-bpm/issues/2533. The `static-tokens`
+provider authenticates `Authorization: Bearer <token>` requests against a set
+of **named** tokens. The server stores only hashes and compares them in
+constant time. For the general schema and the provider chain, see
+[README.md](README.md).
+
+## Sources
+
+- **Tokens file** (recommended): `[security.static-tokens] file = "<path>"` in
+  the security config file (`--config <path>.toml` or `NANOBPM_CONFIG`).
+- **`NANOBPM_API_TOKEN`** (shorthand, at least 32 characters): one token named
+  `default`, used only when no tokens file is configured. When both are set,
+  the file wins and startup warns that the variable is ignored. The warning
+  names the variable, never its value.
+
+## Tokens file format
+
+```toml
+[[token]]
+name = "ci-pipeline"            # becomes the Principal id
+hash = "sha256:3f1c…"           # from `nanobpm security hash --kind token`
+groups = ["deployers"]          # optional
+tenants = ["tenant-a"]          # optional
+
+[[token]]
+name = "worker-fleet"
+hash = "$argon2id$v=19$m=19456,t=2,p=1$…"   # argon2 PHC strings also work
+```
+
+- `name` must be non-empty and unique. `hash` is `sha256:<64 hex>` or an
+  argon2 PHC string. Unknown keys are rejected.
+- Any number of tokens are valid at the same time. An authenticated request
+  becomes a `Client` principal whose id is the token name, with that entry's
+  groups and tenants.
+- Plain tokens never go in the file. Neither tokens nor hashes are logged; a
+  rejected file is reported by its path only.
+
+## Hashing a token
+
+```sh
+openssl rand -hex 32 > new-token          # a high-entropy token (>= 32 chars)
+nanobpm security hash --kind token < new-token
+# sha256:…
+```
+
+The command reads the token from stdin, so it does not land in shell history.
+It refuses tokens shorter than 32 characters and prints the `sha256:` hash.
+SHA-256 is enough because tokens are long random values. Argon2 hashes are
+accepted too, but they cost more CPU on every request.
+
+## Hot reload
+
+The server polls the file every 2 seconds (the `WatchedFileFactory` period), so
+changes apply within that period, without a restart:
+
+- Adding or removing an entry takes effect on the next poll.
+- A malformed or unreadable file is **ignored**: the last good token set stays
+  in force, and an error naming only the path is logged. Fix the file and the
+  next poll picks it up.
+- At startup, a missing or malformed file stops the server from starting.
+
+## Rotation runbook
+
+1. **Add** the new token: generate it, hash it, and add a new `[[token]]`
+   entry with a new name (e.g. `ci-pipeline-2026-12`) next to the old one.
+   Both are valid within 2 seconds.
+2. **Move clients** to the new token. Watch the per-principal metrics or the
+   audit log (principal = token name) until the old name gets no traffic.
+3. **Remove the old entry** from the file. Requests that use it get `401`
+   within one poll period. The other tokens are unaffected.
+4. **Revoke** a leaked token at once by deleting its entry. Nothing else is
+   needed: no restart, no cache to flush. Check the audit log for requests made
+   under that principal name.
+
+To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
+that holds the hash of the current env token, configure the file and restart
+once. Then rotate as above.

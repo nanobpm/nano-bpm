@@ -528,10 +528,6 @@ mod tests {
     fn every_stub_refuses_startup_naming_its_key() {
         let files = WatchedFileFactory::default();
         for (toml, key) in [
-            (
-                "[security.static-tokens]\nfile = \"/t\"\n",
-                "security.static-tokens.file",
-            ),
             ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
         ] {
             let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
