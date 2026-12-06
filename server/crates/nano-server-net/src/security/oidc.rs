@@ -402,12 +402,18 @@ impl Issuer {
             v.required_spec_claims.insert("aud".to_string());
         }
         // Try every usable candidate: the first whose signature verifies
-        // decides. Only signature failures move on to the next key.
+        // decides. Signature failures and key-family mismatches (an EC key
+        // sharing the kid with an RSA key from another source) move on.
         let mut last = None;
         let mut decoded = None;
         for key in &keys {
             match jsonwebtoken::decode::<Claims>(token, key, &v) {
-                Err(e) if *e.kind() == ErrorKind::InvalidSignature => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm
+                    ) =>
+                {
                     last = Some(e);
                 }
                 r => {

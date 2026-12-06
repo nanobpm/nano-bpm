@@ -723,6 +723,21 @@ fn merged_sources_sharing_a_kid_try_every_candidate() {
 }
 
 #[test]
+fn a_same_kid_key_of_another_family_does_not_stop_the_search() {
+    // An RSA key with no `alg`, listed first under the kid of the real EC key.
+    let rsa: Jwk = serde_json::from_value(json!({
+        "kty": "RSA", "kid": "shared", "use": "sig",
+        "n": b64url(&[0xC3; 256]), "e": "AQAB",
+    }))
+    .unwrap();
+    let ec = Key::new("shared");
+    let src = Fixed::new(vec![rsa, ec.jwk.clone()]);
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src))]);
+    let r = p.authenticate_token(&ec.sign(&claims(ISS_A)));
+    assert!(matches!(r, Some(Ok(_))), "{r:?}");
+}
+
+#[test]
 fn unsupported_keys_in_a_jwks_are_skipped_not_fatal() {
     let key = Key::new("k1");
     let doc = json!({"keys": [
