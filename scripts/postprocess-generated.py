@@ -182,11 +182,16 @@ def allow_infallible_query_parse(models: str) -> tuple[str, int]:
         '#[allow(unreachable_code, reason = "generated query-string parser: '
         'FromStr::Err is Infallible (= !) for some field types, #2540")]\n'
     )
-    if marker not in models:
-        raise SystemExit("postprocess: no `impl std::str::FromStr for` found in models.rs")
+    lines = models.splitlines(keepends=True)
+    # Same line-anchored predicate as the insertion loop below: a substring
+    # check would accept an indented impl the loop never annotates.
+    if not any(line.startswith(marker) for line in lines):
+        raise SystemExit(
+            "postprocess: no line-anchored `impl std::str::FromStr for` found in models.rs"
+        )
     count = 0
     out: list[str] = []
-    for line in models.splitlines(keepends=True):
+    for line in lines:
         if line.startswith(marker) and not (out and out[-1] == attr):
             out.append(attr)
             count += 1
