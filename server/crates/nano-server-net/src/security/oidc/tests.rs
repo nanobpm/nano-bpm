@@ -779,3 +779,57 @@ fn unsupported_keys_in_a_jwks_are_skipped_not_fatal() {
     assert!(parse_jwks(&json!({"nokeys": []})).is_err());
     assert!(parse_jwks(&json!({"keys": {}})).is_err());
 }
+
+/// Fetch diagnostics never carry URL credentials (userinfo, query, fragment):
+/// they are logged verbatim on a failed JWKS refresh.
+#[test]
+fn fetch_errors_redact_url_credentials() {
+    let leaks = |e: &str| e.contains("s3cret") || e.contains("tok3n") || e.contains("frag");
+    // Discovery (issuer) and explicit JWKS URIs, both on a closed loopback port
+    // so the fetch fails with a reqwest error that would carry the URL.
+    let urls = [
+        "http://user:s3cret@127.0.0.1:1/realm?token=tok3n#frag",
+        "https://user:s3cret@127.0.0.1:1/jwks?token=tok3n#frag",
+    ];
+    for u in urls {
+        let src = HttpJwksSource {
+            issuer: u.to_string(),
+            jwks_uri: None,
+            additional: vec![],
+        };
+        let e = src.fetch().expect_err("unreachable");
+        assert!(!leaks(&e), "discovery error leaks: {e}");
+        let src = HttpJwksSource {
+            issuer: "https://idp.example".to_string(),
+            jwks_uri: Some(u.to_string()),
+            additional: vec![],
+        };
+        let e = src.fetch().expect_err("unreachable");
+        assert!(!leaks(&e), "jwks error leaks: {e}");
+    }
+    let e = HttpJwksSource {
+        issuer: "https://idp.example".to_string(),
+        jwks_uri: Some("ftp://user:s3cret@idp.example/jwks?token=tok3n".to_string()),
+        additional: vec![],
+    }
+    .fetch()
+    .expect_err("insecure");
+    assert!(!leaks(&e), "insecure-url error leaks: {e}");
+    assert_eq!(
+        redact_url("https://u:s3cret@idp.example:8443/a/b?token=tok3n#frag"),
+        "https://idp.example:8443/a/b"
+    );
+    assert_eq!(redact_url("not a url s3cret"), "<invalid url>");
+}
+
+#[test]
+fn config_errors_redact_url_credentials() {
+    let mut s = section("a", "http://user:s3cret@idp.example/?token=tok3n");
+    s.jwks_uri = None;
+    let f = WatchedFileFactory::default();
+    let Err(cfg_err) = from_config(&[s], &f) else {
+        panic!("insecure issuer accepted");
+    };
+    let msg = format!("{cfg_err:?}");
+    assert!(!msg.contains("s3cret") && !msg.contains("tok3n"), "{msg}");
+}

@@ -99,29 +99,29 @@ impl HttpJwksSource {
                     .send()
                     .await
                     .and_then(|r| r.error_for_status())
-                    .map_err(|e| format!("discovery {url}: {e}"))?
+                    .map_err(|e| fetch_err("discovery", &url, e))?
                     .json()
                     .await
-                    .map_err(|e| format!("discovery {url}: {e}"))?;
+                    .map_err(|e| fetch_err("discovery", &url, e))?;
                 jwks_uri_from_discovery(&doc, &self.issuer)
-                    .map_err(|e| format!("discovery {url}: {e}"))?
+                    .map_err(|e| format!("discovery {}: {e}", redact_url(&url)))?
             }
         };
         let mut keys = Vec::new();
         for uri in std::iter::once(&primary).chain(self.additional.iter()) {
             if !url_is_secure(uri) {
-                return Err(format!("jwks {uri}: not an HTTPS URL"));
+                return Err(format!("jwks {}: not an HTTPS URL", redact_url(uri)));
             }
             let doc: serde_json::Value = client
                 .get(uri)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
-                .map_err(|e| format!("jwks {uri}: {e}"))?
+                .map_err(|e| fetch_err("jwks", uri, e))?
                 .json()
                 .await
-                .map_err(|e| format!("jwks {uri}: {e}"))?;
-            keys.extend(parse_jwks(&doc).map_err(|e| format!("jwks {uri}: {e}"))?);
+                .map_err(|e| fetch_err("jwks", uri, e))?;
+            keys.extend(parse_jwks(&doc).map_err(|e| format!("jwks {}: {e}", redact_url(uri)))?);
         }
         Ok(JwkSet { keys })
     }
@@ -154,7 +154,13 @@ impl JwksSource for HttpJwksSource {
 fn jwks_uri_from_discovery(doc: &serde_json::Value, issuer: &str) -> Result<String, String> {
     match doc.get("issuer").and_then(|v| v.as_str()) {
         Some(i) if i == issuer => {}
-        Some(i) => return Err(format!("issuer `{i}` does not match `{issuer}`")),
+        Some(i) => {
+            return Err(format!(
+                "issuer `{}` does not match `{}`",
+                redact_url(i),
+                redact_url(issuer)
+            ));
+        }
         None => return Err("no issuer".to_string()),
     }
     doc.get("jwks_uri")
@@ -195,6 +201,27 @@ fn check_nbf(claims: &Claims, now: u64) -> Result<(), AuthFailureReason> {
         return Err(AuthFailureReason::Expired);
     }
     Ok(())
+}
+
+/// `url` for diagnostics: scheme, host, port and path only. Userinfo, query
+/// and fragment may carry credentials and are dropped, so fetch errors (which
+/// are logged) never leak them. Every URL in an error goes through here.
+fn redact_url(url: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(url) else {
+        return "<invalid url>".to_string();
+    };
+    // Setting userinfo fails only for cannot-be-a-base URLs, which carry none.
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    u.to_string()
+}
+
+/// A fetch error for `url`: the reqwest error is stripped of its own (unredacted)
+/// URL, and the context URL is redacted.
+fn fetch_err(what: &str, url: &str, e: reqwest::Error) -> String {
+    format!("{what} {}: {}", redact_url(url), e.without_url())
 }
 
 /// `true` for an `https` URL, or an `http` URL on a loopback host (local test
@@ -643,8 +670,9 @@ pub fn from_config(
         for u in urls {
             if !url_is_secure(u) {
                 return Err(ConfigError::Invalid(format!(
-                    "security.oidc `{}`: `{u}` must be an https URL (http only for loopback)",
-                    s.name
+                    "security.oidc `{}`: `{}` must be an https URL (http only for loopback)",
+                    s.name,
+                    redact_url(u)
                 )));
             }
         }
