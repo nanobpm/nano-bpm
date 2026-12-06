@@ -164,9 +164,10 @@ fn non_jwt_and_unknown_issuer_abstain() {
     let (p, src) = one_issuer(&key);
     assert!(p.authenticate_token("opaque-static-token-123").is_none());
     assert!(p.authenticate_token("a.b.c").is_none());
-    assert!(p
-        .authenticate_token(&key.sign(&claims("https://other.example")))
-        .is_none());
+    assert!(
+        p.authenticate_token(&key.sign(&claims("https://other.example")))
+            .is_none()
+    );
     assert_eq!(src.hits(), 0, "abstaining never fetches keys");
 }
 
@@ -266,15 +267,17 @@ fn none_and_hmac_algorithms_are_rejected() {
 fn unknown_kid_refetches_exactly_once_rate_limited() {
     let key = Key::new("k1");
     let (p, src) = one_issuer(&key);
-    assert!(p
-        .authenticate_token(&key.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     assert_eq!(src.hits(), 1, "cold cache fetch");
-    assert!(p
-        .authenticate_token(&key.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     assert_eq!(src.hits(), 1, "cached");
 
     let rogue = Key::new("k-unknown");
@@ -295,16 +298,18 @@ fn unknown_kid_refetches_exactly_once_rate_limited() {
 fn rotated_key_is_picked_up_by_the_refetch() {
     let key = Key::new("k1");
     let (p, src) = one_issuer(&key);
-    assert!(p
-        .authenticate_token(&key.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     let next = Key::new("k2");
     src.keys.lock().unwrap().push(next.jwk.clone());
-    assert!(p
-        .authenticate_token(&next.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&next.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     assert_eq!(src.hits(), 2);
 }
 
@@ -448,10 +453,11 @@ fn down_idp_after_ttl_serves_stale_keys_with_bounded_fetches() {
         ok: 1,
     };
     let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
-    assert!(p
-        .authenticate_token(&key.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     let Some(past) = std::time::Instant::now().checked_sub(CACHE_TTL + Duration::from_secs(1))
     else {
         return; // host uptime shorter than the TTL: cannot age the cache
@@ -476,10 +482,11 @@ fn down_idp_beyond_grace_stops_trusting_stale_keys() {
         ok: 1,
     };
     let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
-    assert!(p
-        .authenticate_token(&key.sign(&claims(ISS_A)))
-        .unwrap()
-        .is_ok());
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
     let Some(past) =
         std::time::Instant::now().checked_sub(CACHE_TTL + STALE_KEY_GRACE + Duration::from_secs(1))
     else {
@@ -1024,9 +1031,16 @@ fn every_supported_asymmetric_algorithm_authenticates_a_valid_token() {
         assert_eq!(pr.id, "orders-worker", "{alg:?}");
 
         // The same token with a tampered signature is rejected for every family.
-        let mut bad = tok.clone();
-        let last = bad.pop().unwrap();
-        bad.push(if last == 'A' { 'B' } else { 'A' });
+        // Flip a character in the *middle* of the signature segment: the last
+        // base64url char of RSA/Ed25519 signatures carries padding bits, so
+        // flipping it may only fail base64 decoding and never reach signature
+        // verification.
+        let sig_start = tok.rfind('.').unwrap() + 1;
+        let mid = sig_start + (tok.len() - sig_start) / 2;
+        let mut bytes = tok.clone().into_bytes();
+        bytes[mid] = if bytes[mid] == b'A' { b'B' } else { b'A' };
+        let bad = String::from_utf8(bytes).unwrap();
+        assert_ne!(bad, tok);
         let r = p.authenticate_token(&bad);
         assert!(
             matches!(r, Some(Err(_))),
