@@ -179,6 +179,10 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         // Suspending/resuming modifies existing definitions: same action as
         // the Falcon `SetProcessDefinitionSuspension` frame.
         (ResourceType::ProcessDefinition, "suspension" | "resumption") => Action::Update,
+        // Cancelling/suspending/resuming acts on an existing batch operation.
+        (ResourceType::BatchOperation, "cancellation" | "suspension" | "resumption") => {
+            Action::Update
+        }
         _ if *method == Method::POST => Action::Create,
         _ => Action::Update,
     }
@@ -451,6 +455,21 @@ mod tests {
                 "/v2/process-definitions/resumption",
                 Action::Update,
                 R::ProcessDefinition,
+            ),
+            (
+                "/v2/batch-operations/1/cancellation",
+                Action::Update,
+                R::BatchOperation,
+            ),
+            (
+                "/v2/batch-operations/1/suspension",
+                Action::Update,
+                R::BatchOperation,
+            ),
+            (
+                "/v2/batch-operations/1/resumption",
+                Action::Update,
+                R::BatchOperation,
             ),
         ];
         for (p, a, k) in cases {
