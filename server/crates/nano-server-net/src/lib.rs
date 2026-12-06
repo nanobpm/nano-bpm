@@ -15,6 +15,7 @@
 pub mod cluster_tls;
 pub mod remote_auth;
 pub mod secret;
+pub mod security;
 use std::net::SocketAddr;
 
 pub use secret::secret_eq;

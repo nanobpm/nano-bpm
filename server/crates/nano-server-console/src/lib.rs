@@ -2332,7 +2332,7 @@ fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
         nano_server_net::cluster_tls::client_config(&paths)
             .map_err(|e| format!("cluster TLS config: {e}"))
     })
@@ -2358,7 +2358,7 @@ async fn peer_http_get(
     // cluster TLS is not configured, so the API bearer never leaves in the clear.
     nano_server_net::cluster_tls::refuse_plaintext_peer(
         uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
-        nano_server_net::cluster_tls::ClusterTlsPaths::from_env().is_configured(),
+        nano_server_net::cluster_tls::ClusterTlsPaths::effective().is_configured(),
     )?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config((*peer_probe_tls()?).clone())

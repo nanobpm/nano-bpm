@@ -1,0 +1,400 @@
+//! The typed security / cluster configuration schema (epic #2533).
+//!
+//! This module ONLY parses and validates the *shape* of every key: types,
+//! required fields and enum values (unknown keys are rejected, so a typo is a
+//! startup error rather than a silently ignored setting). It never rejects a
+//! key as "not implemented": that decision belongs to the module that owns the
+//! feature, through its `from_config` constructor (see [`super`]).
+//!
+//! ```toml
+//! [security]
+//! providers = ["loopback", "static-tokens", "oidc"]
+//!
+//! [security.static-tokens]
+//! file = "/etc/nano/tokens.toml"
+//!
+//! [[security.oidc]]
+//! name = "corp"
+//! issuer = "https://idp.example.com/realms/x"
+//! audiences = ["nano-api"]
+//! client-id-claim = "azp"
+//! groups-claim = "groups"
+//!
+//! [security.basic]
+//! file = "/etc/nano/users.toml"
+//!
+//! [security.authorizations]
+//! enabled = true
+//! multi-tenancy-checks-enabled = false
+//! [[security.authorizations.grants]]
+//! owner-type = "group"
+//! owner-id = "ops"
+//! resource-type = "PROCESS_DEFINITION"
+//! resource-ids = ["*"]
+//! permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
+//!
+//! [security.metrics]
+//! exempt = false
+//!
+//! [cluster.secret]
+//! file = "/etc/nano/cluster-secret.toml"
+//!
+//! [cluster.mtls]
+//! enabled = true
+//! cert = "/etc/nano/node.pem"
+//! key = "/etc/nano/node.key"
+//! ca = "/etc/nano/ca.pem"
+//! ```
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use super::authz::{Action, ResourceType};
+
+/// Why the security configuration cannot be used. Never carries secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// A present section/key whose feature this build does not implement yet.
+    /// Carries the dotted key, e.g. `security.oidc`.
+    NotYetSupported(&'static str),
+    /// A well-typed but invalid value (message names the key, never a secret).
+    Invalid(String),
+    /// A referenced file could not be read or parsed (no contents included).
+    File { path: PathBuf, detail: String },
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotYetSupported(key) => write!(
+                f,
+                "configuration key `{key}` is not yet supported by this build; remove it"
+            ),
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::File { path, detail } => {
+                write!(f, "cannot load {}: {detail}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// The whole security config file.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FileConfig {
+    #[serde(default)]
+    pub security: SecurityConfig,
+    #[serde(default)]
+    pub cluster: ClusterConfig,
+}
+
+/// A provider name in `[security] providers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderName {
+    Loopback,
+    StaticTokens,
+    Oidc,
+    Basic,
+    None,
+}
+
+impl ProviderName {
+    pub const ALL: [Self; 5] = [
+        Self::Loopback,
+        Self::StaticTokens,
+        Self::Oidc,
+        Self::Basic,
+        Self::None,
+    ];
+
+    /// The configuration spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loopback => "loopback",
+            Self::StaticTokens => "static-tokens",
+            Self::Oidc => "oidc",
+            Self::Basic => "basic",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The provider order used when `[security] providers` is absent: today's
+/// behaviour (loopback exemption, then the single API token).
+pub const DEFAULT_PROVIDERS: [ProviderName; 2] =
+    [ProviderName::Loopback, ProviderName::StaticTokens];
+
+/// `[security]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SecurityConfig {
+    /// The ordered chain. `None` = [`DEFAULT_PROVIDERS`].
+    #[serde(default)]
+    pub providers: Option<Vec<ProviderName>>,
+    #[serde(default)]
+    pub static_tokens: StaticTokensSection,
+    #[serde(default)]
+    pub oidc: Vec<OidcIssuerSection>,
+    #[serde(default)]
+    pub basic: BasicSection,
+    #[serde(default)]
+    pub authorizations: AuthorizationsSection,
+    #[serde(default)]
+    pub metrics: MetricsSection,
+}
+
+impl SecurityConfig {
+    /// The effective provider order.
+    pub fn provider_order(&self) -> Vec<ProviderName> {
+        self.providers
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROVIDERS.to_vec())
+    }
+}
+
+/// `[security.static-tokens]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct StaticTokensSection {
+    /// A hot-reloaded TOML file of `[[token]]` entries.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+/// One `[[security.oidc]]` issuer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct OidcIssuerSection {
+    pub name: String,
+    pub issuer: String,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default)]
+    pub client_id_claim: Option<String>,
+    #[serde(default)]
+    pub groups_claim: Option<String>,
+    #[serde(default)]
+    pub username_claim: Option<String>,
+    #[serde(default)]
+    pub prefer_username_claim: Option<bool>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub additional_jwks_uris: Vec<String>,
+}
+
+/// `[security.basic]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BasicSection {
+    /// A hot-reloaded TOML file of `[[user]]` entries.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+/// `[security.authorizations]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AuthorizationsSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub multi_tenancy_checks_enabled: bool,
+    #[serde(default)]
+    pub grants: Vec<GrantSection>,
+}
+
+/// Who a grant is given to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OwnerType {
+    Principal,
+    Group,
+    Tenant,
+}
+
+/// One `[[security.authorizations.grants]]` entry.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GrantSection {
+    pub owner_type: OwnerType,
+    pub owner_id: String,
+    pub resource_type: ResourceType,
+    /// Resource ids the grant covers; `"*"` (or empty) = all.
+    #[serde(default)]
+    pub resource_ids: Vec<String>,
+    pub permissions: Vec<Action>,
+}
+
+/// `[security.metrics]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MetricsSection {
+    /// Serve `/metrics` to remote scrapers without authentication. Default
+    /// `false` (today's behaviour: `/metrics` needs a credential remotely).
+    #[serde(default)]
+    pub exempt: bool,
+}
+
+/// `[cluster]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClusterConfig {
+    #[serde(default)]
+    pub secret: ClusterSecretSection,
+    #[serde(default)]
+    pub mtls: ClusterMtlsSection,
+}
+
+/// `[cluster.secret]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClusterSecretSection {
+    /// A hot-reloaded file holding the `current` (and optional `next`) secret.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+/// `[cluster.mtls]`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClusterMtlsSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+}
+
+impl FileConfig {
+    /// Shape checks serde cannot express: no duplicate provider in the chain,
+    /// unique non-empty OIDC names and issuers.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(list) = &self.security.providers {
+            for (i, p) in list.iter().enumerate() {
+                if list.iter().skip(i + 1).any(|q| q == p) {
+                    return Err(ConfigError::Invalid(format!(
+                        "`security.providers` lists `{}` more than once",
+                        p.as_str()
+                    )));
+                }
+            }
+        }
+        for (i, o) in self.security.oidc.iter().enumerate() {
+            if o.name.trim().is_empty() || o.issuer.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "`security.oidc` entries need a non-empty `name` and `issuer`".into(),
+                ));
+            }
+            if self
+                .security
+                .oidc
+                .iter()
+                .skip(i + 1)
+                .any(|p| p.name == o.name)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "`security.oidc` name `{}` is used more than once",
+                    o.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<FileConfig, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    #[test]
+    fn empty_file_is_default() {
+        let c = parse("").unwrap();
+        assert_eq!(c, FileConfig::default());
+        assert_eq!(c.security.provider_order(), DEFAULT_PROVIDERS.to_vec());
+    }
+
+    #[test]
+    fn every_key_parses_and_none_is_rejected_as_unimplemented() {
+        let c = parse(
+            r#"
+[security]
+providers = ["loopback", "static-tokens", "oidc", "basic", "none"]
+[security.static-tokens]
+file = "/etc/nano/tokens.toml"
+[[security.oidc]]
+name = "corp"
+issuer = "https://idp.example.com/realms/x"
+audiences = ["nano-api"]
+client-id-claim = "azp"
+groups-claim = "groups"
+username-claim = "preferred_username"
+prefer-username-claim = true
+jwks-uri = "https://idp.example.com/jwks"
+additional-jwks-uris = ["https://idp.example.com/jwks2"]
+[security.basic]
+file = "/etc/nano/users.toml"
+[security.authorizations]
+enabled = true
+multi-tenancy-checks-enabled = true
+[[security.authorizations.grants]]
+owner-type = "group"
+owner-id = "ops"
+resource-type = "PROCESS_DEFINITION"
+resource-ids = ["*"]
+permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
+[security.metrics]
+exempt = true
+[cluster.secret]
+file = "/etc/nano/cluster.toml"
+[cluster.mtls]
+enabled = true
+cert = "c.pem"
+key = "k.pem"
+ca = "ca.pem"
+"#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.security.providers.as_ref().map(Vec::len), Some(5));
+        assert_eq!(c.security.oidc[0].client_id_claim.as_deref(), Some("azp"));
+        assert_eq!(
+            c.security.authorizations.grants[0].owner_type,
+            OwnerType::Group
+        );
+        assert!(c.security.metrics.exempt);
+        assert!(c.cluster.mtls.enabled);
+    }
+
+    #[test]
+    fn shape_errors_are_rejected() {
+        // unknown key
+        assert!(parse("[security]\nprovider = []").is_err());
+        // unknown enum value
+        assert!(parse("[security]\nproviders = [\"kerberos\"]").is_err());
+        // wrong type
+        assert!(parse("[security.metrics]\nexempt = \"yes\"").is_err());
+        // missing required field
+        assert!(parse("[[security.oidc]]\nname = \"x\"").is_err());
+        assert!(
+            parse(
+                "[[security.authorizations.grants]]\nowner-type = \"robot\"\nowner-id = \"a\"\n\
+                 resource-type = \"JOB\"\npermissions = []"
+            )
+            .is_err()
+        );
+        let dup = parse("[security]\nproviders = [\"loopback\", \"loopback\"]").unwrap();
+        assert!(matches!(dup.validate(), Err(ConfigError::Invalid(_))));
+    }
+}

@@ -80,7 +80,41 @@ pub struct ClusterTlsPaths {
     pub ca: Option<PathBuf>,
 }
 
+static INSTALLED_PATHS: std::sync::OnceLock<ClusterTlsPaths> = std::sync::OnceLock::new();
+
+/// THE PLUG-IN SEAM for `[cluster.mtls]` (epic #2533). `enabled = false`
+/// (the default) = `Ok(None)`: today's transport, configured by the
+/// `NANOBPMN_CLUSTER_TLS_*` environment variables. `enabled = true` is not yet
+/// supported (phase 5b).
+pub fn from_config(
+    section: &crate::security::config::ClusterMtlsSection,
+    _files: &crate::security::WatchedFileFactory,
+) -> Result<Option<Arc<ClusterTlsPaths>>, crate::security::ConfigError> {
+    if section.enabled {
+        Err(crate::security::ConfigError::NotYetSupported(
+            "cluster.mtls",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Installs the cluster TLS paths the config loader resolved, so the internal
+/// listener, the peer dialler and the console agree. First install wins.
+pub fn install_paths(paths: ClusterTlsPaths) -> bool {
+    INSTALLED_PATHS.set(paths).is_ok()
+}
+
 impl ClusterTlsPaths {
+    /// The effective configuration: the installed paths (from the config
+    /// loader), else [`Self::from_env`].
+    pub fn effective() -> Self {
+        INSTALLED_PATHS
+            .get()
+            .cloned()
+            .unwrap_or_else(Self::from_env)
+    }
+
     /// Reads the three `NANOBPMN_CLUSTER_TLS_*` variables from the environment.
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())

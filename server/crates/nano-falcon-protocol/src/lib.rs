@@ -1833,11 +1833,18 @@ pub enum ServerFrame {
 /// HTTP header a peer presents on the `/cluster` handshake to authenticate.
 pub const CLUSTER_SECRET_HEADER: &str = "x-nano-cluster-secret";
 
-/// Reads the expected intra-cluster shared secret from the environment
-/// (`NANOBPMN_CLUSTER_SECRET`). An empty/absent value is `None`; a multi-node
-/// gateway then refuses to start (#2302), and a single node mounts no `/cluster`.
+/// The intra-cluster shared secrets (epic #2533 seam): the set installed by the
+/// gateway's config loader, else one secret from `NANOBPMN_CLUSTER_SECRET`.
+/// `None` when unconfigured; a multi-node gateway then refuses to start
+/// (#2302), and a single node mounts no `/cluster`.
+pub fn cluster_secrets() -> Option<std::sync::Arc<nano_server_net::secret::SharedClusterSecrets>> {
+    nano_server_net::secret::cluster_secrets()
+}
+
+/// The secret this node presents on the `/cluster` handshake (the current
+/// secret of [`cluster_secrets`]). An empty/absent value is `None`.
 pub fn cluster_secret_from_env() -> Option<String> {
-    std::env::var("NANOBPMN_CLUSTER_SECRET")
-        .ok()
+    cluster_secrets()
+        .map(|s| s.current_string())
         .filter(|s| !s.is_empty())
 }

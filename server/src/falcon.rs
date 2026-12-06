@@ -633,7 +633,7 @@ struct CsState {
     /// cluster router; when set, a connecting peer must present it in the
     /// `x-nano-cluster-secret` header or the upgrade is refused with `401`.
     /// `None` disables the check (single-node/dev). See ADR 0039.
-    cluster_secret: Option<Arc<str>>,
+    cluster_secret: Option<Arc<nano_server_net::secret::SharedClusterSecrets>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -677,7 +677,7 @@ pub fn router(server: ServerImpl, registry: Arc<Registry>) -> Router {
 pub fn cluster_router(
     server: ServerImpl,
     registry: Arc<Registry>,
-    secret: Option<String>,
+    secret: Option<Arc<nano_server_net::secret::SharedClusterSecrets>>,
 ) -> Router {
     let state = CsState {
         server,
@@ -685,7 +685,7 @@ pub fn cluster_router(
         submission_window: submission_window_from_env(),
         limits: FalconLimits::cluster(),
         channel: Channel::Cluster,
-        cluster_secret: secret.map(Arc::from),
+        cluster_secret: secret,
     };
     Router::new()
         .route(
@@ -808,8 +808,12 @@ fn reaper_interval_ms() -> u64 {
 async fn ws_handler(
     State(state): State<CsState>,
     Query(params): Query<ConnectParams>,
+    principal: Option<axum::Extension<nano_server_net::security::Principal>>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // The principal the security gate admitted on the upgrade (epic #2533) is
+    // kept for the session; each frame is authorized against it.
+    let principal = principal.map(|axum::Extension(p)| p);
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
     let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
@@ -825,7 +829,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker).await
+        handle_socket(socket, state, worker, principal).await
     })
 }
 
@@ -844,7 +848,7 @@ async fn cluster_ws_handler(
             .get(CLUSTER_SECRET_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !nano_server_net::secret_eq(presented.as_bytes(), expected.as_bytes()) {
+        if !expected.accept(presented.as_bytes()) {
             use axum::response::IntoResponse as _;
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -903,7 +907,7 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker));
+    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -927,7 +931,12 @@ async fn cluster_ws_handler(
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
-async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: CsState,
+    default_worker: String,
+    principal: Option<nano_server_net::security::Principal>,
+) {
     let CsState {
         server,
         registry,
@@ -978,7 +987,16 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
     // grant would believe they hold twice the window the server enforces.
     conn.send(welcome_frame(submission_window));
 
-    reader_loop(stream, &server, &registry, &conn, &default_worker, channel).await;
+    reader_loop(
+        stream,
+        &server,
+        &registry,
+        &conn,
+        &default_worker,
+        channel,
+        principal.as_ref(),
+    )
+    .await;
 
     // Disconnect: drop the connection from the registry. Jobs already pushed but
     // not completed are reclaimed by lease-deadline expiry (the periodic tick),
@@ -1029,6 +1047,7 @@ async fn reader_loop(
     conn: &Arc<Connection>,
     default_worker: &str,
     channel: Channel,
+    principal: Option<&nano_server_net::security::Principal>,
 ) {
     loop {
         let message = tokio::select! {
@@ -1068,6 +1087,17 @@ async fn reader_loop(
                         body: Some(Value::String(
                             "frame type not permitted on the client channel".to_string(),
                         )),
+                    });
+                    continue;
+                }
+                if let Some(p) = principal
+                    && !crate::security_gate::authorize_frame(p, &frame)
+                {
+                    crate::metrics::record_stream_frame("rejected_forbidden");
+                    conn.send(ServerFrame::CommandResult {
+                        corr: 0,
+                        status: 403,
+                        body: Some(Value::String("forbidden".to_string())),
                     });
                     continue;
                 }
