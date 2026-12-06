@@ -103,7 +103,11 @@ fn vars(v: Value) -> BTreeMap<String, Value> {
 /// at the FEEL boundary instead.
 #[test]
 fn every_feel_result_the_engine_accepts_round_trips_through_the_journal() {
-    for depth in [MAX_STORED_VALUE_DEPTH - 1, MAX_STORED_VALUE_DEPTH + 1, feel::MAX_NESTING_DEPTH - 2] {
+    for depth in [
+        MAX_STORED_VALUE_DEPTH - 1,
+        MAX_STORED_VALUE_DEPTH + 1,
+        feel::MAX_NESTING_DEPTH - 2,
+    ] {
         let expr = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
         let r = on_worker_stack(move || feel::eval(&expr, &BTreeMap::new()));
         if depth + 1 > MAX_STORED_VALUE_DEPTH {

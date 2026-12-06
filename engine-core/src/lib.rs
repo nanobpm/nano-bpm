@@ -164,8 +164,7 @@ pub use model::{
     IncomingFlow, IoMapping, LinkedResource, ListenerEventType, Mapping, MultiInstance,
     ProcessBuilder, ProcessDefinition, SequenceFlow, TaskListener, TaskListenerEventType,
     TaskListenerJobResult, TimerDef, TimerDefKind, UserTaskCorrections, UserTaskProps, Value,
-    MAX_STORED_VALUE_DEPTH,
-    TOOL_NAME_PROPERTY, TOOL_PROPERTY_PREFIX,
+    MAX_STORED_VALUE_DEPTH, TOOL_NAME_PROPERTY, TOOL_PROPERTY_PREFIX,
 };
 pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;

@@ -72,7 +72,16 @@ fn deepest_accepted_nesting_evaluates_on_a_worker_stack() {
     for shape in shapes {
         let expr = accepted(shape);
         let shown = expr.chars().take(20).collect::<String>();
-        assert!(run(expr).is_ok(), "deepest accepted {shown}… failed");
+        // It evaluates on the worker stack; a result deeper than the engine
+        // stores is then refused at the boundary as a typed error (#2390).
+        match run(expr) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                e.0.contains("maximum stored depth"),
+                "deepest accepted {shown}… failed: {}",
+                e.0
+            ),
+        }
     }
 }
 
@@ -645,6 +654,10 @@ fn failed_regex_compilation_is_charged_even_when_suppressed() {
 
 /// Elapsed wall time of an evaluation, as a coarse guard that a pathological
 /// input fails fast instead of running unbounded uncharged work.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only wall-clock guard against quadratic parsing, not the apply path"
+)]
 fn timed(expr: &'static str, vars: BTreeMap<String, Value>) -> (Result<Value, FeelError>, u128) {
     on_worker_stack(move || {
         let t = std::time::Instant::now();
@@ -662,10 +675,7 @@ fn sort_comparator_arguments_are_charged_to_the_element_budget() {
         "x".to_string(),
         Value::List((0..5_000).map(Value::Int).collect()),
     );
-    let (r, _) = timed(
-        "sort(for i in 1..1000 return x, function(a, b) true)",
-        vars,
-    );
+    let (r, _) = timed("sort(for i in 1..1000 return x, function(a, b) true)", vars);
     let err = r.unwrap_err().0;
     assert!(err.contains("allocated elements"), "{err}");
 }
@@ -682,7 +692,11 @@ fn sort_with_a_non_total_order_never_panics() {
         format!(
             "sort([{}])",
             (0..2000)
-                .map(|i| if i % 2 == 0 { i.to_string() } else { format!("\"{i}\"") })
+                .map(|i| if i % 2 == 0 {
+                    i.to_string()
+                } else {
+                    format!("\"{i}\"")
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
