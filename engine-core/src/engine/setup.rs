@@ -439,6 +439,14 @@ impl Engine {
         self.state.staged_deployment_install_ever_used || self.deployment_install_staging_pending()
     }
 
+    /// Whether this partition's state holds an in-flight marker-published
+    /// staged install unit (#2423). Its snapshot restores with marker
+    /// semantics only on a `deployment-install-commit-marker-v1` peer, so the
+    /// host must require that feature before admitting peers or shipping it.
+    pub fn deployment_install_commit_marker_in_flight(&self) -> bool {
+        self.state.staged_deployment_install_marked
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the

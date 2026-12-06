@@ -410,7 +410,7 @@ CREATE TABLE deleted_resources (
 -- Marker-published staged install records (#2423): a
 -- DeploymentInstallStaged{marked} unit's records are invisible until its
 -- DeploymentInstallCommitted marker, which projects them in staged order
--- (seq, idx) and empties the table. Each is the record's event JSON.
+-- (seq, idx) and deletes that unit's rows. Each is the record's event JSON.
 CREATE TABLE staged_deployment_install (
     unit   INTEGER NOT NULL,
     seq    INTEGER NOT NULL,
@@ -6003,7 +6003,9 @@ fn stage_install_records(
 
 /// Projects a committed marker-published unit (#2423): every buffered record
 /// of `unit`, in staged order, exactly as the legacy commit's re-emitted
-/// records project, then empties the buffer (as the engine does). A record
+/// records project, then deletes ONLY that unit's rows — a replayed older
+/// marker must never drop a newer unit's buffer. Rows are read in bounded
+/// keyset pages, so memory stays independent of the unit's size. A record
 /// that no longer decodes fails the batch rather than being dropped (#1065).
 fn publish_staged_install(
     tx: &rusqlite::Transaction,
@@ -6011,26 +6013,38 @@ fn publish_staged_install(
     position: u64,
     now_ms: u64,
 ) -> rusqlite::Result<i64> {
-    let records: Vec<String> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT record FROM staged_deployment_install WHERE unit = ?1 \
-             ORDER BY seq, idx",
-        )?;
-        let rows = stmt.query_map(params![unit as i64], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    const PAGE: i64 = 64;
     let mut delta = 0i64;
-    for json in &records {
-        let record = nanobpmn_engine_core::decode_event_json(json).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(std::io::Error::other(e.to_string())),
-            )
-        })?;
-        delta = delta.saturating_add(project(tx, &record, position, now_ms)?);
+    let mut after: (i64, i64) = (-1, -1);
+    loop {
+        let page: Vec<(i64, i64, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT seq, idx, record FROM staged_deployment_install \
+                 WHERE unit = ?1 AND (seq > ?2 OR (seq = ?2 AND idx > ?3)) \
+                 ORDER BY seq, idx LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![unit as i64, after.0, after.1, PAGE], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let Some(last) = page.last() else { break };
+        after = (last.0, last.1);
+        for (_, _, json) in &page {
+            let record = nanobpmn_engine_core::decode_event_json(json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::other(e.to_string())),
+                )
+            })?;
+            delta = delta.saturating_add(project(tx, &record, position, now_ms)?);
+        }
     }
+    tx.cexecute(
+        "DELETE FROM staged_deployment_install WHERE unit = ?1",
+        params![unit as i64],
+    )?;
     Ok(delta)
 }
 
@@ -7508,6 +7522,8 @@ fn project_event(
             }
         }
         Event::DeploymentInstallStagingCleared {} => {
+            // Deleting every unit is replay-safe: a replay is consecutive, so
+            // any newer unit's staged batches follow this clear and re-stage.
             tx.cexecute("DELETE FROM staged_deployment_install", [])?;
         }
         Event::DeploymentInstallCommitted { unit, .. } => {
@@ -23306,5 +23322,74 @@ mod staged_install_marker_tests {
         let store = ReadStore::open(None).unwrap();
         store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
         assert!(ids(&store).is_empty(), "the stale unit leaked");
+    }
+
+    /// Review r4819327936 / r4819327959: replaying an overlapping prefix
+    /// (an older unit's marker and the clear that precedes a newer unit)
+    /// after the newer unit began must still publish the newer unit.
+    #[test]
+    fn an_overlapping_prefix_replay_keeps_a_newer_units_records() {
+        let recs = records();
+        let (first, second) = recs.split_at(1);
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = stage(
+            &mut p1,
+            first.to_vec(),
+            InstallStage::MarkedBegin { unit: 1 },
+        );
+        journal.extend(stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 1, seq: 1 },
+        ));
+        journal.extend(stage(
+            &mut p1,
+            second.to_vec(),
+            InstallStage::MarkedBegin { unit: 2 },
+        ));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        // Overlapping replay of the whole prefix, then unit 2's marker.
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 2, seq: 1 },
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
+        assert!(staged_rows(&store).is_empty());
+    }
+
+    /// Review r4819327998: a unit larger than one keyset page publishes every
+    /// record, in order.
+    #[test]
+    fn a_unit_spanning_many_pages_publishes_every_record() {
+        let mut p0 = Engine::new();
+        let mut recs = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..150 {
+            let id = format!("p{i:03}");
+            let def = ProcessBuilder::new(&id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap();
+            let deployed = p0.apply_command(Command::DeployProcess(def)).unwrap();
+            recs.extend(deployed.into_iter().filter(Event::is_deployment));
+            want.push(id);
+        }
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = stage(&mut p1, recs, InstallStage::MarkedBegin { unit: 9 });
+        journal.extend(stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 9, seq: 1 },
+        ));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), want);
+        assert!(staged_rows(&store).is_empty());
     }
 }

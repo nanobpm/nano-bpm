@@ -793,3 +793,32 @@ fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
             .is_ok());
     }
 }
+
+/// #2423 review: an in-flight marked unit must surface as a host feature
+/// requirement (its snapshot needs a marker-capable peer); a legacy unit or a
+/// committed marked unit must not.
+#[test]
+fn commit_marker_in_flight_tracks_only_an_open_marked_unit() {
+    let (records, _) = caller_then_callee();
+    let mut legacy = Engine::with_partition(1);
+    staged(
+        &mut legacy,
+        &records,
+        crate::InstallStage::Begin { unit: 1 },
+    );
+    assert!(!legacy.deployment_install_commit_marker_in_flight());
+    let mut e = Engine::with_partition(1);
+    assert!(!e.deployment_install_commit_marker_in_flight());
+    staged(
+        &mut e,
+        &records,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    assert!(e.deployment_install_commit_marker_in_flight());
+    staged(
+        &mut e,
+        &[],
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    );
+    assert!(!e.deployment_install_commit_marker_in_flight());
+}
