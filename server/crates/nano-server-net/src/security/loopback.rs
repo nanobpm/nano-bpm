@@ -15,7 +15,8 @@ pub const NAME: &str = "loopback";
 /// The loopback exemption.
 #[derive(Debug, Clone, Default)]
 pub struct LoopbackProvider {
-    /// Extra browser origins trusted for loopback requests (`"*"` = any).
+    /// Extra browser origins trusted for loopback requests (explicit entries
+    /// only; a wildcard `"*"` grants no trust).
     pub allowed_origins: Vec<String>,
     /// Extra `Host` names (lower-case, no port) trusted for loopback requests.
     pub allowed_hosts: Vec<String>,

@@ -85,6 +85,39 @@ impl ProviderChain {
         self.providers.iter().any(|p| p.serves_remote())
     }
 
+    /// The `WWW-Authenticate` challenges of the chain's providers, in order,
+    /// always ending with `Bearer` (deduplicated).
+    pub fn challenges(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for p in &self.providers {
+            if let Some(c) = p.challenge()
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        if !out.contains(&"Bearer") {
+            out.push("Bearer");
+        }
+        out
+    }
+
+    /// Whether evaluating the chain on `req` may run a CPU-expensive check.
+    /// Mirrors the short-circuit of [`Self::authenticate`]: a cheap provider
+    /// that decides (an exempt path, a loopback peer) before any expensive
+    /// one means the request never reaches the expensive check.
+    pub fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        for p in &self.providers {
+            if p.is_expensive(req) {
+                return true;
+            }
+            if p.claims(req) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Runs the chain: collect verdicts in order (stopping at the first
     /// non-abstain), then let the kernel decide.
     pub fn authenticate(&self, req: &RequestParts<'_>) -> ChainOutcome {
@@ -162,6 +195,60 @@ mod tests {
             Just(Verdict::Accept),
             Just(Verdict::Reject)
         ]
+    }
+
+    /// Expensive only if `basic` is reached: a cheap provider that decides
+    /// first (exempt path, loopback) keeps the fast path.
+    #[test]
+    fn is_expensive_respects_short_circuit() {
+        use crate::security::basic::{BasicProvider, UsersFile};
+        use crate::security::loopback::ExemptPaths;
+        let basic: Arc<dyn AuthProvider> =
+            Arc::new(BasicProvider::new(Arc::new(UsersFile::default())).unwrap());
+        let exempt: Arc<dyn AuthProvider> = Arc::new(ExemptPaths {
+            exempt: Box::new(|p| p == "/health"),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Basic YTpi".parse().unwrap());
+        let at = |path| RequestParts::new(&headers, None, path, None);
+        let chain = ProviderChain::new(vec![exempt.clone(), basic.clone()]);
+        assert!(!chain.is_expensive(&at("/health")));
+        assert!(chain.is_expensive(&at("/v2/topology")));
+        let accept = Arc::new(Fixed("cheap", Verdict::Accept));
+        assert!(!ProviderChain::new(vec![accept, basic.clone()]).is_expensive(&at("/x")));
+        let abstain = Arc::new(Fixed("cheap", Verdict::Abstain));
+        assert!(ProviderChain::new(vec![abstain, basic]).is_expensive(&at("/x")));
+    }
+
+    /// A provider whose verification is costly (OIDC signature checks) and
+    /// that counts how often it verifies.
+    struct Verifying(std::sync::atomic::AtomicUsize);
+
+    impl AuthProvider for Verifying {
+        fn name(&self) -> &str {
+            "verifying"
+        }
+        fn authenticate(&self, _: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(Principal::new("v", PrincipalKind::Client, "v")))
+        }
+        fn claims(&self, _: &RequestParts<'_>) -> bool {
+            true
+        }
+    }
+
+    /// The cost preflight routes via `claims`, never `authenticate`, so a
+    /// credential is verified exactly once per request.
+    #[test]
+    fn is_expensive_never_verifies() {
+        let v = Arc::new(Verifying(std::sync::atomic::AtomicUsize::new(0)));
+        let chain = ProviderChain::new(vec![v.clone() as Arc<dyn AuthProvider>]);
+        let headers = HeaderMap::new();
+        let req = RequestParts::new(&headers, None, "/x", None);
+        assert!(!chain.is_expensive(&req));
+        assert_eq!(v.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = chain.authenticate(&req);
+        assert_eq!(v.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -32,6 +32,15 @@ pub enum GateVerdict {
 /// The single decision point every transport consults.
 pub trait RequestGate: Send + Sync {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict;
+    /// The `WWW-Authenticate` challenges a `401` advertises.
+    fn challenges(&self) -> Vec<&'static str> {
+        vec!["Bearer"]
+    }
+    /// Whether [`check`](Self::check) may be CPU-expensive for `req`; the
+    /// layer then runs it on a bounded blocking pool, never on an async worker.
+    fn is_expensive(&self, _req: &RequestParts<'_>) -> bool {
+        false
+    }
 }
 
 /// Runs the chain, records metrics and the audit log line, and turns the
@@ -93,21 +102,59 @@ impl RequestGate for ChainGate {
             Err(e) => GateVerdict::Unauthorized(e),
         }
     }
+    fn challenges(&self) -> Vec<&'static str> {
+        self.chain.challenges()
+    }
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        self.chain.is_expensive(req)
+    }
 }
 
 /// The `401` body detail (unchanged from issue #2299).
 pub const UNAUTHORIZED_DETAIL: &str = crate::remote_auth::UNAUTHORIZED_DETAIL;
 
-fn unauthorized() -> Response {
-    (
+fn unauthorized(challenges: &[&'static str]) -> Response {
+    let mut resp = (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
         axum::Json(serde_json::json!({
             "error": "unauthorized",
             "detail": UNAUTHORIZED_DETAIL,
         })),
     )
-        .into_response()
+        .into_response();
+    for c in challenges {
+        resp.headers_mut().append(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static(c),
+        );
+    }
+    resp
+}
+
+/// Upper bound on concurrently running expensive (password-hash) checks, so a
+/// flood of Basic requests cannot occupy every blocking thread either.
+fn expensive_permits() -> Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        Arc::new(tokio::sync::Semaphore::new(n.max(1)))
+    })
+    .clone()
+}
+
+/// `503` with `Retry-After` when every password-verification slot is busy.
+fn overloaded() -> Response {
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "error": "overloaded",
+            "detail": "too many concurrent credential verifications; retry shortly",
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    resp
 }
 
 fn forbidden() -> Response {
@@ -121,8 +168,14 @@ fn forbidden() -> Response {
         .into_response()
 }
 
+#[derive(Clone)]
+struct GateState {
+    gate: Arc<dyn RequestGate>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
 async fn gate_layer(
-    axum::extract::State(gate): axum::extract::State<Arc<dyn RequestGate>>,
+    axum::extract::State(GateState { gate, permits }): axum::extract::State<GateState>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -130,7 +183,42 @@ async fn gate_layer(
         .extensions()
         .get::<ConnectInfo<PeerAddr>>()
         .map(|ConnectInfo(p)| p.0.ip());
-    let verdict = {
+    let expensive = {
+        let parts = RequestParts::new(
+            req.headers(),
+            peer,
+            req.uri().path(),
+            req.uri().authority().map(|a| a.as_str()),
+        );
+        gate.is_expensive(&parts)
+    };
+    let verdict = if expensive {
+        // Password hashing must not run on an async worker: offload it to the
+        // blocking pool, bounded by a semaphore. Admission is bounded too: no
+        // free permit means shed load now (503) rather than queue the request
+        // (and its connection) without limit.
+        let Ok(permit) = permits.try_acquire_owned() else {
+            return overloaded();
+        };
+        let headers = req.headers().clone();
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+        let g = Arc::clone(&gate);
+        // The permit moves into the task: a cancelled request cannot free it
+        // while the verification still runs.
+        let joined = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let parts = RequestParts::new(&headers, peer, &path, authority.as_deref());
+            g.check(&method, &parts)
+        })
+        .await;
+        match joined {
+            Ok(v) => v,
+            // A panicked check fails closed.
+            Err(_) => return unauthorized(&gate.challenges()),
+        }
+    } else {
         let parts = RequestParts::new(
             req.headers(),
             peer,
@@ -144,7 +232,7 @@ async fn gate_layer(
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        GateVerdict::Unauthorized(_) => unauthorized(),
+        GateVerdict::Unauthorized(_) => unauthorized(&gate.challenges()),
         GateVerdict::Forbidden(_) => forbidden(),
     }
 }
@@ -154,5 +242,157 @@ pub fn apply_gate<S>(router: axum::Router<S>, gate: Arc<dyn RequestGate>) -> axu
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(axum::middleware::from_fn_with_state(gate, gate_layer))
+    apply_gate_with_permits(router, gate, expensive_permits())
+}
+
+/// [`apply_gate`] with an explicit expensive-check admission semaphore.
+fn apply_gate_with_permits<S>(
+    router: axum::Router<S>,
+    gate: Arc<dyn RequestGate>,
+    permits: Arc<tokio::sync::Semaphore>,
+) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn_with_state(
+        GateState { gate, permits },
+        gate_layer,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::basic::{BasicProvider, CHALLENGE, UsersFile};
+
+    /// A `401` advertises every enabled provider's challenge (Basic when the
+    /// basic provider is configured), always including `Bearer`.
+    #[test]
+    fn unauthorized_advertises_configured_challenges() {
+        let basic = BasicProvider::new(Arc::new(UsersFile::default())).unwrap();
+        let gate = ChainGate {
+            chain: ProviderChain::new(vec![Arc::new(basic)]),
+        };
+        let resp = unauthorized(&gate.challenges());
+        let got: Vec<_> = resp
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, vec![CHALLENGE.to_owned(), "Bearer".to_owned()]);
+
+        let plain = ChainGate {
+            chain: ProviderChain::new(vec![]),
+        };
+        let resp = unauthorized(&plain.challenges());
+        let got: Vec<_> = resp
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .collect();
+        assert_eq!(got, vec!["Bearer"]);
+    }
+
+    #[test]
+    fn overloaded_is_503_with_retry_after() {
+        let resp = overloaded();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+    }
+
+    /// An expensive gate whose check blocks until released, reporting entry.
+    struct BlockingGate {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl RequestGate for BlockingGate {
+        fn check(&self, _: &Method, _: &RequestParts<'_>) -> GateVerdict {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv();
+            GateVerdict::Unauthorized(no_match_error())
+        }
+        fn is_expensive(&self, _: &RequestParts<'_>) -> bool {
+            true
+        }
+    }
+
+    fn blocking_router() -> (
+        axum::Router,
+        Arc<tokio::sync::Semaphore>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(8);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(8);
+        let gate = Arc::new(BlockingGate {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let router = apply_gate_with_permits(
+            axum::Router::new().route("/x", axum::routing::get(|| async { "ok" })),
+            gate,
+            Arc::clone(&permits),
+        );
+        (router, permits, entered_rx, release_tx)
+    }
+
+    fn get_x() -> axum::extract::Request {
+        axum::http::Request::get("/x")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    /// With every permit held by an in-flight check, a further expensive
+    /// request is shed with `503` + `Retry-After` instead of queuing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_permits_shed_with_503() {
+        use tower::ServiceExt;
+        let (router, permits, entered, release) = blocking_router();
+        let first = tokio::spawn(router.clone().oneshot(get_x()));
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(permits.available_permits(), 0);
+
+        let resp = router.oneshot(get_x()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+
+        release.send(()).unwrap();
+        let resp = first.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// Cancelling an in-flight request does not free its permit while the
+    /// blocking check still runs; the permit returns only when it exits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_request_keeps_permit_until_check_exits() {
+        use tower::ServiceExt;
+        let (router, permits, entered, release) = blocking_router();
+        let first = tokio::spawn(router.clone().oneshot(get_x()));
+        let entered = tokio::task::spawn_blocking(move || {
+            entered.recv().unwrap();
+            entered
+        })
+        .await
+        .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(permits.available_permits(), 0);
+        let resp = router.clone().oneshot(get_x()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        release.send(()).unwrap();
+        // The blocking check exits and drops its permit.
+        let _ = permits.acquire().await.unwrap();
+        drop(entered);
+    }
 }
