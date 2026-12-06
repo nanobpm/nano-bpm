@@ -4293,6 +4293,7 @@ async fn pipe_data_gateway_limited<G: Send + 'static>(
     let mut held = HeldGatewayChild {
         child: Some(spawned),
         hold: Some(hold),
+        limiter_reaping: limiter,
     };
     let Some(child) = held.child.as_mut() else {
         return Err(DataError::Gateway("data gateway child missing".into()));
@@ -4348,12 +4349,19 @@ async fn pipe_data_gateway_limited<G: Send + 'static>(
 /// never observes the op as finished while its child still runs (it fails
 /// closed instead), on every platform: [`GatewayTreeGuard`]'s drop only
 /// signals the tree and never waits for exit.
-struct HeldGatewayChild<G: Send + 'static> {
+///
+/// The background reaper also carries a live-process accounting ticket
+/// ([`urban_data_worker::Reaping`]), taken before this value drops and
+/// therefore before the op's permit is released, so
+/// [`DataGatewayLimiter::await_teardown_capacity`] keeps counting a
+/// still-running child and never admits a replacement beyond `concurrency`.
+struct HeldGatewayChild<'a, G: Send + 'static> {
     child: Option<tokio::process::Child>,
     hold: Option<G>,
+    limiter_reaping: &'a DataGatewayLimiter,
 }
 
-impl<G: Send + 'static> Drop for HeldGatewayChild<G> {
+impl<G: Send + 'static> Drop for HeldGatewayChild<'_, G> {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
@@ -4368,7 +4376,9 @@ impl<G: Send + 'static> Drop for HeldGatewayChild<G> {
             let _ = child.start_kill();
             return;
         };
+        let ticket = urban_data_worker::Reaping::new(self.limiter_reaping);
         rt.spawn(async move {
+            let _ticket = ticket;
             loop {
                 let _ = child.start_kill();
                 if tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait())
@@ -4383,6 +4393,7 @@ impl<G: Send + 'static> Drop for HeldGatewayChild<G> {
                 );
             }
             drop(hold);
+            drop(_ticket);
         });
     }
 }
@@ -13085,6 +13096,10 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // The pre-admission probe already dropped (recording `Some(false)`
+        // before the child existed); clear it so only the in-flight hold's
+        // drop is observed below.
+        *alive_at_drop.lock().unwrap() = None;
         op.abort();
         let _ = op.await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -13101,6 +13116,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn limited_gateway_spawns_nothing_once_invalidated_during_admission() {
         // #2369: a request queued for a slot must recheck its project lifecycle

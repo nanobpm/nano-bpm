@@ -358,6 +358,9 @@ export function sqlitePath(
     ? url.slice("file:".length)
     : url;
   if (p === "" || p === ":memory:") return ":memory:";
+  // Contained mode also normalises `\` to `/` like the Urban resolver, so a
+  // URL such as `file:db\app.db` opens `<root>/db/app.db` on every platform.
+  if (opts?.contained) p = p.replace(/\\/g, "/");
   while (p.startsWith("./")) p = p.slice(2);
   if (opts?.contained) return containedSqlitePath(url, p, root);
   if (!p.startsWith("/")) p = `${root}/${p}`;

@@ -956,10 +956,10 @@ async fn reap_until_exit(budget: &Arc<ReapBudget>, child: &mut Child, pid: &Tree
 }
 
 /// Counts one worker teardown against the live-process budget until dropped.
-struct Reaping(Arc<ReapBudget>);
+pub(super) struct Reaping(Arc<ReapBudget>);
 
 impl Reaping {
-    fn new(limiter: &DataGatewayLimiter) -> Self {
+    pub(super) fn new(limiter: &DataGatewayLimiter) -> Self {
         limiter.reaping.count.fetch_add(1, Ordering::AcqRel);
         Self(limiter.reaping.clone())
     }

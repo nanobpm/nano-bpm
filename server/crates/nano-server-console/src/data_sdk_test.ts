@@ -115,6 +115,25 @@ test("sqlitePath contained mode refuses absolute, .. and symlink escapes", async
       assertEquals(got, `${root}/app.db`);
       if (!statSync(got).isFile()) throw new Error(`${url} did not resolve to the existing database`);
     }
+    // Backslash separators are normalised like the Urban resolver does, so
+    // `file:db\\app.db` opens the existing `<root>/db/app.db`, not a new
+    // `<root>/db\\app.db` file on POSIX.
+    await mkdir(`${root}/db`, { recursive: true });
+    await writeTextFile(`${root}/db/app.db`, "");
+    for (const url of ["file:db\\app.db", "sqlite:.\\db\\app.db", "sqlite://db\\app.db"]) {
+      const got = sqlitePath(url, root, { contained: true });
+      assertEquals(got, `${root}/db/app.db`);
+      if (!statSync(got).isFile()) throw new Error(`${url} did not resolve to the existing database`);
+    }
+    for (const url of ["sqlite:..\\up.db", "file:db\\..\\..\\up.db", "sqlite:\\abs.db"]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
     for (const url of [`sqlite:${outside}/abs.db`, `sqlite://${outside}/abs.db`, `file://${outside}/abs.db`]) {
       let refusedErr = false;
       try {
