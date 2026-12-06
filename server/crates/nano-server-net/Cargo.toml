@@ -32,6 +32,8 @@ base64 = "0.22.1"
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tracing = "0.1"
+# TOML parsing of the hot-reloaded provider files (users, tokens) at runtime.
+toml = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }

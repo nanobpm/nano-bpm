@@ -119,10 +119,12 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(
+        // `basic` is implemented: its section is still built while unlisted,
+        // so the unreadable file fails startup.
+        assert!(matches!(
             build_providers(&cfg, &f, &RegistryInputs::default()).err(),
-            Some(ConfigError::NotYetSupported("security.basic.file"))
-        );
+            Some(ConfigError::File { .. })
+        ));
         let cfg = SecurityConfig {
             static_tokens: StaticTokensSection {
                 file: Some("/t".into()),

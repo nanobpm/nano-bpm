@@ -398,14 +398,9 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
-        let pw = hash_cli(&a(&["hash", "--kind=password"]), "s").unwrap_err();
-        assert_eq!(
-            pw,
-            nano_server_net::security::basic::hash_secret("s")
-                .unwrap_err()
-                .to_string()
-        );
-        assert_ne!(token, pw);
+        // `basic` is implemented (phase 4): a salted argon2id hash.
+        let pw = hash_cli(&a(&["hash", "--kind=password"]), "s").unwrap();
+        assert!(pw.starts_with("$argon2id$"), "{pw}");
         assert_eq!(hash_cli(&a(&["hash"]), "s").unwrap_err(), HASH_USAGE);
         assert_eq!(
             hash_cli(&a(&["hash", "--kind", "bogus"]), "s").unwrap_err(),
@@ -532,7 +527,6 @@ mod tests {
                 "[security.static-tokens]\nfile = \"/t\"\n",
                 "security.static-tokens.file",
             ),
-            ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
         ] {
             let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
             assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
