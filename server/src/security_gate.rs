@@ -1,0 +1,470 @@
+//! The single security choke point of the gateway (epic #2533).
+//!
+//! Every inbound surface goes through [`SecurityGate`]: REST calls, the Falcon
+//! WebSocket upgrade (the [`Principal`] it admitted is kept for the session and
+//! each frame is authorized with [`authorize_frame`]), `/metrics` (optionally
+//! exempt via `[security.metrics] exempt`) and the console, which is merged
+//! into the same router and so is gated by the same layer.
+//!
+//! Authentication is the provider chain (`nano_server_net::security`);
+//! authorization is `authorizer::from_config` when
+//! `[security.authorizations] enabled`, else [`AllowAuthenticated`]. Both
+//! decisions use the route/frame vocabulary of [`crate::security_mapping`].
+
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+
+use axum::http::Method;
+use nano_falcon_protocol::ClientFrame;
+use nano_server_net::secret::{ClusterSecretProvider, SharedClusterSecrets};
+use nano_server_net::security::authz::{
+    AllowAuthenticated, Authorizer, Decision, Resource, ResourceType,
+};
+use nano_server_net::security::config::{AuthorizationsSection, FileConfig};
+use nano_server_net::security::gate::{GateVerdict, RequestGate, authenticate_and_record};
+use nano_server_net::security::loopback::{ExemptPaths, LoopbackProvider};
+use nano_server_net::security::registry::{RegistryInputs, build_providers};
+use nano_server_net::security::{
+    AuthProvider, ConfigError, Principal, PrincipalKind, ProviderChain, RequestParts,
+    WatchedFileFactory, authorizer,
+};
+
+/// Builds the authorizer: `authorizer::from_config` when enabled, else
+/// [`AllowAuthenticated`] (today's behaviour).
+pub fn build_authorizer(
+    section: &AuthorizationsSection,
+    files: &WatchedFileFactory,
+) -> Result<Arc<dyn Authorizer>, ConfigError> {
+    if section.enabled {
+        match authorizer::from_config(section, files)? {
+            Some(a) => return Ok(a),
+            None => {
+                return Err(ConfigError::Invalid(
+                    "`security.authorizations` is enabled but produced no authorizer".into(),
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(AllowAuthenticated))
+}
+
+/// Inputs to [`SecurityGate::build`] that do not come from the config file.
+pub struct GateInputs {
+    /// Static-tokens shorthand after file > env precedence.
+    pub api_token_env: Option<String>,
+    /// Loopback allow lists.
+    pub loopback: LoopbackProvider,
+    /// Paths served without authentication (`/health`, webhook ingress).
+    pub exempt: fn(&str) -> bool,
+    /// The cluster secret set admitting peers on `/cluster`.
+    pub cluster_secrets: Option<Arc<SharedClusterSecrets>>,
+    /// The cluster secret header name.
+    pub cluster_header: &'static str,
+}
+
+/// The gateway's gate: authentication chain + authorizer.
+pub struct SecurityGate {
+    pub chain: ProviderChain,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub metrics_exempt: bool,
+}
+
+impl std::fmt::Debug for SecurityGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityGate")
+            .field("chain", &self.chain)
+            .field("metrics_exempt", &self.metrics_exempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecurityGate {
+    /// Builds the gate from the config file through the registry and the
+    /// modules' `from_config` constructors.
+    pub fn build(
+        file: &FileConfig,
+        files: &WatchedFileFactory,
+        inputs: GateInputs,
+    ) -> Result<Self, ConfigError> {
+        let registry = build_providers(
+            &file.security,
+            files,
+            &RegistryInputs {
+                api_token_env: inputs.api_token_env,
+                loopback: inputs.loopback,
+            },
+        )?;
+        let exempt = inputs.exempt;
+        let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
+            exempt: Box::new(exempt),
+        })];
+        if let Some(secrets) = inputs.cluster_secrets {
+            providers.push(Arc::new(ClusterSecretProvider {
+                header: inputs.cluster_header,
+                path: nano_server_net::remote_auth::CLUSTER_PATH,
+                secrets,
+            }));
+        }
+        providers.extend(registry);
+        Ok(Self {
+            chain: ProviderChain::new(providers),
+            authorizer: build_authorizer(&file.security.authorizations, files)?,
+            metrics_exempt: file.security.metrics.exempt,
+        })
+    }
+
+    /// Fail closed: a non-loopback bind needs a provider that can admit a
+    /// non-loopback caller (anything but `loopback`, the exempt paths and the
+    /// cluster secret).
+    pub fn check_bind(&self, listen_ip: IpAddr) -> Result<(), String> {
+        if nano_server_net::remote_auth::ip_is_loopback(listen_ip) {
+            return Ok(());
+        }
+        let remote_capable = self.chain.serves_remote();
+        if remote_capable {
+            Ok(())
+        } else {
+            Err(format!(
+                "refusing to bind {listen_ip}: a non-loopback bind needs a non-loopback security provider \
+                 (set {} or configure one in the security config file)",
+                nano_server_net::remote_auth::API_TOKEN_ENV
+            ))
+        }
+    }
+}
+
+impl RequestGate for SecurityGate {
+    fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict {
+        if self.metrics_exempt && req.path == "/metrics" {
+            return GateVerdict::Allow(Principal::new(
+                "metrics",
+                PrincipalKind::Anonymous,
+                "metrics-exempt",
+            ));
+        }
+        let principal = match authenticate_and_record(&self.chain, method, req) {
+            Ok(p) => p,
+            Err(e) => return GateVerdict::Unauthorized(e),
+        };
+        let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
+            nano_server_net::security::authz::Action::Read,
+            Resource::of(ResourceType::System),
+        ));
+        match self.authorizer.authorize(&principal, &action, &resource) {
+            Decision::Allow => GateVerdict::Allow(principal),
+            Decision::Deny => {
+                tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "request forbidden");
+                GateVerdict::Forbidden(principal)
+            }
+        }
+    }
+}
+
+/// `security hash --kind token|password`: hashes `secret` with the owning
+/// module's `hash_secret` (`static_tokens` for tokens, `basic` for passwords).
+/// `args` are the words after `security`.
+#[cfg(test)]
+pub fn hash_cli(args: &[String], secret: &str) -> Result<String, String> {
+    hash_with(parse_hash_args(args)?, secret)
+}
+
+/// What `security hash` hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    Token,
+    Password,
+}
+
+/// Parses the words after `security` WITHOUT touching stdin, so help and
+/// invalid invocations answer immediately. `Err` carries the usage text.
+pub fn parse_hash_args(args: &[String]) -> Result<HashKind, String> {
+    let mut it = args.iter().map(String::as_str);
+    if it.next() != Some("hash") {
+        return Err(HASH_USAGE.to_string());
+    }
+    let mut kind = None;
+    while let Some(a) = it.next() {
+        match a {
+            "-h" | "--help" => return Err(HASH_USAGE.to_string()),
+            "--kind" => kind = it.next(),
+            other => kind = other.strip_prefix("--kind=").or(kind),
+        }
+    }
+    match kind {
+        Some("token") => Ok(HashKind::Token),
+        Some("password") => Ok(HashKind::Password),
+        _ => Err(HASH_USAGE.to_string()),
+    }
+}
+
+/// Hashes `secret` with the owning module's `hash_secret`.
+pub fn hash_with(kind: HashKind, secret: &str) -> Result<String, String> {
+    let result = match kind {
+        HashKind::Token => nano_server_net::security::static_tokens::hash_secret(secret),
+        HashKind::Password => nano_server_net::security::basic::hash_secret(secret),
+    };
+    result.map_err(|e| e.to_string())
+}
+
+/// True when the `security` args only ask for help.
+pub fn is_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+/// Usage of the `security` subcommand.
+pub const HASH_USAGE: &str =
+    "usage: nanobpm security hash --kind token|password   (reads the secret from stdin)";
+
+static INSTALLED: OnceLock<Arc<SecurityGate>> = OnceLock::new();
+
+/// Installs the process gate (once, at startup) so per-frame Falcon checks
+/// use the same authorizer as the upgrade.
+pub fn install(gate: Arc<SecurityGate>) -> bool {
+    INSTALLED.set(gate).is_ok()
+}
+
+/// Authorizes one Falcon frame for the session's principal. With no installed
+/// gate (unit tests, embedded routers) every frame of an admitted session is
+/// allowed, as before.
+pub fn authorize_frame(principal: &Principal, frame: &ClientFrame) -> bool {
+    let Some(gate) = INSTALLED.get() else {
+        return true;
+    };
+    let (action, resource) = crate::security_mapping::falcon(frame);
+    match gate.authorizer.authorize(principal, &action, &resource) {
+        Decision::Allow => true,
+        Decision::Deny => {
+            tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "falcon frame forbidden");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn inputs(token: Option<&str>) -> GateInputs {
+        GateInputs {
+            api_token_env: token.map(str::to_string),
+            loopback: LoopbackProvider::default(),
+            exempt: |p| p == "/health",
+            cluster_secrets: None,
+            cluster_header: "x-nano-cluster-secret",
+        }
+    }
+
+    fn parse(s: &str) -> FileConfig {
+        crate::config_file::parse(s).unwrap()
+    }
+
+    #[test]
+    fn hash_cli_dispatches_by_kind() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Each kind reaches its own module (both stubs today, naming themselves).
+        let token = hash_cli(&a(&["hash", "--kind", "token"]), "s").unwrap_err();
+        assert_eq!(
+            token,
+            nano_server_net::security::static_tokens::hash_secret("s")
+                .unwrap_err()
+                .to_string()
+        );
+        let pw = hash_cli(&a(&["hash", "--kind=password"]), "s").unwrap_err();
+        assert_eq!(
+            pw,
+            nano_server_net::security::basic::hash_secret("s")
+                .unwrap_err()
+                .to_string()
+        );
+        assert_ne!(token, pw);
+        assert_eq!(hash_cli(&a(&["hash"]), "s").unwrap_err(), HASH_USAGE);
+        assert_eq!(
+            hash_cli(&a(&["hash", "--kind", "bogus"]), "s").unwrap_err(),
+            HASH_USAGE
+        );
+        assert_eq!(hash_cli(&a(&["nope"]), "s").unwrap_err(), HASH_USAGE);
+    }
+
+    #[test]
+    fn hash_args_parse_without_a_secret() {
+        // Parsing never needs the secret, so main validates before stdin.
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_hash_args(&a(&["hash", "--kind", "token"])),
+            Ok(HashKind::Token)
+        );
+        assert_eq!(
+            parse_hash_args(&a(&["hash", "--kind=password"])),
+            Ok(HashKind::Password)
+        );
+        for bad in [
+            &["hash", "--kind", "bogus"][..],
+            &["--help"],
+            &["hash", "--help"],
+            &[],
+        ] {
+            assert_eq!(parse_hash_args(&a(bad)).unwrap_err(), HASH_USAGE, "{bad:?}");
+        }
+        assert!(is_help(&a(&["--help"])) && is_help(&a(&["hash", "-h"])));
+        assert!(!is_help(&a(&["hash", "--kind", "token"])));
+    }
+
+    #[test]
+    fn explicit_none_admits_remote_and_its_absence_refuses() {
+        use axum::http::HeaderMap;
+        let files = WatchedFileFactory::default();
+        let public: IpAddr = [0, 0, 0, 0].into();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let headers = HeaderMap::new();
+        let open = SecurityGate::build(
+            &parse("[security]\nproviders = [\"none\"]"),
+            &files,
+            inputs(None),
+        )
+        .unwrap();
+        assert!(open.check_bind(public).is_ok());
+        for path in ["/v2/topology", "/falcon"] {
+            let req = RequestParts::new(&headers, Some(remote), path, None);
+            match open.check(&Method::GET, &req) {
+                GateVerdict::Allow(p) => assert_eq!(p.kind, PrincipalKind::Anonymous, "{path}"),
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+        // Same bind without the explicit opt-in: refused.
+        let closed = SecurityGate::build(&FileConfig::default(), &files, inputs(None)).unwrap();
+        assert!(closed.check_bind(public).is_err());
+        let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        assert!(matches!(
+            closed.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
+    }
+
+    #[test]
+    fn empty_bearer_never_falls_through_to_none() {
+        use axum::http::HeaderMap;
+        let g = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\", \"none\"]"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let cases: [&[u8]; 6] = [
+            b"Bearer",
+            b"Bearer   ",
+            b"Bearer wrong",
+            b"Bearer\twrong",
+            b"Bearer\t",
+            b"Bearer \xffwrong",
+        ];
+        for h in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                axum::http::HeaderValue::from_bytes(h).unwrap(),
+            );
+            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+            assert!(
+                matches!(g.check(&Method::GET, &req), GateVerdict::Unauthorized(_)),
+                "{h:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_is_today_chain() {
+        let g = SecurityGate::build(
+            &FileConfig::default(),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        assert_eq!(g.chain.names(), vec!["exempt", "loopback", "static-tokens"]);
+        assert!(!g.metrics_exempt);
+    }
+
+    #[test]
+    fn fail_closed_without_remote_provider() {
+        let files = WatchedFileFactory::default();
+        let g = SecurityGate::build(&FileConfig::default(), &files, inputs(None)).unwrap();
+        let public: IpAddr = [0, 0, 0, 0].into();
+        assert!(g.check_bind([127, 0, 0, 1].into()).is_ok());
+        assert!(g.check_bind(public).is_err());
+        let g = SecurityGate::build(&FileConfig::default(), &files, inputs(Some(TOKEN))).unwrap();
+        assert!(g.check_bind(public).is_ok());
+    }
+
+    #[test]
+    fn every_stub_refuses_startup_naming_its_key() {
+        let files = WatchedFileFactory::default();
+        for (toml, key) in [
+            (
+                "[security.static-tokens]\nfile = \"/t\"\n",
+                "security.static-tokens.file",
+            ),
+            (
+                "[[security.oidc]]\nname = \"a\"\nissuer = \"https://i\"\n",
+                "security.oidc",
+            ),
+            ("[security.basic]\nfile = \"/b\"\n", "security.basic.file"),
+            (
+                "[security.authorizations]\nenabled = true\n",
+                "security.authorizations",
+            ),
+        ] {
+            let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
+            assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
+            assert!(err.to_string().contains(key));
+        }
+    }
+
+    #[test]
+    fn metrics_exemption_is_configurable() {
+        let files = WatchedFileFactory::default();
+        let g = SecurityGate::build(
+            &parse("[security.metrics]\nexempt = true\n"),
+            &files,
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let remote: IpAddr = [10, 0, 0, 1].into();
+        let req = RequestParts::new(&headers, Some(remote), "/metrics", None);
+        assert!(matches!(g.check(&Method::GET, &req), GateVerdict::Allow(_)));
+        let g = SecurityGate::build(&FileConfig::default(), &files, inputs(Some(TOKEN))).unwrap();
+        assert!(matches!(
+            g.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
+    }
+
+    #[test]
+    fn token_admits_remote_and_wrong_token_is_rejected() {
+        let g = SecurityGate::build(
+            &FileConfig::default(),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let remote: IpAddr = [10, 0, 0, 1].into();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {TOKEN}").parse().unwrap(),
+        );
+        let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        assert!(matches!(g.check(&Method::GET, &req), GateVerdict::Allow(p) if p.id == "default"));
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer wrong".parse().unwrap(),
+        );
+        let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+        assert!(matches!(
+            g.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
+    }
+}

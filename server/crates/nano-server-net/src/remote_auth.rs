@@ -13,11 +13,11 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, header};
 
-use crate::PeerAddr;
+use crate::security::loopback::{ExemptPaths, LoopbackProvider};
+use crate::security::static_tokens::StaticTokensProvider;
+use crate::security::{AuthProvider, ChainOutcome, ProviderChain, RequestParts};
 
 /// The intra-cluster route: the only path the cluster secret authenticates.
 pub const CLUSTER_PATH: &str = "/cluster";
@@ -69,19 +69,28 @@ pub fn authority_is_loopback(authority: &str) -> bool {
 ///
 /// The error text names the env var but never echoes the token.
 pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<String>, String> {
+    let token = validate_api_token(env)?;
+    if token.is_none() && !ip_is_loopback(listen_ip) {
+        return Err(format!(
+            "listening on {listen_ip} exposes the gateway beyond this host; set \
+             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
+             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
+        ));
+    }
+    Ok(token)
+}
+
+/// THE single validator of a `NANOBPM_API_TOKEN` value (shared by
+/// [`resolve_api_token`] and the `static-tokens` provider): trimmed, blank =
+/// unset, shorter than [`MIN_API_TOKEN_LEN`] characters = error. The error
+/// names the env var but never echoes the token.
+pub fn validate_api_token(env: Option<&str>) -> Result<Option<String>, String> {
     let token = env.map(str::trim).filter(|t| !t.is_empty());
     if let Some(t) = token
         && t.chars().count() < MIN_API_TOKEN_LEN
     {
         return Err(format!(
             "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
-        ));
-    }
-    if token.is_none() && !ip_is_loopback(listen_ip) {
-        return Err(format!(
-            "listening on {listen_ip} exposes the gateway beyond this host; set \
-             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
-             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
         ));
     }
     Ok(token.map(str::to_string))
@@ -107,7 +116,7 @@ pub struct RemoteAuth {
     /// presents it is authenticated on [`CLUSTER_PATH`] only (it dials
     /// `/cluster` without a bearer). It never stands in for the API token on
     /// any other path.
-    pub cluster_secret: Option<(&'static str, Arc<str>)>,
+    pub cluster_secret: Option<(&'static str, Arc<crate::secret::SharedClusterSecrets>)>,
     /// Paths that authenticate themselves and stay reachable without the
     /// bearer (the webhook ingresses, which carry their own secret, and the
     /// liveness probe).
@@ -160,8 +169,8 @@ fn authority_host(authority: &str) -> String {
 /// HTTP/2 carries the authority in the `:authority` pseudo-header (exposed as
 /// the request URI's authority), not `Host`: `uri_authority` is checked too,
 /// so a rebinding page cannot dodge the check by speaking HTTP/2.
-fn host_permits_loopback(
-    auth: &RemoteAuth,
+pub(crate) fn host_permits_loopback(
+    allowed_hosts: &[String],
     headers: &HeaderMap,
     uri_authority: Option<&str>,
 ) -> bool {
@@ -169,7 +178,7 @@ fn host_permits_loopback(
         let host = host.trim();
         authority_is_loopback(host) || {
             let name = authority_host(host);
-            auth.allowed_hosts.contains(&name)
+            allowed_hosts.contains(&name)
         }
     };
     if uri_authority.is_some_and(|a| !permitted(a)) {
@@ -186,7 +195,7 @@ fn host_permits_loopback(
 
 /// Whether the request's `Origin` (if any) may use the loopback exemption:
 /// absent (native clients), loopback, or explicitly allowed.
-fn origin_permits_loopback(auth: &RemoteAuth, headers: &HeaderMap) -> bool {
+pub(crate) fn origin_permits_loopback(allowed_origins: &[String], headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -195,7 +204,7 @@ fn origin_permits_loopback(auth: &RemoteAuth, headers: &HeaderMap) -> bool {
     };
     let origin = origin.trim().trim_end_matches('/');
     let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or(origin);
-    authority_is_loopback(authority) || auth.allowed_origins.iter().any(|o| o == "*" || o == origin)
+    authority_is_loopback(authority) || allowed_origins.iter().any(|o| o == "*" || o == origin)
 }
 
 /// What [`decide`] concluded about one request.
@@ -228,77 +237,18 @@ pub fn decide_with_authority(
     headers: &HeaderMap,
     uri_authority: Option<&str>,
 ) -> Decision {
-    let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
-    // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
-    // dual-stack `::` listener) so they are judged like `127.0.0.1`.
-    if peer.is_some_and(ip_is_loopback)
-        && !proxied
-        && origin_permits_loopback(auth, headers)
-        && host_permits_loopback(auth, headers, uri_authority)
+    match auth
+        .chain()
+        .authenticate(&RequestParts::new(headers, peer, path, uri_authority))
     {
-        return Decision::Allow;
+        ChainOutcome::Authenticated(_) => Decision::Allow,
+        ChainOutcome::Rejected(_) | ChainOutcome::Unauthenticated => Decision::Unauthorized,
     }
-    if (auth.exempt)(path) {
-        return Decision::Allow;
-    }
-    if let Some(token) = auth.token.as_deref()
-        && let Some(presented) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(bearer)
-        && crate::secret_eq(presented.as_bytes(), token.as_bytes())
-    {
-        return Decision::Allow;
-    }
-    if path == CLUSTER_PATH
-        && let Some((name, secret)) = auth.cluster_secret.as_ref()
-        && let Some(presented) = headers.get(*name).and_then(|v| v.to_str().ok())
-        && crate::secret_eq(presented.as_bytes(), secret.as_bytes())
-    {
-        return Decision::Allow;
-    }
-    Decision::Unauthorized
-}
-
-/// The token of an `Authorization: Bearer <token>` value (scheme
-/// case-insensitive).
-fn bearer(value: &str) -> Option<&str> {
-    let (scheme, rest) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
 }
 
 /// The `401` body. Fixed text: it never echoes what was presented.
 pub const UNAUTHORIZED_DETAIL: &str = "requests from beyond this host must send \
      `Authorization: Bearer <token>` with the token configured in NANOBPM_API_TOKEN";
-
-async fn remote_auth_guard(
-    axum::extract::State(auth): axum::extract::State<Arc<RemoteAuth>>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<PeerAddr>>()
-        .map(|ConnectInfo(p)| p.0.ip());
-    match decide_with_authority(
-        &auth,
-        peer,
-        req.uri().path(),
-        req.headers(),
-        req.uri().authority().map(|a| a.as_str()),
-    ) {
-        Decision::Allow => next.run(req).await,
-        Decision::Unauthorized => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            axum::Json(serde_json::json!({
-                "error": "unauthorized",
-                "detail": UNAUTHORIZED_DETAIL,
-            })),
-        )
-            .into_response(),
-    }
-}
 
 /// Installs the remote-peer authentication layer. The router must be served
 /// with `ConnectInfo<PeerAddr>`; without it every request is treated as remote.
@@ -306,10 +256,40 @@ pub fn apply_remote_auth<S>(router: axum::Router<S>, auth: RemoteAuth) -> axum::
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(axum::middleware::from_fn_with_state(
-        Arc::new(auth),
-        remote_auth_guard,
-    ))
+    crate::security::gate::apply_gate(
+        router,
+        Arc::new(crate::security::gate::ChainGate {
+            chain: auth.chain(),
+        }),
+    )
+}
+
+impl RemoteAuth {
+    /// The provider chain equivalent to this configuration (epic #2533), in
+    /// today's order: the loopback exemption, exempt paths, the cluster secret
+    /// on [`CLUSTER_PATH`], then the bearer token.
+    pub fn chain(&self) -> ProviderChain {
+        let mut providers: Vec<Arc<dyn AuthProvider>> = vec![
+            Arc::new(LoopbackProvider {
+                allowed_origins: self.allowed_origins.clone(),
+                allowed_hosts: self.allowed_hosts.clone(),
+            }),
+            Arc::new(ExemptPaths {
+                exempt: Box::new(self.exempt),
+            }),
+        ];
+        if let Some((header, secrets)) = &self.cluster_secret {
+            providers.push(Arc::new(crate::secret::ClusterSecretProvider {
+                header,
+                path: CLUSTER_PATH,
+                secrets: secrets.clone(),
+            }));
+        }
+        if let Some(token) = &self.token {
+            providers.push(Arc::new(StaticTokensProvider::single(token)));
+        }
+        ProviderChain::new(providers)
+    }
 }
 
 #[cfg(test)]
@@ -317,10 +297,12 @@ mod tests {
     use std::net::SocketAddr;
 
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
     use super::*;
+    use crate::PeerAddr;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -335,7 +317,12 @@ mod tests {
     fn auth(token: Option<&str>) -> RemoteAuth {
         RemoteAuth {
             token: token.map(Arc::from),
-            cluster_secret: Some(("x-nano-cluster-secret", Arc::from("cluster-s3cret"))),
+            cluster_secret: Some((
+                "x-nano-cluster-secret",
+                Arc::new(crate::secret::SharedClusterSecrets::new(
+                    crate::secret::ClusterSecretSet::single("cluster-s3cret"),
+                )),
+            )),
             exempt: hooks_exempt,
             allowed_origins: vec!["http://ide.example:5173".to_string()],
             allowed_hosts: vec!["nano.internal".to_string()],

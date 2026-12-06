@@ -12,6 +12,9 @@ description = "Falcon protocol wire types of the nanobpm gateway server (ADR 006
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+# The cluster-secret seam (epic #2533): `ClusterSecretSet` lives in the
+# low-level net crate; this crate wraps it for the handshake.
+nano-server-net = { path = "../nano-server-net" }
 
 [build-dependencies]
 # Stamps `NANOBPM_VERSION` (the release version the join handshake advertises,
