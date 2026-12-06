@@ -318,6 +318,41 @@ mod tests {
         toml::from_str(s)
     }
 
+    /// Every ```toml example in the security docs (and this module's doc)
+    /// must parse and validate, so an example cannot drift from the schema.
+    #[test]
+    fn documented_examples_parse() {
+        let sources = [
+            (
+                "docs/security/README.md",
+                include_str!("../../../../../docs/security/README.md"),
+            ),
+            ("security/config.rs", include_str!("config.rs")),
+        ];
+        let mut seen = 0;
+        for (name, text) in sources {
+            let mut block: Option<String> = None;
+            for line in text.lines() {
+                let l = line.trim_start_matches("//!").trim_start_matches(' ');
+                match (&mut block, l.trim_end()) {
+                    (None, "```toml") => block = Some(String::new()),
+                    (Some(b), "```") => {
+                        let c = parse(b).unwrap_or_else(|e| panic!("{name}: {e}\n{b}"));
+                        c.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+                        seen += 1;
+                        block = None;
+                    }
+                    (Some(b), _) => {
+                        b.push_str(l);
+                        b.push('\n');
+                    }
+                    (None, _) => {}
+                }
+            }
+        }
+        assert!(seen >= 2, "expected at least two toml examples, saw {seen}");
+    }
+
     #[test]
     fn empty_file_is_default() {
         let c = parse("").unwrap();

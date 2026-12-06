@@ -47,10 +47,7 @@ pub fn record_success(principal: &Principal) {
         e.2 = e.2.saturating_add(1);
         return;
     }
-    let provider = provider_label(
-        c.success.iter().map(|e| e.0.as_str()),
-        &principal.provider,
-    );
+    let provider = provider_label(c.success.iter().map(|e| e.0.as_str()), &principal.provider);
     let id = capped(c.success.len(), MAX_PRINCIPAL_SERIES, &principal.id);
     if let Some(e) = c
         .success

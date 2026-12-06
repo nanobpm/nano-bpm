@@ -72,7 +72,7 @@ audiences = ["nanobpm"]
 client-id-claim = "azp"
 groups-claim = "groups"
 username-claim = "sub"
-prefer-username-claim = "preferred_username"
+prefer-username-claim = true               # prefer `preferred_username` over username-claim
 jwks-uri = "https://idp.example.com/jwks"  # optional; default from discovery
 additional-jwks-uris = []
 
@@ -85,9 +85,9 @@ multi-tenancy-checks-enabled = false
 [[security.authorizations.grants]]
 owner-type = "group"                       # principal | group | tenant
 owner-id = "ops"
-resource-type = "process-instance"
+resource-type = "PROCESS_INSTANCE"
 resource-ids = ["*"]
-permissions = ["read", "create-process-instance"]
+permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
 
 [security.metrics]
 exempt = false                             # true: /metrics needs no credentials

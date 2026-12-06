@@ -152,16 +152,22 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     if *method == Method::GET || *method == Method::HEAD {
         return Action::Read;
     }
+    // POST query routes are reads, matched against the exact route shapes
+    // in [`QUERY_ROUTES`] (see there for why not by suffix).
+    if *method == Method::POST && is_query_route(path) {
+        return Action::Read;
+    }
+    // Every mutation of the node itself (clock pin/reset, backups, license,
+    // cluster mode, ...) is one operator action, whatever its HTTP verb, so
+    // PUT /v2/clock and POST /v2/clock/reset need the same permission.
+    if kind == ResourceType::System {
+        return Action::Admin;
+    }
     if *method == Method::DELETE {
         return match kind {
             ResourceType::ProcessInstance => Action::DeleteProcessInstance,
             _ => Action::Delete,
         };
-    }
-    // POST query routes are reads, matched against the exact route shapes
-    // in [`QUERY_ROUTES`] (see there for why not by suffix).
-    if *method == Method::POST && is_query_route(path) {
-        return Action::Read;
     }
     match (kind, last) {
         (ResourceType::ProcessInstance, "process-instances") if *method == Method::POST => {
@@ -418,6 +424,31 @@ mod tests {
             assert_eq!(rest(&m, p), Some((a, Resource::of(k))), "{m} {p}");
         }
         assert_eq!(rest(&Method::GET, "/v2/no-such-collection"), None);
+    }
+
+    /// Every non-read `/v2` request on a system resource needs `ADMIN`,
+    /// whatever its verb: the clock pin (PUT) and reset (POST) must not
+    /// diverge into `UPDATE` vs `CREATE`.
+    #[test]
+    fn system_mutations_all_need_admin() {
+        for (m, p) in [
+            (Method::PUT, "/v2/clock"),
+            (Method::POST, "/v2/clock/reset"),
+            (Method::POST, "/v2/backups"),
+            (Method::DELETE, "/v2/backups/1"),
+            (Method::PATCH, "/v2/cluster"),
+            (Method::PUT, "/v2/license"),
+        ] {
+            assert_eq!(
+                rest(&m, p),
+                Some((Action::Admin, Resource::of(ResourceType::System))),
+                "{m} {p}"
+            );
+        }
+        assert_eq!(
+            rest(&Method::GET, "/v2/clock"),
+            Some((Action::Read, Resource::of(ResourceType::System)))
+        );
     }
 
     /// POST read-style and update-style routes that are not plain creates
