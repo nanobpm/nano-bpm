@@ -626,6 +626,14 @@ mod tests {
         assert!(ws_auth(&provider("s3cret"), &cross).unwrap().is_err());
     }
 
+    /// Replace a watched file atomically (write a sibling, then rename), so
+    /// the watcher never observes a truncated (and valid, empty) users file.
+    fn replace_file(path: &std::path::Path, contents: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, contents).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
     #[test]
     fn base64_round_trips() {
         for s in ["", "a", "ab", "abc", "abcd", "alice:pä ss:x"] {
@@ -850,7 +858,7 @@ mod tests {
         );
 
         let new_file = users_toml("new-password");
-        std::fs::write(&path, &new_file).unwrap();
+        replace_file(&path, &new_file);
         let deadline = Instant::now() + Duration::from_secs(10);
         while auth(&p, Some(&basic("alice", "new-password")))
             .unwrap()
@@ -866,11 +874,10 @@ mod tests {
         );
 
         // A malformed edit keeps the last good users (and is logged).
-        std::fs::write(
+        replace_file(
             &path,
             "[[user]]\nusername = \"alice\"\nhash = \"plain-new-password\"\n",
-        )
-        .unwrap();
+        );
         std::thread::sleep(Duration::from_millis(300));
         assert!(
             auth(&p, Some(&basic("alice", "new-password")))

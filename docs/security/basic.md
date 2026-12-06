@@ -42,10 +42,10 @@ error. An unreadable or malformed file refuses startup.
 ## Hashing a password
 
 ```sh
-read -rs PW && printf '%s' "$PW" | nanobpm-gateway-rest-server security hash --kind password; unset PW
+IFS= read -rs PW && printf '%s' "$PW" | nanobpm-gateway-rest-server security hash --kind password; unset PW
 ```
 
-`read -rs` prompts without echoing, and the password is passed on stdin, so it
+`IFS= read -rs` prompts without echoing (and `IFS=` keeps leading and trailing spaces in the password), and the password is passed on stdin, so it
 never appears on the command line or in shell history (`printf` is a shell
 builtin, so it is not visible in the process list either). The
 output is an argon2id hash with the default parameters (19 MiB, 2 passes, 1 lane)
