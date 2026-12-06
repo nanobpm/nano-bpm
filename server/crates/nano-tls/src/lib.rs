@@ -11,9 +11,12 @@
 //!
 //! `NANOBPMN_TLS_PQ` selects the policy:
 //!
-//! - `prefer` (default): hybrid first, classical groups as fallback;
+//! - `prefer` (default): hybrid first, then X25519, then secp384r1;
 //! - `require`: hybrid only, so classical-only peers are refused;
-//! - `off`: classical groups only.
+//! - `off`: X25519, then secp384r1.
+//!
+//! No mode offers a P-256 (`secp256r1`) based group, classical or hybrid
+//! ([`DENIED_GROUPS`], issue #2581).
 //!
 //! An invalid value is a startup error ([`init_from_env`]).
 
@@ -27,6 +30,18 @@ pub const ENV_VAR: &str = "NANOBPMN_TLS_PQ";
 
 /// The hybrid post-quantum key exchange group Nano negotiates.
 pub const HYBRID_GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
+
+/// Key exchange groups never offered under any [`PqMode`]: every group based on
+/// the P-256 curve (issue #2581). Classical P-256 ECDHE is a "harvest now,
+/// decrypt later" risk if P-256 is weakened, and the `secp256r1MLKEM768`
+/// hybrid is dropped so P-256 appears nowhere and there is one hybrid to
+/// reason about. Applied in [`kx_groups`] for every mode.
+pub const DENIED_GROUPS: &[NamedGroup] = &[NamedGroup::secp256r1, NamedGroup::secp256r1MLKEM768];
+
+/// Whether `group` is denied by [`DENIED_GROUPS`].
+pub fn is_denied(group: NamedGroup) -> bool {
+    DENIED_GROUPS.contains(&group)
+}
 
 /// Post-quantum key exchange policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -91,7 +106,18 @@ impl PqMode {
 
 /// The key exchange groups for a policy, in preference order.
 pub fn kx_groups(mode: PqMode) -> Vec<&'static dyn SupportedKxGroup> {
-    let all = aws_lc_rs::default_provider().kx_groups;
+    let mut all: Vec<&'static dyn SupportedKxGroup> = aws_lc_rs::default_provider()
+        .kx_groups
+        .into_iter()
+        .filter(|g| !is_denied(g.name()))
+        .collect();
+    // X25519 before secp384r1, regardless of the provider's default ordering
+    // (stable: any other group keeps its relative place after these).
+    all.sort_by_key(|g| match g.name() {
+        NamedGroup::X25519 => 0,
+        NamedGroup::secp384r1 => 1,
+        _ => 2,
+    });
     match mode {
         PqMode::Prefer => {
             // Hybrid first regardless of the provider's default ordering.
@@ -261,5 +287,44 @@ mod tests {
         let n = names(PqMode::Off);
         assert!(!n.is_empty());
         assert!(n.iter().all(|g| !is_post_quantum(*g)));
+    }
+
+    const ALL_MODES: [PqMode; 3] = [PqMode::Prefer, PqMode::Require, PqMode::Off];
+
+    #[test]
+    fn exact_group_order_per_mode() {
+        assert_eq!(
+            names(PqMode::Prefer),
+            vec![HYBRID_GROUP, NamedGroup::X25519, NamedGroup::secp384r1]
+        );
+        assert_eq!(
+            names(PqMode::Off),
+            vec![NamedGroup::X25519, NamedGroup::secp384r1]
+        );
+    }
+
+    /// Guard (#2581): no mode offers a P-256 based group. Matches by NAME, so
+    /// a provider upgrade adding a new P-256 variant not yet in
+    /// `DENIED_GROUPS` fails here rather than silently re-enabling P-256.
+    #[test]
+    fn no_mode_offers_any_p256_group() {
+        for mode in ALL_MODES {
+            for g in names(mode) {
+                let name = format!("{g:?}").to_ascii_lowercase();
+                assert!(
+                    !name.contains("secp256r1") && !name.contains("p256"),
+                    "{} offers P-256 based group {g:?}",
+                    mode.as_str()
+                );
+                assert!(!is_denied(g));
+            }
+        }
+        // And the denylist really covers every P-256 group the provider has.
+        for g in aws_lc_rs::default_provider().kx_groups {
+            let name = format!("{:?}", g.name()).to_ascii_lowercase();
+            if name.contains("secp256r1") || name.contains("p256") {
+                assert!(is_denied(g.name()), "{name} missing from DENIED_GROUPS");
+            }
+        }
     }
 }
