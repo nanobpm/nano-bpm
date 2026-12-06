@@ -90,12 +90,20 @@ impl<'a> RequestParts<'a> {
     }
 
     /// The token of an `Authorization: Bearer <token>` header (scheme
-    /// case-insensitive). `Some("")` when the scheme is Bearer but the token
-    /// is missing, so callers can reject it as malformed; `None` only when
-    /// the header is absent or another scheme.
+    /// case-insensitive, separated from the token by any ASCII whitespace).
+    /// `Some("")` when the scheme is Bearer but the token is missing, or when
+    /// the header is present but unreadable (not visible ASCII/UTF-8), so
+    /// callers reject it as malformed rather than abstaining; `None` only
+    /// when the header is absent or carries another scheme.
     pub fn bearer(&self) -> Option<&'a str> {
-        let value = self.authorization()?.trim();
-        let (scheme, rest) = value.split_once(' ').unwrap_or((value, ""));
+        let raw = self.headers.get(axum::http::header::AUTHORIZATION)?;
+        let Ok(value) = raw.to_str() else {
+            return Some("");
+        };
+        let value = value.trim();
+        let (scheme, rest) = value
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((value, ""));
         scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
     }
 }

@@ -143,10 +143,24 @@ mod tests {
         assert!(auth(&p, Some("Basic dXNlcjpwYXNz")).is_none());
         assert!(auth(&p, None).is_none());
         // Bearer scheme without a token: malformed, never an abstention.
-        for h in ["Bearer", "bearer", "Bearer    "] {
+        assert!(auth(&p, Some(&format!("Bearer\t{TOKEN}"))).unwrap().is_ok());
+        assert!(auth(&p, Some("Bearer\twrong")).unwrap().is_err());
+        for h in ["Bearer", "bearer", "Bearer    ", "Bearer\t", "Bearer \t "] {
             let e = auth(&p, Some(h)).unwrap().unwrap_err();
             assert_eq!(e.reason, AuthFailureReason::Malformed, "{h:?}");
         }
+        // A present but unreadable (non-UTF-8) Authorization header is
+        // malformed, never treated as absent.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            axum::http::HeaderValue::from_bytes(b"Bearer \xffwrong").unwrap(),
+        );
+        let e = p
+            .authenticate(&RequestParts::new(&headers, None, "/", None))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.reason, AuthFailureReason::Malformed);
         assert!(!format!("{p:?}").contains(TOKEN));
     }
 

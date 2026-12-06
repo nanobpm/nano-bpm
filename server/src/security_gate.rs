@@ -352,9 +352,20 @@ mod tests {
         )
         .unwrap();
         let remote: IpAddr = [203, 0, 113, 7].into();
-        for h in ["Bearer", "Bearer   ", "Bearer wrong"] {
+        let cases: [&[u8]; 6] = [
+            b"Bearer",
+            b"Bearer   ",
+            b"Bearer wrong",
+            b"Bearer\twrong",
+            b"Bearer\t",
+            b"Bearer \xffwrong",
+        ];
+        for h in cases {
             let mut headers = HeaderMap::new();
-            headers.insert("authorization", h.parse().unwrap());
+            headers.insert(
+                "authorization",
+                axum::http::HeaderValue::from_bytes(h).unwrap(),
+            );
             let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
             assert!(
                 matches!(g.check(&Method::GET, &req), GateVerdict::Unauthorized(_)),
