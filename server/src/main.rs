@@ -28409,6 +28409,21 @@ impl ServerImpl {
         false
     }
 
+    /// Whether staged install units publish through the durable commit
+    /// marker (#2423): every member, this one included, advertises
+    /// `deployment-install-commit-marker-v1`. Not latched: below the
+    /// boundary (a member down or not yet upgraded) the reconciler proposes
+    /// the legacy re-emitting family, which every staging replica applies,
+    /// and the two families never mix within one unit (each run picks one;
+    /// the engine accepts only a batch of the staged unit's own family).
+    async fn deployment_install_commit_marker_enabled(&self) -> bool {
+        use nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as F;
+        if self.peers.requires_feature(F) {
+            return self.locally_supports_cluster_feature(F);
+        }
+        self.peers.all_peers_support(F).await && self.locally_supports_cluster_feature(F)
+    }
+
     /// Whether this node's own binary supports cluster `feature`: false when
     /// it models a featureless pre-#1661 member or withholds `feature`
     /// (#2471). Always true in production. The same source of truth as the
@@ -28501,10 +28516,14 @@ impl ServerImpl {
                 return;
             }
         };
+        // #2423: publish staged units through the durable commit marker
+        // once every member (this one included) understands it.
+        let marker = staging && self.deployment_install_commit_marker_enabled().await;
         let batches = crate::raft::chunk_install_deployment_for(
             carried,
             crate::raft::replicated_command_limit_bytes(),
             staging,
+            marker,
         );
         let partition_count = self.engine.partition_count() as u64;
         for p in 1..partition_count {
@@ -41998,6 +42017,7 @@ mod clustered_startup_tests {
                 records: Vec::new(),
                 unit: 7,
                 seq: 0,
+                marked: false,
             }],
         );
         assert!(
@@ -42062,6 +42082,7 @@ mod clustered_startup_tests {
                     records: Vec::new(),
                     unit: 7,
                     seq: 0,
+                    marked: false,
                 },
                 Event::DeploymentInstallStagingCleared {},
             ],
@@ -79261,11 +79282,18 @@ fn install_commit_outcome(
     stage: nanobpmn_engine_core::InstallStage,
     emitted: &[Event],
 ) -> Result<(), (u16, String)> {
-    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. })
-        && !emitted
+    // The publication proof of each family: the legacy commit's clear
+    // marker, or the marker-published commit's durable marker (#2423).
+    let published = match stage {
+        nanobpmn_engine_core::InstallStage::Commit { .. } => emitted
             .iter()
-            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {}))
-    {
+            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {})),
+        nanobpmn_engine_core::InstallStage::MarkedCommit { unit, .. } => emitted
+            .iter()
+            .any(|e| matches!(e, Event::DeploymentInstallCommitted { unit: u, .. } if *u == unit)),
+        _ => true,
+    };
+    if !published {
         return Err((
             409,
             format!(
@@ -79299,5 +79327,31 @@ mod install_commit_outcome_tests {
         );
         assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
         assert!(install_commit_outcome(InstallStage::Continue { unit: 5, seq: 1 }, &[]).is_ok());
+    }
+
+    /// #2423: a marker-published commit is proven only by ITS unit's
+    /// `DeploymentInstallCommitted`; a refused one (or a legacy clear) is a
+    /// superseded unit (409), so the reconciler retries instead of treating
+    /// the unit as installed.
+    #[test]
+    fn a_marked_commit_is_proven_only_by_its_own_marker() {
+        use nanobpmn_engine_core::Event;
+        let unit = InstallStage::MarkedCommit { unit: 5, seq: 1 };
+        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
+        let cleared = [Event::DeploymentInstallStagingCleared {}];
+        assert_eq!(
+            install_commit_outcome(unit, &cleared).map_err(|e| e.0),
+            Err(409)
+        );
+        let other = [Event::DeploymentInstallCommitted { unit: 6, seq: 1 }];
+        assert_eq!(
+            install_commit_outcome(unit, &other).map_err(|e| e.0),
+            Err(409)
+        );
+        let own = [Event::DeploymentInstallCommitted { unit: 5, seq: 1 }];
+        assert!(install_commit_outcome(unit, &own).is_ok());
+        assert!(
+            install_commit_outcome(InstallStage::MarkedContinue { unit: 5, seq: 1 }, &[]).is_ok()
+        );
     }
 }

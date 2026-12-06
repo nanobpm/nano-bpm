@@ -26,11 +26,16 @@ fn install_stage_step_total_and_exact() {
     let staged_marked: bool = kani::any();
     let step = install_step(stage, has_staged, staged_unit, staged_seq, staged_marked);
     let same = has_staged && staged_unit == unit;
-    let matches = same
-        && stage.is_marked() == staged_marked
-        && staged_seq.checked_add(1) == Some(seq);
-    let commit = matches!(stage, InstallStage::Commit { .. } | InstallStage::MarkedCommit { .. });
-    let begin = matches!(stage, InstallStage::Begin { .. } | InstallStage::MarkedBegin { .. });
+    let matches =
+        same && stage.is_marked() == staged_marked && staged_seq.checked_add(1) == Some(seq);
+    let commit = matches!(
+        stage,
+        InstallStage::Commit { .. } | InstallStage::MarkedCommit { .. }
+    );
+    let begin = matches!(
+        stage,
+        InstallStage::Begin { .. } | InstallStage::MarkedBegin { .. }
+    );
     let cont = matches!(
         stage,
         InstallStage::Continue { .. } | InstallStage::MarkedContinue { .. }

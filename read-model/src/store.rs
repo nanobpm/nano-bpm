@@ -23160,7 +23160,11 @@ mod staged_install_marker_tests {
         let (first, second) = recs.split_at(recs.len() / 2);
         let mut p1 = Engine::with_partition(1);
         let staged = [
-            stage(&mut p1, first.to_vec(), InstallStage::MarkedBegin { unit: 1 }),
+            stage(
+                &mut p1,
+                first.to_vec(),
+                InstallStage::MarkedBegin { unit: 1 },
+            ),
             stage(
                 &mut p1,
                 second.to_vec(),
@@ -23171,7 +23175,11 @@ mod staged_install_marker_tests {
         let store = ReadStore::open(None).unwrap();
         store.export(&staged.iter().collect::<Vec<_>>()).unwrap();
         assert!(ids(&store).is_empty(), "invisible while staged");
-        let committed = stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 1, seq: 2 });
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 1, seq: 2 },
+        );
         assert_eq!(
             committed,
             vec![Event::DeploymentInstallCommitted { unit: 1, seq: 2 }]
@@ -23190,7 +23198,9 @@ mod staged_install_marker_tests {
         ]
         .concat();
         let baseline = ReadStore::open(None).unwrap();
-        baseline.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        baseline
+            .export(&journal.iter().collect::<Vec<_>>())
+            .unwrap();
         assert_eq!(ids(&baseline), ids(&store));
     }
 
@@ -23202,7 +23212,11 @@ mod staged_install_marker_tests {
         let store = ReadStore::open(None).unwrap();
         store.seed_from_engine_state(p1.state()).unwrap();
         assert!(ids(&store).is_empty());
-        let committed = stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 4, seq: 1 });
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 4, seq: 1 },
+        );
         store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(&store), ["a", "b"]);
     }
@@ -23213,8 +23227,16 @@ mod staged_install_marker_tests {
         let mut p1 = Engine::with_partition(1);
         let mut journal = stage(&mut p1, recs.clone(), InstallStage::MarkedBegin { unit: 1 });
         // A new unit discards the stale one (journals a clear first).
-        journal.extend(stage(&mut p1, Vec::new(), InstallStage::MarkedBegin { unit: 2 }));
-        journal.extend(stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 2, seq: 1 }));
+        journal.extend(stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedBegin { unit: 2 },
+        ));
+        journal.extend(stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 2, seq: 1 },
+        ));
         let store = ReadStore::open(None).unwrap();
         store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
         assert!(ids(&store).is_empty(), "the stale unit leaked");

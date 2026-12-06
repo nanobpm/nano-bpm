@@ -614,13 +614,19 @@ fn a_marked_commit_publishes_the_staged_unit_through_a_small_marker() {
     );
 
     let mut p1 = Engine::with_partition(1);
-    let mut journal = staged(&mut p1, &batch1, crate::InstallStage::MarkedBegin { unit: 1 });
+    let mut journal = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
     assert!(matches!(
         journal.as_slice(),
         [Event::DeploymentInstallStaged { marked: true, .. }]
     ));
     assert!(p1.state().staged_deployment_install_marked);
-    assert!(p1.apply_command(Command::create_instance("caller")).is_err());
+    assert!(p1
+        .apply_command(Command::create_instance("caller"))
+        .is_err());
     let committed = staged(
         &mut p1,
         &batch2,
@@ -645,7 +651,10 @@ fn a_marked_commit_publishes_the_staged_unit_through_a_small_marker() {
     );
     // Replay of the journal (staged frames + marker) rebuilds the same state.
     let replayed = Engine::replay_partition(1, journal);
-    assert_eq!(replayed.state().process_versions, legacy.state().process_versions);
+    assert_eq!(
+        replayed.state().process_versions,
+        legacy.state().process_versions
+    );
     assert!(replayed.state().staged_deployment_install.is_empty());
     assert_eq!(replayed.state().staged_deployment_install_bytes, 0);
 }
@@ -656,7 +665,11 @@ fn a_marked_commit_publishes_the_staged_unit_through_a_small_marker() {
 fn a_commit_of_the_other_publication_mode_publishes_nothing() {
     let (batch1, batch2) = caller_then_callee();
     let mut p1 = Engine::with_partition(1);
-    staged(&mut p1, &batch1, crate::InstallStage::MarkedBegin { unit: 1 });
+    staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
     let none = staged(
         &mut p1,
         &batch2,
@@ -686,7 +699,11 @@ fn a_marked_unit_past_the_legacy_frame_bound_installs() {
     use crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES;
     let (batch1, batch2) = caller_then_callee();
     let mut p1 = Engine::with_partition(1);
-    staged(&mut p1, &batch1, crate::InstallStage::MarkedBegin { unit: 1 });
+    staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
     p1.state.staged_deployment_install_bytes = MAX_STAGED_INSTALL_BYTES - 1;
     let continued = staged(
         &mut p1,
@@ -712,9 +729,7 @@ fn a_marked_unit_past_the_legacy_frame_bound_installs() {
         .map(|e| serde_json::to_vec(e).map_or(u64::MAX, |v| v.len() as u64))
         .sum();
     assert!(frame < 128, "the commit frame stays small: {frame} bytes");
-    assert!(p1
-        .apply_command(Command::create_instance("caller"))
-        .is_ok());
+    assert!(p1.apply_command(Command::create_instance("caller")).is_ok());
 }
 
 /// #2423 large-unit install: a marked unit of many batches, each carrying a
@@ -750,7 +765,10 @@ fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
             crate::InstallStage::MarkedContinue { unit: 9, seq: i }
         };
         journal.extend(staged(&mut p1, std::slice::from_ref(record), stage));
-        assert!(p1.state().process_versions.is_empty(), "invisible until commit");
+        assert!(
+            p1.state().process_versions.is_empty(),
+            "invisible until commit"
+        );
     }
     let committed = staged(
         &mut p1,
@@ -765,7 +783,10 @@ fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
     journal.extend(committed);
     assert_eq!(p1.state().process_versions.len(), 40);
     let replayed = Engine::replay_partition(1, journal);
-    assert_eq!(replayed.state().process_versions, p1.state().process_versions);
+    assert_eq!(
+        replayed.state().process_versions,
+        p1.state().process_versions
+    );
     for i in 0..40 {
         assert!(p1
             .apply_command(Command::create_instance(format!("big{i}")))

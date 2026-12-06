@@ -95,7 +95,9 @@ impl InstallStage {
     /// This batch's position in its staged unit (`0` for `Publish`/`Begin`).
     pub fn seq(&self) -> u64 {
         match *self {
-            InstallStage::Publish | InstallStage::Begin { .. } | InstallStage::MarkedBegin { .. } => 0,
+            InstallStage::Publish
+            | InstallStage::Begin { .. }
+            | InstallStage::MarkedBegin { .. } => 0,
             InstallStage::Continue { seq, .. }
             | InstallStage::Commit { seq, .. }
             | InstallStage::MarkedContinue { seq, .. }
@@ -221,7 +223,15 @@ pub fn install_step(
             }
         }
         InstallStage::Continue { unit, seq } | InstallStage::MarkedContinue { unit, seq } => {
-            if is_next(has_staged, staged_unit, staged_seq, staged_marked, unit, seq, marked) {
+            if is_next(
+                has_staged,
+                staged_unit,
+                staged_seq,
+                staged_marked,
+                unit,
+                seq,
+                marked,
+            ) {
                 InstallStep {
                     stage_carried: true,
                     ..NOTHING
@@ -231,7 +241,15 @@ pub fn install_step(
             }
         }
         InstallStage::Commit { unit, seq } | InstallStage::MarkedCommit { unit, seq } => {
-            if is_next(has_staged, staged_unit, staged_seq, staged_marked, unit, seq, marked) {
+            if is_next(
+                has_staged,
+                staged_unit,
+                staged_seq,
+                staged_marked,
+                unit,
+                seq,
+                marked,
+            ) {
                 InstallStep {
                     publish_staged: true,
                     publish_carried: true,
