@@ -213,7 +213,20 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
 /// user, so it needs `CONSOLE/ADMIN`, never `CONSOLE/READ`.
 const ADMIN_CONSOLE_GETS: &[&str] = &["console/api/projects/{}/pty"];
 
+/// Console subtrees where every method, GET included, needs `CONSOLE/ADMIN`.
+/// The app-view proxy forwards any request (and WebSocket upgrades, a
+/// bidirectional bridge) to a user app, so a GET there can have arbitrary
+/// side effects and is never a mere console read.
+const ADMIN_CONSOLE_PREFIXES: &[&str] = &["console/app-view"];
+
 fn is_admin_console_get(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    if ADMIN_CONSOLE_PREFIXES
+        .iter()
+        .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")))
+    {
+        return true;
+    }
     ADMIN_CONSOLE_GETS.iter().any(|tpl| {
         let mut t = tpl.split('/');
         let mut s = path.trim_start_matches('/').split('/');
@@ -403,6 +416,29 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    #[test]
+    fn app_view_proxy_needs_console_admin_not_read() {
+        for m in [Method::GET, Method::HEAD, Method::POST] {
+            for p in [
+                "/console/app-view",
+                "/console/app-view/Workforce/",
+                "/console/app-view/Workforce/app/api/x",
+                "/console/app-view/Workforce/ws",
+            ] {
+                assert_eq!(
+                    rest(&m, p),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {p}"
+                );
+            }
+        }
+        // A sibling whose name merely starts with the prefix stays a read.
+        assert_eq!(
+            rest(&Method::GET, "/console/app-viewer"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
     }
 
     #[test]
