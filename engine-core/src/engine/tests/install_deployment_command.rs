@@ -794,11 +794,13 @@ fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
     }
 }
 
-/// #2423 review: an in-flight marked unit must surface as a host feature
-/// requirement (its snapshot needs a marker-capable peer); a legacy unit or a
-/// committed marked unit must not.
+/// #2423 review: a marked unit must surface as a host feature requirement
+/// (a snapshot holding it needs a marker-capable peer) and the requirement is
+/// STICKY: a retained Raft snapshot may still hold the unit mid-stage after
+/// the live engine committed it, so the latch survives the commit and a
+/// snapshot restart. A legacy unit never sets it.
 #[test]
-fn commit_marker_in_flight_tracks_only_an_open_marked_unit() {
+fn commit_marker_latch_is_sticky_across_commit_and_restart() {
     let (records, _) = caller_then_callee();
     let mut legacy = Engine::with_partition(1);
     staged(
@@ -806,19 +808,27 @@ fn commit_marker_in_flight_tracks_only_an_open_marked_unit() {
         &records,
         crate::InstallStage::Begin { unit: 1 },
     );
-    assert!(!legacy.deployment_install_commit_marker_in_flight());
+    assert!(!legacy.deployment_install_commit_marker_ever_used());
     let mut e = Engine::with_partition(1);
-    assert!(!e.deployment_install_commit_marker_in_flight());
-    staged(
+    assert!(!e.deployment_install_commit_marker_ever_used());
+    let mut journal = staged(
         &mut e,
         &records,
         crate::InstallStage::MarkedBegin { unit: 1 },
     );
-    assert!(e.deployment_install_commit_marker_in_flight());
-    staged(
+    assert!(e.deployment_install_commit_marker_ever_used());
+    journal.extend(staged(
         &mut e,
         &[],
         crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    ));
+    assert!(
+        e.deployment_install_commit_marker_ever_used(),
+        "sticky past the commit"
     );
-    assert!(!e.deployment_install_commit_marker_in_flight());
+    let json = serde_json::to_string(&e.snapshot()).expect("serialize");
+    let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+    assert!(recovered.deployment_install_commit_marker_ever_used());
+    let replayed = Engine::replay_partition(1, journal);
+    assert!(replayed.deployment_install_commit_marker_ever_used());
 }

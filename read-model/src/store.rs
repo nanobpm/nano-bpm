@@ -131,7 +131,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -1890390117955687141;
+const SCHEMA_FINGERPRINT: i64 = 3091560925879207309;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -6020,7 +6020,7 @@ fn publish_staged_install(
         let page: Vec<(i64, i64, String)> = {
             let mut stmt = tx.prepare_cached(
                 "SELECT seq, idx, record FROM staged_deployment_install \
-                 WHERE unit = ?1 AND (seq > ?2 OR (seq = ?2 AND idx > ?3)) \
+                 WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
                  ORDER BY seq, idx LIMIT ?4",
             )?;
             let rows = stmt.query_map(params![unit as i64, after.0, after.1, PAGE], |r| {
@@ -7395,7 +7395,11 @@ fn delete_decision_requirements(
 /// The single guarded projection of a definition-suspension transition: a
 /// revisioned transition applies iff strictly newer than the recorded
 /// revision; a pre-revision one (revision 0) iff no revisioned transition is
-/// recorded and its position is strictly greater. With no definition row yet
+/// recorded and its position is not older. An EQUAL position is either a
+/// redelivery of the same record (re-applying it is idempotent) or a later
+/// record of the same marker-published install unit (#2423), whose records
+/// all project at the marker's position in staged order — so the later one
+/// must win, exactly as at its own position under the legacy commit. With no definition row yet
 /// the transition is retained (same guard) in `pending_definition_suspensions`
 /// and merged when `ProcessDeployed` lands.
 fn project_definition_suspension(
@@ -7426,7 +7430,7 @@ fn project_definition_suspension(
                  suspension_revision = MAX(suspension_revision, ?4) \
              WHERE key = ?1 AND ( \
                  (?4 > 0 AND ?4 > suspension_revision) \
-                 OR (?4 = 0 AND suspension_revision = 0 AND ?3 > suspension_position))",
+                 OR (?4 = 0 AND suspension_revision = 0 AND ?3 >= suspension_position))",
             args,
         )?;
     } else {
@@ -7440,7 +7444,7 @@ fn project_definition_suspension(
              WHERE (excluded.suspension_revision > 0 \
                      AND excluded.suspension_revision > suspension_revision) \
                  OR (excluded.suspension_revision = 0 AND suspension_revision = 0 \
-                     AND excluded.suspension_position > suspension_position)",
+                     AND excluded.suspension_position >= suspension_position)",
             args,
         )?;
     }
@@ -23224,6 +23228,62 @@ mod staged_install_marker_tests {
             .export(&journal.iter().collect::<Vec<_>>())
             .unwrap();
         assert_eq!(ids(&baseline), ids(&store));
+    }
+
+    /// A unit carrying pre-revision (revision 0) suspend THEN resume of one
+    /// definition ends resumed under both publication families: the marker
+    /// projects every record at its own position, so the later transition
+    /// must still win over the earlier one.
+    #[test]
+    fn same_position_revision_zero_transitions_keep_staged_order() {
+        let mut recs = records();
+        let key = recs
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        for suspended in [true, false] {
+            recs.push(Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key: key,
+                suspended,
+                revision: 0,
+            });
+        }
+        let suspended = |store: &ReadStore| {
+            store
+                .process_definitions()
+                .into_iter()
+                .find(|d| d.key == key)
+                .unwrap()
+                .suspended
+        };
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = stage(&mut p1, recs.clone(), InstallStage::MarkedBegin { unit: 2 });
+        journal.extend(stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 2, seq: 1 },
+        ));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let mut legacy = Engine::with_partition(1);
+        let mut legacy_journal = stage(&mut legacy, recs, InstallStage::Begin { unit: 2 });
+        legacy_journal.extend(stage(
+            &mut legacy,
+            Vec::new(),
+            InstallStage::Commit { unit: 2, seq: 1 },
+        ));
+        let baseline = ReadStore::open(None).unwrap();
+        baseline
+            .export(&legacy_journal.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert!(!suspended(&baseline), "legacy ends resumed");
+        assert!(!suspended(&store), "marker must end resumed too");
     }
 
     #[test]

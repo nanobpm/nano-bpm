@@ -91,6 +91,7 @@ pub fn apply(state: &mut State, event: &Event) {
         } => {
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = *marked;
+            state.staged_deployment_install_marker_ever_used |= *marked;
             state.staged_deployment_install_ever_used = true;
             state.staged_deployment_install_seq = *seq;
             for record in records {

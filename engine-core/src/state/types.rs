@@ -3113,6 +3113,16 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_deployment_install_marked: bool,
+    /// Whether this partition has EVER staged a marker-published unit
+    /// (#2423). One-way and snapshot-persisted, so the
+    /// `deployment-install-commit-marker-v1` peer requirement survives the
+    /// unit's commit and a restart while an older retained snapshot may still
+    /// hold the unit mid-stage. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_marker_ever_used: bool,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never

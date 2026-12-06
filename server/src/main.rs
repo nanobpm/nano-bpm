@@ -27645,10 +27645,9 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_CLUSTER_VARIABLES as CV,
-            FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
-            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_EVENT_GATEWAY_RUNTIME as EGR, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
@@ -27694,9 +27693,11 @@ impl ServerImpl {
                         engine.deployment_install_staging_ever_used(),
                         engine.resource_deletion_history_intent_ever_used(),
                         engine.start_dispatch_ack_required(),
-                        // #2423: an in-flight marked unit restores with
-                        // marker semantics only on a marker-capable peer.
-                        engine.deployment_install_commit_marker_in_flight(),
+                        // #2423: a (possibly retained) snapshot holding a
+                        // marked unit restores with marker semantics only on
+                        // a marker-capable peer; sticky, so a retained older
+                        // snapshot stays covered after the unit commits.
+                        engine.deployment_install_commit_marker_ever_used(),
                     ]
                 }),
             )
