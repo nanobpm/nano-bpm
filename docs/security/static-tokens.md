@@ -45,10 +45,18 @@ nanobpm security hash --kind token < new-token
 # sha256:…
 ```
 
+`new-token` holds the plain token. Hand it to the client through your secret
+store, then delete it (`shred -u new-token` or `rm new-token`). Never commit it
+or leave it next to the tokens file.
+
 The command reads the token from stdin, so it does not land in shell history.
 It refuses tokens shorter than 32 characters and prints the `sha256:` hash.
 SHA-256 is enough because tokens are long random values. Argon2 hashes are
-accepted too, but they cost more CPU on every request.
+accepted too, but they cost more CPU on every request, so they are capped: at
+most 4 argon2 entries per file, with `m` <= 65536 KiB, `t` <= 4 and `p` <= 4,
+and at most 2 argon2 verifications run at once (a saturated verifier answers
+`503`, retryable). A file over these limits is rejected like a malformed one.
+There is no limit on the number of `sha256:` entries.
 
 ## Hot reload
 
@@ -60,6 +68,10 @@ changes apply within that period, without a restart:
   in force, and an error naming only the path is logged. Fix the file and the
   next poll picks it up.
 - At startup, a missing or malformed file stops the server from starting.
+- **Write the file atomically**: write a temporary file in the same directory,
+  then `mv` it over the tokens file. An in-place edit can be polled half
+  written; if the partial file still parses, the tokens cut off from it are
+  rejected until the next poll.
 
 ## Rotation runbook
 
@@ -71,7 +83,9 @@ changes apply within that period, without a restart:
 3. **Remove the old entry** from the file. Requests that use it get `401`
    within one poll period. The other tokens are unaffected.
 4. **Revoke** a leaked token at once by deleting its entry. Nothing else is
-   needed: no restart, no cache to flush. Check the audit log for requests made
+   needed: no restart, no cache to flush. `static-tokens` creates no sessions:
+   every request is checked against the current file, so no request
+   authenticated by the removed token is accepted after the next poll. Check the audit log for requests made
    under that principal name.
 
 To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
