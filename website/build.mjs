@@ -615,10 +615,11 @@ ${flowExamples()}
     speaks the Camunda 8 REST API, so Camunda's SDKs and tools work unchanged. It takes more setup than
     the plugin, so start here when one laptop isn't enough.</p>
     <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
-    Every TLS connection the Nano server makes or serves itself (cluster peers, the Raft uplink,
-    outbound HTTPS) negotiates hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
-    recorded today can't be decrypted by a quantum computer later. Set
-    <code>NANOBPMN_TLS_PQ=require</code> to refuse anything else.
+    TLS connections the Nano server makes or serves itself (cluster peers, the Raft uplink,
+    outbound HTTPS) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
+    with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
+    classical-only peer still connects with a classical key exchange; set
+    <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback.
     <a href="${NANO_SERVER_REPO}#tls-and-post-quantum-key-exchange">How it works →</a></p>
     ${installCommand("Install a Nano Workforce")}
     <p class="install-note center">Installs the CLI, hires your coding agents, and brings up a Nano

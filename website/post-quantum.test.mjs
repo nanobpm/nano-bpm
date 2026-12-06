@@ -40,3 +40,14 @@ test("every setting the callout names is documented in the README", () => {
   }
   assert.ok(readme.includes("X25519MLKEM768"), "README names the hybrid group the callout claims");
 });
+
+test("the callout does not claim post-quantum protection unconditionally", () => {
+  // The default policy is `prefer`, which falls back to classical groups
+  // for classical-only peers; the copy must say so and not claim every connection.
+  const html = buildSite()("index.html");
+  const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0].replace(/\s+/g, " ");
+  assert.doesNotMatch(callout, /\b(every|all)\b[^.]*\bconnection/i, "no unconditional 'every connection' claim");
+  assert.match(callout, /classical/i, "names the classical fallback");
+  assert.match(callout, /fallback/i, "says require refuses the fallback");
+  assert.ok(/default `prefer`[^|]*fallback/i.test(readme), "README documents prefer's fallback");
+});
