@@ -367,7 +367,16 @@ fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> MatchOutcome<'a> {
         cache.retain(|(_, j)| *j != i);
         cache.push((token_digest, i));
     }
+    // A skipped argon2 entry before the match could have won the scan, so
+    // the identity would depend on load: report saturation instead.
+    let first_argon2 = set
+        .tokens
+        .iter()
+        .position(|t| matches!(t.hash, TokenHash::Argon2(_)));
     match matched {
+        Some((i, _)) if skipped_argon2 && first_argon2.is_some_and(|a| a < i) => {
+            MatchOutcome::Saturated
+        }
         Some((_, t)) => MatchOutcome::Matched(t),
         None if skipped_argon2 => MatchOutcome::Saturated,
         None => MatchOutcome::NoMatch,
@@ -447,7 +456,8 @@ pub fn from_config_with_env(
 /// `sha256:<hex>`. Tokens must be at least [`MIN_API_TOKEN_LEN`] characters
 /// (high-entropy secrets, so a fast hash suffices); the error never echoes it.
 pub fn hash_secret(secret: &str) -> Result<String, ConfigError> {
-    let secret = secret.trim_end_matches(['\r', '\n']);
+    // Same normalisation as the bearer parser and the env-token validator.
+    let secret = secret.trim();
     if secret.chars().count() < MIN_API_TOKEN_LEN {
         return Err(ConfigError::Invalid(format!(
             "security hash --kind token: a token must be at least {MIN_API_TOKEN_LEN} characters"
@@ -555,6 +565,8 @@ mod tests {
         let h = hash_secret(ALPHA).unwrap();
         assert!(h.starts_with(SHA256_PREFIX) && h.len() == SHA256_PREFIX.len() + 64);
         assert_eq!(h, hash_secret(&format!("{ALPHA}\n")).unwrap());
+        // Same normalisation as the bearer parser: surrounding whitespace.
+        assert_eq!(h, hash_secret(&format!("  {ALPHA} \t")).unwrap());
         assert!(!h.contains(ALPHA));
         let e = hash_secret("hunter2").unwrap_err();
         assert!(!e.to_string().contains("hunter2"));
@@ -663,6 +675,39 @@ mod tests {
     }
 
     #[test]
+    fn saturated_scan_never_selects_a_later_identity() {
+        let phc = argon2_phc(ALPHA, argon2::Params::new(8, 1, 1, None).unwrap());
+        let toml = format!(
+            "[[token]]\nname = \"argon\"\nhash = \"{phc}\"\n[[token]]\nname = \"sha\"\nhash = \"{}\"\n",
+            hash_secret(ALPHA).unwrap()
+        );
+        let set = parse_tokens_file(toml.as_bytes()).unwrap();
+        let held: Vec<_> = (0..MAX_CONCURRENT_ARGON2_VERIFIES)
+            .map_while(|_| Argon2Slot::try_acquire(&set.argon2_in_flight))
+            .collect();
+        assert!(matches!(
+            find_match(&set, ALPHA.as_bytes()),
+            MatchOutcome::Saturated
+        ));
+        drop(held);
+        assert_eq!(matched_name(find_match(&set, ALPHA.as_bytes())), "argon");
+    }
+
+    #[test]
+    fn sha256_before_argon2_still_matches_when_saturated() {
+        let phc = argon2_phc(ALPHA, argon2::Params::new(8, 1, 1, None).unwrap());
+        let toml = format!(
+            "[[token]]\nname = \"sha\"\nhash = \"{}\"\n[[token]]\nname = \"argon\"\nhash = \"{phc}\"\n",
+            hash_secret(ALPHA).unwrap()
+        );
+        let set = parse_tokens_file(toml.as_bytes()).unwrap();
+        let _held: Vec<_> = (0..MAX_CONCURRENT_ARGON2_VERIFIES)
+            .map_while(|_| Argon2Slot::try_acquire(&set.argon2_in_flight))
+            .collect();
+        assert_eq!(matched_name(find_match(&set, ALPHA.as_bytes())), "sha");
+    }
+
+    #[test]
     fn argon2_work_is_admission_controlled() {
         let phc = argon2_phc(ALPHA, argon2::Params::new(8, 1, 1, None).unwrap());
         let toml = format!("[[token]]\nname = \"argon\"\nhash = \"{phc}\"\n");
@@ -695,6 +740,15 @@ mod tests {
                 "{phc} accepted"
             );
         }
+    }
+
+    /// Publishes a complete fixture by atomic replacement (write a sibling temp
+    /// file, then rename), so the file watcher never observes a truncated,
+    /// half-written file.
+    fn publish(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, contents)?;
+        std::fs::rename(&tmp, path)
     }
 
     fn argon2_phc(secret: &str, params: argon2::Params) -> String {
@@ -769,7 +823,7 @@ mod tests {
     fn file_hot_reload_revokes_and_keeps_last_good() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens.toml");
-        std::fs::write(
+        publish(
             &path,
             format!("{}{}", entry("alpha", ALPHA, ""), entry("beta", BETA, "")),
         )
@@ -787,7 +841,7 @@ mod tests {
         assert_eq!(bearer(&p, BETA).unwrap().id, "beta");
 
         // Remove beta: revoked within the poll period, alpha unaffected.
-        std::fs::write(&path, entry("alpha", ALPHA, "")).unwrap();
+        publish(&path, entry("alpha", ALPHA, "")).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while bearer(&p, BETA).is_ok() {
             assert!(
@@ -802,7 +856,7 @@ mod tests {
         let Source::File(w) = &p.source else {
             panic!("file-backed")
         };
-        std::fs::write(
+        publish(
             &path,
             format!("[[token]]\nname = \"x\"\nhash = \"{BETA}\"\n"),
         )
@@ -812,7 +866,7 @@ mod tests {
         assert!(bearer(&p, BETA).is_err());
 
         // So does a truncated argon2 hash that could never authenticate.
-        std::fs::write(
+        publish(
             &path,
             "[[token]]\nname = \"x\"\nhash = \"$argon2id$v=19$m=19456,t=2,p=1\"\n",
         )

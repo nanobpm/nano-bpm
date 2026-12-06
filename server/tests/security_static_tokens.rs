@@ -62,6 +62,15 @@ fn bearer(token: &str) -> RequestCredentials {
     RequestCredentials::remote(Some(&format!("Bearer {token}")))
 }
 
+/// Publishes a complete fixture by atomic replacement (write a sibling temp
+/// file, then rename), so the file watcher never observes a truncated,
+/// half-written file.
+fn publish(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
 struct TokensFile {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
@@ -71,7 +80,7 @@ impl TokensFile {
     fn new(contents: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens.toml");
-        std::fs::write(&path, contents).unwrap();
+        publish(&path, contents).unwrap();
         Self { _dir: dir, path }
     }
 
@@ -113,7 +122,7 @@ fn removing_a_token_takes_effect_without_restart_and_others_are_unaffected() {
     assert_decision(&gw, &bearer(BETA), Expected::Allow);
 
     // Revoke beta. The default poll period is 2s; allow generous headroom.
-    std::fs::write(&file.path, entry("alpha", ALPHA)).unwrap();
+    publish(&file.path, entry("alpha", ALPHA)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while gw.rest_decision(&bearer(BETA)) == Expected::Allow {
         assert!(Instant::now() < deadline, "revocation not applied in time");
@@ -123,7 +132,7 @@ fn removing_a_token_takes_effect_without_restart_and_others_are_unaffected() {
     assert_decision(&gw, &bearer(ALPHA), Expected::Allow);
 
     // A malformed reload keeps the last good set.
-    std::fs::write(&file.path, "[[token]]\nname = \"broken\"\n").unwrap();
+    publish(&file.path, "[[token]]\nname = \"broken\"\n").unwrap();
     std::thread::sleep(Duration::from_secs(3));
     assert_decision(&gw, &bearer(ALPHA), Expected::Allow);
     assert_decision(&gw, &bearer(BETA), Expected::Unauthorized);

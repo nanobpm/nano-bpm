@@ -16,7 +16,9 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use super::chain::no_match_error;
-use super::{AuthError, ChainOutcome, Principal, ProviderChain, RequestParts, metrics};
+use super::{
+    AuthError, AuthFailureReason, ChainOutcome, Principal, ProviderChain, RequestParts, metrics,
+};
 use crate::PeerAddr;
 
 /// What the gate decided.
@@ -110,6 +112,35 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+/// `503`: the provider could not verify the credential right now (e.g.
+/// argon2 admission saturated, an unreachable JWKS). Not a verdict on the
+/// credential, so the client is told to retry rather than re-authenticate.
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        axum::Json(serde_json::json!({
+            "error": "unavailable",
+            "detail": "authentication is temporarily unavailable; retry the request",
+        })),
+    )
+        .into_response()
+}
+
+/// The single verdict -> wire mapping for every gated transport (REST and
+/// Falcon upgrades alike): a retryable authentication failure is a `503`,
+/// never the invalid-credential `401`.
+pub fn verdict_status(verdict: &GateVerdict) -> StatusCode {
+    match verdict {
+        GateVerdict::Allow(_) => StatusCode::OK,
+        GateVerdict::Unauthorized(e) if e.reason == AuthFailureReason::Unavailable => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        GateVerdict::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        GateVerdict::Forbidden(_) => StatusCode::FORBIDDEN,
+    }
+}
+
 fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -144,8 +175,11 @@ async fn gate_layer(
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        GateVerdict::Unauthorized(_) => unauthorized(),
-        GateVerdict::Forbidden(_) => forbidden(),
+        v => match verdict_status(&v) {
+            StatusCode::SERVICE_UNAVAILABLE => unavailable(),
+            StatusCode::FORBIDDEN => forbidden(),
+            _ => unauthorized(),
+        },
     }
 }
 
@@ -155,4 +189,47 @@ where
     S: Clone + Send + Sync + 'static,
 {
     router.layer(axum::middleware::from_fn_with_state(gate, gate_layer))
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    #[test]
+    fn every_failure_reason_maps_to_its_status() {
+        for r in AuthFailureReason::ALL {
+            let want = if r == AuthFailureReason::Unavailable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let v = GateVerdict::Unauthorized(AuthError::new("t", r));
+            assert_eq!(verdict_status(&v), want, "{r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_layer_returns_retryable_503_for_unavailable() {
+        struct Busy;
+        impl RequestGate for Busy {
+            fn check(&self, _: &Method, _: &RequestParts<'_>) -> GateVerdict {
+                GateVerdict::Unauthorized(AuthError::new("t", AuthFailureReason::Unavailable))
+            }
+        }
+        use tower::ServiceExt;
+        let app = apply_gate(
+            axum::Router::new().route("/x", axum::routing::get(|| async { "ok" })),
+            Arc::new(Busy),
+        );
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/x")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    }
 }
