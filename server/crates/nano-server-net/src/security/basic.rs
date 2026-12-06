@@ -294,7 +294,7 @@ impl AuthProvider for BasicProvider {
         let Some((username, password)) = parse_basic(value)? else {
             return Self::reject(AuthFailureReason::Malformed);
         };
-        if !websocket_origin_permitted(req) {
+        if !browser_origin_permitted(req) {
             return Self::reject(AuthFailureReason::InvalidCredential);
         }
         let user = self.store.find(&username);
@@ -313,26 +313,34 @@ impl AuthProvider for BasicProvider {
     }
 }
 
-/// Whether a Basic-authenticated request may proceed given its `Origin`.
+/// Whether a Basic-authenticated request may proceed given its browser
+/// provenance headers.
 ///
-/// Browsers attach cached Basic credentials to cross-origin WebSocket
-/// upgrades, and CORS does not protect WebSockets, so an untrusted page could
-/// act as the logged-in user. A WebSocket upgrade that carries an `Origin` is
-/// therefore admitted only when that origin's authority equals the request's
-/// own `Host` (or `:authority`): same-origin. Native clients send no `Origin`
-/// and are unaffected; an unreadable `Origin` fails closed.
-fn websocket_origin_permitted(req: &RequestParts<'_>) -> bool {
+/// Browsers attach cached Basic credentials to cross-origin requests: a
+/// WebSocket upgrade (CORS does not protect WebSockets) and a "simple"
+/// cross-origin form POST (no preflight) would both run as the logged-in
+/// user. So every Basic-authenticated request — REST or upgrade — that
+/// carries browser provenance must be same-origin:
+///
+/// - `Sec-Fetch-Site` (sent by all current browsers) must be `same-origin`
+///   or `none`; `same-site` is refused, which also covers an `http://` page
+///   on the same host as an `https://` gateway (schemeful same-site).
+/// - `Origin`, when present, must be an `http`/`https` origin whose
+///   authority equals the request's `Host` (or `:authority`), and whose scheme
+///   matches `X-Forwarded-Proto` when a TLS-terminating proxy sets it.
+///
+/// Native clients send neither header and are unaffected; anything
+/// unreadable fails closed.
+fn browser_origin_permitted(req: &RequestParts<'_>) -> bool {
     use axum::http::header;
-    let is_ws = req
-        .headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("websocket"))
-        });
-    if !is_ws {
-        return true;
+    if let Some(site) = req.headers.get("sec-fetch-site") {
+        let Ok(site) = site.to_str() else {
+            return false;
+        };
+        let site = site.trim();
+        if !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")) {
+            return false;
+        }
     }
     let Some(origin) = req.headers.get(header::ORIGIN) else {
         return true;
@@ -341,9 +349,21 @@ fn websocket_origin_permitted(req: &RequestParts<'_>) -> bool {
         return false;
     };
     let origin = origin.trim().trim_end_matches('/');
-    let Some((_, origin_authority)) = origin.split_once("://") else {
+    let Some((scheme, origin_authority)) = origin.split_once("://") else {
         return false; // `null` or any non-URL origin: never same-origin.
     };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    if let Some(proto) = req.headers.get("x-forwarded-proto") {
+        let Ok(proto) = proto.to_str() else {
+            return false;
+        };
+        let first = proto.split(',').next().unwrap_or("").trim();
+        if !first.eq_ignore_ascii_case(scheme) {
+            return false;
+        }
+    }
     let host = req
         .headers
         .get(header::HOST)
@@ -475,12 +495,64 @@ mod tests {
         assert_eq!(same.unwrap().unwrap().id, "alice");
         // Native client without Origin is admitted.
         assert!(ws_auth(&p, &[ws, host]).unwrap().is_ok());
-        // A non-upgrade REST request is not affected by Origin here.
+        // HTTP page on the same host as an HTTPS gateway: refused via
+        // X-Forwarded-Proto and via Sec-Fetch-Site.
+        let xfp = ws_auth(
+            &p,
+            &[
+                ws,
+                host,
+                ("x-forwarded-proto", "https"),
+                ("origin", "http://engine.example:8080"),
+            ],
+        );
+        assert!(xfp.unwrap().is_err());
+        let sfs = ws_auth(&p, &[ws, host, ("sec-fetch-site", "same-site")]);
+        assert!(sfs.unwrap().is_err());
+        let https_same = ws_auth(
+            &p,
+            &[
+                ws,
+                host,
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://engine.example:8080"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        );
+        assert!(https_same.unwrap().is_ok());
+    }
+
+    #[test]
+    fn cross_origin_rest_request_is_refused() {
+        let p = provider("s3cret");
+        let host = ("host", "engine.example:8080");
+        // Cross-origin form POST (no preflight) with cached credentials.
+        let form = ws_auth(&p, &[host, ("origin", "https://evil.example")]);
+        assert_eq!(reason(form), AuthFailureReason::InvalidCredential);
+        let site = ws_auth(&p, &[host, ("sec-fetch-site", "cross-site")]);
+        assert!(site.unwrap().is_err());
+        // Non-http origin scheme is refused.
+        let ext = ws_auth(
+            &p,
+            &[host, ("origin", "chrome-extension://engine.example:8080")],
+        );
+        assert!(ext.unwrap().is_err());
+        // Same-origin console request and native client are admitted.
+        let same = ws_auth(
+            &p,
+            &[
+                host,
+                ("origin", "http://engine.example:8080"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        );
+        assert!(same.unwrap().is_ok());
         assert!(
-            ws_auth(&p, &[host, ("origin", "https://evil.example")])
+            ws_auth(&p, &[host, ("sec-fetch-site", "none")])
                 .unwrap()
                 .is_ok()
         );
+        assert!(ws_auth(&p, &[host]).unwrap().is_ok());
     }
 
     #[test]
