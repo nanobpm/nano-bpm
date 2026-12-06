@@ -215,3 +215,21 @@ async fn oauth_client_credentials_drive_the_rest_api() {
 
     tokio::task::spawn_blocking(move || drop(gw)).await.unwrap();
 }
+
+/// Client ids, secrets and audiences with form-reserved characters must
+/// round-trip through the token request intact (they are form-encoded).
+#[tokio::test(flavor = "multi_thread")]
+async fn client_credentials_form_encode_reserved_characters() {
+    let idp = MockIdp::start("aud+x&y=z", &[("id+a&b=c", "s3c+r&e=t %")]);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert!(
+        idp.client_credentials(&http, "id+a&b=c", "s3c+r&e=t %")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        idp.client_credentials(&http, "id+a&b=c", "s3c r&e=t %")
+            .await,
+        Err(axum::http::StatusCode::UNAUTHORIZED)
+    );
+}

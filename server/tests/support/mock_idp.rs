@@ -179,14 +179,17 @@ impl MockIdp {
         client_id: &str,
         client_secret: &str,
     ) -> Result<String, StatusCode> {
-        let body = format!(
-            "grant_type=client_credentials&client_id={client_id}&client_secret={client_secret}&audience={}",
-            self.shared.audience
-        );
+        // `.form` percent-encodes every field, so ids, secrets and audiences
+        // containing reserved characters (`+`, `&`, `=`) round-trip intact.
+        let params = [
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("audience", self.shared.audience.as_str()),
+        ];
         let resp = http
             .post(self.token_endpoint())
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
+            .form(&params)
             .send()
             .await
             .unwrap();
