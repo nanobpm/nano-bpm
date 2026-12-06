@@ -93,6 +93,8 @@ With `enabled = true`, all three paths are required. The node loads the material
    - the extended key usage must include **both** `serverAuth` and `clientAuth`, because the same certificate serves the listener and the uplink.
 3. Copy `node.pem`, `node.key` and `cluster-ca.pem` to the node (`chmod 600` on the key). Add the `[cluster.mtls]` section and set `NANOBPMN_INTERNAL_ADDR`.
 4. Point peers at the internal TLS listener. Peers dial the URLs in `NANOBPMN_NODES`, not `NANOBPMN_INTERNAL_ADDR`, so each node's entry must be an `https://` URL that reaches **that node's internal listener directly** (host:port of `NANOBPMN_INTERNAL_ADDR`), not the public gateway listener, which neither terminates cluster TLS nor mounts `/cluster` (ADR 0039). Do not put a TLS-terminating proxy in between: it would break end-to-end mTLS. Clients keep using the gateway listener for every other route; only peer traffic moves.
+
+   **Known limitation:** the console's node health and metrics probes also dial the `NANOBPMN_NODES` URL. The internal listener serves only `/cluster`, so once peers point at it, healthy remote nodes show as unreachable in the console and their metrics are left out. Until separate probe addresses are supported, monitor each node through its own public gateway listener (for example, scrape `/metrics` and check health on each node's gateway address directly).
 5. Restart the nodes. Nodes with mTLS and nodes without it cannot talk to each other, so turning mTLS on in a live cluster means a short window where they are split.
 
 Example with openssl, for one node:
