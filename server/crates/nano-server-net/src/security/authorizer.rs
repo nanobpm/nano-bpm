@@ -148,10 +148,21 @@ impl Authorizer for GrantsAuthorizer {
 /// THE PLUG-IN SEAM for authorizations. `enabled = false` = `Ok(None)` (the
 /// gate then uses `AllowAuthenticated`); `enabled = true` = the grants
 /// authorizer. Grants live in the config file itself, so `_files` is unused.
+///
+/// `multi-tenancy-checks-enabled = true` is refused at startup: the gateway's
+/// route/frame mapping does not yet resolve the target tenant, so every
+/// resource would reach the kernel tenant-less and the check would silently
+/// pass (fail open). Refusing the option keeps it fail-closed until the
+/// mapping carries tenants.
 pub fn from_config(
     section: &AuthorizationsSection,
     _files: &WatchedFileFactory,
 ) -> Result<Option<Arc<GrantsAuthorizer>>, ConfigError> {
+    if section.enabled && section.multi_tenancy_checks_enabled {
+        return Err(ConfigError::NotYetSupported(
+            "security.authorizations.multi-tenancy-checks-enabled",
+        ));
+    }
     if section.enabled {
         Ok(Some(Arc::new(GrantsAuthorizer::new(section))))
     } else {
@@ -338,6 +349,25 @@ mod tests {
         assert_eq!(
             on.authorize(&p, &Action::Work, &res(ResourceType::Job, None, None)),
             Decision::Allow
+        );
+    }
+
+    /// Tenant checks cannot be honoured while the gateway mapping supplies no
+    /// tenant, so the option must refuse startup rather than fail open.
+    #[test]
+    fn tenant_checks_refuse_startup_until_mapping_carries_tenants() {
+        let files = WatchedFileFactory::default();
+        let Err(err) = from_config(&section(true, vec![]), &files) else {
+            panic!("tenant checks must be refused");
+        };
+        assert_eq!(
+            err,
+            ConfigError::NotYetSupported("security.authorizations.multi-tenancy-checks-enabled")
+        );
+        assert!(
+            from_config(&section(false, vec![]), &files)
+                .unwrap()
+                .is_some()
         );
     }
 

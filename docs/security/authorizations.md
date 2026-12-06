@@ -9,7 +9,7 @@ With `enabled = true` the gateway uses the **grants authorizer**, modelled on Ca
 ```toml
 [security.authorizations]
 enabled = true
-multi-tenancy-checks-enabled = true
+multi-tenancy-checks-enabled = false  # true is refused at startup for now
 
 # The token `default` may read cluster/system resources (topology, status, ...).
 [[security.authorizations.grants]]
@@ -40,7 +40,8 @@ permissions = ["CREATE_PROCESS_INSTANCE", "READ"]
 - A grant applies to a principal when its owner matches: `principal` = the principal id (token name, username, OIDC subject or client id); `group` = one of the principal's groups; `tenant` = one of the principal's tenants.
 - A request is allowed when some applicable grant has the request's resource type, covers its resource id (`*`/empty covers every id; a grant listing specific ids does not cover a request whose id is unknown at the gate), and includes the action.
 - Resource types and permissions use the names of `ResourceType` / `Action` in `server/crates/nano-server-net/src/security/authz.rs` (SCREAMING_SNAKE_CASE). How each REST route and Falcon frame maps onto them is in `server/src/security_mapping.rs`. For example, `GET /v2/topology` and the Falcon upgrade are `READ` on `SYSTEM`.
-- `multi-tenancy-checks-enabled = true`: a resource that carries a tenant is refused unless the principal is a member of that tenant, whatever the grants say. Resources without a tenant at the gate are not tenant-checked.
+- `multi-tenancy-checks-enabled = true` is **refused at startup** (`not yet supported`) for now: the route/frame mapping does not yet resolve a request's target tenant, so the check could only pass every request. The kernel already implements it (a resource carrying a tenant is refused unless the principal is a member of that tenant, whatever the grants say); it is enabled once the mapping carries tenants.
+- The mapping does not yet resolve resource ids either, so a grant listing specific `resource-ids` currently matches nothing (fail closed). Use `*`/empty until id resolution lands.
 - Loopback callers are principals too: once authorizations are enabled, grant to principal `loopback` explicitly if local tools need access.
 
 ## Implementation

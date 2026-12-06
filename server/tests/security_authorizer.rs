@@ -72,7 +72,6 @@ fn grant_to_another_tenant_is_forbidden() {
         &cfg(r#"
 [security.authorizations]
 enabled = true
-multi-tenancy-checks-enabled = true
 [[security.authorizations.grants]]
 owner-type = "tenant"
 owner-id = "acme"
