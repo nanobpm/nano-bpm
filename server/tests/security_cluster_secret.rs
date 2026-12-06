@@ -101,19 +101,32 @@ fn wait_ready(port: u16) {
     panic!("gateway on port {port} never became ready");
 }
 
-/// Whether `/cluster` admits a peer presenting `secret` (anything but 401).
+/// Whether `/cluster` admits a peer presenting `secret`: a full join (with this
+/// build's version + features headers) must complete the upgrade (101); a
+/// rejected secret must be 401. Any other status fails the test, so a valid
+/// secret that is turned away by the join check cannot count as admission.
 fn admitted(port: u16, secret: &str) -> bool {
+    use nano_falcon_protocol::cluster_join as cj;
     let status = status_of(
         port,
         &format!(
             "GET /cluster HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             x-nano-cluster-secret: {secret}\r\n\r\n"
+             {}: {}\r\n{}: {}\r\n\
+             x-nano-cluster-secret: {secret}\r\n\r\n",
+            cj::CLUSTER_VERSION_HEADER,
+            cj::local_version_header(),
+            cj::CLUSTER_FEATURES_HEADER,
+            cj::local_features_header(),
         ),
     )
     .expect("request /cluster");
-    status != 401
+    match status {
+        101 => true,
+        401 => false,
+        other => panic!("unexpected /cluster status {other} for a peer join"),
+    }
 }
 
 fn write_config(dir: &std::path::Path, secret_file: &std::path::Path) -> std::path::PathBuf {

@@ -295,13 +295,6 @@
       "trackedIn": 1960
     },
     {
-      "file": "server/crates/nano-server-net/src/security/chain.rs",
-      "pred": "kani",
-      "count": 1,
-      "reason": "gates the security provider chain Kani harness (chain_decide_first_non_abstain), which references the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile it. It is compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
-      "trackedIn": 2533
-    },
-    {
       "file": "engine-core/src/engine/gateway_route.rs",
       "pred": "kani",
       "count": 1,
