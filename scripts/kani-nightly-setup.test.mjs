@@ -35,5 +35,50 @@ test('a leg whose proof never ran is recorded as setup-failed (#2437)', () => {
   const job = kaniJob(wf);
   assert.match(job, /\n\s+id: proof\n/, 'the proof step needs id: proof');
   assert.match(job, /steps\.proof\.outcome/, 'Record outcome must read the proof step outcome');
-  assert.match(job, /setup-failed/, 'Record outcome must classify setup failures');
+});
+
+// Behavioural guards: run the real classifier and report renderer.
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+
+function record(env) {
+  return execFileSync('bash', [join(root, 'formal/kani/record-outcome.sh')], {
+    env: { PATH: process.env.PATH, HARNESS: 'h', ...env },
+    encoding: 'utf8',
+  }).trim();
+}
+
+test('the workflow delegates classification and the report body to the tested scripts', () => {
+  assert.match(kaniJob(wf), /formal\/kani\/record-outcome\.sh/);
+  assert.match(wf, /formal\/kani\/report-body\.sh/);
+});
+
+test('record-outcome classifies every leg outcome (#2437)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kani-rec-'));
+  try {
+    const ff = join(dir, 'failure');
+    assert.equal(record({ OUTCOME: 'success', PROOF_OUTCOME: 'success' }), 'pass');
+    assert.equal(record({ OUTCOME: 'failure', PROOF_OUTCOME: 'skipped' }), 'error h setup-failed');
+    assert.equal(record({ OUTCOME: 'cancelled', PROOF_OUTCOME: '' }), 'error h setup-failed');
+    assert.equal(record({ OUTCOME: 'failure', PROOF_OUTCOME: 'failure', FAILURE_FILE: ff }), 'error h no-result');
+    writeFileSync(ff, 'fail h oom\n');
+    assert.equal(record({ OUTCOME: 'failure', PROOF_OUTCOME: 'failure', FAILURE_FILE: ff }), 'fail h oom');
+    assert.equal(record({ OUTCOME: 'failure', PROOF_OUTCOME: 'skipped', FAILURE_FILE: ff }), 'fail h oom');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('report body does not blame the harness for a setup failure (#2437)', () => {
+  const body = (detail) =>
+    execFileSync('bash', [join(root, 'formal/kani/report-body.sh'), '<!-- m -->', 'h', 'error', detail, 'URL'], {
+      encoding: 'utf8',
+    });
+  const setup = body('setup-failed');
+  assert.match(setup, /proof never ran/);
+  assert.doesNotMatch(setup, /Repro:|defect in its bound/);
+  const proof = body('no-result');
+  assert.match(proof, /Repro: `formal\/kani\/check\.sh h`/);
+  assert.match(proof, /defect in its bound/);
 });

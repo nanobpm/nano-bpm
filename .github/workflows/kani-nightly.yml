@@ -123,17 +123,7 @@ jobs:
           PROOF_OUTCOME: ${{ steps.proof.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/outcome"
-          if [[ "$OUTCOME" == success ]]; then
-            echo pass > "$RUNNER_TEMP/outcome/record"
-          elif [[ -s "$RUNNER_TEMP/kani-failure" ]]; then
-            cp "$RUNNER_TEMP/kani-failure" "$RUNNER_TEMP/outcome/record"
-          elif [[ -z "$PROOF_OUTCOME" || "$PROOF_OUTCOME" == skipped ]]; then
-            # The proof never started (#2437): a setup step failed, so this
-            # says nothing about the harness bound.
-            echo "error $HARNESS setup-failed" > "$RUNNER_TEMP/outcome/record"
-          else
-            echo "error $HARNESS no-result" > "$RUNNER_TEMP/outcome/record"
-          fi
+          FAILURE_FILE="$RUNNER_TEMP/kani-failure" formal/kani/record-outcome.sh > "$RUNNER_TEMP/outcome/record"
       - name: Upload outcome
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,6 +147,7 @@ jobs:
       contents: read
       issues: write
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Download outcome records
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
@@ -193,9 +184,7 @@ jobs:
             fi
             sig="$(printf '%s %s %s' "$class" "$harness" "$detail" | sha256sum | cut -c1-12)"
             marker="<!-- kani-signature:${sig} -->"
-            # shellcheck disable=SC2016 # backticks are literal Markdown
-            body="$(printf '%s\n\nNightly Kani harness `%s` failed: **%s** (`%s`).\n\nRun: %s\n\nRepro: `formal/kani/check.sh %s` (formal/kani/README.md). A harness that fails intermittently is a defect in its bound or in the code, not a flaky test (#1994).\n' \
-              "$marker" "$harness" "$class" "$detail" "$RUN_URL" "$harness")"
+            body="$(formal/kani/report-body.sh "$marker" "$harness" "$class" "$detail" "$RUN_URL")"
             existing="$(gh issue list --state open --search 'kani in:title' --limit 1000 --json number,body \
               | jq -r --arg m "$marker" '[.[] | select(.body | contains($m))][0].number // empty')"
             if [[ -n "$existing" ]]; then
