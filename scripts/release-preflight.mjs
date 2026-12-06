@@ -92,11 +92,30 @@ export function hasDoubleQuotedEscape(line) {
   return scanLine(line).dqEscape;
 }
 
+/**
+ * True when `line` (outside quoted scalars and comments) carries a YAML node
+ * property or alias — an `&anchor`, `*alias` or `!tag` at a value/key start.
+ * Anchors and aliases copy structure (and its credential references) between
+ * jobs and environments, and tags change how scalars decode; the per-line scan
+ * models none of that, so any of them fails closed (#2522, decision on
+ * https://github.com/nanobpm/nano-bpm/pull/2524).
+ */
+export function hasNodeProperty(line) {
+  // `${{ … }}` is plain-scalar content (GitHub expression), not flow YAML:
+  // blank it so `${{ !x }}` does not read as a tag after `{`.
+  const bare = scanLine(line).bare.replace(/\$\{\{.*?\}\}/g, (m) => " ".repeat(m.length));
+  return /(?:^\s*(?:-\s+)*|:\s+|[[{,]\s*)[&*!]/.test(bare);
+}
+
 function scanLine(line) {
   let q = null;
   let dqEscape = false;
+  let bare = "";
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
+    if (q !== null) bare += " ";
+    else if (!((c === "'" || c === '"') && valueStart(line, i)) && !(c === "#" && (i === 0 || /\s/.test(line[i - 1]))))
+      bare += c;
     if (q === "'") {
       if (c === "'") {
         if (line[i + 1] === "'") i++;
@@ -110,10 +129,10 @@ function scanLine(line) {
     } else if ((c === "'" || c === '"') && valueStart(line, i)) {
       q = c;
     } else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
-      return { text: line.slice(0, i).replace(/\s+$/, ""), open: false, dqEscape };
+      return { text: line.slice(0, i).replace(/\s+$/, ""), open: false, dqEscape, bare };
     }
   }
-  return { text: line, open: q !== null, dqEscape };
+  return { text: line, open: q !== null, dqEscape, bare };
 }
 
 /**
@@ -343,6 +362,9 @@ export function workflowCredentials(yml) {
       if (k < lines.length && indentOf(lines[k]) > plainIf[1].length) {
         unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line plain if: scalar" });
       }
+    }
+    if (!inBlock[i] && hasNodeProperty(lines[i])) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "YAML anchor/alias/tag (not modelled)" });
     }
     if (optOut[i]) continue;
     // Contexts and credential names are case-insensitive in GitHub Actions

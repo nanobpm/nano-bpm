@@ -455,3 +455,25 @@ test("any double-quoted escape in an if: value fails closed", () => {
     }
   }
 });
+
+test("YAML anchors, aliases and tags fail closed", () => {
+  const cases = {
+    anchor: "jobs:\n  a:\n    if: &gate 'contains(toJSON(vars), ''X'')'\n",
+    anchorEnv: "jobs:\n  a:\n    environment: &target >-\n      ${{ inputs.target }}\n",
+    alias: "jobs:\n  s:\n    environment: staging\n    env: &c\n      K: ${{ secrets.RELEASE_KEY }}\n  p:\n    environment: production\n    env: *c\n",
+    tag: "jobs:\n  a:\n    env:\n      K: !!str ${{ secrets.X }}\n",
+  };
+  for (const [name, yml] of Object.entries(cases)) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.some((u) => /anchor\/alias\/tag/.test(u.reason)), name);
+  }
+  // Not node properties: indicators inside quotes, plain-scalar content, block bodies.
+  for (const yml of [
+    "jobs:\n  a:\n    if: '!cancelled()'\n",
+    "jobs:\n  a:\n    steps:\n      - run: a && b *c !d\n",
+    "jobs:\n  a:\n    steps:\n      - run: |\n          !x && *y\n          &z\n",
+  ]) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.deepEqual(unresolvable, [], yml);
+  }
+});
