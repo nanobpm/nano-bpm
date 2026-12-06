@@ -275,11 +275,14 @@ mod tests {
     }
 
     #[test]
-    fn cluster_stubs_name_their_key() {
+    fn cluster_sections_reach_their_modules() {
+        // `[cluster.secret] file` / `[cluster.mtls]` are handed to their
+        // modules' from_config (phase 5b): a missing file / incomplete mTLS
+        // is a startup error from that module.
         let files = WatchedFileFactory::default();
-        let f = parse("[cluster.secret]\nfile = \"/s.toml\"\n").unwrap();
+        let f = parse("[cluster.secret]\nfile = \"/nonexistent/s.toml\"\n").unwrap();
         let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
-        assert_eq!(err, ConfigError::NotYetSupported("cluster.secret.file"));
+        assert!(matches!(err, ConfigError::File { .. }), "{err:?}");
         let f = parse("[cluster.mtls]\nenabled = true\n").unwrap();
         let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
         assert_eq!(err, ConfigError::NotYetSupported("cluster.mtls"));
