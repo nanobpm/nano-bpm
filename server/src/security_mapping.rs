@@ -216,7 +216,10 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
 /// - `data/sources`, `data/{source}/schema`, `data/{source}/migrations`,
 ///   `triggers/inbox`: each runs `projects::run_data_op`, which can execute
 ///   the project-local `urban` binary.
+/// - `config/ide`: runs each installed language pack's manifest-selected
+///   toolchain binary (`--version`), i.e. pack code as the gateway user.
 const ADMIN_CONSOLE_GETS: &[&str] = &[
+    "console/api/config/ide",
     "console/api/projects/{}/pty",
     "console/api/projects/{}/derived-models",
     "console/api/projects/{}/export",
@@ -475,6 +478,8 @@ mod tests {
             "/console/api/projects/demo/data/app/schema",
             "/console/api/projects/demo/data/app/migrations/",
             "/console/api/projects/demo/triggers/inbox",
+            "/console/api/config/ide",
+            "/console/api/config/ide/",
         ] {
             for m in [Method::GET, Method::HEAD] {
                 assert_eq!(
@@ -487,6 +492,10 @@ mod tests {
         // Read-only siblings stay reads.
         assert_eq!(
             rest(&Method::GET, "/console/api/projects/demo/logs"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/config/server"),
             Some((Action::Read, Resource::of(ResourceType::Console)))
         );
     }
@@ -508,6 +517,10 @@ mod tests {
         // Neighbouring reads stay reads.
         assert_eq!(
             rest(&Method::GET, "/console/api/projects/demo/logs"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/config/server"),
             Some((Action::Read, Resource::of(ResourceType::Console)))
         );
         assert_eq!(
