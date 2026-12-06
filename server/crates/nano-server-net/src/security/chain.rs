@@ -85,6 +85,28 @@ impl ProviderChain {
         self.providers.iter().any(|p| p.serves_remote())
     }
 
+    /// The `WWW-Authenticate` challenges of the chain's providers, in order,
+    /// always ending with `Bearer` (deduplicated).
+    pub fn challenges(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for p in &self.providers {
+            if let Some(c) = p.challenge()
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        if !out.contains(&"Bearer") {
+            out.push("Bearer");
+        }
+        out
+    }
+
+    /// Whether any provider's check of `req` may be CPU-expensive.
+    pub fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        self.providers.iter().any(|p| p.is_expensive(req))
+    }
+
     /// Runs the chain: collect verdicts in order (stopping at the first
     /// non-abstain), then let the kernel decide.
     pub fn authenticate(&self, req: &RequestParts<'_>) -> ChainOutcome {

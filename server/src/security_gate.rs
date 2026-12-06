@@ -167,6 +167,14 @@ impl RequestGate for SecurityGate {
             }
         }
     }
+
+    fn challenges(&self) -> Vec<&'static str> {
+        self.chain.challenges()
+    }
+
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        self.chain.is_expensive(req)
+    }
 }
 
 /// `security hash --kind token|password`: hashes `secret` with the owning

@@ -32,6 +32,15 @@ pub enum GateVerdict {
 /// The single decision point every transport consults.
 pub trait RequestGate: Send + Sync {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict;
+    /// The `WWW-Authenticate` challenges a `401` advertises.
+    fn challenges(&self) -> Vec<&'static str> {
+        vec!["Bearer"]
+    }
+    /// Whether [`check`](Self::check) may be CPU-expensive for `req`; the
+    /// layer then runs it on a bounded blocking pool, never on an async worker.
+    fn is_expensive(&self, _req: &RequestParts<'_>) -> bool {
+        false
+    }
 }
 
 /// Runs the chain, records metrics and the audit log line, and turns the
@@ -93,21 +102,44 @@ impl RequestGate for ChainGate {
             Err(e) => GateVerdict::Unauthorized(e),
         }
     }
+    fn challenges(&self) -> Vec<&'static str> {
+        self.chain.challenges()
+    }
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        self.chain.is_expensive(req)
+    }
 }
 
 /// The `401` body detail (unchanged from issue #2299).
 pub const UNAUTHORIZED_DETAIL: &str = crate::remote_auth::UNAUTHORIZED_DETAIL;
 
-fn unauthorized() -> Response {
-    (
+fn unauthorized(challenges: &[&'static str]) -> Response {
+    let mut resp = (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
         axum::Json(serde_json::json!({
             "error": "unauthorized",
             "detail": UNAUTHORIZED_DETAIL,
         })),
     )
-        .into_response()
+        .into_response();
+    for c in challenges {
+        resp.headers_mut().append(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static(c),
+        );
+    }
+    resp
+}
+
+/// Upper bound on concurrently running expensive (password-hash) checks, so a
+/// flood of Basic requests cannot occupy every blocking thread either.
+fn expensive_permits() -> Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        Arc::new(tokio::sync::Semaphore::new(n.max(1)))
+    })
+    .clone()
 }
 
 fn forbidden() -> Response {
@@ -130,7 +162,40 @@ async fn gate_layer(
         .extensions()
         .get::<ConnectInfo<PeerAddr>>()
         .map(|ConnectInfo(p)| p.0.ip());
-    let verdict = {
+    let expensive = {
+        let parts = RequestParts::new(
+            req.headers(),
+            peer,
+            req.uri().path(),
+            req.uri().authority().map(|a| a.as_str()),
+        );
+        gate.is_expensive(&parts)
+    };
+    let verdict = if expensive {
+        // Password hashing must not run on an async worker: offload it to the
+        // blocking pool, bounded by a semaphore.
+        let Ok(permit) = expensive_permits().acquire_owned().await else {
+            return unauthorized(&gate.challenges());
+        };
+        let headers = req.headers().clone();
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+        let g = Arc::clone(&gate);
+        // The permit moves into the task: a cancelled request cannot free it
+        // while the verification still runs.
+        let joined = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let parts = RequestParts::new(&headers, peer, &path, authority.as_deref());
+            g.check(&method, &parts)
+        })
+        .await;
+        match joined {
+            Ok(v) => v,
+            // A panicked check fails closed.
+            Err(_) => return unauthorized(&gate.challenges()),
+        }
+    } else {
         let parts = RequestParts::new(
             req.headers(),
             peer,
@@ -144,7 +209,7 @@ async fn gate_layer(
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        GateVerdict::Unauthorized(_) => unauthorized(),
+        GateVerdict::Unauthorized(_) => unauthorized(&gate.challenges()),
         GateVerdict::Forbidden(_) => forbidden(),
     }
 }
@@ -155,4 +220,39 @@ where
     S: Clone + Send + Sync + 'static,
 {
     router.layer(axum::middleware::from_fn_with_state(gate, gate_layer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::basic::{BasicProvider, CHALLENGE, UsersFile};
+
+    /// A `401` advertises every enabled provider's challenge (Basic when the
+    /// basic provider is configured), always including `Bearer`.
+    #[test]
+    fn unauthorized_advertises_configured_challenges() {
+        let basic = BasicProvider::new(Arc::new(UsersFile::default())).unwrap();
+        let gate = ChainGate {
+            chain: ProviderChain::new(vec![Arc::new(basic)]),
+        };
+        let resp = unauthorized(&gate.challenges());
+        let got: Vec<_> = resp
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, vec![CHALLENGE.to_owned(), "Bearer".to_owned()]);
+
+        let plain = ChainGate {
+            chain: ProviderChain::new(vec![]),
+        };
+        let resp = unauthorized(&plain.challenges());
+        let got: Vec<_> = resp
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .collect();
+        assert_eq!(got, vec!["Bearer"]);
+    }
 }

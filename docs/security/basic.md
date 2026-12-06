@@ -20,7 +20,8 @@ file = "/etc/nano/users.toml"
 ## The users file
 
 A TOML list of `[[user]]` tables. `hash` is an **argon2id** PHC string; plaintext
-passwords and other algorithms are rejected. `groups` and `tenants` are optional
+passwords, other algorithms and incomplete hashes (missing salt or output, a
+version other than `v=19`, invalid parameters) are rejected. `groups` and `tenants` are optional
 and become the principal's groups and tenants (used by authorizations).
 
 ```users-toml
@@ -72,3 +73,8 @@ A `Basic` credential that `basic` rejects is final: no later provider is tried.
 Passwords, hashes and the header are never logged; failures are counted by
 provider and reason only. REST and the Falcon WebSocket upgrade get the same
 decision.
+
+With `basic` enabled, a `401` carries `WWW-Authenticate: Basic realm="nano",
+charset="UTF-8"` (before `Bearer`), so browsers prompt for credentials. Password
+verification runs on a bounded blocking pool, never on the async request
+workers, so a flood of Basic requests cannot stall unrelated traffic.

@@ -39,6 +39,9 @@ use super::{
 
 pub const NAME: &str = "basic";
 
+/// The `WWW-Authenticate` challenge advertised when Basic is enabled.
+pub const CHALLENGE: &str = "Basic realm=\"nano\", charset=\"UTF-8\"";
+
 /// One `[[user]]` entry of the users file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,9 +77,10 @@ impl UsersFile {
             if !seen.insert(u.username.as_str()) {
                 return Err(format!("user #{i}: duplicate username"));
             }
-            match PasswordHash::new(&u.hash) {
-                Ok(h) if h.algorithm == ARGON2ID_IDENT => {}
-                _ => return Err(format!("user #{i}: hash is not an argon2id PHC string")),
+            if !is_complete_argon2id(&u.hash) {
+                return Err(format!(
+                    "user #{i}: hash is not a complete argon2id PHC string"
+                ));
             }
         }
         Ok(file)
@@ -139,6 +143,33 @@ impl BasicProvider {
     fn reject(reason: AuthFailureReason) -> Option<Result<Principal, AuthError>> {
         Some(Err(AuthError::new(NAME, reason)))
     }
+}
+
+/// `true` when `hash` is a complete, verifiable argon2id PHC string: the
+/// argon2id identifier, version 0x13, valid parameters, a salt and an output.
+/// Generic PHC syntax alone (e.g. a bare `$argon2id`) is not enough.
+fn is_complete_argon2id(hash: &str) -> bool {
+    let Ok(h) = PasswordHash::new(hash) else {
+        return false;
+    };
+    h.algorithm == ARGON2ID_IDENT
+        && h.version == Some(0x13)
+        && h.salt.is_some()
+        && h.hash.is_some()
+        && argon2::Params::try_from(&h).is_ok()
+}
+
+/// `true` when the raw header bytes name the Basic scheme, using the same
+/// scheme/whitespace rules as [`parse_basic`].
+fn claims_basic(raw: &[u8]) -> bool {
+    let trimmed = raw.trim_ascii_start();
+    let end = trimmed
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(trimmed.len());
+    trimmed
+        .get(..end)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"basic"))
 }
 
 /// `true` when `password` matches the PHC `hash`. An unparsable hash is a
@@ -227,15 +258,22 @@ impl AuthProvider for BasicProvider {
         NAME
     }
 
+    fn challenge(&self) -> Option<&'static str> {
+        Some(CHALLENGE)
+    }
+
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        req.headers
+            .get(axum::http::header::AUTHORIZATION)
+            .is_some_and(|h| claims_basic(h.as_bytes()))
+    }
+
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let header = req.headers.get(axum::http::header::AUTHORIZATION)?;
         let Ok(value) = header.to_str() else {
             // Unreadable header: ours only if it claims the Basic scheme.
-            let claims_basic = header
-                .as_bytes()
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"basic "));
-            return claims_basic.then(|| Err(AuthError::new(NAME, AuthFailureReason::Malformed)));
+            return claims_basic(header.as_bytes())
+                .then(|| Err(AuthError::new(NAME, AuthFailureReason::Malformed)));
         };
         let Some((username, password)) = parse_basic(value)? else {
             return Self::reject(AuthFailureReason::Malformed);
@@ -434,6 +472,52 @@ mod tests {
         let argon2i = h.replacen("$argon2id$", "$argon2i$", 1);
         let i = format!("[[user]]\nusername=\"a\"\nhash=\"{argon2i}\"\n");
         assert!(UsersFile::parse(i.as_bytes()).is_err());
+        // Syntactically PHC but incomplete or invalid argon2id hashes.
+        let (prefix, _) = h.rsplit_once('$').unwrap();
+        let (no_salt, _) = prefix.rsplit_once('$').unwrap();
+        for bad in [
+            "$argon2id".to_string(),
+            "$argon2id$v=19$m=19456,t=2,p=1".to_string(),
+            no_salt.to_string(),
+            prefix.to_string(),
+            h.replacen("v=19", "v=16", 1),
+            h.replacen("m=19456", "m=1", 1),
+        ] {
+            let f = format!("[[user]]\nusername=\"a\"\nhash=\"{bad}\"\n");
+            assert!(UsersFile::parse(f.as_bytes()).is_err(), "accepted {bad}");
+        }
+    }
+
+    /// Unreadable (non-ASCII) headers are Malformed for any whitespace the
+    /// readable parser accepts after the scheme, so a later `none` provider
+    /// cannot admit them.
+    #[test]
+    fn unreadable_basic_header_is_malformed_for_every_separator() {
+        let p = provider("s3cret");
+        for raw in [
+            &b"Basic \xff"[..],
+            b"Basic\t\xff",
+            b"basic\t\t\xff",
+            b"BASIC \t\xff",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderValue::from_bytes(raw).unwrap(),
+            );
+            let parts = RequestParts::new(&h, None, "/", None);
+            assert_eq!(reason(p.authenticate(&parts)), AuthFailureReason::Malformed);
+            assert!(p.is_expensive(&parts));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(b"Basicx\xff").unwrap(),
+        );
+        let parts = RequestParts::new(&h, None, "/", None);
+        assert!(p.authenticate(&parts).is_none());
+        assert!(!p.is_expensive(&parts));
+        assert_eq!(p.challenge(), Some(CHALLENGE));
     }
 
     /// The users-file example in docs/security/basic.md parses.
