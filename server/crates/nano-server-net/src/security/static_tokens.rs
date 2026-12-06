@@ -300,7 +300,19 @@ impl StaticTokensProvider {
 /// entries consult the set's verified-digest cache first, so a valid
 /// client pays argon2 once; argon2 work per rejected request is bounded by
 /// [`MAX_ARGON2_TOKENS`] and the per-entry cost caps.
-fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> Option<&'a NamedToken> {
+/// The result of [`find_match`].
+#[derive(Debug)]
+enum MatchOutcome<'a> {
+    /// The bearer matched this entry.
+    Matched(&'a NamedToken),
+    /// Every entry was checked and none matched.
+    NoMatch,
+    /// Nothing matched, but argon2 entries were skipped because every
+    /// admission slot was busy: the bearer may still be valid (retryable).
+    Saturated,
+}
+
+fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> MatchOutcome<'a> {
     let token_digest: [u8; 32] = Sha256::digest(token).into();
     // The lowest cached index wins, whatever order entries were inserted in.
     let cached: Option<usize> = {
@@ -320,11 +332,13 @@ fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> Option<&'a NamedToken> {
         .tokens
         .iter()
         .any(|t| matches!(t.hash, TokenHash::Argon2(_)));
-    let slot = if cached.is_none() && has_argon2 {
+    let needs_argon2 = cached.is_none() && has_argon2;
+    let slot = if needs_argon2 {
         Argon2Slot::try_acquire(&set.argon2_in_flight)
     } else {
         None
     };
+    let skipped_argon2 = needs_argon2 && slot.is_none();
     let mut matched: Option<(usize, &NamedToken)> = None;
     for (i, t) in set.tokens.iter().enumerate() {
         let ok = match &t.hash {
@@ -353,7 +367,11 @@ fn find_match<'a>(set: &'a TokenSet, token: &[u8]) -> Option<&'a NamedToken> {
         cache.retain(|(_, j)| *j != i);
         cache.push((token_digest, i));
     }
-    matched.map(|(_, t)| t)
+    match matched {
+        Some((_, t)) => MatchOutcome::Matched(t),
+        None if skipped_argon2 => MatchOutcome::Saturated,
+        None => MatchOutcome::NoMatch,
+    }
 }
 
 impl AuthProvider for StaticTokensProvider {
@@ -371,13 +389,24 @@ impl AuthProvider for StaticTokensProvider {
         }
         let set = self.snapshot();
         Some(match find_match(&set, presented.as_bytes()) {
-            Some(t) => {
+            MatchOutcome::Matched(t) => {
                 let mut p = Principal::new(t.name.clone(), PrincipalKind::Client, NAME);
                 p.groups = t.groups.clone();
                 p.tenants = t.tenants.clone();
                 Ok(p)
             }
-            None => Err(AuthError::new(NAME, AuthFailureReason::InvalidCredential)),
+            MatchOutcome::NoMatch => {
+                Err(AuthError::new(NAME, AuthFailureReason::InvalidCredential))
+            }
+            // Not a verdict on the credential: report a retryable
+            // unavailability instead of an invalid credential.
+            MatchOutcome::Saturated => {
+                tracing::warn!(
+                    provider = NAME,
+                    "argon2 verification slots saturated; uncached bearer not verified"
+                );
+                Err(AuthError::new(NAME, AuthFailureReason::Unavailable))
+            }
         })
     }
 }
@@ -605,11 +634,32 @@ mod tests {
         let digest: [u8; 32] = Sha256::digest(ALPHA.as_bytes()).into();
         // A concurrent interleaving left the cache ordered [1, 0].
         *set.argon2_verified.lock().unwrap() = vec![(digest, 1), (digest, 0)];
-        assert_eq!(find_match(&set, ALPHA.as_bytes()).unwrap().name, "first");
+        assert_eq!(matched_name(find_match(&set, ALPHA.as_bytes())), "first");
         // An uncached scan caches only the first match.
         let fresh = parse_tokens_file(toml.as_bytes()).unwrap();
-        assert_eq!(find_match(&fresh, ALPHA.as_bytes()).unwrap().name, "first");
+        assert_eq!(matched_name(find_match(&fresh, ALPHA.as_bytes())), "first");
         assert_eq!(*fresh.argon2_verified.lock().unwrap(), vec![(digest, 0)]);
+    }
+
+    fn matched_name(o: MatchOutcome<'_>) -> &str {
+        match o {
+            MatchOutcome::Matched(t) => &t.name,
+            other => panic!("expected a match, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sha256_miss_is_no_match_even_when_argon2_slots_are_full() {
+        let toml = format!(
+            "[[token]]\nname = \"sha\"\nhash = \"{}\"\n",
+            hash_secret(ALPHA).unwrap()
+        );
+        let set = parse_tokens_file(toml.as_bytes()).unwrap();
+        let _held: Vec<_> = (0..MAX_CONCURRENT_ARGON2_VERIFIES)
+            .map_while(|_| Argon2Slot::try_acquire(&set.argon2_in_flight))
+            .collect();
+        assert!(matches!(find_match(&set, b"wrong"), MatchOutcome::NoMatch));
+        assert_eq!(matched_name(find_match(&set, ALPHA.as_bytes())), "sha");
     }
 
     #[test]
@@ -621,10 +671,13 @@ mod tests {
             .map_while(|_| Argon2Slot::try_acquire(&set.argon2_in_flight))
             .collect();
         assert_eq!(held.len(), MAX_CONCURRENT_ARGON2_VERIFIES);
-        assert!(find_match(&set, ALPHA.as_bytes()).is_none());
+        assert!(matches!(
+            find_match(&set, ALPHA.as_bytes()),
+            MatchOutcome::Saturated
+        ));
         drop(held);
         // Slots are released, so the same bearer now verifies.
-        assert_eq!(find_match(&set, ALPHA.as_bytes()).unwrap().name, "argon");
+        assert_eq!(matched_name(find_match(&set, ALPHA.as_bytes())), "argon");
     }
 
     #[test]
