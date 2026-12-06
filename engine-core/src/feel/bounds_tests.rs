@@ -709,7 +709,7 @@ fn sort_with_a_non_total_order_never_panics() {
 #[test]
 fn sort_default_comparisons_are_charged_to_the_step_budget() {
     let mut vars = BTreeMap::new();
-    vars.insert("s".to_string(), Value::Str("a".repeat(4_000)));
+    vars.insert("s".to_string(), Value::Str("a".repeat(2_000)));
     let (r, _) = timed("sort(for i in 1..1000 return s + string(i))", vars);
     let err = r.unwrap_err().0;
     assert!(err.contains("steps"), "{err}");
@@ -767,4 +767,26 @@ fn merge_sort_is_stable_and_ordered() {
         .unwrap(),
         run("[\"b\", \"a\", \"c\"]".to_string()).unwrap()
     );
+}
+
+#[test]
+fn sort_input_copies_are_charged_even_without_comparisons() {
+    // A singleton (or comparator-free) sort performs no comparisons, but the
+    // builtin still deep-copies its input list: that copy must be charged
+    // (#2390), or repeated singleton sorts of a large value go unaccounted.
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..5_000).map(Value::Int).collect()),
+    );
+    for expr in [
+        "for i in 1..1000 return sort([x], function(a, b) true)",
+        "for i in 1..1000 return sort([x])",
+    ] {
+        let (r, _) = timed(expr, vars.clone());
+        let Err(err) = r else {
+            panic!("{expr}: expected the element budget to trip");
+        };
+        assert!(err.0.contains("allocated elements"), "{expr}: {}", err.0);
+    }
 }

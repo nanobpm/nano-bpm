@@ -942,6 +942,9 @@ fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelErr
         return legacy_sort(args, ctx);
     }
     let list = want_list(&arg(args, 0), "sort")?;
+    // The input is deep-copied into the result whether or not any comparison
+    // runs (a singleton or empty sort makes none): charge that copy (#2390).
+    ctx.budget.charge_copies(list.iter())?;
     ctx.budget.charge(sort_scratch(list.len()))?;
     let sorted = match args.get(1) {
         Some(FeelVal::Function(f)) => {
