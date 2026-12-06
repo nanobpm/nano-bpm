@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 30;
+const SCHEMA_VERSION: i64 = 31;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,7 +131,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7168282833725572661;
+const SCHEMA_FINGERPRINT: i64 = -1890390117955687141;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -406,6 +406,17 @@ CREATE TABLE decision_requirements_versions (
 -- the engine's `state.deleted_resources`. Survives every schema rebuild.
 CREATE TABLE deleted_resources (
     resource_key INTEGER PRIMARY KEY
+);
+-- Marker-published staged install records (#2423): a
+-- DeploymentInstallStaged{marked} unit's records are invisible until its
+-- DeploymentInstallCommitted marker, which projects them in staged order
+-- (seq, idx) and empties the table. Each is the record's event JSON.
+CREATE TABLE staged_deployment_install (
+    unit   INTEGER NOT NULL,
+    seq    INTEGER NOT NULL,
+    idx    INTEGER NOT NULL,
+    record TEXT NOT NULL,
+    PRIMARY KEY (unit, seq, idx)
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -5970,6 +5981,59 @@ fn instance_version(tx: &rusqlite::Transaction, instance_key: Key) -> i32 {
 /// lookups resolve: definitions and decisions first, then instances (+ their
 /// variables), then per-instance element instances / jobs / incidents / user
 /// tasks / message subscriptions.
+/// Buffers a marker-published staged batch's records (#2423) until their
+/// unit's [`Event::DeploymentInstallCommitted`]. Idempotent on replay.
+fn stage_install_records(
+    tx: &rusqlite::Transaction,
+    unit: u64,
+    seq: u64,
+    records: &[Event],
+) -> rusqlite::Result<()> {
+    for (idx, record) in records.iter().enumerate() {
+        let json = serde_json::to_string(record)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.cexecute(
+            "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![unit as i64, seq as i64, idx as i64, json],
+        )?;
+    }
+    Ok(())
+}
+
+/// Projects a committed marker-published unit (#2423): every buffered record
+/// of `unit`, in staged order, exactly as the legacy commit's re-emitted
+/// records project, then empties the buffer (as the engine does). A record
+/// that no longer decodes fails the batch rather than being dropped (#1065).
+fn publish_staged_install(
+    tx: &rusqlite::Transaction,
+    unit: u64,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
+    let records: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT record FROM staged_deployment_install WHERE unit = ?1 \
+             ORDER BY seq, idx",
+        )?;
+        let rows = stmt.query_map(params![unit as i64], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    let mut delta = 0i64;
+    for json in &records {
+        let record = nanobpmn_engine_core::decode_event_json(json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::other(e.to_string())),
+            )
+        })?;
+        delta = delta.saturating_add(project(tx, &record, position, now_ms)?);
+    }
+    Ok(delta)
+}
+
 fn project_engine_state(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
@@ -5978,6 +6042,16 @@ fn project_engine_state(
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
     insert_deletion_tombstones(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry.
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
     // 1) Process definitions + their element metadata. `state.process_versions`
     //    retains EVERY deployed version keyed by process-definition key, while
     //    `state.processes` is only the latest-by-id index over it. Project the
@@ -7413,6 +7487,26 @@ fn project_event(
 ) -> rusqlite::Result<i64> {
     let mut delta: i64 = 0;
     match event {
+        // Legacy staged install records (#2387) are invisible until their
+        // unit's commit batch re-emits them as ordinary deployment records,
+        // which project then. A marker-published unit's records (#2423) are
+        // buffered here instead, and project on its commit marker.
+        Event::DeploymentInstallStaged {
+            records,
+            unit,
+            seq,
+            marked,
+        } => {
+            if *marked {
+                stage_install_records(tx, *unit, *seq, records)?;
+            }
+        }
+        Event::DeploymentInstallStagingCleared {} => {
+            tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+        }
+        Event::DeploymentInstallCommitted { unit, .. } => {
+            delta = publish_staged_install(tx, *unit, position, now_ms)?;
+        }
         Event::ProcessDefinitionSuspensionChanged {
             process_definition_key,
             suspended,
@@ -9695,11 +9789,7 @@ fn project_event(
         // A call-activity child's inline seed marker (#2114): the child and
         // its variables are projected from its `ProcessInstanceCreated`.
         | Event::CalledProcessSeeded { .. }
-        // Staged install records (#2387) are invisible until their unit's
-        // commit batch journals them as ordinary deployment records, which
-        // project then.
-        | Event::DeploymentInstallStaged { .. }
-        | Event::DeploymentInstallStagingCleared {}
+        // The staging latch (#2387) is engine-internal.
         | Event::DeploymentInstallStagingActivated { .. }
         // Engine-internal routed-delivery dedup / close-tombstone ledger
         // (#1497): no read-model projection.
@@ -23019,5 +23109,114 @@ mod no_duplicate_filter_layer {
         assert_eq!(decs[0].decision_requirements_id, "drg");
         assert_eq!(decs[0].decision_requirements_name, "v1");
         assert_eq!(decs[0].decision_requirements_version, 1);
+    }
+}
+
+/// #2423: a marker-published staged install unit projects exactly what the
+/// legacy re-emitting commit projects: nothing while staged, every record on
+/// the `DeploymentInstallCommitted` marker, including across an engine-state
+/// reseed taken between the staged batches and the marker.
+#[cfg(test)]
+mod staged_install_marker_tests {
+    use nanobpmn_engine_core::{Command, Engine, Event, InstallStage, ProcessBuilder};
+
+    use super::ReadStore;
+
+    fn records() -> Vec<Event> {
+        let mut p0 = Engine::new();
+        let mut out = Vec::new();
+        for id in ["a", "b"] {
+            let def = ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap();
+            let deployed = p0.apply_command(Command::DeployProcess(def)).unwrap();
+            out.extend(deployed.into_iter().filter(Event::is_deployment));
+        }
+        out
+    }
+
+    fn stage(engine: &mut Engine, events: Vec<Event>, stage: InstallStage) -> Vec<Event> {
+        engine
+            .apply_command(Command::InstallDeployment { events, stage })
+            .unwrap()
+    }
+
+    fn ids(store: &ReadStore) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .process_definitions()
+            .into_iter()
+            .map(|d| d.process_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn marker_commit_projects_the_staged_unit() {
+        let recs = records();
+        let (first, second) = recs.split_at(recs.len() / 2);
+        let mut p1 = Engine::with_partition(1);
+        let staged = [
+            stage(&mut p1, first.to_vec(), InstallStage::MarkedBegin { unit: 1 }),
+            stage(
+                &mut p1,
+                second.to_vec(),
+                InstallStage::MarkedContinue { unit: 1, seq: 1 },
+            ),
+        ]
+        .concat();
+        let store = ReadStore::open(None).unwrap();
+        store.export(&staged.iter().collect::<Vec<_>>()).unwrap();
+        assert!(ids(&store).is_empty(), "invisible while staged");
+        let committed = stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 1, seq: 2 });
+        assert_eq!(
+            committed,
+            vec![Event::DeploymentInstallCommitted { unit: 1, seq: 2 }]
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
+        // Legacy baseline projects the same definitions.
+        let mut legacy = Engine::with_partition(1);
+        let journal = [
+            stage(&mut legacy, first.to_vec(), InstallStage::Begin { unit: 1 }),
+            stage(
+                &mut legacy,
+                second.to_vec(),
+                InstallStage::Commit { unit: 1, seq: 1 },
+            ),
+        ]
+        .concat();
+        let baseline = ReadStore::open(None).unwrap();
+        baseline.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&baseline), ids(&store));
+    }
+
+    #[test]
+    fn a_reseed_between_staging_and_the_marker_still_projects_the_unit() {
+        let recs = records();
+        let mut p1 = Engine::with_partition(1);
+        stage(&mut p1, recs, InstallStage::MarkedBegin { unit: 4 });
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(p1.state()).unwrap();
+        assert!(ids(&store).is_empty());
+        let committed = stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 4, seq: 1 });
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_cleared_marked_unit_is_never_projected() {
+        let recs = records();
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = stage(&mut p1, recs.clone(), InstallStage::MarkedBegin { unit: 1 });
+        // A new unit discards the stale one (journals a clear first).
+        journal.extend(stage(&mut p1, Vec::new(), InstallStage::MarkedBegin { unit: 2 }));
+        journal.extend(stage(&mut p1, Vec::new(), InstallStage::MarkedCommit { unit: 2, seq: 1 }));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert!(ids(&store).is_empty(), "the stale unit leaked");
     }
 }
