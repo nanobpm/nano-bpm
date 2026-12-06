@@ -5035,6 +5035,8 @@ mod asyncapi_spec_guard {
         /// Value schema of a map (`additionalProperties: <schema>`); `None` =
         /// any value (`true` / absent).
         map_values: Option<Box<Shape>>,
+        /// `additionalProperties: false` — the object rejects unknown keys.
+        closed_map: bool,
     }
 
     fn spec_json() -> Value {
@@ -5082,6 +5084,7 @@ mod asyncapi_spec_guard {
                     ),
                     items: None,
                     map_values: None,
+                    closed_map: false,
                 },
                 // A tagged object union: an object whose inner shape this guard
                 // does not compare, but whose type and nullability it does.
@@ -5093,6 +5096,7 @@ mod asyncapi_spec_guard {
                     values: None,
                     items: None,
                     map_values: None,
+                    closed_map: false,
                 },
                 // Any other mixed union is treated as unrestricted.
                 _ => Shape {
@@ -5103,6 +5107,7 @@ mod asyncapi_spec_guard {
                     values: None,
                     items: None,
                     map_values: None,
+                    closed_map: false,
                 },
             };
             s.nullable |= nullable;
@@ -5152,6 +5157,7 @@ mod asyncapi_spec_guard {
                 .get("additionalProperties")
                 .filter(|a| a.is_object())
                 .map(|a| Box::new(shape(root, a))),
+            closed_map: schema.get("additionalProperties") == Some(&Value::Bool(false)),
         }
     }
 
@@ -5272,6 +5278,7 @@ mod asyncapi_spec_guard {
                 || d.values.is_some()
                 || d.items.is_some()
                 || d.map_values.is_some()
+                || d.closed_map
             {
                 out.push(format!(
                     "{at}: documented with constraints {d:?}, but any JSON value is valid in code"
@@ -5324,6 +5331,14 @@ mod asyncapi_spec_guard {
             (None, None) => {}
             (Some(dv), None) if dv.types.is_empty() => {}
             _ => out.push(format!("{at}: map values documented differently from code")),
+        }
+        // A closed object (`additionalProperties: false`) rejects keys the
+        // code accepts (or vice versa), so closedness must match too.
+        if d.closed_map != c.closed_map {
+            out.push(format!(
+                "{at}: additionalProperties: false {} documented, {} in code",
+                d.closed_map, c.closed_map
+            ));
         }
     }
 
@@ -5382,6 +5397,7 @@ mod asyncapi_spec_guard {
             values: None,
             items: None,
             map_values: None,
+            closed_map: false,
         };
         let with = |f: fn(&mut Shape)| {
             let mut d = any.clone();
@@ -5404,6 +5420,7 @@ mod asyncapi_spec_guard {
                     values: None,
                     items: None,
                     map_values: None,
+                    closed_map: false,
                 }))
             }),
             with(|d| {
@@ -5415,6 +5432,7 @@ mod asyncapi_spec_guard {
                     values: None,
                     items: None,
                     map_values: None,
+                    closed_map: false,
                 }))
             }),
         ];
@@ -5447,6 +5465,8 @@ mod asyncapi_spec_guard {
         for bad in [
             json!({"type": "object", "nullable": true, "additionalProperties": {"type": "string"}}),
             json!({"type": "object", "additionalProperties": true}),
+            // A closed variables schema would reject every non-empty map.
+            json!({"type": "object", "nullable": true, "additionalProperties": false}),
         ] {
             let mut out = Vec::new();
             compare("v", &shape(&root, &bad), &code, &mut out);
