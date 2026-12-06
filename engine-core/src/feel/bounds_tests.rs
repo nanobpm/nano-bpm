@@ -670,12 +670,14 @@ fn timed(expr: &'static str, vars: BTreeMap<String, Value>) -> (Result<Value, Fe
 fn sort_comparator_arguments_are_charged_to_the_element_budget() {
     // Each comparison hands deep copies of both items to the lambda; those
     // copies must be charged, not only the ones the body happens to read.
+    // 500 outer items keep input construction + copy (5M) under the 10M
+    // budget, so only the comparator-argument charges can trip it.
     let mut vars = BTreeMap::new();
     vars.insert(
         "x".to_string(),
         Value::List((0..5_000).map(Value::Int).collect()),
     );
-    let (r, _) = timed("sort(for i in 1..1000 return x, function(a, b) true)", vars);
+    let (r, _) = timed("sort(for i in 1..500 return x, function(a, b) true)", vars);
     let err = r.unwrap_err().0;
     assert!(err.contains("allocated elements"), "{err}");
 }
