@@ -28845,6 +28845,13 @@ impl ServerImpl {
             return ReconcileOutcome::Skipped;
         };
         let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        // Re-check under the lock (#2252 review): an in-request repair holding
+        // `deploy_pipeline` may have completed this term's pass while this tick
+        // queued, and re-proposing the whole set again would be wasted Raft
+        // writes on every partition.
+        if self.deployment_reconcile_due_term() != Some(term) {
+            return ReconcileOutcome::Skipped;
+        }
         self.reconcile_deployment_logs_locked(term, barrier).await
     }
 
@@ -28871,6 +28878,19 @@ impl ServerImpl {
     /// being told the change is everywhere.
     async fn ensure_deployment_logs_repaired_locked(&self) -> Result<(), String> {
         match self.ensure_deployment_logs_reconciled_locked().await {
+            // `Skipped` also covers "no longer leads partition 0" (#2252
+            // review): leadership moved before the due check, so nothing
+            // proves the other partitions are repaired — fail closed.
+            ReconcileOutcome::Skipped
+                if self.deploys_through_raft()
+                    && self.engine.partition_count() >= 2
+                    && self.partition0_leader_term().is_none() =>
+            {
+                Err(
+                    "this node lost partition 0's leadership; other partitions could not be repaired"
+                        .to_string(),
+                )
+            }
             ReconcileOutcome::Skipped => Ok(()),
             ReconcileOutcome::BarrierFailed => Err(
                 "partition 0's read barrier failed; other partitions could not be repaired"
@@ -58499,6 +58519,62 @@ mod clustered_startup_tests {
             ReconcileOutcome::Skipped,
             "once per term"
         );
+        assert_deployment_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2252 review: an in-request repair on a node that does not lead
+    /// partition 0 must fail closed (retryable) rather than report success,
+    /// and a background tick queued behind a request that completed this
+    /// term's pass must not re-run it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        let leader = *nodes
+            .iter()
+            .find(|n| n.partition0_leader_term().is_some())
+            .expect("a partition-0 leader");
+        let follower = *nodes
+            .iter()
+            .find(|n| n.partition0_leader_term().is_none())
+            .expect("a partition-0 follower");
+        {
+            let _g = follower.deploy_pipeline.clone().lock_owned().await;
+            assert!(
+                follower
+                    .ensure_deployment_logs_repaired_locked()
+                    .await
+                    .is_err(),
+                "off-leader repair fails closed"
+            );
+        }
+        let reconcile = &leader.deployment_log_reconcile;
+        reconcile.term.store(u64::MAX, Ordering::SeqCst);
+        reconcile.pending.store(true, Ordering::SeqCst);
+        let guard = leader.deploy_pipeline.clone().lock_owned().await;
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tick = leader.reconcile_deployment_logs_with(async {
+            ran.store(true, Ordering::SeqCst);
+            true
+        });
+        tokio::pin!(tick);
+        // Poll the tick until it is queued on the lock (past its due check).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut tick)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            leader.ensure_deployment_logs_repaired_locked().await,
+            Ok(())
+        );
+        drop(guard);
+        assert_eq!(tick.await, ReconcileOutcome::Skipped);
+        assert!(!ran.load(Ordering::SeqCst), "queued tick did not re-run");
         assert_deployment_parity(nodes).await;
         parity_shutdown(nodes, serve).await;
     }
