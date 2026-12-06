@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use axum::http::Method;
 use nano_falcon_protocol::ClientFrame;
-use nano_server_net::secret::{ClusterSecretProvider, SharedClusterSecrets};
+use nano_server_net::secret::{CLUSTER_PROVIDER_NAME, ClusterSecretProvider, SharedClusterSecrets};
 use nano_server_net::security::authz::{
     AllowAuthenticated, Authorizer, Decision, Resource, ResourceType,
 };
@@ -148,8 +148,11 @@ impl RequestGate for SecurityGate {
         };
         // Exempt paths (`/health`, webhook ingress) are served without a
         // credential, so there is no principal to authorize: grants never
-        // apply to them, exactly like `[security.metrics] exempt`.
-        if principal.provider == EXEMPT_NAME {
+        // apply to them, exactly like `[security.metrics] exempt`. A cluster
+        // peer admitted by the cluster secret (only ever on `/cluster`) is
+        // node-to-node admission, not a client: client grants do not apply,
+        // as on the dedicated internal listener.
+        if principal.provider == EXEMPT_NAME || principal.provider == CLUSTER_PROVIDER_NAME {
             return GateVerdict::Allow(principal);
         }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
@@ -302,6 +305,38 @@ mod tests {
                 "grants {grants:?}"
             );
             // A non-exempt path is still authorized (no credential => 401).
+            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
+            assert!(matches!(
+                gate.check(&Method::GET, &req),
+                GateVerdict::Unauthorized(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn cluster_secret_peer_is_not_authorized_against_client_grants() {
+        // Regression: on the public listener `/cluster` admits peers by the
+        // cluster secret; client grants must not 403 the peer upgrade.
+        use axum::http::{HeaderMap, HeaderValue};
+        use nano_server_net::secret::{ClusterSecretSet, SharedClusterSecrets};
+        let secret = "peer-secret-0123456789abcdef0123";
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        for grants in ["", SYSTEM_READ, JOB_WORK] {
+            let cfg = format!("[security.authorizations]\nenabled = true\n{grants}");
+            let mut inp = inputs(Some(TOKEN));
+            inp.cluster_secrets = Some(Arc::new(SharedClusterSecrets::new(
+                ClusterSecretSet::single(secret),
+            )));
+            let gate =
+                SecurityGate::build(&parse(&cfg), &WatchedFileFactory::default(), inp).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-nano-cluster-secret", HeaderValue::from_static(secret));
+            let req = RequestParts::new(&headers, Some(remote), "/cluster", None);
+            assert!(
+                matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                "grants {grants:?}"
+            );
+            // The secret admits nothing outside `/cluster`.
             let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
             assert!(matches!(
                 gate.check(&Method::GET, &req),
