@@ -4654,6 +4654,12 @@ pub struct ServerImpl {
     /// that used to strand the new replica without the definition.
     #[cfg(test)]
     replica_seed_gate_for_test: ReplicaSeedGate,
+    /// Test-only crash point (#2252): when set, a partition-0 definition
+    /// change (deployment, suspension) returns right after partition 0
+    /// commits it and BEFORE any fan-out to the other partitions — the
+    /// window in which a proposer crash used to strand them without it.
+    #[cfg(test)]
+    crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// AFTER the replica is registered (its init lock held) and BEFORE its
     /// re-seed, so a test can observe that consumers are gated.
@@ -5362,6 +5368,8 @@ impl ServerImpl {
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             replica_reseed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -21504,12 +21512,27 @@ impl ServerImpl {
                         }
                     }
                 }
-                if !events.is_empty() {
+                #[cfg(test)]
+                if owner
+                    .crash_before_fanout_for_test
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err((503, "simulated crash before fan-out (#2252)".to_string()));
+                }
+                let events_empty = events.is_empty();
+                if !events_empty {
                     // Every other partition takes the change through its OWN
                     // Raft log (#2284), never an out-of-log install.
                     owner
                         .install_through_partition_logs(&Arc::new(events))
                         .await;
+                }
+                // An unchanged retry emits no events, so the fan-out above
+                // cannot repair partitions a crashed predecessor left behind
+                // (#2252): complete this leader term's owed reconcile before
+                // answering.
+                if events_empty {
+                    owner.ensure_deployment_logs_reconciled_locked().await;
                 }
                 if let Some(err) = failure {
                     return Err(err);
@@ -24298,7 +24321,27 @@ impl ServerImpl {
                     // Under Raft every other partition takes the deployment
                     // through its OWN log (#2284): no replica of any
                     // partition holds a definition its log did not deliver.
+                    #[cfg(test)]
+                    if owner
+                        .crash_before_fanout_for_test
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err((
+                            DEPLOY_PARTITION_UNAVAILABLE,
+                            "simulated crash before fan-out (#2252)".to_string(),
+                        ));
+                    }
                     owner.install_through_partition_logs(&events).await;
+                    // An unchanged retry carries no definition records, so
+                    // the fan-out above cannot repair partitions a
+                    // predecessor that crashed between commit and fan-out
+                    // left without the definition (#2252): before answering,
+                    // complete this leader term's owed whole-set reconcile.
+                    // A changing request delivers its own records; anything
+                    // older is owed to the term's background pass.
+                    if !events.iter().any(Event::is_deployment) {
+                        owner.ensure_deployment_logs_reconciled_locked().await;
+                    }
                 } else {
                     owner.replicate_deployment(&events).await;
                     owner.install_into_raft_replicas(&events).await;
@@ -28715,6 +28758,47 @@ impl ServerImpl {
         .await
     }
 
+    /// Partition 0's current term when this node leads it, else `None`.
+    fn partition0_leader_term(&self) -> Option<u64> {
+        let me = self.engine.topology().node_id as u64;
+        self.raft.get(0).and_then(|part| {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            (m.current_leader == Some(me)).then_some(m.current_term)
+        })
+    }
+
+    /// Partition 0's bounded linearizable read barrier: `true` once this
+    /// leader has applied every entry committed before its term.
+    async fn partition0_read_barrier(&self) -> bool {
+        let Some(part) = self.raft.get(0) else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
+                DEPLOYMENT_LOG_BARRIER_TIMEOUT,
+                part.raft.ensure_linearizable()
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// The partition-0 leader term whose whole-set reconcile is still owed
+    /// (not yet run this term, or re-armed by a deferral); `None` when nothing
+    /// is owed or this node does not lead partition 0.
+    fn deployment_reconcile_due_term(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        if !self.deploys_through_raft() || self.engine.partition_count() < 2 {
+            return None;
+        }
+        let term = self.partition0_leader_term()?;
+        let reconcile = &self.deployment_log_reconcile;
+        let done = reconcile.term.load(Ordering::SeqCst) == term
+            && !reconcile.pending.load(Ordering::SeqCst);
+        (!done).then_some(term)
+    }
+
     /// One deployment-log reconcile pass (#2284): while this node leads
     /// partition 0, re-proposes partition 0's whole current deployment set
     /// (definitions, DRGs, forms, resources and suspension state) into every
@@ -28725,19 +28809,7 @@ impl ServerImpl {
     /// fan-out. Idempotent: every install is applied in log order and never
     /// regresses newer state.
     async fn reconcile_deployment_logs(&self) -> ReconcileOutcome {
-        let barrier = async {
-            let Some(part) = self.raft.get(0) else {
-                return false;
-            };
-            matches!(
-                tokio::time::timeout(
-                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
-                )
-                .await,
-                Ok(Ok(_))
-            )
-        };
+        let barrier = self.partition0_read_barrier();
         self.reconcile_deployment_logs_with(barrier).await
     }
 
@@ -28752,29 +28824,39 @@ impl ServerImpl {
         &self,
         barrier: impl std::future::Future<Output = bool>,
     ) -> ReconcileOutcome {
+        let Some(term) = self.deployment_reconcile_due_term() else {
+            return ReconcileOutcome::Skipped;
+        };
+        let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        self.reconcile_deployment_logs_locked(term, barrier).await
+    }
+
+    /// Completes this partition-0 leader term's whole-set reconcile if it has
+    /// not run yet (or a deferral re-armed it), with the caller ALREADY holding
+    /// `deploy_pipeline` (#2252). A definition-change owner calls it before
+    /// answering, so a retry on a new leader — even an unchanged one that
+    /// emits no events — repairs every partition a proposer that crashed
+    /// between partition 0's commit and its fan-out left behind, independent
+    /// of the background tick.
+    async fn ensure_deployment_logs_reconciled_locked(&self) -> ReconcileOutcome {
+        let Some(term) = self.deployment_reconcile_due_term() else {
+            return ReconcileOutcome::Skipped;
+        };
+        let barrier = self.partition0_read_barrier();
+        self.reconcile_deployment_logs_locked(term, barrier).await
+    }
+
+    /// The body of one reconcile pass for leader `term`; the caller holds
+    /// `deploy_pipeline`. The single implementation behind the background
+    /// tick and the in-request repair (#2252).
+    async fn reconcile_deployment_logs_locked(
+        &self,
+        term: u64,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> ReconcileOutcome {
         use std::sync::atomic::Ordering;
         let reconcile = &self.deployment_log_reconcile;
-        if !self.deploys_through_raft() || self.engine.partition_count() < 2 {
-            return ReconcileOutcome::Skipped;
-        }
-        let me = self.engine.topology().node_id as u64;
-        let leader_term = || {
-            self.raft.get(0).and_then(|part| {
-                let metrics = part.raft.metrics();
-                let m = metrics.borrow();
-                (m.current_leader == Some(me)).then_some(m.current_term)
-            })
-        };
-        let Some(term) = leader_term() else {
-            return ReconcileOutcome::Skipped;
-        };
-        if reconcile.term.load(Ordering::SeqCst) == term
-            && !reconcile.pending.load(Ordering::SeqCst)
-        {
-            return ReconcileOutcome::Skipped;
-        }
-        let _serial = self.deploy_pipeline.clone().lock_owned().await;
-        if !barrier.await || leader_term() != Some(term) {
+        if !barrier.await || self.partition0_leader_term() != Some(term) {
             return ReconcileOutcome::BarrierFailed;
         }
         let Some(handle) = self.engine_handle_for(0) else {
@@ -58374,6 +58456,166 @@ mod clustered_startup_tests {
             "once per term"
         );
         assert_deployment_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
+    /// calls an election) and waits until every node agrees.
+    async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
+        let leader_of = |n: &ServerImpl| {
+            n.raft_registry()
+                .get(p)
+                .and_then(|part| part.raft.metrics().borrow().current_leader)
+        };
+        for _ in 0..500 {
+            if nodes.iter().all(|n| leader_of(n) == Some(to as u64)) {
+                return;
+            }
+            if leader_of(nodes[to]) != Some(to as u64)
+                && let Some(part) = nodes[to].raft_registry().get(p)
+            {
+                part.raft.trigger().elect().await.ok();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("node {to} never became the agreed leader of partition {p}");
+    }
+
+    /// Whether every replica of partitions 1 and 2 lacks `process_id`.
+    async fn rf3_missing_outside_partition0(nodes: [&ServerImpl; 3], process_id: &str) -> bool {
+        for p in [1u64, 2] {
+            for node in nodes {
+                let id = process_id.to_string();
+                let has = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(move |j| j.engine().state().latest_active_process(&id).is_some())
+                    .await;
+                if has {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// #2252: partition 0's leader commits a deployment and crashes BEFORE
+    /// fanning it out, so partitions 1 and 2 never receive it. An UNCHANGED
+    /// retry on partition 0's NEW leader emits no deployment events — yet it
+    /// must not answer until every partition holds the definition, without
+    /// relying on the background reconcile tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_deploy_crash_between_commit_and_fanout_is_repaired_by_unchanged_retry() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        n0.crash_before_fanout_for_test
+            .store(true, Ordering::SeqCst);
+        let names = [("callee".to_string(), "callee.bpmn".to_string())]
+            .into_iter()
+            .collect();
+        let crashed = n0
+            .deploy_resources_locally(
+                vec![rf3_callee()],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await;
+        assert!(crashed.is_err(), "the proposer crashed before answering");
+        parity_barrier(nodes).await;
+        for node in nodes {
+            let committed = node
+                .engine_handle_for(0)
+                .expect("replica of partition 0")
+                .with(|j| j.engine().state().latest_active_process("callee").is_some())
+                .await;
+            assert!(committed, "partition 0 committed the deployment");
+        }
+        assert!(
+            rf3_missing_outside_partition0(nodes, "callee").await,
+            "the crash left partitions 1 and 2 without the definition"
+        );
+        rf3_transfer_leadership(nodes, 0, 1).await;
+        rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+        // Back to the static owner only so the parity helpers' leader check
+        // holds; nothing reconciles on the way (no background tick here).
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        assert_deployment_parity(nodes).await;
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "callee").await;
+        }
+        parity_barrier(nodes).await;
+        assert_replica_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2252: the same crash window for a definition SUSPENSION: partition 0
+    /// commits it, the proposer crashes before fan-out, and an unchanged
+    /// retry (`changed: false`, no events) on the new leader still repairs
+    /// every partition before answering.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_suspension_crash_between_commit_and_fanout_is_repaired_by_unchanged_retry() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        assert_deployment_parity(nodes).await;
+        let selection = || nano_falcon_protocol::DefinitionSelection::Id {
+            process_definition_id: "callee".into(),
+            version: None,
+            tenant_id: None,
+        };
+        let suspended_everywhere = |p: u64| async move {
+            let mut all = true;
+            for node in nodes {
+                all &= node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| j.engine().state().latest_active_process("callee").is_none())
+                    .await;
+            }
+            all
+        };
+        n0.crash_before_fanout_for_test
+            .store(true, Ordering::SeqCst);
+        assert!(
+            n0.apply_definition_suspension_local(selection(), true)
+                .await
+                .is_err(),
+            "the proposer crashed before answering"
+        );
+        parity_barrier(nodes).await;
+        assert!(suspended_everywhere(0).await, "partition 0 committed it");
+        for p in [1u64, 2] {
+            for node in nodes {
+                let active = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| j.engine().state().latest_active_process("callee").is_some())
+                    .await;
+                assert!(active, "the crash left partition {p} unsuspended");
+            }
+        }
+        rf3_transfer_leadership(nodes, 0, 2).await;
+        let outcomes = n2
+            .apply_definition_suspension_local(selection(), true)
+            .await
+            .expect("the retry applies on the new leader");
+        assert!(
+            outcomes.iter().all(|o| !o.changed),
+            "the retry is unchanged: {outcomes:?}"
+        );
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        assert_deployment_parity(nodes).await;
+        for p in 0..3u64 {
+            assert!(suspended_everywhere(p).await, "partition {p} is suspended");
+        }
         parity_shutdown(nodes, serve).await;
     }
 
