@@ -116,17 +116,27 @@ impl JwksSource for HttpJwksSource {
         // `authenticate` is synchronous and may run on any runtime flavour, so
         // the fetch runs on its own thread with a private current-thread
         // runtime, bounded by the client timeout.
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("runtime: {e}"))?;
-                rt.block_on(self.fetch_async())
+        // On a multi-thread tokio runtime (the server's gate), tell the
+        // scheduler this worker is about to block so other tasks move off it.
+        let blocking = || {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("runtime: {e}"))?;
+                    rt.block_on(self.fetch_async())
+                })
+                .join()
+                .unwrap_or_else(|_| Err("jwks fetch thread panicked".to_string()))
             })
-            .join()
-            .unwrap_or_else(|_| Err("jwks fetch thread panicked".to_string()))
-        })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(blocking)
+            }
+            _ => blocking(),
+        }
     }
 }
 
@@ -135,6 +145,10 @@ struct KeyCache {
     keys: Option<JwkSet>,
     fetched_at: Option<Instant>,
     last_refetch: Option<Instant>,
+    /// When the last fetch failed; while within [`REFETCH_MIN_INTERVAL`] no
+    /// TTL/cold fetch is retried, so a down IdP costs one bounded fetch per
+    /// interval instead of one per request (stale keys keep being served).
+    last_failure: Option<Instant>,
 }
 
 struct Issuer {
@@ -191,10 +205,12 @@ impl Issuer {
             Ok(set) => {
                 cache.keys = Some(set);
                 cache.fetched_at = Some(Instant::now());
+                cache.last_failure = None;
                 true
             }
             Err(e) => {
                 tracing::warn!(issuer = %self.name, error = %e, "oidc: JWKS fetch failed");
+                cache.last_failure = Some(Instant::now());
                 false
             }
         }
@@ -213,7 +229,13 @@ impl Issuer {
     fn key_for(&self, kid: Option<&str>) -> KeyLookup {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let stale = cache.fetched_at.is_none_or(|t| t.elapsed() >= CACHE_TTL);
-        if stale && !self.fetch_into(&mut cache) && cache.keys.is_none() {
+        let backing_off = cache
+            .last_failure
+            .is_some_and(|t| t.elapsed() < REFETCH_MIN_INTERVAL);
+        if stale && !backing_off {
+            self.fetch_into(&mut cache);
+        }
+        if cache.keys.is_none() {
             return KeyLookup::Unavailable;
         }
         if let Some(k) = Self::find(cache.keys.as_ref(), kid) {

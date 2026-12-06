@@ -9,7 +9,7 @@ description = "Low-level serve/listener primitives shared by the nanobpm gateway
 # `axum::serve::Listener` + `axum::extract::connect_info::{Connected, IncomingStream}`.
 axum = { version = "0.8" }
 # The wrapped `TcpListener`/`TcpStream` the listener accepts on.
-tokio = { version = "1", features = ["net", "time", "rt", "sync"] }
+tokio = { version = "1", features = ["net", "time", "rt", "rt-multi-thread", "sync"] }
 # Peer TLS on the intra-cluster channel (issue #2302): the `/cluster` internal
 # listener terminates TLS (optionally mutual) and the peer uplink dials `wss://`.
 # `ring` only (no aws-lc C build), matching reqwest's rustls backend.

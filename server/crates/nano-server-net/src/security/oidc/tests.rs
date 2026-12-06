@@ -406,3 +406,70 @@ fn debug_output_never_contains_key_material() {
     assert!(!dbg.contains(&t));
     assert!(dbg.contains(ISS_A));
 }
+
+/// A source that fails after its first `ok` successful fetches, counting calls.
+#[derive(Clone)]
+struct Flaky {
+    inner: Fixed,
+    ok: usize,
+}
+
+impl JwksSource for Flaky {
+    fn fetch(&self) -> Result<JwkSet, String> {
+        let set = self.inner.fetch()?;
+        if self.inner.hits() > self.ok {
+            return Err("connection refused".into());
+        }
+        Ok(set)
+    }
+}
+
+#[test]
+fn down_idp_cold_cache_backs_off_instead_of_fetching_per_request() {
+    let key = Key::new("k1");
+    let src = Flaky {
+        inner: Fixed::new(vec![key.jwk.clone()]),
+        ok: 0,
+    };
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
+    for _ in 0..5 {
+        assert_eq!(
+            reason(p.authenticate_token(&key.sign(&claims(ISS_A)))),
+            AuthFailureReason::Unavailable
+        );
+    }
+    assert_eq!(
+        src.inner.hits(),
+        1,
+        "failed fetch is retried at most once per interval"
+    );
+}
+
+#[test]
+fn down_idp_after_ttl_serves_stale_keys_with_bounded_fetches() {
+    let key = Key::new("k1");
+    let src = Flaky {
+        inner: Fixed::new(vec![key.jwk.clone()]),
+        ok: 1,
+    };
+    let p = OidcProvider::with_sources(vec![(section("a", ISS_A), Box::new(src.clone()))]);
+    assert!(
+        p.authenticate_token(&key.sign(&claims(ISS_A)))
+            .unwrap()
+            .is_ok()
+    );
+    let Some(past) = std::time::Instant::now().checked_sub(CACHE_TTL + Duration::from_secs(1))
+    else {
+        return; // host uptime shorter than the TTL: cannot age the cache
+    };
+    p.issuers[0].cache.lock().unwrap().fetched_at = Some(past);
+    for _ in 0..5 {
+        assert!(
+            p.authenticate_token(&key.sign(&claims(ISS_A)))
+                .unwrap()
+                .is_ok(),
+            "stale keys served"
+        );
+    }
+    assert_eq!(src.inner.hits(), 2, "one failed refresh, then back-off");
+}
