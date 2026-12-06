@@ -208,6 +208,25 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
     }
 }
 
+/// Console GET routes that are not reads: a GET that upgrades to a
+/// WebSocket with side effects. The PTY upgrade spawns a shell as the gateway
+/// user, so it needs `CONSOLE/ADMIN`, never `CONSOLE/READ`.
+const ADMIN_CONSOLE_GETS: &[&str] = &["console/api/projects/{}/pty"];
+
+fn is_admin_console_get(path: &str) -> bool {
+    ADMIN_CONSOLE_GETS.iter().any(|tpl| {
+        let mut t = tpl.split('/');
+        let mut s = path.trim_start_matches('/').split('/');
+        loop {
+            match (t.next(), s.next()) {
+                (None, None) => return true,
+                (Some(t), Some(s)) if (t == "{}" && !s.is_empty()) || t == s => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
 /// Maps one REST request. `None` = a path this gateway does not register.
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
@@ -237,7 +256,9 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
         "falcon" => Some((Action::Read, Resource::of(ResourceType::System))),
         "cluster" => Some((Action::ClusterPeer, Resource::of(ResourceType::System))),
         "console" | "" => {
-            let action = if *method == Method::GET || *method == Method::HEAD {
+            let action = if is_admin_console_get(path) {
+                Action::Admin
+            } else if *method == Method::GET || *method == Method::HEAD {
                 Action::Read
             } else {
                 Action::Admin
@@ -382,6 +403,31 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    #[test]
+    fn pty_upgrade_needs_console_admin_not_read() {
+        for m in [Method::GET, Method::HEAD] {
+            for p in [
+                "/console/api/projects/demo/pty",
+                "/console/api/projects/demo/pty/",
+            ] {
+                assert_eq!(
+                    rest(&m, p),
+                    Some((Action::Admin, Resource::of(ResourceType::Console))),
+                    "{m} {p}"
+                );
+            }
+        }
+        // Neighbouring reads stay reads.
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects/demo/logs"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
+        assert_eq!(
+            rest(&Method::GET, "/console/api/projects//pty"),
+            Some((Action::Read, Resource::of(ResourceType::Console)))
+        );
     }
 
     #[test]
