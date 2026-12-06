@@ -168,8 +168,14 @@ fn forbidden() -> Response {
         .into_response()
 }
 
+#[derive(Clone)]
+struct GateState {
+    gate: Arc<dyn RequestGate>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
 async fn gate_layer(
-    axum::extract::State(gate): axum::extract::State<Arc<dyn RequestGate>>,
+    axum::extract::State(GateState { gate, permits }): axum::extract::State<GateState>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -191,7 +197,7 @@ async fn gate_layer(
         // blocking pool, bounded by a semaphore. Admission is bounded too: no
         // free permit means shed load now (503) rather than queue the request
         // (and its connection) without limit.
-        let Ok(permit) = expensive_permits().try_acquire_owned() else {
+        let Ok(permit) = permits.try_acquire_owned() else {
             return overloaded();
         };
         let headers = req.headers().clone();
@@ -236,7 +242,22 @@ pub fn apply_gate<S>(router: axum::Router<S>, gate: Arc<dyn RequestGate>) -> axu
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(axum::middleware::from_fn_with_state(gate, gate_layer))
+    apply_gate_with_permits(router, gate, expensive_permits())
+}
+
+/// [`apply_gate`] with an explicit expensive-check admission semaphore.
+fn apply_gate_with_permits<S>(
+    router: axum::Router<S>,
+    gate: Arc<dyn RequestGate>,
+    permits: Arc<tokio::sync::Semaphore>,
+) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn_with_state(
+        GateState { gate, permits },
+        gate_layer,
+    ))
 }
 
 #[cfg(test)]
@@ -278,5 +299,100 @@ mod tests {
         let resp = overloaded();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+    }
+
+    /// An expensive gate whose check blocks until released, reporting entry.
+    struct BlockingGate {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl RequestGate for BlockingGate {
+        fn check(&self, _: &Method, _: &RequestParts<'_>) -> GateVerdict {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv();
+            GateVerdict::Unauthorized(no_match_error())
+        }
+        fn is_expensive(&self, _: &RequestParts<'_>) -> bool {
+            true
+        }
+    }
+
+    fn blocking_router() -> (
+        axum::Router,
+        Arc<tokio::sync::Semaphore>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(8);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(8);
+        let gate = Arc::new(BlockingGate {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let router = apply_gate_with_permits(
+            axum::Router::new().route("/x", axum::routing::get(|| async { "ok" })),
+            gate,
+            Arc::clone(&permits),
+        );
+        (router, permits, entered_rx, release_tx)
+    }
+
+    fn get_x() -> axum::extract::Request {
+        axum::http::Request::get("/x")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    /// With every permit held by an in-flight check, a further expensive
+    /// request is shed with `503` + `Retry-After` instead of queuing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_permits_shed_with_503() {
+        use tower::ServiceExt;
+        let (router, permits, entered, release) = blocking_router();
+        let first = tokio::spawn(router.clone().oneshot(get_x()));
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(permits.available_permits(), 0);
+
+        let resp = router.oneshot(get_x()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+
+        release.send(()).unwrap();
+        let resp = first.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    /// Cancelling an in-flight request does not free its permit while the
+    /// blocking check still runs; the permit returns only when it exits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_request_keeps_permit_until_check_exits() {
+        use tower::ServiceExt;
+        let (router, permits, entered, release) = blocking_router();
+        let first = tokio::spawn(router.clone().oneshot(get_x()));
+        let entered = tokio::task::spawn_blocking(move || {
+            entered.recv().unwrap();
+            entered
+        })
+        .await
+        .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(permits.available_permits(), 0);
+        let resp = router.clone().oneshot(get_x()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        release.send(()).unwrap();
+        // The blocking check exits and drops its permit.
+        let _ = permits.acquire().await.unwrap();
+        drop(entered);
     }
 }
