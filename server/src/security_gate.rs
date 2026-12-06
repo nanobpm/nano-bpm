@@ -538,16 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn every_stub_refuses_startup_naming_its_key() {
-        let files = WatchedFileFactory::default();
-        let toml = "[security.static-tokens]\nfile = \"/t\"\n";
-        let key = "security.static-tokens.file";
-        let err = SecurityGate::build(&parse(toml), &files, inputs(Some(TOKEN))).unwrap_err();
-        assert_eq!(err, ConfigError::NotYetSupported(key), "{toml}");
-        assert!(err.to_string().contains(key));
-    }
-
-    #[test]
     fn metrics_exemption_is_configurable() {
         let files = WatchedFileFactory::default();
         let g = SecurityGate::build(

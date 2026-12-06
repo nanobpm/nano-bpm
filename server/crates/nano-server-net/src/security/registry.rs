@@ -131,9 +131,10 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(
+        // Implemented (phase 2): an unreadable tokens file still fails startup.
+        assert!(matches!(
             build_providers(&cfg, &f, &RegistryInputs::default()).err(),
-            Some(ConfigError::NotYetSupported("security.static-tokens.file"))
-        );
+            Some(ConfigError::File { .. })
+        ));
     }
 }
