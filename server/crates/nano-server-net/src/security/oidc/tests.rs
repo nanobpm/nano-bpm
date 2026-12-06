@@ -842,3 +842,99 @@ fn config_errors_redact_url_credentials() {
     assert!(msg.contains("configured twice"), "{msg}");
     assert!(!msg.contains("s3cret") && !msg.contains("tok3n"), "{msg}");
 }
+
+/// Serves fixed JSON bodies by request path on a loopback port (plain HTTP is
+/// accepted for loopback), answering 404 for unknown paths. Returns the base
+/// URL; the server thread lives for the rest of the test process.
+fn serve_json(routes: impl FnOnce(&str) -> Vec<(&'static str, serde_json::Value)>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = routes(&base);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let resp = match routes.iter().find(|(p, _)| *p == path) {
+                Some((_, body)) => {
+                    let b = body.to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                        b.len()
+                    )
+                }
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    base
+}
+
+fn jwks_of(keys: &[&Key]) -> serde_json::Value {
+    json!({ "keys": keys.iter().map(|k| serde_json::to_value(&k.jwk).unwrap()).collect::<Vec<_>>() })
+}
+
+/// The real HTTP source fetches discovery, the discovered JWKS and every
+/// `additional-jwks-uris` entry, and merges all of their keys.
+#[test]
+fn http_source_merges_discovered_and_additional_jwks() {
+    let (a, b, c) = (Key::new("k-a"), Key::new("k-b"), Key::new("k-c"));
+    let (ja, jb, jc) = (jwks_of(&[&a]), jwks_of(&[&b]), jwks_of(&[&c]));
+    let base = serve_json(|base| {
+        vec![
+            (
+                "/.well-known/openid-configuration",
+                json!({ "issuer": base, "jwks_uri": format!("{base}/jwks") }),
+            ),
+            ("/jwks", ja),
+            ("/more1", jb),
+            ("/more2", jc),
+        ]
+    });
+    let src = HttpJwksSource {
+        issuer: base.clone(),
+        jwks_uri: None,
+        additional: vec![format!("{base}/more1"), format!("{base}/more2")],
+    };
+    let set = src.fetch().expect("all sources up");
+    let mut kids: Vec<_> = set
+        .keys
+        .iter()
+        .filter_map(|k| k.common.key_id.clone())
+        .collect();
+    kids.sort();
+    assert_eq!(kids, ["k-a", "k-b", "k-c"]);
+}
+
+/// One unreachable or non-HTTPS additional JWKS URI fails the whole fetch,
+/// so the provider keeps its cached keys (or backs off on a cold cache)
+/// instead of silently trusting a partial key set.
+#[test]
+fn http_source_fails_closed_when_an_additional_jwks_fails() {
+    let a = Key::new("k-a");
+    let base = serve_json(|_| vec![("/jwks", jwks_of(&[&a]))]);
+    for bad in [
+        format!("{base}/missing"),
+        "http://idp.example/more".to_string(),
+    ] {
+        let src = HttpJwksSource {
+            issuer: base.clone(),
+            jwks_uri: Some(format!("{base}/jwks")),
+            additional: vec![bad.clone()],
+        };
+        assert!(src.fetch().is_err(), "{bad}");
+    }
+}
