@@ -799,6 +799,7 @@ fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
 /// STICKY: a retained Raft snapshot may still hold the unit mid-stage after
 /// the live engine committed it, so the latch survives the commit and a
 /// snapshot restart. A legacy unit never sets it.
+#[cfg(feature = "serde")]
 #[test]
 fn commit_marker_latch_is_sticky_across_commit_and_restart() {
     let (records, _) = caller_then_callee();
