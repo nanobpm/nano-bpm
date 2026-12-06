@@ -24,6 +24,7 @@ import {
   SQLITE_BUSY_TIMEOUT_MS,
   sqlCodeOnly,
   sqlIsForbidden,
+  sqliteContainedRequested,
   sqlitePath,
 } from "./data_sdk.ts";
 
@@ -65,6 +66,79 @@ test("sqlitePath keeps every previously accepted url form", () => {
   assertEquals(sqlitePath("/abs/app.db", "/proj"), "/abs/app.db");
   assertEquals(sqlitePath("file:../other/app.db", "/proj"), "/proj/../other/app.db");
   assertEquals(sqlitePath("file:./db/../x.db", "/proj"), "/proj/db/../x.db");
+});
+
+// Issue #2369: opt-in containment. Under `contained`, every escape from the
+// project root is refused with a clear error — absolute paths, `..`
+// segments, and symlinks resolved through the deepest existing ancestor.
+test("sqlitePath contained mode refuses absolute, .. and symlink escapes", async () => {
+  const { symlinkSync, realpathSync } = await import("node:fs");
+  const root = realpathSync(await makeTempDir());
+  const outside = await makeTempDir();
+  try {
+    await mkdir(`${root}/db`);
+    symlinkSync(outside, `${root}/linked`);
+    symlinkSync(`${outside}/x.db`, `${root}/file-link.db`);
+    const refused: Array<[string, RegExp]> = [
+      [`file:${outside}/abs.db`, /absolute/],
+      [`${outside}/abs.db`, /absolute/],
+      ["file:../up.db", /'\.\.'/],
+      ["file:./db/../x.db", /'\.\.'/],
+      ["file:./linked/sym.db", /symlink/],
+      ["file:./linked/deeper/new.db", /symlink/],
+      ["file:./file-link.db", /symlink/],
+    ];
+    for (const [url, why] of refused) {
+      let err: Error | undefined;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch (e) {
+        err = e as Error;
+      }
+      if (!err) throw new Error(`expected ${url} to be refused`);
+      if (!/NANOBPM_SQLITE_CONTAINED/.test(err.message) || !why.test(err.message)) {
+        throw new Error(`unclear error for ${url}: ${err.message}`);
+      }
+    }
+    // In-tree paths (existing or not) still resolve.
+    assertEquals(sqlitePath("file:./app.db", root, { contained: true }), `${root}/app.db`);
+    assertEquals(sqlitePath("file:./db/new/a.db", root, { contained: true }), `${root}/db/new/a.db`);
+    assertEquals(sqlitePath(":memory:", root, { contained: true }), ":memory:");
+    // Legacy (default) mode is unchanged for the same urls.
+    assertEquals(sqlitePath("file:../up.db", root), `${root}/../up.db`);
+    assertEquals(sqlitePath("file:./linked/sym.db", root), `${root}/linked/sym.db`);
+    assertEquals(sqlitePath(`file:${outside}/abs.db`, root, { contained: false }), `${outside}/abs.db`);
+  } finally {
+    await remove(root);
+    await remove(outside);
+  }
+});
+
+test("sqliteContainedRequested reads the manifest flag and NANOBPM_SQLITE_CONTAINED", () => {
+  const env = (v?: string) => (k: string) => (k === "NANOBPM_SQLITE_CONTAINED" ? v : undefined);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env()), false);
+  assertEquals(sqliteContainedRequested({ sources: {}, sqliteContained: true }, env()), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("1")), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("true")), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("0")), false);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("")), false);
+});
+
+// End to end: the manifest flag makes openDataSource refuse an escaping url.
+test("openDataSource refuses an escaping sqlite url when the manifest opts in", async () => {
+  const root = await makeTempDir();
+  try {
+    await mkdir(`${root}/proj`);
+    await writeTextFile(
+      `${root}/proj/nano.app.json`,
+      JSON.stringify({
+        data: { default: "app", sqliteContained: true, sources: { app: { driver: "sqlite", url: "file:../up.db" } } },
+      }),
+    );
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+  } finally {
+    await remove(root);
+  }
 });
 
 // Issue #2299 review (SQLite compatibility): a database created by the

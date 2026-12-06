@@ -1,0 +1,50 @@
+# SQLite datasource path containment
+
+A SQLite datasource's `url` in `nano.app.json` (`data.sources.<name>.url`)
+names the database file. Relative paths resolve against the project root (the
+directory holding `nano.app.json`).
+
+## Legacy mode (default)
+
+Every url form accepted before stays accepted: `file:./app.db`,
+`file:/abs/path.db`, `file:../shared/app.db`, and paths through symlinked
+directories. Projects that keep a shared database outside the project
+directory keep working unchanged.
+
+## Contained mode (opt-in, issue https://github.com/nanobpm/nano-bpm/issues/2369)
+
+Contained mode requires the database file to live inside the project
+directory. Turn it on for one project in its manifest:
+
+```json
+{
+  "data": {
+    "sqliteContained": true,
+    "default": "app",
+    "sources": { "app": { "driver": "sqlite", "url": "file:./app.db" } }
+  }
+}
+```
+
+or for every project the runtime opens, with the environment variable
+`NANOBPM_SQLITE_CONTAINED=1` (`true`, `yes` and `on` also work).
+
+In contained mode, opening the datasource fails with an error that names the
+url, the reason and the project directory when the url:
+
+- is an absolute path (`file:/var/db/app.db`);
+- has a `..` segment (`file:../shared/app.db`, `file:./db/../x.db`);
+- resolves through a symlink to a location outside the project. The check
+  resolves the deepest existing ancestor of the target, as the console's
+  `safe_project_path` does, so a database not yet created under a symlinked
+  directory is refused too.
+
+`:memory:` databases are always allowed.
+
+To migrate a project to contained mode, move the database file under the
+project directory and point `url` at it with a relative path. Contained mode
+may become the default in a later major release, once migration guidance
+exists.
+
+The implementation is `sqlitePath` / `sqliteContainedRequested` in
+`server/crates/nano-server-console/src/data_sdk.ts`.

@@ -213,6 +213,10 @@ export interface Data {
    * Name of the datasource used when a consumer names none.
    */
   default?: string;
+  /**
+   * Opt-in containment of SQLite datasource files to the project directory (issue #2369). When true (or when NANOBPM_SQLITE_CONTAINED=1), a sqlite url that is absolute, has a '..' segment, or resolves through a symlink outside the project is refused. Default false keeps the legacy resolution, which honours absolute and '..' paths.
+   */
+  sqliteContained?: boolean;
   sources: {
     [k: string]: DataSource;
   };

@@ -190,6 +190,24 @@ interface RawSource {
 interface ManifestData {
   default?: string;
   sources: Record<string, RawSource>;
+  /** Opt-in containment of sqlite datasource files to the project root
+   * (issue #2369). Also enabled by `NANOBPM_SQLITE_CONTAINED=1`. */
+  sqliteContained?: boolean;
+}
+
+/// The env var that opts every project into sqlite path containment (#2369).
+export const SQLITE_CONTAINED_ENV = "NANOBPM_SQLITE_CONTAINED";
+
+/// Whether sqlite datasource paths must stay inside the project root: the
+/// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set
+/// to `1`/`true`/`yes`/`on` (issue #2369). Off by default (legacy mode).
+export function sqliteContainedRequested(
+  data: ManifestData,
+  env: (k: string) => string | undefined,
+): boolean {
+  if (data.sqliteContained === true) return true;
+  const v = (env(SQLITE_CONTAINED_ENV) ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
 }
 
 export interface ResolvedSource {
@@ -269,7 +287,11 @@ async function findManifest(startDir: string): Promise<ManifestLocation> {
       const data = json.data ?? { sources: {} };
       return {
         root: dir,
-        data: { default: data.default, sources: data.sources ?? {} },
+        data: {
+          default: data.default,
+          sources: data.sources ?? {},
+          sqliteContained: data.sqliteContained === true,
+        },
         types: json.types ?? {},
         workers: Array.isArray(json.workers) ? json.workers : [],
       };
@@ -310,23 +332,88 @@ export async function manifestWorkers(
 /// or absolute path, or `:memory:`. Relative paths resolve against the project
 /// root so `file:./app.db` is the same file wherever the consumer's cwd is.
 ///
-/// Every form the previous release accepted still opens unchanged (issue
-/// #2299 review): the datasource URL is authored by the same principal that
-/// authors the project's executable code, so confining it adds no boundary,
-/// while refusing a working absolute or `..` path would strand existing
-/// databases. The connection-level lockdown below is what #2299 adds.
-export function sqlitePath(url: string, root: string): string {
+/// In legacy mode (the default) every form the previous release accepted still
+/// opens unchanged (issue #2299 review): absolute and `..` paths are honoured,
+/// because refusing them would strand existing databases.
+///
+/// In contained mode (`opts.contained`, issue #2369 — see
+/// [`sqliteContainedRequested`]) the path must stay inside `root`: absolute
+/// paths, `..` segments and symlink escapes are refused with an error. The
+/// symlink check canonicalises the deepest existing ancestor of the target
+/// (as the console's `safe_project_path` does), so a not-yet-created file
+/// under a symlinked directory is refused too.
+export function sqlitePath(
+  url: string,
+  root: string,
+  opts?: { contained?: boolean },
+): string {
   let p = url.startsWith("file:") ? url.slice("file:".length) : url;
   if (p === "" || p === ":memory:") return ":memory:";
   while (p.startsWith("./")) p = p.slice(2);
+  if (opts?.contained) return containedSqlitePath(url, p, root);
   if (!p.startsWith("/")) p = `${root}/${p}`;
   return p;
+}
+
+function containedSqlitePath(url: string, rel: string, root: string): string {
+  const refuse = (why: string): never => {
+    throw new Error(
+      `sqlite datasource url "${url}" refused: ${why} (sqlite path containment is on via ` +
+        `nano.app.json data.sqliteContained or ${SQLITE_CONTAINED_ENV}=1; ` +
+        `the database must live inside the project directory ${root})`,
+    );
+  };
+  if (rel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rel) || rel.startsWith("\\")) {
+    refuse("absolute paths are not allowed");
+  }
+  if (rel.split(/[\\/]/).some((seg) => seg === "..")) {
+    refuse("'..' path segments are not allowed");
+  }
+  const full = `${root.replace(/\/+$/, "")}/${rel}`;
+  if (!pathStaysWithin(root, full)) {
+    refuse("the path resolves through a symlink to a location outside the project");
+  }
+  return full;
+}
+
+/// True when `path`, after resolving symlinks in its deepest existing
+/// ancestor, is inside `base` (also resolved). Mirrors the console's Rust
+/// `path_stays_within`: an unresolvable path is refused.
+function pathStaysWithin(base: string, path: string): boolean {
+  let canonBase: string;
+  try {
+    canonBase = realpathSync(base);
+  } catch {
+    return false;
+  }
+  let probe = path;
+  for (;;) {
+    let exists = false;
+    try {
+      lstatSync(probe);
+      exists = true;
+    } catch {
+      // not there yet: try the parent
+    }
+    if (exists) {
+      try {
+        const c = realpathSync(probe);
+        return c === canonBase || c.startsWith(canonBase.endsWith("/") ? canonBase : `${canonBase}/`);
+      } catch {
+        return false; // dangling symlink or unreadable ancestor
+      }
+    }
+    const slash = probe.lastIndexOf("/");
+    if (slash <= 0) return false;
+    probe = probe.slice(0, slash);
+  }
 }
 
 // --- SQLite driver (core) --------------------------------------------------
 
 import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
+import { lstatSync, realpathSync } from "node:fs";
 
 /// Statements a datasource connection may never run (issue #2299): reaching
 /// another database file (`ATTACH`, which also backs `VACUUM INTO`) and
@@ -704,13 +791,17 @@ export async function openDataSource(
     );
   }
   const resolved = resolveSource(srcName, raw, (k) => RT.env(k));
-  const key = `${resolved.driver}::${resolved.url}`;
+  const contained = sqliteContainedRequested(data, (k) => RT.env(k));
+  const key = `${resolved.driver}::${resolved.url}::${root}::${contained}`;
   const hit = CACHE.get(key);
   if (hit) return hit;
 
   let ds: DataSource;
   if (resolved.driver === "sqlite") {
-    ds = new SqliteDataSource(sqlitePath(resolved.url, root), () => CACHE.delete(key));
+    ds = new SqliteDataSource(
+      sqlitePath(resolved.url, root, { contained }),
+      () => CACHE.delete(key),
+    );
   } else {
     throw new Error(
       `datasource driver "${resolved.driver}" is not bundled; install a nano-ide-data-${resolved.driver} pack (ADR 0024 §3)`,
