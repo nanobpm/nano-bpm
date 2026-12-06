@@ -4660,6 +4660,10 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: fails partition 0's read barrier, so an in-request
+    /// reconcile cannot run (#2252 review).
+    #[cfg(test)]
+    fail_reconcile_barrier_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// AFTER the replica is registered (its init lock held) and BEFORE its
     /// re-seed, so a test can observe that consumers are gated.
@@ -5370,6 +5374,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             replica_reseed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -21531,8 +21537,10 @@ impl ServerImpl {
                 // cannot repair partitions a crashed predecessor left behind
                 // (#2252): complete this leader term's owed reconcile before
                 // answering.
-                if events_empty {
-                    owner.ensure_deployment_logs_reconciled_locked().await;
+                if events_empty
+                    && let Err(msg) = owner.ensure_deployment_logs_repaired_locked().await
+                {
+                    return Err((503, msg));
                 }
                 if let Some(err) = failure {
                     return Err(err);
@@ -24339,8 +24347,10 @@ impl ServerImpl {
                     // complete this leader term's owed whole-set reconcile.
                     // A changing request delivers its own records; anything
                     // older is owed to the term's background pass.
-                    if !events.iter().any(Event::is_deployment) {
-                        owner.ensure_deployment_logs_reconciled_locked().await;
+                    if !events.iter().any(Event::is_deployment)
+                        && let Err(msg) = owner.ensure_deployment_logs_repaired_locked().await
+                    {
+                        return Err((DEPLOY_PARTITION_UNAVAILABLE, msg));
                     }
                 } else {
                     owner.replicate_deployment(&events).await;
@@ -28771,6 +28781,13 @@ impl ServerImpl {
     /// Partition 0's bounded linearizable read barrier: `true` once this
     /// leader has applied every entry committed before its term.
     async fn partition0_read_barrier(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .fail_reconcile_barrier_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
         let Some(part) = self.raft.get(0) else {
             return false;
         };
@@ -28844,6 +28861,33 @@ impl ServerImpl {
         };
         let barrier = self.partition0_read_barrier();
         self.reconcile_deployment_logs_locked(term, barrier).await
+    }
+
+    /// [`Self::ensure_deployment_logs_reconciled_locked`] for a request that
+    /// must not answer success until every partition is repaired (#2252
+    /// review): fails closed with a retryable message when the pass could not
+    /// run (barrier, leadership or seed read failed) or a partition install
+    /// was deferred (`pending` re-armed), so the client retries instead of
+    /// being told the change is everywhere.
+    async fn ensure_deployment_logs_repaired_locked(&self) -> Result<(), String> {
+        match self.ensure_deployment_logs_reconciled_locked().await {
+            ReconcileOutcome::Skipped => Ok(()),
+            ReconcileOutcome::BarrierFailed => Err(
+                "partition 0's read barrier failed; other partitions could not be repaired"
+                    .to_string(),
+            ),
+            ReconcileOutcome::Ran => {
+                if self
+                    .deployment_log_reconcile
+                    .pending
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Err("a partition did not take the repaired deployment set".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// The body of one reconcile pass for leader `term`; the caller holds
@@ -58550,6 +58594,64 @@ mod clustered_startup_tests {
         }
         parity_barrier(nodes).await;
         assert_replica_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2252 review: when the in-request repair cannot run (partition 0's
+    /// read barrier fails on the new leader), an unchanged retry must answer
+    /// a retryable error, never success with partitions still unrepaired.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_unchanged_retry_fails_closed_when_repair_cannot_run() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        n0.crash_before_fanout_for_test
+            .store(true, Ordering::SeqCst);
+        let selection = || nano_falcon_protocol::DefinitionSelection::Id {
+            process_definition_id: "callee".into(),
+            version: None,
+            tenant_id: None,
+        };
+        assert!(
+            n0.apply_definition_suspension_local(selection(), true)
+                .await
+                .is_err()
+        );
+        parity_barrier(nodes).await;
+        rf3_transfer_leadership(nodes, 0, 1).await;
+        n1.fail_reconcile_barrier_for_test
+            .store(true, Ordering::SeqCst);
+        let err = n1
+            .apply_definition_suspension_local(selection(), true)
+            .await
+            .expect_err("an unrepaired unchanged suspension retry fails closed");
+        assert_eq!(err.0, 503, "retryable: {err:?}");
+        let names = [("callee".to_string(), "callee.bpmn".to_string())]
+            .into_iter()
+            .collect();
+        let deployed = n1
+            .deploy_resources_locally(
+                vec![rf3_callee()],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await;
+        assert!(
+            deployed.is_err(),
+            "an unrepaired unchanged deploy retry fails closed"
+        );
+        n1.fail_reconcile_barrier_for_test
+            .store(false, Ordering::SeqCst);
+        n1.apply_definition_suspension_local(selection(), true)
+            .await
+            .expect("the retry succeeds once the repair can run");
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        assert_deployment_parity(nodes).await;
         parity_shutdown(nodes, serve).await;
     }
 
