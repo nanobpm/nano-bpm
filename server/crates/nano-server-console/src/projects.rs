@@ -4234,7 +4234,7 @@ async fn pipe_data_gateway(
     cmd: Command,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, DataError> {
-    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request, || true).await
+    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request, || Some(())).await
 }
 
 /// [`pipe_data_gateway`] against an explicit [`DataGatewayLimiter`]: the child
@@ -4245,13 +4245,15 @@ async fn pipe_data_gateway(
 /// `still_valid` is rechecked after the admission waits and immediately
 /// before spawning (issue #2369): a project deleted/renamed while this request
 /// was queued fails with [`DataError::NoProject`] and spawns nothing.
-async fn pipe_data_gateway_limited(
+async fn pipe_data_gateway_limited<G>(
     limiter: &DataGatewayLimiter,
     mut cmd: Command,
     request: &serde_json::Value,
-    still_valid: impl Fn() -> bool,
+    admit: impl Fn() -> Option<G>,
 ) -> Result<serde_json::Value, DataError> {
-    if !still_valid() {
+    // Cheap pre-admission check; the returned hold is dropped at once so a
+    // request queued for a slot does not stall a project retirement.
+    if admit().is_none() {
         return Err(DataError::NoProject);
     }
     let _permit = limiter.acquire().await?;
@@ -4260,9 +4262,13 @@ async fn pipe_data_gateway_limited(
     tokio::time::timeout(limiter.timeout, limiter.await_teardown_capacity())
         .await
         .map_err(|_| limiter.busy())?;
-    if !still_valid() {
+    // Re-admit after the async waits and keep the hold until the child has
+    // exited (issue #2369): for a leased project it registers this op with the
+    // project's worker slot, so a delete/rename drains (or fails closed on)
+    // this in-flight gateway instead of moving the directory under it.
+    let Some(_hold) = admit() else {
         return Err(DataError::NoProject);
-    }
+    };
 
     cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
@@ -4781,7 +4787,11 @@ async fn run_data_op_inner(
     // deleted while this request waits for a slot must not run its op.
     let limiter = data_gateway_limiter();
     pipe_data_gateway_limited(limiter, c, &request, || {
-        lease.as_ref().is_none_or(|l| !l.revoked_in(limiter)) && (!is_urban || name_still_binds())
+        let hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(limiter)?),
+            None => None,
+        };
+        (!is_urban || name_still_binds()).then_some(hold)
     })
     .await
 }
@@ -12974,13 +12984,13 @@ mod tests {
         // after admission; an alias deleted meanwhile spawns nothing.
         let limiter = DataGatewayLimiter::new(1, 0);
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let marker = temp_root().join("spawned-2369");
+        let marker = ext_app_dir("admission-2369").join("spawned");
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
         let r =
             pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
                 // valid on entry, revoked by the post-admission recheck
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                (calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then_some(())
             })
             .await;
         assert!(matches!(r, Err(DataError::NoProject)));
@@ -13591,7 +13601,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         let tasks: Vec<_> = (0..K + Q)
             .map(|_| {
                 let (l, cmd, req) = (limiter.clone(), mk(), req.clone());
-                tokio::spawn(async move { pipe_data_gateway_limited(&l, cmd, &req, || true).await })
+                tokio::spawn(
+                    async move { pipe_data_gateway_limited(&l, cmd, &req, || Some(())).await },
+                )
             })
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -13606,7 +13618,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Overflow: refused as Busy and no child is spawned for it.
-        let r = pipe_data_gateway_limited(&limiter, mk(), &req, || true).await;
+        let r = pipe_data_gateway_limited(&limiter, mk(), &req, || Some(())).await;
         assert!(
             matches!(r, Err(DataError::Busy(_))),
             "overflow must be Busy, got {r:?}"
@@ -13667,7 +13679,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
             pidfile.display()
         ));
-        let r = pipe_data_gateway_limited(&limiter, hung, &req, || true).await;
+        let r = pipe_data_gateway_limited(&limiter, hung, &req, || Some(())).await;
         assert!(
             matches!(&r, Err(DataError::Gateway(m)) if m.contains("timed out")),
             "hung child must time out, got {r:?}"
@@ -13701,7 +13713,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null; printf '{\"ok\":true}'");
-        pipe_data_gateway_limited(&limiter, cmd, &req, || true)
+        pipe_data_gateway_limited(&limiter, cmd, &req, || Some(()))
             .await
             .expect("slot is released after a timeout");
     }
