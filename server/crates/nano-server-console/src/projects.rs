@@ -4287,8 +4287,8 @@ fn classify_contained_targets(is_sqlite: &[bool]) -> ContainedTargets {
 /// Collector: the `(name, driver)` of every source `request` targets, with the
 /// driver resolved as the runtime resolves it (`resolve_env_template`). The
 /// `domaintypes` op spans every declared source; any other op targets
-/// `request.source`, else `data.default`, else the first source (as
-/// `openDataSource` picks). A target the manifest does not declare is omitted:
+/// `request.source`, else `data.default`; with neither, every source is
+/// returned (fail closed, see below). A target the manifest does not declare is omitted:
 /// the embedded gateway reports it.
 fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String, String)> {
     let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
@@ -4304,23 +4304,28 @@ fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String,
         Some(serde_json::Value::String(d)) => resolve_env_template(d),
         _ => String::new(),
     };
-    if request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
+    let explicit = request
+        .get("source")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("default").and_then(|v| v.as_str()));
+    // With no explicit target the runtime opens the manifest's FIRST source
+    // (insertion order), but `serde_json::Map` here iterates alphabetically, so
+    // "first" cannot be recovered faithfully. Fail closed: classify over every
+    // source, so a mixed-driver manifest is refused instead of misrouted, and a
+    // uniform one is classified correctly whichever source the runtime picks.
+    if explicit.is_none() || request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
         return sources
             .iter()
             .map(|(name, raw)| (name.clone(), driver_of(raw)))
             .collect();
     }
-    let name = request
-        .get("source")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("default").and_then(|v| v.as_str()))
-        .or_else(|| sources.keys().next().map(String::as_str));
-    name.and_then(|n| {
-        sources
-            .get(n)
-            .map(|raw| vec![(n.to_string(), driver_of(raw))])
-    })
-    .unwrap_or_default()
+    explicit
+        .and_then(|n| {
+            sources
+                .get(n)
+                .map(|raw| vec![(n.to_string(), driver_of(raw))])
+        })
+        .unwrap_or_default()
 }
 
 /// Decide whether a contained project's op is contained (`Ok(true)`), routes
@@ -13577,6 +13582,33 @@ mod tests {
         .unwrap();
         assert_eq!(
             contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(true)
+        );
+        // No source and no default: the runtime opens the first source in
+        // manifest order, which a sorted map cannot recover. Mixed drivers are
+        // refused in both key orders; uniform drivers classify either way.
+        for manifest in [
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+            r#"{"data":{"sources":{"app":{"driver":"sqlite","url":"file:./a.db"},"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        ] {
+            std::fs::write(td.join("nano.app.json"), manifest).unwrap();
+            assert!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))).is_err(),
+                "{manifest}"
+            );
+            // an explicit source still routes precisely
+            assert_eq!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"wh"}))),
+                Ok(false)
+            );
+        }
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"z":{"driver":"sqlite","url":"file:./z.db"},"a":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
             Ok(true)
         );
         let _ = std::fs::remove_dir_all(&td);
