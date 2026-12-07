@@ -4500,6 +4500,22 @@ impl<G: Send + 'static> Drop for HeldGatewayChild<'_, G> {
         let ticket = urban_data_worker::Reaping::new(self.limiter_reaping);
         rt.spawn(async move {
             let _ticket = ticket;
+            // Windows: `taskkill /T` must finish walking the descendant tree
+            // BEFORE the wrapper is terminated, or the descendants are
+            // reparented out from under it (see `GatewayTreeGuard::kill`).
+            // The guard's cancellation `Drop` only fires taskkill async, so
+            // the owning reaper awaits its own tree kill first.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                })
+                .await;
+            }
             loop {
                 let _ = child.start_kill();
                 let outcome = tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait()).await;
