@@ -704,7 +704,8 @@ the full design rationale.
 
 ## TLS and post-quantum key exchange
 
-Every TLS connection Nano makes or serves itself — peer TLS on `/cluster`, the
+Every TLS connection Nano makes or serves itself — native TLS on the public
+listener (when configured, see below), peer TLS on `/cluster`, the
 raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
 ProcessOS's model clients — uses one rustls provider, `aws-lc-rs`, built in one
 place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
@@ -715,9 +716,24 @@ recorded traffic against "harvest now, decrypt later".
 |---|---|
 | `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, then X25519, then P-384 (`secp384r1`) as classical fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: X25519, then P-384. No mode offers a P-256 (`secp256r1`) group, classical or hybrid. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
 
-- **Client-facing TLS is the reverse proxy's job.** Nano's public HTTP listener
-  is plaintext; terminate TLS in front of it with a proxy that already does the
-  hybrid: nginx built against OpenSSL 3.5 or later, Caddy, or `tailscale serve`.
+- **Client-facing TLS (REST, Falcon `wss://`, MCP, console).** Off by default:
+  the public listener is plaintext and worker traffic is **not** encrypted (nor
+  post-quantum protected) unless you turn native TLS on, or terminate TLS in a
+  reverse proxy that does the hybrid (nginx on OpenSSL 3.5+, Caddy,
+  `tailscale serve`). Native TLS uses the same builder as the cluster listener,
+  so `NANOBPMN_TLS_PQ` applies to worker traffic too:
+
+  | Variable / `[server.tls]` key | Description |
+  |---|---|
+  | `NANOBPMN_TLS_CERT` / `cert` | PEM certificate chain served on the public port. Hot reloaded: rotate it in place, no restart. |
+  | `NANOBPMN_TLS_KEY` / `key` | Its PEM private key. A certificate without its key (or the reverse) refuses to start (exit 2). |
+  | `NANOBPMN_TLS_CLIENT_CA` / `client-ca` | Optional PEM CA bundle: client certificates are verified against it. |
+  | `NANOBPMN_TLS_CLIENT_AUTH` / `client-auth` | `optional` (default with a CA: a presented certificate must verify) or `required` (no valid client certificate = handshake refused). Mapping a certificate to a principal is not implemented yet; bearer-token auth still applies. |
+
+  One port serves HTTPS and `wss://`. A plaintext connection is still accepted
+  **from loopback only**, so in-process workers and console proxies that dial
+  `http://127.0.0.1:<port>` keep working; any other plaintext connection is
+  dropped. `[server.tls]` in the security config file wins over the variables.
 - **Secrets:** generate the API token, cluster secret and exporter secret with at
   least 256 bits of entropy, e.g. `openssl rand -hex 32`. Symmetric keys of that
   size and SHA-256 are already post-quantum safe.
