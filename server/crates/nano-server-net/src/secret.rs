@@ -24,6 +24,32 @@ pub fn secret_eq(presented: &[u8], expected: &[u8]) -> bool {
 /// (ADR 0039). The shorthand for a one-secret [`ClusterSecretSet`].
 pub const CLUSTER_SECRET_ENV: &str = "NANOBPMN_CLUSTER_SECRET";
 
+/// HTTP header a peer presents to authenticate as a cluster member: on the
+/// `/cluster` handshake and on the read-only peer probes
+/// ([`PEER_PROBE_PATHS`]).
+pub const CLUSTER_SECRET_HEADER: &str = "x-nano-cluster-secret";
+
+/// The read-only routes a node probes on its peers (console cluster health,
+/// metrics aggregation, standalone topology discovery). A peer authenticates
+/// on them with the cluster secret, as a cluster PEER rather than an API
+/// client, so probes keep working whatever the API auth providers are
+/// (file tokens, OIDC, basic). Only `GET` is admitted on these paths.
+pub const PEER_PROBE_PATHS: [&str; 2] = ["/v2/topology", "/metrics"];
+
+/// Whether `path` is one the cluster secret may admit: `/cluster` (any
+/// method, the handshake) or a [`PEER_PROBE_PATHS`] entry (`GET` only).
+pub fn cluster_secret_admits(method_is_get: bool, path: &str) -> bool {
+    path == crate::remote_auth::CLUSTER_PATH || (method_is_get && PEER_PROBE_PATHS.contains(&path))
+}
+
+/// The cluster-secret header this node presents on its outbound peer probes:
+/// `(header, value)`, or `None` when no cluster secret is configured.
+pub fn outbound_peer_credential() -> Option<(&'static str, String)> {
+    let secrets = cluster_secrets()?;
+    let value = secrets.current_string();
+    (!value.is_empty()).then_some((CLUSTER_SECRET_HEADER, value))
+}
+
 /// An immutable set of accepted intra-cluster secrets (epic #2533): peers may
 /// present any of them, and this node presents [`current`](Self::current).
 /// During a rotation the set holds the current and the next secret.
@@ -249,7 +275,8 @@ pub fn cluster_secrets() -> Option<Arc<SharedClusterSecrets>> {
 }
 
 /// The provider that admits a peer presenting an accepted cluster secret in
-/// `header` on the `/cluster` path. Abstains everywhere else (and when the
+/// `header` on `path` (the `/cluster` handshake) and, for `GET`, on the
+/// [`PEER_PROBE_PATHS`]. Abstains everywhere else (and when the
 /// header is absent or wrong, so a valid bearer can still admit the peer).
 pub struct ClusterSecretProvider {
     pub header: &'static str,
@@ -269,7 +296,10 @@ impl crate::security::AuthProvider for ClusterSecretProvider {
         &self,
         req: &crate::security::RequestParts<'_>,
     ) -> Option<Result<crate::security::Principal, crate::security::AuthError>> {
-        if req.path != self.path {
+        // The method is not part of `RequestParts`: the gate refuses a
+        // non-`GET` probe-path request admitted here
+        // ([`cluster_secret_admits`]).
+        if req.path != self.path && !PEER_PROBE_PATHS.contains(&req.path) {
             return None;
         }
         let presented = req.headers.get(self.header)?.to_str().ok()?;

@@ -97,7 +97,7 @@ pub fn validate_api_token(env: Option<&str>) -> Result<Option<String>, String> {
 }
 
 /// The `Authorization` value this node's own outbound calls to peer nodes
-/// (cluster dial, console peer probes) send, so a cluster whose members are
+/// (the cluster dial) send, so a cluster whose members are
 /// exposed beyond loopback keeps working: members share the token.
 pub fn outbound_authorization() -> Option<String> {
     std::env::var(API_TOKEN_ENV)
@@ -486,8 +486,29 @@ mod tests {
             ),
             Decision::Unauthorized
         );
-        // The cluster secret is not an alternative public API credential.
-        for path in ["/v2/topology", "/falcon", "/mcp", "/cluster/x", "/clusterx"] {
+        // The cluster secret also authenticates the read-only peer probes
+        // (the gates refuse a non-`GET` there, see `cluster_peer_verdict`) ...
+        for path in crate::secret::PEER_PROBE_PATHS {
+            assert_eq!(
+                decide(
+                    &a,
+                    peer,
+                    path,
+                    &headers(&[("x-nano-cluster-secret", "cluster-s3cret")])
+                ),
+                Decision::Allow,
+                "{path}"
+            );
+        }
+        // ... but is not an alternative public API credential.
+        for path in [
+            "/v2/process-instances",
+            "/falcon",
+            "/mcp",
+            "/cluster/x",
+            "/clusterx",
+            "/metricsx",
+        ] {
             assert_eq!(
                 decide(
                     &a,

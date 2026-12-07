@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 /// The gateway binary (nextest-archive aware).
 pub use common::server_bin;
+#[allow(unused_imports, reason = "used by some harnesses only")]
+pub use common::server_command;
 
 /// How the gateway under test is configured.
 #[derive(Debug, Clone, Default)]

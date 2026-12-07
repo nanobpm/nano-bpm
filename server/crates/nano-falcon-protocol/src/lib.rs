@@ -1947,8 +1947,9 @@ pub fn server_frame_schema() -> Value {
     schemars::schema_for!(ServerFrame).to_value()
 }
 
-/// HTTP header a peer presents on the `/cluster` handshake to authenticate.
-pub const CLUSTER_SECRET_HEADER: &str = "x-nano-cluster-secret";
+/// HTTP header a peer presents on the `/cluster` handshake to authenticate
+/// (defined once in `nano_server_net::secret`).
+pub use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 
 /// The intra-cluster shared secrets (epic #2533 seam): the set installed by the
 /// gateway's config loader, else one secret from `NANOBPMN_CLUSTER_SECRET`.

@@ -16,11 +16,12 @@ use std::sync::{Arc, OnceLock};
 
 use axum::http::Method;
 use nano_falcon_protocol::ClientFrame;
-use nano_server_net::secret::{CLUSTER_PROVIDER_NAME, ClusterSecretProvider, SharedClusterSecrets};
+use nano_server_net::secret::{ClusterSecretProvider, SharedClusterSecrets};
 use nano_server_net::security::authz::{
     AllowAuthenticated, Authorizer, Decision, Resource, ResourceType,
 };
 use nano_server_net::security::config::{AuthorizationsSection, FileConfig};
+use nano_server_net::security::gate::GateVerdictOr;
 use nano_server_net::security::gate::{GateVerdict, RequestGate, authenticate_and_record};
 use nano_server_net::security::loopback::{EXEMPT_NAME, ExemptPaths, LoopbackProvider};
 use nano_server_net::security::registry::{RegistryInputs, build_providers};
@@ -157,10 +158,18 @@ impl RequestGate for SecurityGate {
         // Exempt paths (`/health`, webhook ingress) are served without a
         // credential, so there is no principal to authorize: grants never
         // apply to them, exactly like `[security.metrics] exempt`. A cluster
-        // peer admitted by the cluster secret (only ever on `/cluster`) is
-        // node-to-node admission, not a client: client grants do not apply,
-        // as on the dedicated internal listener.
-        if principal.provider == EXEMPT_NAME || principal.provider == CLUSTER_PROVIDER_NAME {
+        // peer admitted by the cluster secret (on `/cluster` and the
+        // read-only `GET` peer probes) is node-to-node admission, not a
+        // client: client grants do not apply, as on the dedicated internal
+        // listener. Anything else it reaches (a non-`GET` probe path) is
+        // refused, so the secret never grants a write.
+        let principal = match nano_server_net::security::gate::cluster_peer_verdict(
+            method, req.path, principal,
+        ) {
+            GateVerdictOr::Decided(verdict) => return verdict,
+            GateVerdictOr::Other(principal) => principal,
+        };
+        if principal.provider == EXEMPT_NAME {
             return GateVerdict::Allow(principal);
         }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
@@ -354,12 +363,30 @@ mod tests {
                 matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
                 "grants {grants:?}"
             );
-            // The secret admits nothing outside `/cluster`.
-            let req = RequestParts::new(&headers, Some(remote), "/v2/topology", None);
-            assert!(matches!(
-                gate.check(&Method::GET, &req),
-                GateVerdict::Unauthorized(_)
-            ));
+            // The secret admits the read-only peer probes (GET only) ...
+            for probe in nano_server_net::secret::PEER_PROBE_PATHS {
+                let req = RequestParts::new(&headers, Some(remote), probe, None);
+                assert!(
+                    matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                    "GET {probe} grants {grants:?}"
+                );
+                assert!(
+                    matches!(gate.check(&Method::POST, &req), GateVerdict::Forbidden(_)),
+                    "POST {probe} grants {grants:?}"
+                );
+            }
+            // ... and nothing else.
+            for other in [
+                "/v2/process-instances",
+                "/console/api/metrics",
+                "/v2/jobs/activation",
+            ] {
+                let req = RequestParts::new(&headers, Some(remote), other, None);
+                assert!(
+                    matches!(gate.check(&Method::GET, &req), GateVerdict::Unauthorized(_)),
+                    "{other}"
+                );
+            }
         }
     }
 

@@ -100,7 +100,10 @@ pub struct ChainGate {
 impl RequestGate for ChainGate {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict {
         match authenticate_and_record(&self.chain, method, req) {
-            Ok(p) => GateVerdict::Allow(p),
+            Ok(p) => match cluster_peer_verdict(method, req.path, p) {
+                GateVerdictOr::Decided(verdict) => verdict,
+                GateVerdictOr::Other(p) => GateVerdict::Allow(p),
+            },
             Err(e) => GateVerdict::Unauthorized(e),
         }
     }
@@ -110,6 +113,32 @@ impl RequestGate for ChainGate {
     fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
         self.chain.is_expensive(req)
     }
+}
+
+/// The single scoping rule for a principal admitted by the cluster secret,
+/// shared by every gate: on `/cluster` and the read-only `GET` peer probes
+/// it is allowed, anywhere else it reached (a non-`GET` probe path) it is
+/// forbidden, so the secret never grants a write. Any other provider's
+/// principal is returned for the caller to decide.
+pub fn cluster_peer_verdict(method: &Method, path: &str, principal: Principal) -> GateVerdictOr {
+    if principal.provider != crate::secret::CLUSTER_PROVIDER_NAME {
+        return GateVerdictOr::Other(principal);
+    }
+    GateVerdictOr::Decided(
+        if crate::secret::cluster_secret_admits(method == Method::GET, path) {
+            GateVerdict::Allow(principal)
+        } else {
+            GateVerdict::Forbidden(principal)
+        },
+    )
+}
+
+/// [`cluster_peer_verdict`]'s outcome.
+pub enum GateVerdictOr {
+    /// A cluster-secret principal: the gate's final verdict.
+    Decided(GateVerdict),
+    /// Not a cluster-secret principal: the caller decides.
+    Other(Principal),
 }
 
 /// The `401` body detail (unchanged from issue #2299).
@@ -326,6 +355,50 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(got, vec!["Bearer"]);
+    }
+
+    /// The authentication-only gate scopes a cluster-secret principal like
+    /// the security gate: `/cluster` and `GET` peer probes only, never a
+    /// write.
+    #[test]
+    fn chain_gate_scopes_the_cluster_secret_to_read_only_probes() {
+        use crate::secret::{ClusterSecretProvider, ClusterSecretSet, SharedClusterSecrets};
+        let gate = ChainGate {
+            chain: ProviderChain::new(vec![Arc::new(ClusterSecretProvider {
+                header: crate::secret::CLUSTER_SECRET_HEADER,
+                path: crate::remote_auth::CLUSTER_PATH,
+                secrets: Arc::new(SharedClusterSecrets::new(ClusterSecretSet::single(
+                    "s3cret",
+                ))),
+            })]),
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            crate::secret::CLUSTER_SECRET_HEADER,
+            "s3cret".parse().unwrap(),
+        );
+        let remote = Some(std::net::IpAddr::from([203, 0, 113, 7]));
+        for path in crate::secret::PEER_PROBE_PATHS {
+            let req = RequestParts::new(&headers, remote, path, None);
+            assert!(
+                matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                "{path}"
+            );
+            assert!(
+                matches!(gate.check(&Method::POST, &req), GateVerdict::Forbidden(_)),
+                "{path}"
+            );
+        }
+        let req = RequestParts::new(&headers, remote, "/cluster", None);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Allow(_)
+        ));
+        let req = RequestParts::new(&headers, remote, "/v2/process-instances", None);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
     }
 
     #[test]
