@@ -153,6 +153,46 @@ pub fn release_emits(held: Option<u64>, released: u64, attempt: u64) -> bool {
     }
 }
 
+/// What an attempt-scoped `FenceResourceDeletion { release: true }` does on
+/// one partition (#2279, #2447, #2432).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReleaseStep {
+    /// The partition holds the tombstone: the deletion was decided, ordered
+    /// before this release in the partition's log. Nothing is released or
+    /// queued, so a release (on partition 0: the abort) whose issuer did
+    /// not see the decision can never lift a fence without the deletion.
+    Decided,
+    /// A repeated or superseded release: emit nothing.
+    NoOp,
+    /// Emit `ResourceDeletionFenceChanged` `fenced: false`.
+    Release,
+    /// On the deployment partition, the logged abort of an attempt: release
+    /// it here AND queue the release every other partition is owed.
+    ReleaseAndQueue,
+}
+
+/// The single decision for a release of `attempt` on `partition` (#2432).
+/// The tombstone wins over the release: a missing local tombstone on the
+/// node that proposed the release is not proof the deletion failed, so the
+/// release is decided where it is ordered, against the log's own state.
+pub fn release_step(
+    partition: u64,
+    tombstoned: bool,
+    held: Option<u64>,
+    released: u64,
+    attempt: u64,
+) -> ReleaseStep {
+    if tombstoned {
+        ReleaseStep::Decided
+    } else if !release_emits(held, released, attempt) {
+        ReleaseStep::NoOp
+    } else if queues_releases(partition, attempt) {
+        ReleaseStep::ReleaseAndQueue
+    } else {
+        ReleaseStep::Release
+    }
+}
+
 /// Whether an applied release of `attempt` lifts the held fence (#2447): a
 /// legacy release lifts any fence, an attempt-scoped one only its own
 /// attempt's (or a legacy fence), never a newer attempt's.

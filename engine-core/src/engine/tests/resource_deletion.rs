@@ -1876,3 +1876,35 @@ fn delete_history_intent_through_the_command_for_every_kind() {
         );
     }
 }
+
+/// #2432: the deciding `DeleteResource` of an attempt committed on partition
+/// 0 (for example by a new leader, after the owner lost the outcome) BEFORE
+/// the owner's abort of the same attempt. A missing local tombstone on the
+/// owner is not proof the decision failed, so the owner settles through the
+/// log: the abort, ordered after the decision, finds the tombstone and
+/// releases nothing. It neither emits a fence change nor queues a
+/// release-only entry; every other partition stays owed the deletion copy
+/// (the tombstone), so no fence is lifted without the deletion.
+#[test]
+fn abort_ordered_after_a_committed_decision_releases_nothing() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
+    assert_eq!(queued(&decided), vec![(1, attempt, true), (2, attempt, true)]);
+
+    let abort = fence_attempt(&mut engine, v1, true, attempt).unwrap();
+    assert!(abort.is_empty(), "the decision won: {abort:?}");
+    for target in 1..3 {
+        let owed = engine.state().deletion_release_owed(v1, target);
+        assert!(
+            owed.is_some_and(|e| e.tombstone),
+            "target {target} is still owed the tombstone: {owed:?}"
+        );
+    }
+    // The legacy, attempt-less abort form is refused the same way.
+    assert!(fence(&mut engine, v1, true).unwrap().is_empty());
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+}

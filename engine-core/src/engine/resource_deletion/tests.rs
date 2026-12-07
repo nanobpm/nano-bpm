@@ -357,3 +357,39 @@ fn records_cleanup_intent_per_kind() {
         assert!(!records_cleanup_intent(k, false), "{k:?}");
     }
 }
+
+/// #2432: `release_step` is pinned to the inline decision it replaced
+/// (`!tombstoned && release_emits(..)`, then `queues_releases(..)`) over every
+/// small input, and a tombstoned partition never releases: a release ordered
+/// after the deciding entry cannot lift a fence without the deletion.
+#[test]
+fn release_step_matches_the_legacy_decision_and_the_tombstone_wins() {
+    let helds = [None, Some(0), Some(1), Some(2), Some(3)];
+    for partition in 0..3u64 {
+        for tombstoned in [false, true] {
+            for held in helds {
+                for released in 0..4u64 {
+                    for attempt in 0..4u64 {
+                        let step = release_step(partition, tombstoned, held, released, attempt);
+                        let legacy_emits =
+                            !tombstoned && release_emits(held, released, attempt);
+                        let expected = if tombstoned {
+                            ReleaseStep::Decided
+                        } else if !legacy_emits {
+                            ReleaseStep::NoOp
+                        } else if queues_releases(partition, attempt) {
+                            ReleaseStep::ReleaseAndQueue
+                        } else {
+                            ReleaseStep::Release
+                        };
+                        assert_eq!(step, expected, "{partition} {tombstoned} {held:?} {released} {attempt}");
+                        let releases =
+                            matches!(step, ReleaseStep::Release | ReleaseStep::ReleaseAndQueue);
+                        assert_eq!(releases, legacy_emits);
+                        assert!(!(tombstoned && releases));
+                    }
+                }
+            }
+        }
+    }
+}
