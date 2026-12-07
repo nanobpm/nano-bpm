@@ -6755,9 +6755,12 @@ async fn redeploy_pilot(state: &AppState, doc: pilot::PilotDoc) -> axum::respons
 
 /// Query for the production live-source baseline path.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProductionQuery {
     /// Which process to baseline. When absent, the busiest sampled process is used.
+    /// Accepts `process_id` too (#755): an ignored spelling silently
+    /// baselined a different process.
+    #[serde(alias = "process_id")]
     process_id: Option<String>,
     /// How many recent trace summaries to scan.
     limit: Option<usize>,
@@ -6766,9 +6769,12 @@ struct ProductionQuery {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClusterQuery {
     /// Which process to summarize. When absent, the busiest sampled process is used.
+    /// Accepts `process_id` too (#755): an ignored spelling silently
+    /// baselined a different process.
+    #[serde(alias = "process_id")]
     process_id: Option<String>,
     /// How many recent trace summaries to scan (per node).
     limit: Option<usize>,
@@ -6776,6 +6782,7 @@ struct ClusterQuery {
     sample: Option<usize>,
     /// When set, attach the regime-(b) queueing model's per-job-type staffing
     /// recommendation that holds this p99 queue-wait (ms).
+    #[serde(alias = "target_p99_ms")]
     target_p99_ms: Option<u64>,
 }
 
@@ -7885,5 +7892,54 @@ mod access_router_tests {
         .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod harness_query_tests {
+    //! #755: the harness query structs must honour both spellings of
+    //! `processId` and reject unknown params, so a misspelled parameter
+    //! fails loudly instead of silently baselining a different process.
+    use axum::extract::Query;
+    use axum::http::Uri;
+
+    use super::{ClusterQuery, ProductionQuery};
+
+    fn production(q: &str) -> Result<ProductionQuery, String> {
+        let uri: Uri = format!("/p?{q}").parse().map_err(|e| format!("{e}"))?;
+        Query::<ProductionQuery>::try_from_uri(&uri)
+            .map(|Query(v)| v)
+            .map_err(|e| e.to_string())
+    }
+
+    fn cluster(q: &str) -> Result<ClusterQuery, String> {
+        let uri: Uri = format!("/c?{q}").parse().map_err(|e| format!("{e}"))?;
+        Query::<ClusterQuery>::try_from_uri(&uri)
+            .map(|Query(v)| v)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn production_accepts_both_process_id_spellings() {
+        for q in ["process_id=retro&limit=3", "processId=retro&sample=2"] {
+            let parsed = production(q).unwrap();
+            assert_eq!(parsed.process_id.as_deref(), Some("retro"), "{q}");
+        }
+    }
+
+    #[test]
+    fn cluster_accepts_both_spellings() {
+        let a = cluster("process_id=retro&target_p99_ms=5").unwrap();
+        assert_eq!(a.process_id.as_deref(), Some("retro"));
+        assert_eq!(a.target_p99_ms, Some(5));
+        let b = cluster("processId=retro&targetP99Ms=5").unwrap();
+        assert_eq!(b.process_id.as_deref(), Some("retro"));
+        assert_eq!(b.target_p99_ms, Some(5));
+    }
+
+    #[test]
+    fn unknown_params_are_rejected() {
+        assert!(production("proces_id=retro").is_err());
+        assert!(cluster("procesId=retro").is_err());
     }
 }
