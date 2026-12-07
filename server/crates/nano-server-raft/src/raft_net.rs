@@ -902,7 +902,8 @@ impl RaftTransport for PeerTransport {
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_EVENT_GATEWAY_RUNTIME,
+        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -1016,6 +1017,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 // #2387: a staged install batch (entry version 3) is
                 // published at once by a pre-staging replica, so it never
                 // ships to a peer that does not advertise staging.
+                // #2423: a marker-published staged batch needs the commit
+                // marker, which a staging-only replica cannot decode.
+                Command::InstallDeployment { stage, .. } if stage.is_marked() => {
+                    FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER
+                }
                 Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
@@ -1417,6 +1423,16 @@ mod codec_tests {
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
                 "{stage:?}"
+            );
+            // #2423: its marker-published twin needs the commit marker.
+            let marked = stage.with_marker(true);
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage: marked,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER],
+                "{marked:?}"
             );
         }
         assert!(
