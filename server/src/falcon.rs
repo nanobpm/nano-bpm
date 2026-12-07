@@ -1101,8 +1101,7 @@ async fn reader_loop(
                 if let Some(p) = principal
                     && !crate::security_gate::authorize_frame(p, &frame)
                 {
-                    crate::metrics::record_stream_frame("rejected_forbidden");
-                    conn.send(reject_frame(&frame, "forbidden"));
+                    refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
                 handle_client_frame(server, registry, conn, default_worker, frame, channel).await;
@@ -3057,6 +3056,27 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// metering it grants only as many tokens as the completion drain has returned,
 /// so intake self-limits to the sustainable rate; otherwise it grants the full
 /// request.
+/// Refuses a frame the session principal is not authorized for.
+///
+/// A refused `CreateInstance` is still metered like every other refusal path:
+/// the client spent a submission credit to send it, so the credit is consumed
+/// and handed back. Otherwise a principal without create rights would drain
+/// the client's window with denied creates, and its later creates would hang
+/// waiting for credits instead of getting their `403`.
+fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
+    crate::metrics::record_stream_frame("rejected_forbidden");
+    if matches!(frame, ClientFrame::CreateInstance { .. })
+        && consume_submission_credit(
+            &conn.submission_outstanding,
+            conn.limits.enforce_submission_window,
+        )
+        .is_some()
+    {
+        grant_submission_credit_if_clear(server, conn, 1);
+    }
+    conn.send(reject_frame(frame, "forbidden"));
+}
+
 fn grant_submission_credit_if_clear(server: &ServerImpl, conn: &Arc<Connection>, n: i64) {
     if n <= 0 || server.create_admission_blocked() {
         return;
@@ -5471,6 +5491,40 @@ mod limits_tests {
             0,
             "refusal does not consume"
         );
+    }
+
+    #[tokio::test]
+    async fn forbidden_creates_hand_their_credit_back() {
+        // One-credit window: every denied create must replenish the credit,
+        // or the next create hangs instead of getting its 403.
+        let server = ServerImpl::default();
+        let (conn, mut rx) = conn_with(limits(4), 1);
+        conn.submission_outstanding.store(1, Ordering::Relaxed);
+        let create = ClientFrame::CreateInstance {
+            corr: 7,
+            process_definition_id: Some("p".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+        };
+        for _ in 0..3 {
+            refuse_forbidden_frame(&server, &conn, &create);
+            assert!(matches!(
+                rx.try_recv().ok(),
+                Some(ServerFrame::SubmissionCredits { n: 1 })
+            ));
+            assert_eq!(status(rx.try_recv().ok()), 403);
+            assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 1);
+        }
+        // A non-create frame spends no credit, so none is handed back.
+        refuse_forbidden_frame(&server, &conn, &ClientFrame::Heartbeat);
+        assert!(!matches!(
+            rx.try_recv().ok(),
+            Some(ServerFrame::SubmissionCredits { .. })
+        ));
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

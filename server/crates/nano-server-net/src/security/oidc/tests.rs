@@ -1066,10 +1066,27 @@ fn claims_routes_without_verifying() {
     for (h, expect) in [(&mine, true), (&other, false), (&opaque, false)] {
         let parts = RequestParts::new(h, None, "/", None);
         assert_eq!(p.claims(&parts), expect);
+        // A claimed token may block on the key cache or a JWKS fetch, so it
+        // must take the gate's bounded admission path.
+        assert_eq!(p.is_expensive(&parts), expect);
     }
     assert_eq!(src.hits(), 0, "claims must not verify");
     for (h, expect) in [(&mine, true), (&other, false), (&opaque, false)] {
         let parts = RequestParts::new(h, None, "/", None);
         assert_eq!(p.authenticate(&parts).is_some(), expect);
     }
+}
+
+/// The gate runs expensive checks on the blocking pool; verifying a claimed
+/// token there (where the key fetch's `block_in_place` runs) must work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_tokens_verify_on_the_blocking_pool() {
+    let key = Key::new("k1");
+    let (p, src) = one_issuer(&key);
+    let tok = key.sign(&claims(ISS_A));
+    let r = tokio::task::spawn_blocking(move || p.authenticate_token(&tok))
+        .await
+        .unwrap();
+    assert!(matches!(r, Some(Ok(_))), "{r:?}");
+    assert_eq!(src.hits(), 1);
 }

@@ -647,6 +647,13 @@ impl AuthProvider for OidcProvider {
         req.bearer().is_some_and(|t| self.issuer_for(t).is_some())
     }
 
+    /// A claimed token may wait on the issuer's key-cache lock or a JWKS
+    /// fetch, so it goes through the gate's bounded admission (semaphore and
+    /// 503 load shedding) instead of tying up async workers.
+    fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
+        self.claims(req)
+    }
+
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         self.authenticate_token(req.bearer()?)
     }
