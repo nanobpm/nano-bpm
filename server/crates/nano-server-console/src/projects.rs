@@ -5126,8 +5126,11 @@ async fn run_data_op_inner(
     }
     // #2369: containment applies only to sqlite targets; non-sqlite targets
     // route to the toolkit unchanged, and a mixed-driver op fails closed.
-    let contained = is_urban
-        && sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
+    // The opt-in is checked independently of `is_urban`: with the global env
+    // opt-in a manifest-less project would otherwise skip validation and the
+    // embedded SDK could contain to a PARENT manifest's database. Without a
+    // local manifest `contained_op_decision` fails closed ("cannot be read").
+    let contained = sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
         && contained_op_decision(&dir, &request).map_err(DataError::Gateway)?;
     if contained {
         pin_contained_source(&dir, &mut request);
@@ -13635,6 +13638,35 @@ mod tests {
             contained_op_decision(&parent, &serde_json::json!({"op":"tables"})),
             Ok(true)
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serialises on the shared PROJECTS_DIR env
+    async fn run_data_op_refuses_manifestless_child_under_env_containment() {
+        // #2369: with the global env opt-in, a project without its own
+        // nano.app.json beneath a valid parent manifest must be refused, not
+        // routed to the embedded SDK (which would contain to the parent db).
+        let _g = lock();
+        let root = temp_root();
+        std::fs::write(
+            root.join("nano.app.json"),
+            r#"{"data":{"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        let name = "manifestless-child";
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        // SAFETY: serialised by `lock()`; restored below.
+        unsafe { std::env::set_var("NANOBPM_SQLITE_CONTAINED", "1") };
+        let res = run_data_op(name, serde_json::json!({ "op": "tables" })).await;
+        unsafe { std::env::remove_var("NANOBPM_SQLITE_CONTAINED") };
+        match res {
+            Err(DataError::Gateway(msg)) => {
+                assert!(msg.contains("cannot be read"), "{msg}");
+                assert!(!msg.contains("parent.db"), "{msg}");
+            }
+            other => panic!("expected containment refusal, got {other:?}"),
+        }
     }
 
     #[test]
