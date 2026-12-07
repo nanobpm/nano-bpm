@@ -1951,7 +1951,7 @@ fn heal_package_json_npm_deps(dir: &Path) -> std::io::Result<()> {
     if added {
         let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
         out.push('\n');
-        std::fs::write(&pkg_path, out)?;
+        publish_atomic(&pkg_path, out)?;
     }
     Ok(())
 }
@@ -3510,35 +3510,132 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     let dir = project_dir(name).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid project name")
     })?;
+    ensure_project_sdk_in(name, &dir)
+}
+
+/// Publish `body` at `path` so a concurrent reader (a gateway child importing
+/// the SDK while another request re-materialises it, issue #2369) only ever
+/// sees the old or the new complete file, never a truncated one: unchanged
+/// content is left untouched, otherwise the bytes go to a unique sibling temp
+/// file that is atomically renamed over `path`.
+fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    publish_atomic_seq(path.as_ref(), body.as_ref(), &mut || {
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    })
+}
+
+/// Maximum extra temp names [`publish_atomic`] tries after a collision.
+const PUBLISH_TMP_RETRIES: u32 = 16;
+
+/// [`publish_atomic`] with an injectable temp-name sequence, so tests can
+/// predict the exact temp names deterministically.
+fn publish_atomic_seq(
+    path: &Path,
+    body: &[u8],
+    next_seq: &mut dyn FnMut() -> u64,
+) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|cur| cur == body) {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Exclusively create the temp file (`create_new` = O_CREAT|O_EXCL, which
+    // never follows a pre-existing symlink), retrying on a name collision, and
+    // only ever clean up a file this call created.
+    // Read the replaced file's permissions first: when one exists, the temp
+    // file is created owner-only (0600 on Unix) and narrowed/widened to those
+    // permissions *before* any content is written, so a private file's new
+    // contents are never readable by others, even transiently (a reader that
+    // opened a wider temp file could not be revoked). A brand-new file keeps
+    // the process's default create mode.
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut attempts = 0u32;
+    let (tmp, mut file) = loop {
+        let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), next_seq()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if existing_perms.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < PUBLISH_TMP_RETRIES =>
+            {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // Carry the replaced file's permissions over before writing, so the rename
+    // never widens access to a file the owner had made private.
+    let res = {
+        use std::io::Write;
+        match existing_perms {
+            Some(perms) => file.set_permissions(perms),
+            None => Ok(()),
+        }
+        .and_then(|()| file.write_all(body))
+        .and_then(|()| file.sync_all())
+    };
+    drop(file);
+    let res = res.and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// [`ensure_project_sdk`] into an already-resolved (pinned) project directory.
+/// Never recreates the project itself (issue #2369): a directory deleted before
+/// materialisation fails with `NotFound` instead of being resurrected by
+/// `create_dir_all`.
+fn ensure_project_sdk_in(name: &str, dir: &Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "project directory no longer exists",
+        ));
+    }
     let nano = dir.join(GEN_DIR);
     std::fs::create_dir_all(&nano)?;
-    std::fs::write(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
-    std::fs::write(nano.join("app-pages.ts"), APP_PAGES_TS)?;
-    std::fs::write(nano.join("data-cli.ts"), DATA_CLI_TS)?;
-    std::fs::write(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
+    publish_atomic(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
+    publish_atomic(nano.join("app-pages.ts"), APP_PAGES_TS)?;
+    publish_atomic(nano.join("data-cli.ts"), DATA_CLI_TS)?;
+    publish_atomic(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
     // Seed the typed data-object accessor only when absent, so a reified,
     // per-table `domain.ts` (written by the `domaintypes` op) is not clobbered by
     // SDK re-materialisation (ADR 0029 §6).
     let domain_ts = nano.join("domain.ts");
     if !domain_ts.exists() {
-        std::fs::write(&domain_ts, DOMAIN_TS_STUB)?;
+        publish_atomic(&domain_ts, DOMAIN_TS_STUB)?;
     }
     // The typed `defineWorker` wrapper (ADR 0033 §3) is static — write it every
     // run like the rest of the SDK. Its IO map (`worker-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `domain.ts`) so the
     // wrapper's type import resolves before the first reification.
-    std::fs::write(nano.join("workers.ts"), WORKERS_TS)?;
+    publish_atomic(nano.join("workers.ts"), WORKERS_TS)?;
     let workers_dts = nano.join("worker-io.d.ts");
     if !workers_dts.exists() {
-        std::fs::write(&workers_dts, WORKERS_DTS_STUB)?;
+        publish_atomic(&workers_dts, WORKERS_DTS_STUB)?;
     }
     // The typed `publishMessage` wrapper (ADR 0040 slice 2) is static — write it
     // every run; its payload map (`message-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `worker-io.d.ts`).
-    std::fs::write(nano.join("messages.ts"), MESSAGES_TS)?;
+    publish_atomic(nano.join("messages.ts"), MESSAGES_TS)?;
     let messages_dts = nano.join("message-io.d.ts");
     if !messages_dts.exists() {
-        std::fs::write(&messages_dts, MESSAGES_DTS_STUB)?;
+        publish_atomic(&messages_dts, MESSAGES_DTS_STUB)?;
     }
     // The start-payload map (`start-io.d.ts`: the none start events' input
     // envelopes, keyed by process) is reified by the `domaintypes` op; seed it
@@ -3546,32 +3643,32 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     // before the first reification.
     let starts_dts = nano.join("start-io.d.ts");
     if !starts_dts.exists() {
-        std::fs::write(&starts_dts, STARTS_DTS_STUB)?;
+        publish_atomic(&starts_dts, STARTS_DTS_STUB)?;
     }
     // The typed model-metadata accessor (`@nanobpm/meta`, ADR 0040 §5) is reified by
     // the `domaintypes` op; seed it only when absent (mirrors `domain.ts`) so the
     // `meta()` import resolves before the first reification.
     let meta_ts = nano.join("meta.ts");
     if !meta_ts.exists() {
-        std::fs::write(&meta_ts, META_TS_STUB)?;
+        publish_atomic(&meta_ts, META_TS_STUB)?;
     }
-    std::fs::write(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
-    std::fs::write(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
-    std::fs::write(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
-    std::fs::write(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
+    publish_atomic(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
+    publish_atomic(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
+    publish_atomic(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
+    publish_atomic(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
     // Seed the standard-tooling config (VS Code / `tsc`) and the Node-first
     // project manifest for projects scaffolded before these existed. Seed-once so
     // a maker's own `tsconfig.json`/`package.json` edits (extra deps, options)
     // survive SDK re-materialisation.
     let tsconfig = dir.join("tsconfig.json");
     if !tsconfig.exists() {
-        std::fs::write(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
+        publish_atomic(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
     }
     let package_json = dir.join("package.json");
     if !package_json.exists() {
-        std::fs::write(
+        publish_atomic(
             &package_json,
-            project_package_json(name, &required_npm_deps(&dir)),
+            project_package_json(name, &required_npm_deps(dir)),
         )?;
     }
     // Heal projects scaffolded before deps were derived from `node.json`: add any
@@ -3579,7 +3676,7 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     // materialises it and the Node fallback loader resolves the stripped `npm:`
     // specifier (issue #437). Additive + no-op when already covered — this runs
     // on every project build, so a pre-existing broken project self-heals.
-    heal_package_json_npm_deps(&dir)?;
+    heal_package_json_npm_deps(dir)?;
     Ok(())
 }
 
@@ -4096,11 +4193,250 @@ enum DataGatewayPath {
 /// legacy app always keeps the embedded gateway. `urban_data_available` folds
 /// both "an `urban` resolves" and "it carries the `data` op" (probed at the call
 /// site via [`super::urban::urban_supports_data`]).
-fn data_gateway_path(is_urban: bool, urban_data_available: bool) -> DataGatewayPath {
-    match (is_urban, urban_data_available) {
-        (true, true) => DataGatewayPath::UrbanData,
+///
+/// `sqlite_contained` (issue #2369): when the project opted into sqlite path
+/// containment, the request always takes the embedded gateway, which enforces
+/// it (`data_sdk.ts` `sqlitePath`). The shared toolkit's `urban data --serve`
+/// does not enforce containment, so delegating to it would fail open.
+fn data_gateway_path(
+    is_urban: bool,
+    urban_data_available: bool,
+    sqlite_contained: bool,
+) -> DataGatewayPath {
+    match (is_urban, urban_data_available, sqlite_contained) {
+        (true, true, false) => DataGatewayPath::UrbanData,
         _ => DataGatewayPath::Embedded,
     }
+}
+
+/// Migration ops the embedded gateway refuses for a contained Urban project
+/// (issue #2369). `data-cli.ts` keeps its own `_nano_migrations` ledger, while
+/// an Urban app's runtime records migrations in `_urban_migrations`; serving
+/// these ops would report applied migrations as pending and could re-run them
+/// (one DB, two ledgers — #673). Fail closed until the embedded gateway reads
+/// the Urban ledger.
+fn contained_urban_op_rejection(is_urban: bool, contained: bool, op: &str) -> Option<&'static str> {
+    if is_urban && contained && matches!(op, "migrate" | "migrations") {
+        Some(
+            "migrations are not available from the console for a sqlite-contained Urban app: \
+             they are owned by the Urban runtime (`urban run`) and its `_urban_migrations` ledger",
+        )
+    } else {
+        None
+    }
+}
+
+/// Contained Urban `domaintypes` is a dry run (issue #2369): the embedded
+/// gateway reifies from the *live* schema, which on a fresh database with
+/// unapplied Urban migrations lacks the app's tables, so writing would clobber
+/// the Urban-generated artifacts (dropping table accessors). Artifact
+/// generation for an Urban app belongs to [`gen_via_urban`]; the embedded path
+/// only answers with the reified output (`write:false`), matching the toolkit
+/// gateway's default. Returns whether the request was rewritten.
+fn force_contained_urban_dry_run(
+    is_urban: bool,
+    contained: bool,
+    request: &mut serde_json::Value,
+) -> bool {
+    if !(is_urban && contained) {
+        return false;
+    }
+    match request.as_object_mut() {
+        Some(obj) if obj.get("op").and_then(|v| v.as_str()) == Some("domaintypes") => {
+            obj.insert("write".to_string(), serde_json::Value::Bool(false));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What sqlite containment means for one datasource op's target sources
+/// (issue #2369, operator decision on https://github.com/nanobpm/nano-bpm/pull/2574).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+enum ContainedTargets {
+    /// Every target is sqlite (or there is none to classify): contained, so the
+    /// embedded gateway, which enforces containment, serves it.
+    Sqlite,
+    /// No target is sqlite (e.g. Postgres): containment does not apply, so the
+    /// op routes as in legacy mode (the toolkit, unchanged).
+    NonSqlite,
+    /// The targets mix sqlite and non-sqlite sources: refused (fail closed).
+    Mixed,
+}
+
+/// Pure kernel: classify an op's targets from one `is_sqlite` flag per target.
+fn classify_contained_targets(is_sqlite: &[bool]) -> ContainedTargets {
+    let mut sqlite = 0usize;
+    let mut i = 0usize;
+    while i < is_sqlite.len() {
+        if is_sqlite[i] {
+            sqlite = sqlite.saturating_add(1);
+        }
+        i += 1;
+    }
+    if sqlite == is_sqlite.len() {
+        ContainedTargets::Sqlite
+    } else if sqlite == 0 {
+        ContainedTargets::NonSqlite
+    } else {
+        ContainedTargets::Mixed
+    }
+}
+
+/// Collector: the `(name, driver)` of every source `request` targets, with the
+/// driver resolved as the runtime resolves it (`resolve_env_template`). The
+/// `domaintypes` op spans every declared source; any other op targets
+/// `request.source`, else `data.default`; with neither, every source is
+/// returned (fail closed, see below). A target the manifest does not declare is omitted:
+/// the embedded gateway reports it.
+///
+/// An unreadable or malformed `nano.app.json` is an `Err` (fail closed): treating
+/// it as "no targets" would classify the op as sqlite and dispatch it to the
+/// embedded gateway, whose manifest lookup skips the malformed file and can
+/// select a PARENT manifest, so containment would admit the parent's database.
+fn contained_op_targets(
+    dir: &Path,
+    request: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
+    let path = dir.join("nano.app.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} cannot be read: {e}",
+            path.display()
+        )
+    })?;
+    let manifest = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: {e}",
+            path.display()
+        )
+    })?;
+    // The SDK's manifest lookup throws on a non-object root (`null`, an array,
+    // a scalar) and falls through to a parent manifest, exactly like a parse
+    // error, so any non-object root is malformed here too (fail closed).
+    if !manifest.is_object() {
+        return Err(format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: \
+             the manifest root is not a JSON object",
+            path.display()
+        ));
+    }
+    let Some(data) = manifest.get("data") else {
+        return Ok(Vec::new());
+    };
+    let Some(sources) = data.get("sources").and_then(|s| s.as_object()) else {
+        return Ok(Vec::new());
+    };
+    // `sources` is metadata-only: it opens no database, so there is nothing to
+    // contain or refuse, and the Data panel needs it to list every source.
+    if request.get("op").and_then(|v| v.as_str()) == Some("sources") {
+        return Ok(Vec::new());
+    }
+    let driver_of = |raw: &serde_json::Value| match raw.get("driver") {
+        Some(serde_json::Value::String(d)) => resolve_env_template(d),
+        _ => String::new(),
+    };
+    let explicit = contained_explicit_source(data, request);
+    let explicit = explicit.as_deref();
+    // With no explicit target the runtime opens the manifest's FIRST source
+    // (insertion order), but `serde_json::Map` here iterates alphabetically, so
+    // "first" cannot be recovered faithfully. Fail closed: classify over every
+    // source, so a mixed-driver manifest is refused instead of misrouted, and a
+    // uniform one is classified correctly whichever source the runtime picks.
+    if explicit.is_none() || request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
+        return Ok(sources
+            .iter()
+            .map(|(name, raw)| (name.clone(), driver_of(raw)))
+            .collect());
+    }
+    Ok(explicit
+        .and_then(|n| {
+            sources
+                .get(n)
+                .map(|raw| vec![(n.to_string(), driver_of(raw))])
+        })
+        .unwrap_or_default())
+}
+
+/// The op's explicit target: `request.source`, else `data.default` resolved as
+/// the toolkit's loader resolves it (`resolve_env_template`). Empty is none.
+fn contained_explicit_source(
+    data: &serde_json::Value,
+    request: &serde_json::Value,
+) -> Option<String> {
+    let raw = match request.get("source").and_then(|v| v.as_str()) {
+        Some(s) => s.to_string(),
+        None => resolve_env_template(data.get("default").and_then(|v| v.as_str())?),
+    };
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// For an op routed to the embedded gateway: pin the resolved default source
+/// into `request.source`, so the gateway opens exactly the source routing
+/// classified (the embedded SDK keeps the raw, unexpanded `data.default`).
+fn pin_contained_source(dir: &Path, request: &mut serde_json::Value) {
+    let op = request.get("op").and_then(|v| v.as_str());
+    if matches!(op, Some("sources") | Some("domaintypes")) || request.get("source").is_some() {
+        return;
+    }
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(data) = manifest.as_ref().and_then(|m| m.get("data")) else {
+        return;
+    };
+    if let (Some(src), Some(obj)) = (
+        contained_explicit_source(data, request),
+        request.as_object_mut(),
+    ) {
+        obj.insert("source".to_string(), serde_json::Value::String(src));
+    }
+}
+
+/// Decide whether a contained project's op is contained (`Ok(true)`), routes
+/// as legacy (`Ok(false)`), or is refused because its sources mix sqlite and
+/// non-sqlite drivers (`Err`, naming the op and every source with its driver).
+fn contained_op_decision(dir: &Path, request: &serde_json::Value) -> Result<bool, String> {
+    let targets = contained_op_targets(dir, request)?;
+    let flags: Vec<bool> = targets.iter().map(|(_, d)| d == "sqlite").collect();
+    match classify_contained_targets(&flags) {
+        ContainedTargets::Sqlite => Ok(true),
+        ContainedTargets::NonSqlite => Ok(false),
+        ContainedTargets::Mixed => {
+            let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let list: Vec<String> = targets.iter().map(|(n, d)| format!("{n} ({d})")).collect();
+            Err(format!(
+                "datasource op \"{op}\" refused: sqlite path containment is on and its sources \
+                 mix sqlite and non-sqlite drivers: {}. Split the op per source or turn \
+                 containment off (nano.app.json data.sqliteContained / NANOBPM_SQLITE_CONTAINED)",
+                list.join(", ")
+            ))
+        }
+    }
+}
+
+/// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
+/// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
+/// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
+/// contained here; the embedded gateway reports the manifest error itself.
+fn sqlite_contained_requested(dir: &Path, env: impl Fn(&str) -> Option<String>) -> bool {
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if manifest
+        .as_ref()
+        .and_then(|m| m.pointer("/data/sqliteContained"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let v = env("NANOBPM_SQLITE_CONTAINED")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(v.as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Drive one datasource op through an already-configured gateway subprocess: pipe
@@ -4180,28 +4516,48 @@ fn gateway_output_parse_error(err: &serde_json::Error, raw_len: usize, trimmed: 
     )
 }
 
+// Only the `cfg(unix)` gateway tests call this; gating it the same way keeps the
+// Windows clippy entry free of dead code.
+#[cfg(all(test, unix))]
 async fn pipe_data_gateway(
     cmd: Command,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, DataError> {
-    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request).await
+    pipe_data_gateway_limited(data_gateway_limiter(), cmd, request, || Some(())).await
 }
 
 /// [`pipe_data_gateway`] against an explicit [`DataGatewayLimiter`]: the child
 /// is spawned only while holding a slot, and the slot is held until the child
 /// has exited (`wait`), so at most `concurrency` gateway processes are ever
 /// alive at once (#1329).
-async fn pipe_data_gateway_limited(
+///
+/// `still_valid` is rechecked after the admission waits and immediately
+/// before spawning (issue #2369): a project deleted/renamed while this request
+/// was queued fails with [`DataError::NoProject`] and spawns nothing.
+async fn pipe_data_gateway_limited<G: Send + 'static>(
     limiter: &DataGatewayLimiter,
     mut cmd: Command,
     request: &serde_json::Value,
+    admit: impl Fn() -> Option<G>,
 ) -> Result<serde_json::Value, DataError> {
+    // Cheap pre-admission check; the returned hold is dropped at once so a
+    // request queued for a slot does not stall a project retirement.
+    if admit().is_none() {
+        return Err(DataError::NoProject);
+    }
     let _permit = limiter.acquire().await?;
     // Idle resident serve workers count against the same live-process budget.
     urban_data_worker::enforce_resident_budget(limiter);
     tokio::time::timeout(limiter.timeout, limiter.await_teardown_capacity())
         .await
         .map_err(|_| limiter.busy())?;
+    // Re-admit after the async waits and keep the hold until the child has
+    // exited (issue #2369): for a leased project it registers this op with the
+    // project's worker slot, so a delete/rename drains (or fails closed on)
+    // this in-flight gateway instead of moving the directory under it.
+    let Some(hold) = admit() else {
+        return Err(DataError::NoProject);
+    };
 
     cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
@@ -4216,10 +4572,22 @@ async fn pipe_data_gateway_limited(
 
     let body = serde_json::to_vec(request)
         .map_err(|e| DataError::Gateway(format!("serialize request: {e}")))?;
-    let mut child = cmd
+    let spawned = cmd
         .spawn()
         .map_err(|e| DataError::Gateway(format!("spawn data gateway: {e}")))?;
-    // Declared after `_permit`, so on cancellation (this future dropped) the
+    // The child and its lifecycle hold travel together (issue #2369): the
+    // hold is released only once the child is confirmed exited, even when
+    // this future is cancelled or the bounded reap below gives up — see
+    // [`HeldGatewayChild`].
+    let mut held = HeldGatewayChild {
+        child: Some(spawned),
+        hold: Some(hold),
+        limiter_reaping: limiter,
+    };
+    let Some(child) = held.child.as_mut() else {
+        return Err(DataError::Gateway("data gateway child missing".into()));
+    };
+    // Declared after `_permit` and `held`, so on cancellation (this future dropped) the
     // tree is SIGKILLed *before* the permit is released. On Windows the guard
     // also owns the `Child` and the permit through the blocking `taskkill /T`
     // wait, so the wrapper cannot be reaped by `kill_on_drop` before taskkill
@@ -4233,7 +4601,7 @@ async fn pipe_data_gateway_limited(
     // leader while still holding the permit.
     let res = tokio::time::timeout(
         limiter.timeout,
-        run_data_gateway_child(&mut child, stdin, stdout, stderr, body),
+        run_data_gateway_child(child, stdin, stdout, stderr, body),
     )
     .await;
     let out = match res {
@@ -4246,13 +4614,13 @@ async fn pipe_data_gateway_limited(
             // stdin write error): the child may still be running, so kill the
             // whole tree and wait for the leader before releasing the slot —
             // the same cleanup the timeout arm performs.
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(e);
         }
         Err(_) => {
-            tree.kill(&mut child, &_permit).await;
-            reap_gateway_bounded(&mut child, GATEWAY_REAP_GRACE).await;
+            tree.kill(child, &_permit).await;
+            reap_gateway_bounded(child, GATEWAY_REAP_GRACE).await;
             return Err(DataError::Gateway(format!(
                 "data gateway timed out after {:?}",
                 limiter.timeout
@@ -4260,6 +4628,104 @@ async fn pipe_data_gateway_limited(
         }
     };
     parse_data_gateway_output(out)
+}
+
+/// Owns a spawned gateway child together with its project lifecycle hold
+/// (issue #2369). Dropping it while the child may still be alive — the caller
+/// was cancelled, or a bounded reap gave up — moves both into a background
+/// reaper that keeps killing and waiting until the child has exited, and only
+/// then releases the hold. A project retirement draining the hold therefore
+/// never observes the op as finished while its child still runs (it fails
+/// closed instead), on every platform: [`GatewayTreeGuard`]'s drop only
+/// signals the tree and never waits for exit.
+///
+/// The background reaper also carries a live-process accounting ticket
+/// ([`urban_data_worker::Reaping`]), taken before this value drops and
+/// therefore before the op's permit is released, so
+/// [`DataGatewayLimiter::await_teardown_capacity`] keeps counting a
+/// still-running child and never admits a replacement beyond `concurrency`.
+struct HeldGatewayChild<'a, G: Send + 'static> {
+    child: Option<tokio::process::Child>,
+    hold: Option<G>,
+    limiter_reaping: &'a DataGatewayLimiter,
+}
+
+impl<G: Send + 'static> Drop for HeldGatewayChild<'_, G> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Already reaped (the normal path): release the hold at once.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let hold = self.hold.take();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to wait on (shutdown): best-effort kill only.
+            let _ = child.start_kill();
+            return;
+        };
+        let ticket = urban_data_worker::Reaping::new(self.limiter_reaping);
+        rt.spawn(async move {
+            let _ticket = ticket;
+            // Windows: `taskkill /T` must finish walking the descendant tree
+            // BEFORE the wrapper is terminated, or the descendants are
+            // reparented out from under it (see `GatewayTreeGuard::kill`).
+            // The guard's cancellation `Drop` only fires taskkill async, so
+            // the owning reaper awaits its own tree kill first.
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                })
+                .await;
+            }
+            loop {
+                let _ = child.start_kill();
+                let outcome = tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait()).await;
+                if reap_confirmed_exit(&outcome) {
+                    break;
+                }
+                tracing::error!(
+                    pid = ?child.id(),
+                    "data gateway: child exit not confirmed after kill; keeping its project hold"
+                );
+                if matches!(outcome, Ok(Err(_))) {
+                    // A wait error returns at once: back off so the retry
+                    // loop never spins hot.
+                    tokio::time::sleep(GATEWAY_REAP_GRACE).await;
+                }
+            }
+            drop(hold);
+            drop(_ticket);
+        });
+    }
+}
+
+/// Whether a bounded `child.wait()` confirmed the child exited (#2369). Only
+/// `Ok(Ok(_))` proves exit; a timeout or a wait error must keep the project
+/// hold and the reaping ticket.
+fn reap_confirmed_exit<T, E, TO>(outcome: &Result<Result<T, E>, TO>) -> bool {
+    matches!(outcome, Ok(Ok(_)))
+}
+
+#[cfg(test)]
+mod reap_confirmed_exit_tests {
+    use super::reap_confirmed_exit;
+
+    #[test]
+    fn only_a_successful_wait_confirms_exit() {
+        let exited: Result<Result<i32, &str>, ()> = Ok(Ok(0));
+        let wait_failed: Result<Result<i32, &str>, ()> = Ok(Err("wait failed"));
+        let timed_out: Result<Result<i32, &str>, ()> = Err(());
+        assert!(reap_confirmed_exit(&exited));
+        assert!(!reap_confirmed_exit(&wait_failed));
+        assert!(!reap_confirmed_exit(&timed_out));
+    }
 }
 
 /// Kills a data gateway's whole process tree (group on Unix, `taskkill /T` on
@@ -4658,7 +5124,18 @@ async fn run_data_op_inner(
     if is_urban && !name_still_binds() {
         return Err(DataError::NoProject);
     }
-    match data_gateway_path(is_urban, urban.is_some()) {
+    // #2369: containment applies only to sqlite targets; non-sqlite targets
+    // route to the toolkit unchanged, and a mixed-driver op fails closed.
+    // The opt-in is checked independently of `is_urban`: with the global env
+    // opt-in a manifest-less project would otherwise skip validation and the
+    // embedded SDK could contain to a PARENT manifest's database. Without a
+    // local manifest `contained_op_decision` fails closed ("cannot be read").
+    let contained = sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
+        && contained_op_decision(&dir, &request).map_err(DataError::Gateway)?;
+    if contained {
+        pin_contained_source(&dir, &mut request);
+    }
+    match data_gateway_path(is_urban, urban.is_some(), contained) {
         DataGatewayPath::UrbanData => {
             let urban = urban.ok_or_else(|| {
                 DataError::Gateway(
@@ -4694,6 +5171,11 @@ async fn run_data_op_inner(
         }
         DataGatewayPath::Embedded => {}
     }
+    let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(msg) = contained_urban_op_rejection(is_urban, contained, op) {
+        return Err(DataError::Gateway(msg.to_string()));
+    }
+    force_contained_urban_dry_run(is_urban, contained, &mut request);
 
     // Embedded `data-cli.ts` (legacy-shaped project, or transitional Urban
     // fallback while the pack's toolkit is unresolved).
@@ -4704,14 +5186,39 @@ async fn run_data_op_inner(
     // specifiers resolve. Node has no capability sandbox; the gateway only
     // touches the project dir.
     let node = workers::usable_node().ok_or(DataError::NoRuntime)?;
-    ensure_project_sdk(project).map_err(|e| DataError::Gateway(format!("materialise SDK: {e}")))?;
+    // Materialise into the pinned directory under a checked lifecycle hold
+    // (issue #2369), so a delete/rename either drains this write or has already
+    // revoked the lease; the hold is dropped before admission waits.
+    {
+        let _hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(data_gateway_limiter()).ok_or(DataError::NoProject)?),
+            None => None,
+        };
+        if is_urban && !name_still_binds() {
+            return Err(DataError::NoProject);
+        }
+        ensure_project_sdk_in(project, &dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound if !dir.is_dir() => DataError::NoProject,
+            _ => DataError::Gateway(format!("materialise SDK: {e}")),
+        })?;
+    }
     let cli = dir.join(GEN_DIR).join("data-cli.ts");
 
     let mut c = Command::new(node);
     c.current_dir(&dir);
     node_fallback_command(&mut c, &dir.join(GEN_DIR).join("node-register.mjs"));
     c.arg(&cli);
-    pipe_data_gateway(c, &request).await
+    // Carry the lifecycle lease through admission (issue #2369): an alias
+    // deleted while this request waits for a slot must not run its op.
+    let limiter = data_gateway_limiter();
+    pipe_data_gateway_limited(limiter, c, &request, || {
+        let hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(limiter)?),
+            None => None,
+        };
+        (!is_urban || name_still_binds()).then_some(hold)
+    })
+    .await
 }
 
 /// Case-insensitive project-name collision guard, the server-side half of the
@@ -8039,7 +8546,7 @@ impl ProjectSupervisor {
         if files.is_empty() {
             return;
         }
-        let client = match reqwest::Client::builder()
+        let client = match nano_tls::reqwest_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
         {
@@ -8700,6 +9207,68 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering as AOrd};
 
     use super::*;
+
+    /// #2369: dropping a [`HeldGatewayChild`] whose child is still running
+    /// (the op was cancelled) must keep that child counted in the limiter's
+    /// live-process budget until it has exited, so
+    /// [`DataGatewayLimiter::await_teardown_capacity`] cannot admit a
+    /// replacement beyond `concurrency`; the project hold is released only
+    /// after exit, when the count returns to 0.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_gateway_child_drop_counts_reaping_until_child_exits() {
+        use futures_util::FutureExt as _;
+
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let hold = std::sync::Arc::new(());
+        drop(HeldGatewayChild {
+            child: Some(child),
+            hold: Some(hold.clone()),
+            limiter_reaping: &limiter,
+        });
+        // The ticket is taken synchronously in drop, before an op's permit
+        // could be released. On the current-thread runtime the reaper task
+        // has not run yet, so the child is certainly still alive here.
+        assert_eq!(limiter.reaping.count.load(Ordering::Acquire), 1);
+        assert_eq!(std::sync::Arc::strong_count(&hold), 2, "hold kept");
+        {
+            // One running op + one reaping child exceeds concurrency 1, so a
+            // replacement must not be admitted (single poll, no yield).
+            let _permit = limiter
+                .acquire()
+                .now_or_never()
+                .expect("ready")
+                .expect("permit");
+            assert!(
+                limiter.await_teardown_capacity().now_or_never().is_none(),
+                "a reaping gateway child must count against the live budget"
+            );
+        }
+        // The background reaper kills and waits; the count falls to 0 and the
+        // hold is released only then.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limiter.reaping.count.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reaping ticket never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&hold), 1, "hold released");
+        // With the child gone the budget admits the next op again.
+        let _permit = limiter.acquire().await.expect("permit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            limiter.await_teardown_capacity(),
+        )
+        .await
+        .expect("capacity after reap");
+    }
 
     /// `file_url_arg` yields a `file://` URL (never a raw path), so Node's ESM
     /// loader accepts it on Windows where a bare `C:\...` argument would be
@@ -12827,12 +13396,12 @@ mod tests {
         // the Data panel keeps working until the pack ships a `urban` with `data`
         // (slice c then removes the fallback).
         assert_eq!(
-            data_gateway_path(true, true),
+            data_gateway_path(true, true, false),
             DataGatewayPath::UrbanData,
             "urban app + toolkit → urban data"
         );
         assert_eq!(
-            data_gateway_path(true, false),
+            data_gateway_path(true, false, false),
             DataGatewayPath::Embedded,
             "urban app + no toolkit → transitional embedded fallback"
         );
@@ -12842,8 +13411,406 @@ mod tests {
     fn data_gateway_legacy_app_always_uses_embedded() {
         // A legacy-shaped project keeps the embedded gateway regardless of whether
         // an urban binary happens to be resolvable on the host.
-        assert_eq!(data_gateway_path(false, false), DataGatewayPath::Embedded);
-        assert_eq!(data_gateway_path(false, true), DataGatewayPath::Embedded);
+        assert_eq!(
+            data_gateway_path(false, false, false),
+            DataGatewayPath::Embedded
+        );
+        assert_eq!(
+            data_gateway_path(false, true, false),
+            DataGatewayPath::Embedded
+        );
+    }
+
+    #[test]
+    fn data_gateway_contained_project_never_delegates_to_urban() {
+        // #2369: `urban data --serve` does not enforce sqlite containment, so a
+        // contained project must take the embedded gateway that does.
+        for (u, a) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(data_gateway_path(u, a, true), DataGatewayPath::Embedded);
+        }
+    }
+
+    #[test]
+    fn contained_urban_rejects_migration_ops_only() {
+        // #2369: the embedded gateway's `_nano_migrations` ledger is not the
+        // Urban `_urban_migrations` ledger, so a contained Urban app must not
+        // list or apply migrations through it.
+        for op in ["migrate", "migrations"] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_some(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(true, false, op).is_none(),
+                "{op}"
+            );
+            assert!(
+                contained_urban_op_rejection(false, true, op).is_none(),
+                "{op}"
+            );
+        }
+        for op in [
+            "schema",
+            "query",
+            "exec",
+            "script",
+            "sources",
+            "domaintypes",
+            "",
+        ] {
+            assert!(
+                contained_urban_op_rejection(true, true, op).is_none(),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn contained_urban_domaintypes_is_forced_dry_run() {
+        // #2369: the embedded gateway must never overwrite Urban-generated
+        // artifacts from the live schema (compile/run call `domaintypes`
+        // without `write:false`).
+        for write in [None, Some(true), Some(false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            if let Some(w) = write {
+                req["write"] = serde_json::Value::Bool(w);
+            }
+            assert!(force_contained_urban_dry_run(true, true, &mut req));
+            assert_eq!(req["write"], serde_json::Value::Bool(false), "{write:?}");
+        }
+        for (u, c) in [(true, false), (false, true), (false, false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            assert!(!force_contained_urban_dry_run(u, c, &mut req));
+            assert!(req.get("write").is_none());
+        }
+        for op in ["schema", "query", "exec", "migrate", ""] {
+            let mut req = serde_json::json!({ "op": op });
+            assert!(!force_contained_urban_dry_run(true, true, &mut req));
+            assert!(req.get("write").is_none(), "{op}");
+        }
+    }
+
+    /// #2369: cancelling an in-flight gateway op must not release its
+    /// project lifecycle hold until the child has exited — otherwise a
+    /// retirement observes zero waiters and moves the directory under a
+    /// still-running writer. The probe hold records, when dropped, whether the
+    /// child's pid is still present (alive or an unreaped zombie).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_gateway_keeps_hold_until_child_exits() {
+        struct Probe {
+            pidfile: PathBuf,
+            alive_at_drop: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let pid: i32 = std::fs::read_to_string(&self.pidfile)
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                    .unwrap_or(0);
+                // SAFETY: signal 0 only probes for the pid's existence.
+                let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
+                *self.alive_at_drop.lock().unwrap() = Some(alive);
+            }
+        }
+        let dir = ext_app_dir("cancel-hold-2369");
+        let pidfile = dir.join("pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let alive_at_drop = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 30", pidfile.display()));
+        let (pf, ad) = (pidfile.clone(), alive_at_drop.clone());
+        let op = tokio::spawn(async move {
+            let limiter = DataGatewayLimiter::new(1, 0);
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                Some(Probe {
+                    pidfile: pf.clone(),
+                    alive_at_drop: ad.clone(),
+                })
+            })
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_to_string(&pidfile).map_or(true, |t| !t.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The pre-admission probe already dropped (recording `Some(false)`
+        // before the child existed); clear it so only the in-flight hold's
+        // drop is observed below.
+        *alive_at_drop.lock().unwrap() = None;
+        op.abort();
+        let _ = op.await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let alive = loop {
+            if let Some(a) = *alive_at_drop.lock().unwrap() {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "hold never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            !alive,
+            "hold released while the cancelled gateway child still existed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn limited_gateway_spawns_nothing_once_invalidated_during_admission() {
+        // #2369: a request queued for a slot must recheck its project lifecycle
+        // after admission; an alias deleted meanwhile spawns nothing.
+        let limiter = DataGatewayLimiter::new(1, 0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let marker = ext_app_dir("admission-2369").join("spawned");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("touch '{}'", marker.display()));
+        let r =
+            pipe_data_gateway_limited(&limiter, cmd, &serde_json::json!({"op":"schema"}), || {
+                // valid on entry, revoked by the post-admission recheck
+                (calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then_some(())
+            })
+            .await;
+        assert!(matches!(r, Err(DataError::NoProject)));
+        assert!(!marker.exists(), "gateway spawned after invalidation");
+    }
+
+    #[test]
+    fn classify_contained_targets_covers_every_mix() {
+        assert_eq!(classify_contained_targets(&[]), ContainedTargets::Sqlite);
+        assert_eq!(
+            classify_contained_targets(&[true, true]),
+            ContainedTargets::Sqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[false]),
+            ContainedTargets::NonSqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[true, false]),
+            ContainedTargets::Mixed
+        );
+        assert_eq!(
+            classify_contained_targets(&[false, true]),
+            ContainedTargets::Mixed
+        );
+    }
+
+    #[test]
+    fn contained_op_decision_fails_closed_on_unreadable_or_malformed_manifest() {
+        // #2369: with containment on, a malformed child manifest beneath a valid
+        // parent must be refused before dispatch, not classified as sqlite (the
+        // embedded gateway would skip it and contain to the PARENT's database).
+        let _g = lock();
+        let parent = temp_root();
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            parent.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        let env_on = |k: &str| (k == "NANOBPM_SQLITE_CONTAINED").then(|| "1".to_string());
+        // Unparseable and every parseable non-object root (the SDK throws on
+        // each and falls through to the parent manifest).
+        for body in ["{ not json", "null", "[]", "42", "\"s\"", "true"] {
+            std::fs::write(child.join("nano.app.json"), body).unwrap();
+            assert!(sqlite_contained_requested(&child, env_on));
+            for op in ["tables", "query", "domaintypes", "sources"] {
+                let req = serde_json::json!({"op": op, "source": "app"});
+                let err = contained_op_decision(&child, &req).unwrap_err();
+                assert!(err.contains("malformed"), "{body} {op}: {err}");
+                assert!(!err.contains("parent.db"), "{body} {op}: {err}");
+            }
+        }
+        // unreadable (absent) manifest: refused too
+        let empty = parent.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = contained_op_decision(&empty, &serde_json::json!({"op":"tables"})).unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        // the valid parent still classifies normally
+        assert_eq!(
+            contained_op_decision(&parent, &serde_json::json!({"op":"tables"})),
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serialises on the shared PROJECTS_DIR env
+    async fn run_data_op_refuses_manifestless_child_under_env_containment() {
+        // #2369: with the global env opt-in, a project without its own
+        // nano.app.json beneath a valid parent manifest must be refused, not
+        // routed to the embedded SDK (which would contain to the parent db).
+        let _g = lock();
+        let root = temp_root();
+        std::fs::write(
+            root.join("nano.app.json"),
+            r#"{"data":{"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        let name = "manifestless-child";
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        // SAFETY: serialised by `lock()`; restored below.
+        unsafe { std::env::set_var("NANOBPM_SQLITE_CONTAINED", "1") };
+        let res = run_data_op(name, serde_json::json!({ "op": "tables" })).await;
+        unsafe { std::env::remove_var("NANOBPM_SQLITE_CONTAINED") };
+        match res {
+            Err(DataError::Gateway(msg)) => {
+                assert!(msg.contains("cannot be read"), "{msg}");
+                assert!(!msg.contains("parent.db"), "{msg}");
+            }
+            other => panic!("expected containment refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contained_op_decision_sqlite_postgres_and_mixed() {
+        // #2369 operator decision: sqlite-only is contained, postgres-only is
+        // delegated unchanged, a domaintypes op mixing both is refused.
+        let _g = lock();
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./app.db"},
+                "wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        let req = |v: serde_json::Value| v;
+        // sqlite-only (explicit and default source)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"app"}))),
+            Ok(true)
+        );
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
+            Ok(true)
+        );
+        // postgres-only: delegated (not contained)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query","source":"wh"}))),
+            Ok(false)
+        );
+        // mixed domaintypes: rejected, naming the op and its sources
+        let err =
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))).unwrap_err();
+        assert!(err.contains("\"domaintypes\""), "{err}");
+        assert!(
+            err.contains("app (sqlite)") && err.contains("wh (postgres)"),
+            "{err}"
+        );
+        // postgres-only domaintypes is delegated, sqlite-only is contained
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(false)
+        );
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"app":{"driver":"${NO_SUCH_DRIVER_VAR_2369:-sqlite}","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(true)
+        );
+        // No source and no default: the runtime opens the first source in
+        // manifest order, which a sorted map cannot recover. Mixed drivers are
+        // refused in both key orders; uniform drivers classify either way.
+        for manifest in [
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+            r#"{"data":{"sources":{"app":{"driver":"sqlite","url":"file:./a.db"},"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        ] {
+            std::fs::write(td.join("nano.app.json"), manifest).unwrap();
+            assert!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))).is_err(),
+                "{manifest}"
+            );
+            // an explicit source still routes precisely
+            assert_eq!(
+                contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"wh"}))),
+                Ok(false)
+            );
+        }
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"z":{"driver":"sqlite","url":"file:./z.db"},"a":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
+            Ok(true)
+        );
+        // `sources` is metadata-only: never refused, even mixed with no default.
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"sources"}))),
+            Ok(true)
+        );
+        // An env-templated default is resolved for routing and pinned into the
+        // request for the embedded gateway (which keeps the raw default).
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"default":"${NO_SUCH_SOURCE_VAR_2369:-app}","sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query"}))),
+            Ok(true)
+        );
+        let mut r = serde_json::json!({"op":"schema"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "app");
+        let mut r = serde_json::json!({"op":"schema","source":"wh"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "wh");
+        let mut r = serde_json::json!({"op":"sources"});
+        pin_contained_source(&td, &mut r);
+        assert!(r.get("source").is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn sqlite_contained_requested_reads_manifest_and_env() {
+        let _g = lock();
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        let none = |_: &str| None;
+        assert!(!sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true}}"#,
+        )
+        .unwrap();
+        assert!(sqlite_contained_requested(&td, none));
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":false}}"#,
+        )
+        .unwrap();
+        assert!(!sqlite_contained_requested(&td, none));
+        for v in ["1", "true", " YES ", "on"] {
+            assert!(sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        for v in ["", "0", "off", "no"] {
+            assert!(!sqlite_contained_requested(&td, |_| Some(v.to_string())));
+        }
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     /// #522 slice (b) end-to-end: an Urban-shaped app whose toolkit resolves *and*
@@ -13422,7 +14389,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         let tasks: Vec<_> = (0..K + Q)
             .map(|_| {
                 let (l, cmd, req) = (limiter.clone(), mk(), req.clone());
-                tokio::spawn(async move { pipe_data_gateway_limited(&l, cmd, &req).await })
+                tokio::spawn(
+                    async move { pipe_data_gateway_limited(&l, cmd, &req, || Some(())).await },
+                )
             })
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -13437,7 +14406,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Overflow: refused as Busy and no child is spawned for it.
-        let r = pipe_data_gateway_limited(&limiter, mk(), &req).await;
+        let r = pipe_data_gateway_limited(&limiter, mk(), &req, || Some(())).await;
         assert!(
             matches!(r, Err(DataError::Busy(_))),
             "overflow must be Busy, got {r:?}"
@@ -13498,7 +14467,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
             pidfile.display()
         ));
-        let r = pipe_data_gateway_limited(&limiter, hung, &req).await;
+        let r = pipe_data_gateway_limited(&limiter, hung, &req, || Some(())).await;
         assert!(
             matches!(&r, Err(DataError::Gateway(m)) if m.contains("timed out")),
             "hung child must time out, got {r:?}"
@@ -13532,7 +14501,7 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("cat >/dev/null; printf '{\"ok\":true}'");
-        pipe_data_gateway_limited(&limiter, cmd, &req)
+        pipe_data_gateway_limited(&limiter, cmd, &req, || Some(()))
             .await
             .expect("slot is released after a timeout");
     }
@@ -15111,6 +16080,18 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
     }
 
+    /// #2369: materialising the SDK into a pinned directory deleted after it
+    /// was resolved must fail `NotFound`, never recreate the project.
+    #[test]
+    fn ensure_project_sdk_in_never_resurrects_a_deleted_project() {
+        let _g = lock();
+        let root = temp_root();
+        let dir = root.join("gone");
+        let err = ensure_project_sdk_in("gone", &dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.exists(), "deleted project was recreated");
+    }
+
     /// The chokepoint heals an already-scaffolded broken project on its next
     /// build: a project with an SDK `node.json` but a depless `package.json`
     /// (the exact #437 state on disk) gains the missing dep via
@@ -16114,5 +17095,151 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             Some(libc::SIGKILL),
             "child {pid} should have been killed by SIGKILL from the backstop"
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_atomic_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test module")]
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("nano-publish-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Issue #2369: a reader racing SDK re-materialisation must never observe a
+    /// truncated or partial module — only a complete old or new body.
+    #[test]
+    fn concurrent_publish_never_exposes_partial_file() {
+        let dir = Scratch::new("race");
+        let path = dir.path().join("worker-sdk.ts");
+        let a = "a".repeat(1 << 20);
+        let b = "b".repeat(1 << 20);
+        publish_atomic(&path, &a).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, a, b, stop) = (path.clone(), a.clone(), b.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    publish_atomic(&path, if i % 2 == 0 { &b } else { &a }).unwrap();
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert!(got == a || got == b, "partial read of {} bytes", got.len());
+        }
+        writer.join().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked");
+    }
+
+    /// A precreated symlink at a predicted temp name must never be followed:
+    /// the outside file stays intact and the SDK path is never a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn predicted_temp_symlink_is_never_followed() {
+        let dir = Scratch::new("symlink");
+        let outside = Scratch::new("symlink-victim");
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        let plant = |n: u64| {
+            for seq in 0..n {
+                let tmp = dir
+                    .path()
+                    .join(format!(".m.ts.{}.{seq}.tmp", std::process::id()));
+                let _ = std::fs::remove_file(&tmp);
+                std::os::unix::fs::symlink(&victim, tmp).unwrap();
+            }
+        };
+        let path = dir.path().join("m.ts");
+        // Fewer planted names than retries: skips them all, then publishes.
+        plant(8);
+        let mut seq = 0u64;
+        publish_atomic_seq(&path, b"sdk body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap();
+        assert_eq!(seq, 9, "every planted name must have been tried");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file(), "published a non-regular file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        // More planted names than retries: fails closed with AlreadyExists.
+        plant(u64::from(PUBLISH_TMP_RETRIES) + 1);
+        let mut seq = 0u64;
+        let err = publish_atomic_seq(&path, b"other body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
+    }
+
+    #[test]
+    fn unchanged_content_is_not_rewritten() {
+        let dir = Scratch::new("same");
+        let path = dir.path().join("x.ts");
+        publish_atomic(&path, "same").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        publish_atomic(&path, "same").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), ino);
+    }
+
+    /// Replacing a file must keep its permissions: a private (0600) file such
+    /// as a hand-tightened package.json must not become world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Permissions are applied to the temp file *before* its contents are
+    /// written (so private contents are never exposed through a wider temp
+    /// file); writing through the already-open handle must still succeed
+    /// when the replaced file is read-only.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_of_read_only_file_keeps_mode_and_writes_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms-ro");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
     }
 }

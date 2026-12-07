@@ -17,12 +17,40 @@ on:
       - 'website/**'
       - 'USERGUIDE.md'
       - 'docs/**'
-      - 'console/scripts/build-docs.mjs'
-      - 'console/scripts/docs-render.mjs'
-      - 'console/scripts/build-whitepaper.mjs'
+      - 'console/scripts/**'
+      - 'console/package.json'
+      - 'console/package-lock.json'
+      # console's `file:` deps (console/package.json) are build inputs.
+      - 'spec-app/**'
+      - 'process-explorer/**'
+      # engine-wasm/scripts/stamp-pkg.mjs stamps the version from it.
+      - 'server/Cargo.toml'
+      - 'engine-wasm/**'
+      - 'engine-core/**'
+      - '.github/actions/engine-wasm-pkg/**'
+      - 'read-model/**'
+      - 'spec/**'
+      - 'Makefile'
+      - 'scripts/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/actions/rest-codegen/**'
+      - '.github/actions/openapi-generator-cache/**'
+      - '.github/actions/build-tools/**'
+      - '.github/actions/wasm-pack-cache/**'
+      - 'spec-patches/**'
+      - 'openapi-generator-config.yaml'
+      - '.cargo/config.toml'
+      - 'server/crates/nano-agent-command/**'
+      - 'server/crates/nano-request-diagnostics/**'
+      - 'server/crates/nano-search/**'
+      - 'server/crates/nano-server-storage/**'
+      - 'server/crates/nano-tls/**'
+      - 'server/crates/nano-server-net/**'
       - 'spec-app/nano-app.schema.json'
       - 'console/src/moddle/nanoShapes.ts'
       - '.github/workflows/pages.yml'
+      - '.github/actions/site-build/**'
   workflow_dispatch:
   # The blessed one-liner (https://nanobpm.io/install.sh) is mirrored from the
   # sibling nano-workforce repo's install.sh at the commit pinned in
@@ -56,63 +84,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - name: Build site (the one build, shared with ci.yml's PR gate)
+        # .github/actions/site-build is the single definition of the site
+        # build; ci.yml's `site (pages build)` job runs the same action on PRs
+        # (#2592), so a PR that breaks the deploy goes red before merge.
+        uses: ./.github/actions/site-build
         with:
-          # build.mjs imports the .ts moddle descriptor directly, so it needs a
-          # Node with TypeScript type-stripping on by default (>= 23.6). Matches
-          # the spec-app / console CI jobs.
-          node-version: '24'
-      - name: Build live demo (website/demo)
-        # The ADR 0043 Bojtos in-browser demo, served at /demo/ (linked from the
-        # marketing landing page at /). It consumes the published npm
-        # `@nanobpm/bojtos-*` packages (extracted to the nanobpm/bojtos repo) and
-        # the published npm `@nanobpm/engine-wasm` (website/demo/package.json),
-        # so this job does not build the wasm.
-        working-directory: website/demo
-        run: |
-          npm ci
-          npm run build
-      - name: Build engine-wasm/pkg (the console's same-commit engine dep, #1871)
-        # console/package.json depends on @nanobpm/engine-wasm via
-        # `file:../engine-wasm/pkg` (a gitignored build output, #668), so the
-        # console `npm ci` below needs it built from this commit.
-        uses: ./.github/actions/engine-wasm-pkg
-      - name: Build bundled docs (served at /docs on nanobpm.io)
-        # The same generator the gateway uses to embed /docs in the app. It
-        # renders USERGUIDE.md + docs/*.md into console/public/docs/*.html, which
-        # website/build.mjs then copies into _site/docs. One generator, two
-        # surfaces (the app at :8080 and nanobpm.io) — no docs fragmentation.
-        working-directory: console
-        run: |
-          npm ci
-          DOCS_SITE_BUILD=1 node scripts/build-docs.mjs
-      - name: Build whitepaper (served at /whitepaper on nanobpm.io)
-        # docs/whitepaper.md is the single source of truth; this generator renders
-        # it into console/public/whitepaper/index.html (git-ignored), which
-        # website/build.mjs then copies into _site/whitepaper. Same source powers
-        # the in-app /whitepaper page — one generator, two surfaces. Reuses the
-        # console node_modules installed by the docs step above.
-        working-directory: console
-        run: node scripts/build-whitepaper.mjs
-      - name: Install website build deps (markdown-it for /nano-coder/docs/)
-        run: npm ci --prefix website
-      - name: Build site
-        # Fetches nano-coder's latest release docs/ live (website/nano-coder-docs.mjs).
-        # CI=true makes a failed fetch fatal, so a broken fetch never deploys
-        # silently; a release without docs/ is skipped with a warning.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node website/build.mjs
-      - name: Mirror the blessed install script (nano-workforce/install.sh, pinned)
-        # Serve https://nanobpm.io/install.sh as the ACTUAL script bytes: GitHub
-        # Pages can't 301-redirect a `curl … | sh` URL. The source lives in
-        # nano-workforce, but it is fetched at the commit pinned in
-        # website/install-sh.pin and published only if its sha256 matches the
-        # checksum recorded there (#2289) — so a push to another repo's main can
-        # never change what `curl | sh` users run without a reviewed PR here.
-        # install.sh.sha256 is published alongside so users can verify.
-        # Bump with: website/mirror-install-sh.sh --bump <commit>
-        run: website/mirror-install-sh.sh website/_site
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/_site
@@ -127,3 +105,30 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+  # Guard against silent failure (#2592): ten-plus consecutive deploy failures
+  # once froze nanobpm.io for days with no alarm. A failed run on main opens
+  # (or comments on) ONE tracking issue labelled `pages-deploy-failure`; a
+  # later successful run closes it.
+  alert:
+    name: alert on deploy failure
+    needs: [build, deploy]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RESULT: ${{ (needs.build.result == 'success' && needs.deploy.result == 'success') && 'success' || 'failure' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts/pages-deploy-alert.sh
+          sparse-checkout-cone-mode: false
+      - name: Open, update or close the tracking issue
+        # Logic lives in the script so scripts/pages-deploy-alert.test.mjs can
+        # exercise every branch with a stubbed gh.
+        run: scripts/pages-deploy-alert.sh

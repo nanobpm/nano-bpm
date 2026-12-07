@@ -335,3 +335,128 @@ fn requirement_cycle_audits_the_failed_decision() {
     let result = evaluate(&drg, "a", &ctx(&[]));
     assert_trail_ends_with_failed(&result);
 }
+
+/// #2390: a COLLECT table wraps each rule output in a new list level, so a
+/// rule output at the stored-depth limit would compose a decision output the
+/// engine cannot store. The decision fails instead, auditing itself last.
+#[test]
+fn collect_aggregation_past_the_stored_depth_fails_the_decision() {
+    let mut deep = Value::Int(1);
+    for _ in 1..crate::model::MAX_STORED_VALUE_DEPTH {
+        deep = Value::List(vec![deep]);
+    }
+    assert!(!deep.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH));
+    let drg = parse_dmn(&single_input_table("COLLECT", &rule("&gt; 5", "deep"), "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("deep", deep.clone())]),
+    );
+    assert!(result.is_failure(), "{:?}", result.decision_output);
+    assert_eq!(result.evaluated_decisions.len(), 1);
+    // One level shallower composes exactly to the limit and is accepted.
+    let shallower = match deep {
+        Value::List(mut v) => v.remove(0),
+        _ => unreachable!(),
+    };
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("deep", shallower)]),
+    );
+    assert!(!result.is_failure());
+}
+
+#[test]
+fn decision_copies_are_charged_to_one_shared_budget() {
+    // #2390: each FEEL expression gets a fresh budget, so the DMN layer's own
+    // copies (audit trail, rule outputs, COLLECT aggregation) must be charged
+    // to one budget shared across the decision evaluation. 100 matching rules
+    // each returning a 1 MB input would otherwise retain over 300 MB.
+    let rules: String = (0..100).map(|_| rule("&gt; 1", "big")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let big = Value::Str("x".repeat(1_000_000));
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+    );
+    let failure = result.failure.expect("must exceed the retained budget");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.failed_decision_id, "dec");
+
+    // A table well inside the budget still evaluates.
+    let big = Value::Str("x".repeat(200_000));
+    let rules: String = (0..2).map(|_| rule("&gt; 1", "big")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+    );
+    assert!(result.failure.is_none());
+    assert!(result.decision_output == Value::List(vec![big.clone(), big]));
+}
+
+/// #2390: a chain of required decisions built from sibling decisions recurses
+/// once per link; under `Bounded` it is capped instead of exhausting the stack.
+#[test]
+fn long_requirement_chain_is_capped() {
+    let depth = crate::dmn::eval::MAX_REQUIREMENT_DEPTH + 10;
+    let mut decisions = String::new();
+    for i in 0..depth {
+        let req = if i + 1 < depth {
+            format!(
+                r##"<informationRequirement id="ir{i}"><requiredDecision href="#d{}" /></informationRequirement>"##,
+                i + 1
+            )
+        } else {
+            String::new()
+        };
+        decisions.push_str(&format!(
+            r#"<decision id="d{i}" name="d{i}">{req}<literalExpression><text>1</text></literalExpression></decision>"#
+        ));
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="chain" name="chain" namespace="n">{decisions}</definitions>"#
+    );
+    let drg = parse_dmn(&xml).unwrap();
+    let result = evaluate(&drg, "d0", &ctx(&[]));
+    let failure = result.failure.expect("chain must be capped");
+    assert!(
+        failure.message.contains("requirement depth"),
+        "{}",
+        failure.message
+    );
+    // A chain within the cap evaluates.
+    let ok = format!("d{}", depth - crate::dmn::eval::MAX_REQUIREMENT_DEPTH + 1);
+    assert!(evaluate(&drg, &ok, &ctx(&[])).failure.is_none());
+}
+
+/// #2390: per-rule copies of output ids/names and row-map keys are charged,
+/// so a COLLECT COUNT table with a huge output name cannot retain them free.
+#[test]
+fn large_output_metadata_is_charged_under_count() {
+    let name = "n".repeat(100_000);
+    let mut rules = String::new();
+    for i in 0..200 {
+        rules.push_str(&format!(
+            r#"<rule id="r{i}"><inputEntry><text>&gt; 1</text></inputEntry><outputEntry><text>1</text></outputEntry><outputEntry><text>2</text></outputEntry></rule>"#
+        ));
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="m" name="m" namespace="n"><decision id="dec" name="dec"><decisionTable hitPolicy="COLLECT" aggregation="COUNT"><input id="i1"><inputExpression><text>score</text></inputExpression></input><output id="o1" name="{name}a"/><output id="o2" name="{name}b"/>{rules}</decisionTable></decision></definitions>"#
+    );
+    let drg = parse_dmn(&xml).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("metadata copies must be charged");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}

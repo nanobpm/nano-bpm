@@ -153,6 +153,17 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_dispatch_ack: bool,
+    /// Whether this entry is applied under the #2390 input bounds
+    /// ([`InputBounds::Bounded`](nanobpmn_engine_core::InputBounds)).
+    /// Decided once by the proposing leader — `true` only while every cluster
+    /// member advertises
+    /// [`FEATURE_STORED_VALUE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS)
+    /// — and applied as written on every replica; an entry carrying it never
+    /// ships to a peer without the capability. Additive: absent (every entry a
+    /// previous release wrote) decodes as `false` and applies with the
+    /// previous release's limits; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored_value_bounds: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -210,6 +221,8 @@ struct ReplicatedCommandWireOut<'a> {
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_dispatch_ack: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stored_value_bounds: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -241,7 +254,8 @@ impl Serialize for ReplicatedCommand {
             event_gateway_runtime: self.event_gateway_runtime,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
-            cluster_version: cluster_version_for(self.start_dispatch_ack),
+            stored_value_bounds: self.stored_value_bounds,
+            cluster_version: cluster_version_for(self.start_dispatch_ack, self.stored_value_bounds),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -277,6 +291,16 @@ pub const ENTRY_VERSION_DEPLOYMENT_INSTALL: u32 = 2;
 /// must reject the entry instead (fail closed on the unknown version) rather
 /// than diverge from its upgraded peers.
 pub const ENTRY_VERSION_STAGED_INSTALL: u32 = 3;
+/// The entry format carrying a MARKER-PUBLISHED staged
+/// [`Command::InstallDeployment`] batch (#2423, a `Marked*` stage). A
+/// replica predating the durable commit marker cannot publish the unit, so
+/// it rejects the entry (unknown version) instead of diverging.
+pub const ENTRY_VERSION_MARKED_INSTALL: u32 = 4;
+/// The entry format carrying a [`Command::InstallDeployment`] batch with a
+/// record FRAGMENT (#2420). A replica predating fragmentation would drop the
+/// fragment and stage an empty batch, so it rejects the entry (unknown
+/// version) instead of diverging.
+pub const ENTRY_VERSION_FRAGMENT_INSTALL: u32 = 5;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -291,6 +315,12 @@ fn is_legacy_entry_version(version: &u32) -> bool {
 /// one, so the two cannot drift.
 pub fn entry_version_for(command: &Command) -> u32 {
     match command {
+        Command::InstallDeployment {
+            fragment: Some(_), ..
+        } => ENTRY_VERSION_FRAGMENT_INSTALL,
+        Command::InstallDeployment { stage, .. } if stage.is_marked() => {
+            ENTRY_VERSION_MARKED_INSTALL
+        }
         Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
             ENTRY_VERSION_STAGED_INSTALL
         }
@@ -323,6 +353,8 @@ const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
 /// (#2404): the latch flag plus the cluster version it implies.
 const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
+/// Serialized size of `,"stored_value_bounds":true` (#2390).
+const STORED_VALUE_BOUNDS_FIELD_BYTES: u64 = 27;
 
 /// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
 /// that this field fences has been committed. Absent on the wire.
@@ -330,6 +362,16 @@ pub const CLUSTER_VERSION_BASE: u32 = 0;
 /// The cluster version of an entry applied under the committed
 /// `start-dispatch-ack-v1` transition (#2404).
 pub const CLUSTER_VERSION_START_DISPATCH_ACK: u32 = 1;
+/// The cluster version of an entry marked for the #2390 stored-value input
+/// bounds. v0.17.0 supports at most [`CLUSTER_VERSION_START_DISPATCH_ACK`]
+/// and ignores the unknown `stored_value_bounds` flag, so without this stamp
+/// a v0.17.0 binary restarted over a committed-but-unapplied marked entry
+/// would replay it under legacy semantics and diverge. Stamping it past that
+/// release makes the old decoder fail closed instead.
+pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS: u32 = 2;
+/// Serialized size of `,"cluster_version":2` when the bounds mark is the
+/// only latch that stamps a version (#2390).
+const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// The newest committed cluster version this build can apply (#2404).
 ///
 /// Once a cluster-version transition commits, rolling back to an older binary
@@ -339,7 +381,7 @@ pub const CLUSTER_VERSION_START_DISPATCH_ACK: u32 = 1;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_DISPATCH_ACK;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -348,8 +390,10 @@ fn is_base_cluster_version(version: &u32) -> bool {
 /// The cluster version an entry with these one-way latch flags is stamped
 /// with (#2404): the single derivation used when encoding an entry and when
 /// validating a decoded one, so the stamp cannot drift from the flags.
-pub fn cluster_version_for(start_dispatch_ack: bool) -> u32 {
-    if start_dispatch_ack {
+pub fn cluster_version_for(start_dispatch_ack: bool, stored_value_bounds: bool) -> u32 {
+    if stored_value_bounds {
+        CLUSTER_VERSION_STORED_VALUE_BOUNDS
+    } else if start_dispatch_ack {
         CLUSTER_VERSION_START_DISPATCH_ACK
     } else {
         CLUSTER_VERSION_BASE
@@ -397,6 +441,14 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let bounds = if self.stored_value_bounds && self.start_dispatch_ack {
+            // The start-ack charge already counts a one-digit version.
+            STORED_VALUE_BOUNDS_FIELD_BYTES
+        } else if self.stored_value_bounds {
+            STORED_VALUE_BOUNDS_FIELD_BYTES + STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -413,6 +465,7 @@ impl ReplicatedCommand {
             + gateway
             + ack_v2
             + start_ack
+            + bounds
             + version
             + budget
     }
@@ -481,6 +534,19 @@ impl ReplicatedCommand {
     fn enable_start_dispatch_ack(&mut self) {
         self.start_dispatch_ack = true;
     }
+
+    /// Marks this command for the #2390 input bounds: called by the propose
+    /// batcher only once every member advertises
+    /// [`FEATURE_STORED_VALUE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS).
+    fn enable_stored_value_bounds(&mut self) {
+        self.stored_value_bounds = true;
+    }
+
+    /// The engine input bounds this entry is applied under (#2390): the
+    /// single mapping from the wire mark, used by every apply path.
+    pub fn input_bounds(&self) -> nanobpmn_engine_core::InputBounds {
+        input_bounds_for(self.stored_value_bounds)
+    }
 }
 
 /// Raw wire shape of a [`ReplicatedCommand`], used to lift the legacy nested
@@ -506,6 +572,8 @@ struct ReplicatedCommandWire {
     message_correlation_ack_v2: bool,
     #[serde(default)]
     start_dispatch_ack: bool,
+    #[serde(default)]
+    stored_value_bounds: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -570,7 +638,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
-        let expected_cluster_version = cluster_version_for(wire.start_dispatch_ack);
+        let expected_cluster_version =
+            cluster_version_for(wire.start_dispatch_ack, wire.stored_value_bounds);
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
@@ -584,7 +653,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.entry_version != expected {
             return Err(format!(
                 "replicated entry version {} does not match its `{}` command (expected {expected}; \
-                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_STAGED_INSTALL})",
+                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_FRAGMENT_INSTALL})",
                 wire.entry_version,
                 command.kind()
             ));
@@ -598,6 +667,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
+            stored_value_bounds: wire.stored_value_bounds,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -617,8 +687,20 @@ impl ReplicatedCommand {
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
+            stored_value_bounds: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
+    }
+}
+
+/// The engine input bounds a replicated entry's `stored_value_bounds` mark
+/// selects (#2390): unmarked entries (every previous release's) keep the
+/// legacy limits on every replica.
+pub fn input_bounds_for(stored_value_bounds: bool) -> nanobpmn_engine_core::InputBounds {
+    if stored_value_bounds {
+        nanobpmn_engine_core::InputBounds::Bounded
+    } else {
+        nanobpmn_engine_core::InputBounds::Legacy
     }
 }
 
@@ -3083,6 +3165,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
+                                stored_value_bounds,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3101,6 +3184,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     )));
                                 };
                                 journal.set_budget_scope(scope);
+                                // #2390: the input bounds the leader marked,
+                                // applied as written, so an entry written
+                                // before every member supported them keeps
+                                // the previous release's limits everywhere.
+                                journal.set_input_bounds(input_bounds_for(stored_value_bounds));
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -3913,6 +4001,9 @@ pub fn replicated_command_limit_bytes() -> u64 {
 pub struct InstallBatch {
     pub events: Vec<nanobpmn_engine_core::Event>,
     pub stage: nanobpmn_engine_core::InstallStage,
+    /// A slice of one near-limit record's JSON (#2420), carried instead of
+    /// whole records.
+    pub fragment: Option<nanobpmn_engine_core::InstallFragment>,
 }
 
 impl InstallBatch {
@@ -3921,6 +4012,7 @@ impl InstallBatch {
         Command::InstallDeployment {
             events: self.events.clone(),
             stage: self.stage,
+            fragment: self.fragment.clone(),
         }
     }
 }
@@ -3956,7 +4048,7 @@ pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<InstallBatch> {
-    chunk_install_deployment_for(events, limit, true)
+    chunk_install_deployment_for(events, limit, true, false, false)
 }
 
 /// [`chunk_install_deployment`] on either side of the staging upgrade
@@ -3968,16 +4060,41 @@ pub fn chunk_install_deployment(
 /// pre-#2387 replica understands — so a mixed-version cluster never sees a
 /// staged entry. A staged batch's envelope is never smaller than a
 /// `Publish` one's, so the downgraded batches still fit `limit`.
+///
+/// `marker` (#2423, only meaningful with `staging`) is `true` once every
+/// member advertises
+/// [`FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER):
+/// the staged run is proposed in the marker-published family
+/// (`MarkedBegin`, `MarkedContinue`…, `MarkedCommit`), whose commit journals
+/// one small `DeploymentInstallCommitted` instead of re-emitting the unit,
+/// so the unit is not bounded by one atomic journal frame. Below it the
+/// legacy (re-emitting) staged family is proposed. The cut is identical;
+/// [`staged_install_envelope_bytes`] measures both families.
+///
+/// `fragments` (#2420, only meaningful with `staging` and `marker`) is
+/// `true` once every member advertises
+/// [`FEATURE_DEPLOYMENT_INSTALL_FRAGMENT`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT):
+/// a staged record too large for a staged batch on its own (it fits a
+/// `Publish` batch, whose envelope is narrower, but not the staged one) is
+/// cut into [`InstallFragment`](nanobpmn_engine_core::InstallFragment)s of
+/// its serialized JSON across consecutive batches of its unit, which the
+/// partition reassembles before staging it. The unit still publishes only
+/// through its marker, so no partial record or unit is ever visible.
 pub fn chunk_install_deployment_for(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
     staging: bool,
+    marker: bool,
+    fragments: bool,
 ) -> Vec<InstallBatch> {
-    let mut batches = chunk_install_deployment_staged(events, limit);
-    if !staging {
-        for batch in &mut batches {
-            batch.stage = nanobpmn_engine_core::InstallStage::Publish;
-        }
+    let fragments = staging && marker && fragments;
+    let mut batches = chunk_install_deployment_staged(events, limit, fragments);
+    for batch in &mut batches {
+        batch.stage = if staging {
+            batch.stage.with_marker(marker)
+        } else {
+            nanobpmn_engine_core::InstallStage::Publish
+        };
     }
     batches
 }
@@ -3985,6 +4102,7 @@ pub fn chunk_install_deployment_for(
 fn chunk_install_deployment_staged(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
+    fragments: bool,
 ) -> Vec<InstallBatch> {
     use nanobpmn_engine_core::InstallStage;
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
@@ -4048,6 +4166,7 @@ fn chunk_install_deployment_staged(
     let publish = |events: Vec<nanobpmn_engine_core::Event>| InstallBatch {
         events,
         stage: InstallStage::Publish,
+        fragment: None,
     };
     let mut current = Vec::new();
     let (mut exact, mut approx) = (env_exact, env_approx);
@@ -4082,6 +4201,7 @@ fn chunk_install_deployment_staged(
                 Command::InstallDeployment {
                     events: records.clone(),
                     stage: InstallStage::Publish,
+                    fragment: None,
                 },
                 u64::MAX,
             );
@@ -4100,12 +4220,40 @@ fn chunk_install_deployment_staged(
         let unit = install_unit_id(install_attempt_nonce(), &group);
         let (mut sx, mut sa) = staged_env;
         for (event, e_exact, e_approx) in group {
+            // A record too large for a staged batch on its own (#2420): its
+            // JSON rides in fragments on batches of their own.
+            let alone_over = staged_env.0.saturating_add(e_exact) > limit
+                || staged_env.1.saturating_add(e_approx) > limit;
+            let pieces = if fragments && alone_over {
+                install_fragments(&event, limit)
+            } else {
+                None
+            };
+            if let Some(pieces) = pieces {
+                if !current.is_empty() {
+                    batches.push(InstallBatch {
+                        events: std::mem::take(&mut current),
+                        stage: InstallStage::Continue { unit, seq: 0 },
+                        fragment: None,
+                    });
+                }
+                for fragment in pieces {
+                    batches.push(InstallBatch {
+                        events: Vec::new(),
+                        stage: InstallStage::Continue { unit, seq: 0 },
+                        fragment: Some(fragment),
+                    });
+                }
+                (sx, sa) = staged_env;
+                continue;
+            }
             let over = sx.saturating_add(e_exact) > limit || sa.saturating_add(e_approx) > limit;
             if !current.is_empty() && over {
                 batches.push(InstallBatch {
                     events: std::mem::take(&mut current),
                     // Renumbered below, once the run's length is known.
                     stage: InstallStage::Continue { unit, seq: 0 },
+                    fragment: None,
                 });
                 (sx, sa) = staged_env;
             }
@@ -4113,10 +4261,17 @@ fn chunk_install_deployment_staged(
             sa = sa.saturating_add(e_approx);
             current.push(event);
         }
-        batches.push(InstallBatch {
-            events: std::mem::take(&mut current),
-            stage: InstallStage::Commit { unit, seq: 0 },
-        });
+        // A fragment never rides the commit (the partition refuses it), so
+        // a run ending in one commits through an empty batch.
+        let ends_in_fragment =
+            batches.last().is_some_and(|b| b.fragment.is_some()) && batches.len() > first;
+        if !current.is_empty() || ends_in_fragment || batches.len() == first {
+            batches.push(InstallBatch {
+                events: std::mem::take(&mut current),
+                stage: InstallStage::Commit { unit, seq: 0 },
+                fragment: None,
+            });
+        }
         (exact, approx) = (env_exact, env_approx);
         let staged = batches.get_mut(first..).unwrap_or_default();
         if let [only] = staged {
@@ -4143,6 +4298,76 @@ fn chunk_install_deployment_staged(
         batches.push(publish(current));
     }
     batches
+}
+
+/// Cuts one near-limit record's serialized JSON into the
+/// [`InstallFragment`](nanobpmn_engine_core::InstallFragment)s of a staged
+/// run (#2420), each sized so its batch — at the widest marker-published
+/// envelope, in BOTH admission measures (the exact serialized length, with
+/// the fragment's JSON escaping, and `approx_bytes`) — fits `limit`. Cuts
+/// fall on char boundaries, so every fragment is a valid string; the last
+/// one is flagged. `None` when not even a one-char fragment fits.
+fn install_fragments(
+    event: &nanobpmn_engine_core::Event,
+    limit: u64,
+) -> Option<Vec<nanobpmn_engine_core::InstallFragment>> {
+    use nanobpmn_engine_core::{InstallFragment, InstallStage};
+    let json = serde_json::to_string(event).ok()?;
+    let empty = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: Vec::new(),
+            stage: InstallStage::MarkedContinue {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+            fragment: Some(InstallFragment {
+                bytes: String::new(),
+                last: true,
+            }),
+        },
+        u64::MAX,
+    );
+    let (env_exact, env_approx) = (serialized_len(&empty), empty.approx_bytes());
+    let budget_exact = limit.checked_sub(env_exact)?;
+    let budget_approx = limit.checked_sub(env_approx)?;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let (mut exact, mut raw) = (0u64, 0u64);
+    for (i, c) in json.char_indices() {
+        let c_exact = json_escaped_len(c);
+        let c_raw = c.len_utf8() as u64;
+        if exact.saturating_add(c_exact) > budget_exact || raw.saturating_add(c_raw) > budget_approx
+        {
+            if i == start {
+                return None;
+            }
+            pieces.push(InstallFragment {
+                bytes: json.get(start..i)?.to_string(),
+                last: false,
+            });
+            start = i;
+            (exact, raw) = (0, 0);
+            if c_exact > budget_exact || c_raw > budget_approx {
+                return None;
+            }
+        }
+        exact = exact.saturating_add(c_exact);
+        raw = raw.saturating_add(c_raw);
+    }
+    pieces.push(InstallFragment {
+        bytes: json.get(start..)?.to_string(),
+        last: true,
+    });
+    Some(pieces)
+}
+
+/// The length of `c` inside a JSON string as `serde_json` writes it.
+fn json_escaped_len(c: char) -> u64 {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8() as u64,
+    }
 }
 
 /// A fresh nonce for one staging ATTEMPT (#2387): two reconciler runs of an
@@ -4232,6 +4457,7 @@ fn install_envelope_bytes(stage: nanobpmn_engine_core::InstallStage) -> (u64, u6
         Command::InstallDeployment {
             events: Vec::new(),
             stage,
+            fragment: None,
         },
         u64::MAX,
     );
@@ -4257,6 +4483,9 @@ fn staged_install_envelope_bytes() -> (u64, u64) {
         },
     ]
     .into_iter()
+    // Both publication families (#2423): the marker-published one names
+    // longer variants, so its envelope is the wider.
+    .flat_map(|stage| [stage, stage.with_marker(true)])
     .map(install_envelope_bytes)
     .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)))
 }
@@ -4268,6 +4497,7 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     let approx = Command::InstallDeployment {
         events: vec![event.clone()],
         stage: nanobpmn_engine_core::InstallStage::Publish,
+        fragment: None,
     }
     .approx_bytes();
     (exact, approx)
@@ -4316,6 +4546,7 @@ pub fn oversized_install_record(
         Command::InstallDeployment {
             events: records,
             stage: nanobpmn_engine_core::InstallStage::Publish,
+            fragment: None,
         },
         u64::MAX,
     );
@@ -4414,9 +4645,9 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
-/// Whether every member of `raft`'s current membership other than itself is
-/// known (via `transport`) to support `feature` (#1664). Unknown counts as
-/// unsupported.
+/// Whether every member of `raft`'s current membership — itself included
+/// (#2585) — is known (via `transport`) to support `feature` (#1664).
+/// Unknown counts as unsupported.
 async fn all_members_support(
     raft: &openraft::Raft<RaftConfig>,
     transport: &dyn RaftTransport,
@@ -4448,6 +4679,11 @@ async fn checked_members_support(
         )
     };
     let checked: BTreeSet<NodeId> = members.iter().copied().collect();
+    // The local member counts too (#2585): a leader on a release without
+    // `feature` must not stamp it, however upgraded its peers are.
+    if !transport.local_supports(feature) {
+        return (false, checked);
+    }
     for id in members.into_iter().filter(|id| *id != me) {
         if !transport.peer_supports(id, feature).await {
             return (false, checked);
@@ -4594,7 +4830,6 @@ impl Batcher {
                 }
                 let mut items: Vec<ReplicatedCommand> =
                     subs.iter().map(|s| s.item.clone()).collect();
-                let n = items.len();
                 // Rolling-upgrade gate for envelope deadline stamps (#1856
                 // review): a member that does not advertise the capability
                 // would ignore them and diverge, so strip until every member
@@ -4693,6 +4928,46 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_start_dispatch_ack);
+                }
+                // Rolling-upgrade boundary of the #2390 input bounds: an
+                // entry is applied under them only once every member, of this
+                // group and of the cluster, enforces them too. Until then
+                // every replica applies the previous release's limits.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_stored_value_bounds);
+                }
+                // Refuse a too-deep payload BEFORE it reaches the log (#2390
+                // review): its tagged Raft encoding nests deeper than the
+                // decoder's recursion limit, so once persisted it would wedge
+                // replication and log recovery before the engine's apply-time
+                // guard ever ran. Pre-log, so no replica sees the entry.
+                let (items, subs, n) = {
+                    let mut kept_items = Vec::with_capacity(items.len());
+                    let mut kept_subs = Vec::with_capacity(subs.len());
+                    for (item, s) in items.into_iter().zip(subs) {
+                        match pre_log_rejection(&item) {
+                            Some(rejected) => {
+                                let _ = s.resp.send(Ok(rejected));
+                            }
+                            None => {
+                                kept_items.push(item);
+                                kept_subs.push(s);
+                            }
+                        }
+                    }
+                    let n = kept_items.len();
+                    (kept_items, kept_subs, n)
+                };
+                if n == 0 {
+                    continue;
                 }
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
@@ -4826,6 +5101,8 @@ impl Batcher {
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
                 start_dispatch_ack: false,
+                // Decided by the batcher at proposal time (#2390).
+                stored_value_bounds: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -4835,6 +5112,27 @@ impl Batcher {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?
     }
+}
+
+/// The rejection a proposed entry gets BEFORE it is written to the Raft log,
+/// or `None` to propose it (#2390 review). Under the replicated `Bounded`
+/// stamp, a payload nested past [`nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH`]
+/// is refused here with the same mapped status the engine's apply-time guard
+/// returns: its tagged log encoding would exceed the JSON decoder's recursion
+/// limit, so persisting it would make the log itself undecodable. A legacy
+/// (unmarked) entry proposes exactly as the previous release did.
+fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.stored_value_bounds || !item.command.payload_value_too_deep() {
+        return None;
+    }
+    let e = nanobpmn_engine_core::EngineError::ValueTooDeep {
+        max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+    };
+    Some(ReplicatedItem {
+        events: Vec::new(),
+        error: Some(engine_error_status_for(item.command.kind(), &e)),
+        deployment: None,
+    })
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -6457,6 +6755,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: Vec::new(),
                     stage,
+                    fragment: None,
                 },
                 0,
             )
@@ -6692,6 +6991,120 @@ mod tests {
         }
     }
 
+    /// #2420 near-limit regression: a legacy (already committed) deployment
+    /// whose records each fit a `Publish` batch but not the wider staged
+    /// envelope could not be staged at all — the staged batch carrying the
+    /// record alone was over the limit, so admission refused it and the
+    /// reconciler could never install the deployment. With fragmentation
+    /// every batch is admitted, for every limit from the record's `Publish`
+    /// bound up past its staged bound (the defect class: any record in the
+    /// gap), and the unit still publishes whole, only on its marker.
+    #[test]
+    fn a_near_limit_record_is_fragmented_across_admitted_staged_batches() {
+        use nanobpmn_engine_core::{Event as E, InstallStage as S};
+        let process = |pdk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: 7,
+            process_definition_key: pdk,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}\"\\{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let legacy = vec![process(71, "near-a"), process(72, "near-b")];
+        let need = |stage: S| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: legacy[..1].to_vec(),
+                    stage,
+                    fragment: None,
+                },
+                u64::MAX,
+            ))
+        };
+        let publish_need = need(S::Publish);
+        let staged_need = need(S::MarkedContinue {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        });
+        assert!(staged_need > publish_need);
+        let admits = |batch: &InstallBatch, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(batch.command(), u64::MAX);
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        // Without fragmentation the record cannot be staged in the gap: the
+        // defect this fixes.
+        let stuck = chunk_install_deployment_for(legacy.clone(), publish_need, true, true, false);
+        assert!(stuck.iter().any(|b| !admits(b, publish_need)));
+        for limit in [
+            publish_need,
+            publish_need + 1,
+            staged_need - 1,
+            staged_need + 40,
+        ] {
+            let batches = chunk_install_deployment_for(legacy.clone(), limit, true, true, true);
+            assert!(
+                batches.iter().all(|b| admits(b, limit)),
+                "limit {limit}: every batch is admitted"
+            );
+            assert!(batches.iter().all(|b| b.stage.is_marked()));
+            // Wherever the unfragmented cut would be refused, the record is
+            // fragmented instead (the chunker sizes the staged envelope
+            // conservatively, so it may also split just below the edge).
+            let unfragmented =
+                chunk_install_deployment_for(legacy.clone(), limit, true, true, false);
+            if unfragmented.iter().any(|b| !admits(b, limit)) {
+                assert!(
+                    batches.iter().any(|b| b.fragment.is_some()),
+                    "limit {limit}: the near-limit record is fragmented"
+                );
+            }
+            for batch in &batches {
+                let item = ReplicatedCommand::new(batch.command(), 1);
+                let want = if batch.fragment.is_some() {
+                    ENTRY_VERSION_FRAGMENT_INSTALL
+                } else {
+                    ENTRY_VERSION_MARKED_INSTALL
+                };
+                assert_eq!(item.entry_version, want);
+                let wire = serde_json::to_string(&item).unwrap();
+                let decoded: ReplicatedCommand = serde_json::from_str(&wire).unwrap();
+                assert_eq!(decoded.command, batch.command());
+            }
+            // Applied in order, nothing is visible before the marker, and
+            // the marker publishes exactly the legacy deployment.
+            let mut engine = nanobpmn_engine_core::Engine::with_partition(1);
+            let last = batches.len() - 1;
+            for (i, batch) in batches.iter().enumerate() {
+                let out = engine.apply_command(batch.command()).unwrap();
+                assert!(!out.is_empty(), "limit {limit}: batch {i} was refused");
+                let visible = [71u64, 72]
+                    .iter()
+                    .filter(|k| engine.state().process_versions.contains_key(k))
+                    .count();
+                assert_eq!(visible, if i == last { 2 } else { 0 }, "batch {i}");
+            }
+            let mut whole = nanobpmn_engine_core::Engine::with_partition(1);
+            whole
+                .apply_command(Command::InstallDeployment {
+                    events: legacy.clone(),
+                    stage: S::Publish,
+                    fragment: None,
+                })
+                .unwrap();
+            assert_eq!(engine.state().processes, whole.state().processes);
+        }
+        // Below the marker boundary fragments are never proposed.
+        for (staging, marker) in [(false, true), (true, false)] {
+            let batches =
+                chunk_install_deployment_for(legacy.clone(), publish_need, staging, marker, true);
+            assert!(batches.iter().all(|b| b.fragment.is_none()));
+        }
+    }
+
     #[test]
     fn install_deployment_batches_each_fit_the_admission_limit() {
         let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
@@ -6713,6 +7126,7 @@ mod tests {
             Command::InstallDeployment {
                 events: events.clone(),
                 stage: Default::default(),
+                fragment: None,
             },
             0,
         );
@@ -6797,6 +7211,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -6875,6 +7290,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -6952,6 +7368,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: S::Publish,
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -7006,8 +7423,8 @@ mod tests {
         // pre-staging replica would refuse or misread.
         for input in [seed.clone(), legacy.clone()] {
             let limit = one(input[..2].to_vec()) + 200;
-            let staged = chunk_install_deployment_for(input.clone(), limit, true);
-            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false);
+            let staged = chunk_install_deployment_for(input.clone(), limit, true, false, false);
+            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false, true, true);
             assert!(staged.iter().any(|b| b.stage != S::Publish), "staged above");
             assert_eq!(staged.len(), legacy_fmt.len());
             for (a, b) in staged.iter().zip(&legacy_fmt) {
@@ -7018,6 +7435,33 @@ mod tests {
                 assert_eq!(item.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
             }
             assert_eq!(flatten_batches(&legacy_fmt), input);
+            // #2423: above the commit-marker boundary the SAME cut is
+            // proposed in the marker-published family, under its own entry
+            // version, and every batch still fits the limit.
+            let marked = chunk_install_deployment_for(input.clone(), limit, true, true, false);
+            assert_eq!(marked.len(), staged.len());
+            for (m, s) in marked.iter().zip(&staged) {
+                assert_eq!(m.events, s.events, "the same cut in both families");
+                // Same position; the unit id is a fresh per-attempt nonce.
+                assert_eq!(m.stage.seq(), s.stage.seq());
+                assert_eq!(
+                    m.stage.with_marker(false).is_publish(),
+                    s.stage.is_publish()
+                );
+                assert_eq!(
+                    std::mem::discriminant(&m.stage),
+                    std::mem::discriminant(&s.stage.with_marker(true))
+                );
+                assert_eq!(m.stage.is_marked(), !s.stage.is_publish());
+                assert!(batch_bytes(m) <= limit, "a marked batch still fits");
+                let item = ReplicatedCommand::new(m.command(), 1);
+                let want = if m.stage.is_marked() {
+                    ENTRY_VERSION_MARKED_INSTALL
+                } else {
+                    ENTRY_VERSION_DEPLOYMENT_INSTALL
+                };
+                assert_eq!(item.entry_version, want);
+            }
         }
     }
 
@@ -7042,6 +7486,7 @@ mod tests {
             Command::InstallDeployment {
                 events: vec![def("a")],
                 stage: Default::default(),
+                fragment: None,
             },
             u64::MAX,
         ));
@@ -7074,6 +7519,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: vec![ev.clone()],
                     stage,
+                    fragment: None,
                 },
                 u64::MAX,
             )
@@ -7143,6 +7589,7 @@ mod tests {
             Command::InstallDeployment {
                 events: vec![ev.clone()],
                 stage: Default::default(),
+                fragment: None,
             },
             u64::MAX,
         );
@@ -7153,6 +7600,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: vec![ev.clone()],
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             );
@@ -7200,6 +7648,7 @@ mod tests {
             Command::InstallDeployment {
                 events: Vec::new(),
                 stage: Default::default(),
+                fragment: None,
             },
             10,
         );
@@ -7266,13 +7715,13 @@ mod tests {
                 .contains("cluster_version")
         );
 
-        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":2,"some_future_latch":true}"#;
+        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":3,"some_future_latch":true}"#;
         let err = serde_json::from_str::<ReplicatedCommand>(future)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains("committed cluster version 2")
+            err.contains("committed cluster version 3")
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
@@ -11040,6 +11489,225 @@ mod tests {
         }
     }
 
+    fn nested_list_command(depth: usize) -> Command {
+        let mut v = nanobpmn_engine_core::Value::Int(1);
+        for _ in 0..depth {
+            v = nanobpmn_engine_core::Value::List(vec![v]);
+        }
+        Command::create_instance_with(
+            "p",
+            std::collections::BTreeMap::from([("x".to_string(), v)]),
+        )
+    }
+
+    /// #2390 review: a client value nested 100 lists deep is plain-JSON
+    /// decodable, but its tagged log encoding is not, so it must be refused
+    /// before `client_write` rather than at apply time.
+    #[test]
+    fn too_deep_payload_is_refused_before_the_log() {
+        let mut marked = ReplicatedCommand::new(nested_list_command(100), 1);
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            serde_json::from_str::<ReplicatedCommand>(&json).is_err(),
+            "the tagged entry must exceed the decoder limit (else this guard is moot)"
+        );
+        // Legacy (unmarked) entries propose exactly as before.
+        assert!(pre_log_rejection(&marked).is_none());
+        marked.enable_stored_value_bounds();
+        let rejected = pre_log_rejection(&marked).expect("refused pre-log");
+        assert!(rejected.events.is_empty());
+        let expected = engine_error_status_for(
+            marked.command.kind(),
+            &nanobpmn_engine_core::EngineError::ValueTooDeep {
+                max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+            },
+        );
+        assert_eq!(rejected.error, Some(expected));
+        assert_eq!(rejected.error.as_ref().map(|e| e.0), Some(400));
+
+        // At the bound (the leaf counts as a level) it proposes and decodes.
+        let mut at_bound = ReplicatedCommand::new(
+            nested_list_command(nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH - 1),
+            1,
+        );
+        at_bound.enable_stored_value_bounds();
+        assert!(pre_log_rejection(&at_bound).is_none());
+        let json = serde_json::to_string(&at_bound).unwrap();
+        serde_json::from_str::<ReplicatedCommand>(&json).expect("at-bound entry decodes");
+    }
+
+    /// #2390 wire shape of the input-bounds mark: omitted when unset (so an
+    /// entry is byte-identical to the previous release's), round-trips when
+    /// set, decodes as unset when absent, and is counted by `approx_bytes`.
+    #[test]
+    fn stored_value_bounds_mark_wire_shape() {
+        let plain = ReplicatedCommand::new(Command::create_instance("p"), 1);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("stored_value_bounds"), "{plain_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
+        assert!(!back.stored_value_bounds);
+        assert_eq!(
+            back.input_bounds(),
+            nanobpmn_engine_core::InputBounds::Legacy
+        );
+
+        let mut marked = plain.clone();
+        marked.enable_stored_value_bounds();
+        let marked_json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            marked_json.contains(r#","stored_value_bounds":true"#),
+            "{marked_json}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&marked_json).unwrap();
+        assert!(back.stored_value_bounds);
+        assert_eq!(
+            back.input_bounds(),
+            nanobpmn_engine_core::InputBounds::Bounded
+        );
+        assert_eq!(
+            STORED_VALUE_BOUNDS_FIELD_BYTES,
+            r#","stored_value_bounds":true"#.len() as u64
+        );
+        assert_eq!(
+            marked.approx_bytes() - plain.approx_bytes(),
+            STORED_VALUE_BOUNDS_FIELD_BYTES + STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES
+        );
+        assert_eq!(
+            STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES,
+            r#","cluster_version":2"#.len() as u64
+        );
+        let mut both = marked.clone();
+        both.start_dispatch_ack = true;
+        let mut start_only = plain.clone();
+        start_only.start_dispatch_ack = true;
+        assert_eq!(
+            both.approx_bytes() - start_only.approx_bytes(),
+            STORED_VALUE_BOUNDS_FIELD_BYTES
+        );
+        let both_json = serde_json::to_string(&both).unwrap();
+        assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
+    }
+
+    /// #2390 previous-release decoder regression: v0.17.0 (`SUPPORTED_CLUSTER_VERSION`
+    /// = 1) ignores the unknown `stored_value_bounds` flag, so a marked entry
+    /// must carry a cluster version past it — the old decoder then refuses the
+    /// entry (downgrade error) instead of replaying it under legacy semantics.
+    /// Unmarked entries keep the previous release's wire shape.
+    #[test]
+    fn bounds_marked_entry_is_rejected_by_previous_release_decoder() {
+        const V0_17_0_SUPPORTED_CLUSTER_VERSION: u32 = 1;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for start_dispatch_ack in [false, true] {
+            let mut entry = ReplicatedCommand::new(Command::cancel_instance(1), 1);
+            entry.start_dispatch_ack = start_dispatch_ack;
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&unmarked) <= V0_17_0_SUPPORTED_CLUSTER_VERSION);
+            entry.enable_stored_value_bounds();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&marked) > V0_17_0_SUPPORTED_CLUSTER_VERSION,
+                "{marked}"
+            );
+        }
+        // A marked entry whose stamp does not match its flags fails closed.
+        let err = serde_json::from_str::<ReplicatedCommand>(
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"stored_value_bounds":true}"#,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(err.contains("does not match its latch flags"), "{err}");
+    }
+
+    /// #2390 cross-release replica test (previous release <-> HEAD, mixed
+    /// membership). The previous-release member's events are NOT modelled by
+    /// HEAD code: they are the checked-in output of v0.17.0's own engine
+    /// (`fixtures/bounds_cross_release.json`, generated by
+    /// `scripts/bounds-cross-release/gen.sh`), one command just above each
+    /// limit the budget audit added. The same log is replayed through two HEAD
+    /// members via the real Raft apply path:
+    ///
+    /// - unmarked entries (what a leader writes before every member advertises
+    ///   `stored-value-bounds-v1`, and everything a previous release wrote)
+    ///   must produce events — and therefore keys — identical to the previous
+    ///   release's;
+    /// - the same commands marked for the bounds: both HEAD members agree, and
+    ///   every limit takes effect (an incident per FEEL limit, the deep
+    ///   command value refused). Such an entry never ships to a member without
+    ///   the capability (`a_bounds_marked_entry_requires_stored_value_bounds`).
+    #[tokio::test]
+    async fn input_bounds_cross_release_events_and_keys_match_previous_release() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/bounds_cross_release.json"))
+                .expect("fixture");
+        let entries = fixture["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 10);
+        let log = |marked: bool| -> Vec<ReplicatedCommand> {
+            entries
+                .iter()
+                .map(|e| {
+                    let command: Command =
+                        serde_json::from_value(e["command"].clone()).expect("command");
+                    let mut item = ReplicatedCommand::new(command, e["now"].as_u64().expect("now"));
+                    item.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+                    item.stored_value_bounds = marked;
+                    item
+                })
+                .collect()
+        };
+        let mut runs: Vec<Vec<serde_json::Value>> = Vec::new();
+        for marked in [false, false, true, true] {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            for (index, item) in log(marked).into_iter().enumerate() {
+                // Through the wire, as a follower receives it.
+                let bytes = serde_json::to_vec(&ReplicatedBatch::new(vec![item])).unwrap();
+                let batch: ReplicatedBatch = serde_json::from_slice(&bytes).expect("decodes");
+                let applied = apply_entry(&sm, index as u64 + 1, batch.items)
+                    .await
+                    .expect("apply");
+                let events: Vec<&Event> = applied
+                    .iter()
+                    .flat_map(|r| r.items.iter().flat_map(|i| i.events.iter()))
+                    .collect();
+                out.push(serde_json::to_value(events).unwrap());
+            }
+            runs.push(out);
+        }
+        assert_eq!(runs[0], runs[1], "HEAD members agree on unmarked entries");
+        assert_eq!(runs[2], runs[3], "HEAD members agree on marked entries");
+        for (index, entry) in entries.iter().enumerate() {
+            assert_eq!(
+                runs[0][index], entry["events"],
+                "entry {index}: an unmarked entry must produce the previous release's events and keys"
+            );
+        }
+        let incident = |events: &serde_json::Value| {
+            events
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|e| e.get("IncidentRaised").is_some())
+        };
+        let marked = &runs[2];
+        // Entries 5..8: the FEEL depth, dotted target and sort-step limits
+        // raise an incident; the over-long clock yields null either way.
+        assert!(incident(&marked[5]) && incident(&marked[6]) && incident(&marked[7]));
+        assert_eq!(
+            marked[8], runs[0][8],
+            "clock text past the bound is null in both"
+        );
+        // Entry 9: the deep command value is refused, so it journals nothing.
+        assert_eq!(marked[9], serde_json::json!([]));
+        assert!(runs[0][5..].iter().all(|e| !incident(e)));
+    }
+
     /// #2370: an entry carrying a budget stamp this build does not know (one
     /// built in memory, bypassing the decode check) fails closed at apply and
     /// journals nothing, instead of running under guessed semantics.
@@ -12398,6 +13066,80 @@ mod tests {
 
         for p in parts {
             p.raft.shutdown().await.expect("clean shutdown");
+        }
+    }
+
+    /// An in-process transport whose LOCAL member runs an older binary
+    /// (#2585): every peer advertises every capability, this node none.
+    struct LocalLacks {
+        inner: crate::raft_net::LocalCluster,
+        local: bool,
+    }
+
+    impl RaftTransport for LocalLacks {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn local_supports(&self, _feature: &'static str) -> bool {
+            self.local
+        }
+    }
+
+    /// #2585: a capability gate counts the local member. A leader whose own
+    /// binary lacks the feature never opens it, however upgraded its peers
+    /// are — else it stamps entries its upgraded followers then require of
+    /// it, and they cut it off on every partition.
+    #[tokio::test]
+    async fn capability_gates_count_the_local_member() {
+        use nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK as F;
+        for local in [false, true] {
+            let cluster = crate::raft_net::LocalCluster::default();
+            let transport: Arc<dyn RaftTransport> = Arc::new(LocalLacks {
+                inner: cluster.clone(),
+                local,
+            });
+            let mut parts = Vec::new();
+            for id in 0u64..3 {
+                let p = RaftPartition::bootstrap_member(
+                    id,
+                    0,
+                    DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+                    transport.clone(),
+                    None,
+                    false,
+                )
+                .await
+                .expect("boot member");
+                cluster.register(0, id, p.raft.clone());
+                parts.push(p);
+            }
+            let mut members = BTreeMap::new();
+            for id in 0u64..3 {
+                members.insert(id, BasicNode::new(format!("local-{id}")));
+            }
+            parts[0].initialize(members).await.expect("form group");
+            assert_eq!(
+                all_members_support(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "group gate with local support {local}"
+            );
+            assert_eq!(
+                cluster_capability_gate(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "cluster gate with local support {local}"
+            );
+            for p in parts {
+                p.raft.shutdown().await.expect("clean shutdown");
+            }
         }
     }
 
@@ -14667,6 +15409,7 @@ mod tests {
         Command::InstallDeployment {
             events: vec![staged_record(id, key)],
             stage,
+            fragment: None,
         }
     }
 

@@ -129,7 +129,9 @@ pub use engine::{
     SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;
-pub use engine::install_stage::{InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES};
+pub use engine::install_stage::{
+    InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
+};
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,
@@ -161,10 +163,10 @@ pub use model::{
     tool_name_of, tool_properties_of, AdHocActivateElement, AdHocImplementationType,
     AdHocJobResult, AdHocSubProcessDef, AdHocTool, AdHocToolKind, BindingType, BuildError,
     Condition, Element, ElementId, ElementKind, EventSubProcessTrigger, ExecutionListener,
-    IncomingFlow, IoMapping, LinkedResource, ListenerEventType, Mapping, MultiInstance,
-    ProcessBuilder, ProcessDefinition, SequenceFlow, TaskListener, TaskListenerEventType,
-    TaskListenerJobResult, TimerDef, TimerDefKind, UserTaskCorrections, UserTaskProps, Value,
-    TOOL_NAME_PROPERTY, TOOL_PROPERTY_PREFIX,
+    IncomingFlow, InputBounds, IoMapping, LinkedResource, ListenerEventType, Mapping,
+    MultiInstance, ProcessBuilder, ProcessDefinition, SequenceFlow, TaskListener,
+    TaskListenerEventType, TaskListenerJobResult, TimerDef, TimerDefKind, UserTaskCorrections,
+    UserTaskProps, Value, MAX_STORED_VALUE_DEPTH, TOOL_NAME_PROPERTY, TOOL_PROPERTY_PREFIX,
 };
 pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;

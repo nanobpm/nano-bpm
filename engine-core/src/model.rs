@@ -32,6 +32,36 @@ pub type ElementId = String;
 /// log/state types that embed a `Value` keep compiling despite the `f64` payload.
 /// This is sound because the evaluator never produces `NaN` (FEEL maps invalid
 /// arithmetic to `Null`), so reflexivity holds for every value we actually store.
+/// The deepest [`Value`] the engine stores (#2390). Every stored value is
+/// journaled and snapshotted as JSON, and the decoder refuses input nested
+/// past serde_json's recursion limit (128). A value level costs two JSON
+/// levels in the externally tagged encoding (`{"List":[`), plus the record
+/// and state framing around it, so a deeper value would be written and then
+/// fail replay. Every way a value enters the engine is held to this bound:
+/// command payloads (checked before planning) and FEEL results (checked at
+/// the FEEL API boundary).
+pub const MAX_STORED_VALUE_DEPTH: usize = 48;
+
+/// Which input bounds a command is applied under (#2390): the replicated
+/// upgrade boundary of the stored-value depth check and the FEEL limits the
+/// budget audit added. Replicated, never a host setting: the Raft leader marks
+/// an entry [`InputBounds::Bounded`] only once every cluster member advertises
+/// the `stored-value-bounds-v1` capability, and every replica applies the
+/// entry under that mark. An entry without it (everything a previous release
+/// wrote) is applied under [`InputBounds::Legacy`] on every replica, so a
+/// mixed-version cluster reaches identical results for the same entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InputBounds {
+    /// The pre-#2390 behaviour: no stored-depth check at command ingress, at
+    /// the FEEL result boundary or on dotted IO targets; no source-length or
+    /// clock-length bound; `sort`/`median` use `slice::sort_by` and charge
+    /// no comparisons.
+    Legacy,
+    /// #2390: every bound of the budget audit applies.
+    #[default]
+    Bounded,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
@@ -61,6 +91,55 @@ impl Value {
             Value::Double(d) => Some(*d),
             _ => None,
         }
+    }
+
+    /// Whether this value nests deeper than `max` levels (a scalar is depth
+    /// 1, each enclosing list or context adds one). Iterative, with an
+    /// explicit stack of one child iterator per open nesting level, so the
+    /// check can neither overflow the call stack nor allocate scratch
+    /// proportional to a collection's width: its scratch is bounded by
+    /// `max + 1` frames whatever the value's size (#2390).
+    pub fn depth_exceeds(&self, max: usize) -> bool {
+        enum Children<'a> {
+            List(std::slice::Iter<'a, Value>),
+            Map(std::collections::btree_map::Values<'a, String, Value>),
+        }
+        fn children(v: &Value) -> Option<Children<'_>> {
+            match v {
+                Value::List(items) => Some(Children::List(items.iter())),
+                Value::Map(entries) => Some(Children::Map(entries.values())),
+                _ => None,
+            }
+        }
+        if max == 0 {
+            return true;
+        }
+        // `stack.len()` is the depth of the children its top frame yields.
+        let mut stack: Vec<Children<'_>> = Vec::new();
+        if let Some(c) = children(self) {
+            stack.push(c);
+        }
+        while let Some(top) = stack.last_mut() {
+            let next = match top {
+                Children::List(it) => it.next(),
+                Children::Map(it) => it.next(),
+            };
+            match next {
+                None => {
+                    stack.pop();
+                }
+                Some(child) => {
+                    // The child sits at depth `stack.len() + 1`.
+                    if stack.len() >= max {
+                        return true;
+                    }
+                    if let Some(c) = children(child) {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// A cheap O(n) estimate of this value's heap payload in bytes. Counts string

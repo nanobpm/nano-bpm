@@ -222,6 +222,7 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
         .apply_command(Command::InstallDeployment {
             events: deployed,
             stage: Default::default(),
+            fragment: None,
         })
         .unwrap();
 
@@ -486,6 +487,7 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
         .apply_command(Command::InstallDeployment {
             events: deployed,
             stage: Default::default(),
+            fragment: None,
         })
         .unwrap();
 

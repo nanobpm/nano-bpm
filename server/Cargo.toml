@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -14,6 +14,7 @@ description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestr
 members = ["crates/*"]
 
 [dependencies]
+nano-tls = { path = "crates/nano-tls", features = ["reqwest"] }
 nanobpm-gateway-rest = { path = "../generated" }
 # Run the generated models' validation rules on MCP tool arguments, which
 # bypass the generated REST router (the only other place they run).
@@ -85,10 +86,6 @@ http = "1"
 # `Body::size_hint` on the response body, used by the response-contract guard to
 # detect an oversized body before consuming it (issue #1594).
 http-body = "1"
-# Windows-safe canonicalize. `std::fs::canonicalize` returns a `\\?\` verbatim
-# path on Windows that Node's ESM loader and some CLI tools reject; `dunce`
-# strips it when possible and is a transparent passthrough to std on Unix.
-dunce = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # YAML for the optional runtime config file (ADR 0035). Chosen over TOML to match
@@ -102,7 +99,7 @@ uuid = { version = "1", features = ["v4"] }
 # Falcon protocol it serves (axum's `ws` feature is server-only). Pinned
 # to the same tungstenite the server already pulls in via axum. No TLS — the
 # cluster mesh is a trusted private network; `ws://` only.
-reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls", "http2", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-webpki-roots-no-provider", "http2", "stream"] }
 tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1151,14 +1151,19 @@ impl PeerLink {
         &self,
         events: Vec<nanobpmn_engine_core::Event>,
         stage: nanobpmn_engine_core::InstallStage,
+        fragment: Option<nanobpmn_engine_core::InstallFragment>,
         partition: u64,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::InstallDeploymentIntoPartition {
             corr,
-            version: nano_falcon_protocol::install_into_partition_version_for(stage),
+            version: nano_falcon_protocol::install_into_partition_version_for(
+                stage,
+                fragment.as_ref(),
+            ),
             partition,
             events,
             stage,
+            fragment,
         })
         .await
     }

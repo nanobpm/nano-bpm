@@ -104,17 +104,61 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
 /// peer cannot inflate a tiny deflate stream into unbounded memory (#2302).
 pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
+/// Floor on the decoded-RPC cap: room for one minimal AppendEntries.
+const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Output amplification bound (#2427): the journal events one applied Raft
+/// entry emits are ASSUMED to be at most this many times the entry's
+/// serialized bytes. The journal writes one entry's events as ONE atomic frame
+/// bounded by [`nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES`] and fails closed
+/// past it, so NEW-entry admission is derived from `frame / amplification`.
+///
+/// CAVEAT: nothing enforces this factor. State-dependent commands (e.g. a
+/// `BroadcastSignal` fanning a payload out to many subscriptions) can emit
+/// more than 8x their own size; an engine-level emitted-bytes bound or
+/// byte-bounded continuations are tracked as a follow-up. This clamp closes
+/// the configuration drift surface only (a raised `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// no longer raises the admitted entry size past the frame-derived bound).
+pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
+
+/// Largest serialized Raft entry whose amplified output still fits one
+/// atomic journal frame. Derived from the single frame cap.
+pub const MAX_FRAME_DERIVED_ENTRY_BYTES: u64 =
+    nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION;
+
+/// Largest RPC cap the NEW-entry admission bounds are derived from
+/// ([`replication_bounds_for_cap`]). Only admission is clamped: transport,
+/// decode and the retained-log startup check keep the configured cap, so a
+/// node restarts over entries admitted under a larger cap before an upgrade.
+pub const MAX_FRAME_DERIVED_RPC_BYTES: usize = MAX_FRAME_DERIVED_ENTRY_BYTES as usize;
+
+const _: () = assert!(
+    DEFAULT_MAX_RPC_PAYLOAD_BYTES <= MAX_FRAME_DERIVED_RPC_BYTES
+        && MIN_RPC_PAYLOAD_BYTES < MAX_FRAME_DERIVED_RPC_BYTES
+        && (MAX_FRAME_DERIVED_RPC_BYTES as u64) * ENTRY_OUTPUT_AMPLIFICATION
+            <= nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES
+);
+
+/// Pure transport cap from a configured `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// (`None` = unset or unparsable → default), floored at 64 KiB. NOT clamped
+/// by the frame-derived bound (see [`MAX_FRAME_DERIVED_RPC_BYTES`]).
+pub fn rpc_cap_from_config(configured: Option<usize>) -> usize {
+    configured
+        .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
+        .max(MIN_RPC_PAYLOAD_BYTES)
+}
+
 /// The configured cap on a decoded Raft RPC payload
 /// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
-/// floored at 64 KiB). Read once per process.
+/// floored at 64 KiB by [`rpc_cap_from_config`]). Read once per process.
 pub fn max_rpc_payload_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
-            .max(64 * 1024)
+        rpc_cap_from_config(
+            std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok()),
+        )
     })
 }
 
@@ -217,6 +261,9 @@ pub fn replication_bounds_for_cap(
     configured_fill_bytes: u64,
     configured_payload_entries: u64,
 ) -> ReplicationBounds {
+    // #2427: NEW-entry admission is clamped to the frame-derived bound; the
+    // transport/decode cap stays as configured.
+    let cap = cap.min(MAX_FRAME_DERIVED_RPC_BYTES);
     let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
     let room =
         u64::try_from(cap.saturating_sub(envelope)).unwrap_or(u64::MAX) / ENTRY_JSON_EXPANSION;
@@ -445,6 +492,15 @@ pub trait RaftTransport: Send + Sync + 'static {
     /// `false`. In-process transports route to this same binary: `true`.
     fn cluster_supports<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
+    }
+    /// Whether THIS node's own binary supports cluster `feature` (#2585).
+    /// Every capability gate counts the local member too: a leader running a
+    /// release without `feature` must never stamp it into an entry, or each
+    /// upgraded follower records `feature` as required on receipt and, since
+    /// that requirement is node-wide, refuses its links to this member for
+    /// every partition. In-process transports are this same binary: `true`.
+    fn local_supports(&self, _feature: &'static str) -> bool {
+        true
     }
 }
 
@@ -751,11 +807,19 @@ impl RaftTransport for LocalCluster {
 #[derive(Clone)]
 pub struct PeerTransport {
     peers: PeerSet,
+    /// This node's own feature support (#2585), the answer to
+    /// [`RaftTransport::local_supports`].
+    local: LocalFeatureSupport,
 }
 
+/// Whether this node's own binary supports a cluster feature (#2585). Always
+/// `true` in production; a mixed-version test models an older release by
+/// answering `false` for the features that release lacks.
+pub type LocalFeatureSupport = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl PeerTransport {
-    pub fn new(peers: PeerSet) -> Self {
-        Self { peers }
+    pub fn new(peers: PeerSet, local: LocalFeatureSupport) -> Self {
+        Self { peers, local }
     }
 }
 
@@ -827,6 +891,10 @@ impl RaftTransport for PeerTransport {
     fn peer_supports<'a>(&'a self, target: NodeId, feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async move { self.peers.peer_advertises(target as u32, feature).await })
     }
+
+    fn local_supports(&self, feature: &'static str) -> bool {
+        (self.local)(feature)
+    }
 }
 
 /// The replicated-command features a peer must advertise to decode `req`
@@ -834,11 +902,13 @@ impl RaftTransport for PeerTransport {
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -915,6 +985,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             {
                 required.push(FEATURE_START_DISPATCH_ACK);
             }
+            // #2390: an entry marked for the input bounds would apply with
+            // the previous release's limits on a peer without them.
+            if item.stored_value_bounds && !required.contains(&FEATURE_STORED_VALUE_BOUNDS) {
+                required.push(FEATURE_STORED_VALUE_BOUNDS);
+            }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
                 Command::CreateClusterVariable { .. }
@@ -948,6 +1023,16 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 // #2387: a staged install batch (entry version 3) is
                 // published at once by a pre-staging replica, so it never
                 // ships to a peer that does not advertise staging.
+                // #2423: a marker-published staged batch needs the commit
+                // marker, which a staging-only replica cannot decode.
+                // #2420: a fragment-carrying batch needs fragment
+                // reassembly, which a marker-only replica would skip.
+                Command::InstallDeployment {
+                    fragment: Some(_), ..
+                } => FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
+                Command::InstallDeployment { stage, .. } if stage.is_marked() => {
+                    FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER
+                }
                 Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
@@ -1039,6 +1124,100 @@ mod codec_tests {
         );
     }
 
+    /// #2427: whatever the operator configures, a committed coalesced entry's
+    /// worst-case applied output (entry bytes x the output amplification
+    /// bound) fits ONE atomic journal frame, so a replica never stops on a
+    /// frame overflow after Raft has committed the entry. Guards the class:
+    /// every configured RPC cap / entry budget, including `usize::MAX`.
+    #[test]
+    fn configured_limits_clamp_so_a_committed_entry_fits_one_frame() {
+        let frame = nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES;
+        for configured in [
+            None,
+            Some(0),
+            Some(64 * 1024),
+            Some(DEFAULT_MAX_RPC_PAYLOAD_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES),
+            Some(MAX_FRAME_DERIVED_RPC_BYTES + 1),
+            Some(u32::MAX as usize),
+            Some(usize::MAX),
+        ] {
+            let cap = rpc_cap_from_config(configured);
+            assert!(cap >= 64 * 1024, "{configured:?} -> {cap}");
+            for fill in [1, 1024 * 1024, u64::MAX] {
+                for entries in [1, 16, u64::MAX] {
+                    let b = replication_bounds_for_cap(cap, fill, entries);
+                    let out =
+                        u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION);
+                    assert!(
+                        out <= u128::from(frame),
+                        "{configured:?}/{fill}/{entries}: {b:?}"
+                    );
+                }
+            }
+        }
+        // Clamping also holds when the pure derivation is handed an unclamped cap.
+        let b = replication_bounds_for_cap(usize::MAX, u64::MAX, u64::MAX);
+        assert!(
+            u128::from(b.max_entry_bytes()) * u128::from(ENTRY_OUTPUT_AMPLIFICATION)
+                <= u128::from(frame),
+            "{b:?}"
+        );
+        // The default is unchanged by the clamp.
+        assert_eq!(rpc_cap_from_config(None), DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+    }
+
+    /// #2427 review: the frame-derived clamp applies to NEW-entry admission
+    /// only. The transport/decode cap and the retained-log startup check keep
+    /// the configured cap, so a node that retains an entry admitted under a
+    /// larger cap (e.g. 600 MiB, before the upgrade) still restarts with that
+    /// configuration instead of being refused with no way to compact.
+    #[test]
+    fn frame_clamp_does_not_shrink_transport_or_retained_log_check() {
+        let one_gib = 1024 * 1024 * 1024;
+        let cap = rpc_cap_from_config(Some(one_gib));
+        assert_eq!(cap, one_gib, "transport cap must not be frame-clamped");
+        assert!(cap > MAX_FRAME_DERIVED_RPC_BYTES);
+        let retained = 600 * 1024 * 1024;
+        assert!(retained > MAX_FRAME_DERIVED_ENTRY_BYTES);
+        assert_eq!(check_retained_entries_fit_cap(retained, cap), Ok(()));
+        // ...while new admission under the same cap stays frame-bounded.
+        let b = replication_bounds_for_cap(cap, u64::MAX, u64::MAX);
+        assert!(
+            b.max_entry_bytes() <= MAX_FRAME_DERIVED_ENTRY_BYTES,
+            "{b:?}"
+        );
+        // The floor still holds.
+        assert_eq!(rpc_cap_from_config(Some(0)), MIN_RPC_PAYLOAD_BYTES);
+    }
+
+    /// #2390: an entry marked for the input bounds never ships to a peer
+    /// that does not enforce them (it would apply the previous release's
+    /// limits and diverge); an unmarked entry requires nothing.
+    #[test]
+    fn a_bounds_marked_entry_requires_stored_value_bounds() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |stored_value_bounds| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.stored_value_bounds = stored_value_bounds;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -1058,6 +1237,7 @@ mod codec_tests {
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
+                    stored_value_bounds: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1279,17 +1459,43 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::InstallDeployment {
                     events: Vec::new(),
                     stage,
+                    fragment: None,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
                 "{stage:?}"
+            );
+            // #2423: its marker-published twin needs the commit marker.
+            let marked = stage.with_marker(true);
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage: marked,
+                    fragment: None,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER],
+                "{marked:?}"
             );
         }
         assert!(
             required_features_for(&req(vec![entry(Command::InstallDeployment {
                 events: Vec::new(),
                 stage: nanobpmn_engine_core::InstallStage::Publish,
+                fragment: None,
             })]))
             .is_empty()
+        );
+        // #2420: a fragment-carrying batch never ships to a peer that does
+        // not reassemble fragments.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+                fragment: Some(nanobpmn_engine_core::InstallFragment {
+                    bytes: "{".to_string(),
+                    last: false,
+                }),
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
         );
         // The partition-0 staging latch never ships to a pre-staging peer.
         assert_eq!(
@@ -1563,6 +1769,7 @@ mod codec_tests {
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
+                        stored_value_bounds: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

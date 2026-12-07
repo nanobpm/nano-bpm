@@ -12,6 +12,7 @@ publish = false
 # boundary — so the default gateway build never links it.
 
 [dependencies]
+nano-tls = { path = "../nano-tls", features = ["reqwest"] }
 # ADR 0064 sibling crates.
 nano-server-storage = { path = "../nano-server-storage", features = ["console"] }
 nano-server-runtime = { path = "../nano-server-runtime", features = ["console"] }
@@ -29,17 +30,16 @@ crc32fast = "1"
 dunce = "1"
 flate2 = "1.1.9"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
-headers = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 mime_guess = "2"
 portable-pty = "0.9"
 getrandom = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls", "http2", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-webpki-roots-no-provider", "http2", "stream"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

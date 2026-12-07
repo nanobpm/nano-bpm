@@ -30,6 +30,10 @@ pub struct EvalEnv {
     pub now_ms: u64,
     /// SplitMix64 state; advanced by every random draw.
     pub rng_state: u64,
+    /// The input bounds this evaluation runs under (#2390): the replicated
+    /// stamp of the command being applied, so every replica of a
+    /// mixed-version cluster evaluates the same limits.
+    pub bounds: crate::model::InputBounds,
 }
 
 impl EvalEnv {
@@ -39,7 +43,11 @@ impl EvalEnv {
         let mut state = now_ms ^ seed.wrapping_mul(0xD6E8_FEB8_6659_FD93);
         // Mix once so near-identical inputs do not yield correlated streams.
         let rng_state = splitmix64(&mut state);
-        EvalEnv { now_ms, rng_state }
+        EvalEnv {
+            now_ms,
+            rng_state,
+            bounds: crate::model::InputBounds::default(),
+        }
     }
 }
 
@@ -109,6 +117,18 @@ pub(crate) fn missing_env_error(builtin: &str) -> FeelError {
          host clock/entropy (evaluate inside engine command processing, or opt in \
          explicitly with feel::with_host_env)"
     ))
+}
+
+/// The input bounds of the installed environment (#2390). Without one (an
+/// off-apply evaluation) the current [`crate::model::InputBounds::Bounded`]
+/// limits apply.
+pub(crate) fn input_bounds() -> crate::model::InputBounds {
+    ENV.with(|e| e.get().map(|env| env.bounds).unwrap_or_default())
+}
+
+/// Whether the installed environment applies the #2390 bounds.
+pub(crate) fn bounded() -> bool {
+    input_bounds() == crate::model::InputBounds::Bounded
 }
 
 /// The installed clock reading, if any.

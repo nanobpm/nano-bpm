@@ -556,6 +556,7 @@ mod lease_contract_tests {
             partition: 2,
             events: Vec::new(),
             stage: InstallStage::Publish,
+            fragment: None,
         };
         let wire = serde_json::to_value(&frame).unwrap();
         assert_eq!(wire["type"], "installDeploymentIntoPartition");
@@ -694,14 +695,30 @@ pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
 /// (unknown version) instead of ignoring the stage and publishing the batch
 /// at once.
 pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a
+/// MARKER-PUBLISHED staged batch (#2423): a peer predating the commit marker
+/// refuses it (unknown version).
+pub const INSTALL_INTO_PARTITION_VERSION_MARKED: u32 = 3;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a batch
+/// carrying a record FRAGMENT (#2420): a peer predating fragmentation would
+/// drop the fragment and stage an empty batch, so it refuses the frame
+/// (unknown version) instead.
+pub const INSTALL_INTO_PARTITION_VERSION_FRAGMENT: u32 = 4;
 
 /// The frame version an install batch at `stage` is sent under (#2387): the
 /// single derivation used both by the sender and by the receiver's check,
 /// so the two cannot drift. A receiver refuses a frame whose version
 /// disagrees with its stage.
-pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallStage) -> u32 {
-    if stage.is_publish() {
+pub fn install_into_partition_version_for(
+    stage: nanobpmn_engine_core::InstallStage,
+    fragment: Option<&nanobpmn_engine_core::InstallFragment>,
+) -> u32 {
+    if fragment.is_some() {
+        INSTALL_INTO_PARTITION_VERSION_FRAGMENT
+    } else if stage.is_publish() {
         INSTALL_INTO_PARTITION_VERSION
+    } else if stage.is_marked() {
+        INSTALL_INTO_PARTITION_VERSION_MARKED
     } else {
         INSTALL_INTO_PARTITION_VERSION_STAGED
     }
@@ -712,7 +729,7 @@ pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallSt
 /// `Serialize` is derived so a node can act as a falcon *client* to its
 /// cluster peers (the intra-cluster forwarding uplink), speaking the same wire
 /// protocol it serves.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ClientFrame {
     /// Opt into job push for a type, granting an initial credit batch.
@@ -774,11 +791,13 @@ pub enum ClientFrame {
         /// forwarded to the owning peer. `None`/skipped for ordinary
         /// completions so the frame is byte-unchanged on the hot path.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Map<String, Value>>")]
         adhoc_result: Option<nanobpmn_engine_core::AdHocJobResult>,
         /// Optional user-task-listener result (Camunda `JobResult` for user-task
         /// jobs): a denial and/or corrections, forwarded to the owning peer.
         /// `None`/skipped for ordinary completions (byte-unchanged hot path).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Map<String, Value>>")]
         task_result: Option<nanobpmn_engine_core::TaskListenerJobResult>,
         /// Camunda 8.10 `businessId` to assign to the job's root process
         /// instance on completion. `None`/skipped for ordinary completions.
@@ -872,6 +891,7 @@ pub enum ClientFrame {
     #[serde(rename_all = "camelCase")]
     InstallDeployment {
         corr: u64,
+        #[schemars(with = "serde_json::Value")]
         events: Vec<Event>,
         /// The deploying request's `operationReference` (#1556 step 4, #1600):
         /// the peer stamps it on the durable copies of the deployment records
@@ -897,13 +917,21 @@ pub enum ClientFrame {
         corr: u64,
         version: u32,
         partition: u64,
+        #[schemars(with = "serde_json::Value")]
         events: Vec<Event>,
         /// Where this batch sits in a staged install unit (#2387). Additive:
         /// absent decodes as `Publish` and is omitted when `Publish`; a
         /// staged batch is sent under
         /// [`INSTALL_INTO_PARTITION_VERSION_STAGED`].
         #[serde(default, skip_serializing_if = "InstallStage::is_publish")]
+        #[schemars(with = "serde_json::Value")]
         stage: InstallStage,
+        /// A slice of one near-limit record's JSON (#2420). Additive:
+        /// absent decodes as `None`; a batch carrying one is sent under
+        /// [`INSTALL_INTO_PARTITION_VERSION_FRAGMENT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<serde_json::Value>")]
+        fragment: Option<nanobpmn_engine_core::InstallFragment>,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned
@@ -1157,6 +1185,7 @@ pub enum ClientFrame {
     #[serde(rename_all = "camelCase")]
     RouteSubscription {
         corr: u64,
+        #[schemars(with = "serde_json::Value")]
         event: Event,
         /// The `operationReference` of the request whose records produced this
         /// follow-up (#1556 step 4, #1600): stamped on every record the routed
@@ -1593,6 +1622,7 @@ pub enum ClientFrame {
     ApplyClusterVariable {
         corr: u64,
         partition: u64,
+        #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
     },
     /// **Intra-cluster only.** Applies the per-partition copy of a committed
@@ -1609,6 +1639,7 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
         resource_key: u64,
+        #[schemars(with = "serde_json::Value")]
         kind: nanobpmn_engine_core::DeletedResourceKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
@@ -1739,12 +1770,13 @@ impl ClientFrame {
 /// payload shared by the REST handler, the intra-cluster
 /// [`ClientFrame::ModifyInstance`] forward and the owning node's local apply, so
 /// the three cannot drift.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModifyInstanceInstructions {
     /// Elements to activate (with root variables, scoped variable instructions
     /// and an optional ancestor element instance).
     #[serde(default)]
+    #[schemars(with = "serde_json::Value")]
     pub activate_instructions: Vec<nanobpmn_engine_core::ActivateElementInstruction>,
     /// Element instance keys to terminate (terminate-by-key).
     #[serde(default)]
@@ -1754,6 +1786,7 @@ pub struct ModifyInstanceInstructions {
     pub terminate_element_ids: Vec<String>,
     /// Move instructions (Camunda 8.9 `moveInstructions`).
     #[serde(default)]
+    #[schemars(with = "serde_json::Value")]
     pub move_instructions: Vec<nanobpmn_engine_core::MoveInstruction>,
 }
 
@@ -1762,7 +1795,7 @@ pub struct ModifyInstanceInstructions {
 /// single type shared by the REST handlers, the intra-cluster
 /// [`ClientFrame::SetProcessDefinitionSuspension`] forward and the owner's
 /// apply, so the three cannot drift.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "by", rename_all = "camelCase")]
 pub enum DefinitionSelection {
     #[serde(rename_all = "camelCase")]
@@ -1801,7 +1834,7 @@ pub enum Channel {
 
 /// The kind of entity a [`ClientFrame::GetByKey`] read targets, selecting which
 /// read-model lookup the owning peer runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ReadKind {
     ProcessInstance,
@@ -1819,7 +1852,7 @@ pub enum ReadKind {
 }
 
 /// The user-task mutation a [`ClientFrame::ForwardUserTask`] carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum UserTaskOp {
     Assign,
@@ -1830,7 +1863,7 @@ pub enum UserTaskOp {
 ///
 /// `Deserialize` is derived so the peer uplink (a node acting as a falcon
 /// client to its cluster peers) can decode a peer's responses.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ServerFrame {
     /// Sent once on connect: the initial submission window and heartbeat cadence.
@@ -1844,6 +1877,7 @@ pub enum ServerFrame {
     /// JSON value so the hot dispatch path serializes each job exactly once (no
     /// intermediate `serde_json::Value` tree) and the writer emits it verbatim.
     Job {
+        #[schemars(with = "serde_json::Map<String, Value>")]
         job: Box<serde_json::value::RawValue>,
     },
     /// Ack/result for a create/complete/fail/throwError, correlated by `corr`.
@@ -1870,7 +1904,7 @@ pub enum ServerFrame {
     /// Coarse fleet pressure signal.
     #[serde(rename_all = "camelCase")]
     Pressure {
-        level: String,
+        level: PressureLevel,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_after_ms: Option<u64>,
     },
@@ -1887,6 +1921,30 @@ pub enum ServerFrame {
         recommended_concurrency: i64,
     },
     Heartbeat,
+}
+
+/// The coarse fleet pressure level a [`ServerFrame::Pressure`] carries
+/// (#2536: a Rust enum, not a free string, so the derived wire schema — and the
+/// AsyncAPI spec guarded against it — lists exactly the values the server sends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PressureLevel {
+    /// Create admission is blocked: back off new creates for `retryAfterMs`.
+    Red,
+    /// Pressure cleared: creates may resume.
+    Green,
+}
+
+/// The JSON Schema derived from [`ClientFrame`] (#2536): the single source of
+/// truth `docs/falcon.asyncapi.yaml` is checked against field by field.
+pub fn client_frame_schema() -> Value {
+    schemars::schema_for!(ClientFrame).to_value()
+}
+
+/// The JSON Schema derived from [`ServerFrame`] (#2536). See
+/// [`client_frame_schema`].
+pub fn server_frame_schema() -> Value {
+    schemars::schema_for!(ServerFrame).to_value()
 }
 
 /// HTTP header a peer presents on the `/cluster` handshake to authenticate.

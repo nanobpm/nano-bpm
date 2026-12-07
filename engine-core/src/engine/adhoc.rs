@@ -1291,7 +1291,7 @@ impl Engine {
             None => None,
             Some(expr) => {
                 let vars = self.variables_for_element(instance_key, child_eik);
-                match expression::evaluate_feel(expr, &vars) {
+                match expression::evaluate_collection_element(expr, &vars) {
                     Ok(evaluated) => Some(evaluated.value),
                     Err(failure) => {
                         return self.adhoc_tool_completion_incident(

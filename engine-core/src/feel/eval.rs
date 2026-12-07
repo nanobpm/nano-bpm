@@ -335,6 +335,17 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Refuses an expression source longer than the element budget before it is
+/// lexed, so an oversized expression costs no more than an evaluation may
+/// allocate (#2390).
+pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
+    if !super::env::bounded() {
+        return Ok(());
+    }
+    let mut budget = Budget::default();
+    budget.charge(src.len())
+}
+
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);
@@ -756,9 +767,12 @@ pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, 
             // The budget follows the call so recursion cannot reset it.
             body_ctx.budget = std::mem::take(&mut ctx.budget);
             body_ctx.push((**closure).clone());
+            // Arguments are MOVED into the frame, never deep-copied again:
+            // the caller already owns (and has charged) them (#2390).
             let mut frame = BTreeMap::new();
-            for (i, p) in params.iter().enumerate() {
-                frame.insert(p.clone(), args.get(i).cloned().unwrap_or(FeelVal::Null));
+            let mut rest = args.into_iter();
+            for p in params.iter() {
+                frame.insert(p.clone(), rest.next().unwrap_or(FeelVal::Null));
             }
             body_ctx.push(frame);
             let result = eval_node(body, &mut body_ctx);

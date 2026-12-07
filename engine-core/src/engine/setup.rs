@@ -73,6 +73,7 @@ impl Engine {
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
+            input_bounds: crate::model::InputBounds::Bounded,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -224,6 +225,19 @@ impl Engine {
     /// pre-#2370 leader wrote replays with per-instance budgets everywhere.
     pub fn set_budget_scope(&mut self, scope: super::BudgetScope) {
         self.budget_scope = scope;
+    }
+
+    /// Sets the input bounds the NEXT commands are applied under (#2390; see
+    /// [`crate::model::InputBounds`]). The Raft apply loop sets it from each
+    /// replicated entry before applying it, so an entry written before every
+    /// member supported the bounds replays with the legacy limits everywhere.
+    pub fn set_input_bounds(&mut self, bounds: crate::model::InputBounds) {
+        self.input_bounds = bounds;
+    }
+
+    /// The input bounds commands are currently applied under (#2390).
+    pub fn input_bounds(&self) -> crate::model::InputBounds {
+        self.input_bounds
     }
 
     /// The activation-budget semantics commands are currently applied under.
@@ -439,6 +453,24 @@ impl Engine {
         self.state.staged_deployment_install_ever_used || self.deployment_install_staging_pending()
     }
 
+    /// Whether this partition has EVER staged a marker-published install
+    /// unit (#2423). A snapshot holding such a unit restores with marker
+    /// semantics only on a `deployment-install-commit-marker-v1` peer, and a
+    /// retained Raft snapshot can still hold it mid-stage after the live
+    /// engine committed it, so the host requirement is one-way and
+    /// snapshot-persisted rather than tied to the live buffer.
+    pub fn deployment_install_commit_marker_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_marker_ever_used
+    }
+
+    /// Whether this partition has EVER staged a record fragment of an install
+    /// unit (#2420): a snapshot holding a half-staged record restores it only
+    /// on a `deployment-install-fragment-v1` peer, so the host requirement is
+    /// one-way and snapshot-persisted.
+    pub fn deployment_install_fragment_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_fragment_ever_used
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the
@@ -580,6 +612,7 @@ impl Engine {
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
+            input_bounds: crate::model::InputBounds::Bounded,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

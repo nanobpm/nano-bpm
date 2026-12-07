@@ -26,6 +26,16 @@ mod user_task;
 use crate::event::Event;
 use crate::state::types::State;
 
+/// Empties the install staging buffer (#2387) and its bookkeeping.
+fn clear_staged_install(state: &mut State) {
+    state.staged_deployment_install.clear();
+    state.staged_deployment_install_unit = 0;
+    state.staged_deployment_install_seq = 0;
+    state.staged_deployment_install_bytes = 0;
+    state.staged_deployment_install_marked = false;
+    state.staged_deployment_install_fragment.clear();
+}
+
 /// Applies a single [`Event`] to [`State`]. This is the sole mutator of engine
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
@@ -74,10 +84,20 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::CalledProcessSeeded { .. } => {}
         // Staged install records (#2387): buffered, not applied, until the
         // unit's commit batch publishes them as ordinary deployment events.
-        Event::DeploymentInstallStaged { records, unit, seq } => {
+        Event::DeploymentInstallStaged {
+            records,
+            unit,
+            seq,
+            marked,
+        } => {
             state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_marked = *marked;
+            state.staged_deployment_install_marker_ever_used |= *marked;
             state.staged_deployment_install_ever_used = true;
             state.staged_deployment_install_seq = *seq;
+            // A record completed from fragments (#2420) is staged here, so
+            // its pending fragments are spent.
+            state.staged_deployment_install_fragment.clear();
             for record in records {
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
@@ -87,14 +107,33 @@ pub fn apply(state: &mut State, event: &Event) {
                 .staged_deployment_install
                 .extend(records.iter().cloned());
         }
+        // A leading record fragment (#2420): only marker-published units
+        // carry fragments.
+        Event::DeploymentInstallFragmentStaged { unit, seq, bytes } => {
+            state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_marked = true;
+            state.staged_deployment_install_marker_ever_used = true;
+            state.staged_deployment_install_ever_used = true;
+            state.staged_deployment_install_seq = *seq;
+            state.staged_deployment_install_fragment.push_str(bytes);
+            state.staged_deployment_install_fragment_ever_used = true;
+        }
         Event::DeploymentInstallStagingActivated { .. } => {
             state.staged_deployment_install_ever_used = true;
         }
         Event::DeploymentInstallStagingCleared {} => {
-            state.staged_deployment_install.clear();
-            state.staged_deployment_install_unit = 0;
-            state.staged_deployment_install_seq = 0;
-            state.staged_deployment_install_bytes = 0;
+            clear_staged_install(state);
+        }
+        // The durable commit marker (#2423): publish every staged record in
+        // staged order, exactly as the legacy `Commit` did by re-emitting
+        // them after a `DeploymentInstallStagingCleared`, then empty the
+        // buffer. Taken out first so applying a record never observes it.
+        Event::DeploymentInstallCommitted { .. } => {
+            let staged = std::mem::take(&mut state.staged_deployment_install);
+            clear_staged_install(state);
+            for record in &staged {
+                apply(state, record);
+            }
         }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }

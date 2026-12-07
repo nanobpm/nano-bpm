@@ -1486,6 +1486,17 @@ pub enum Event {
         /// adopts it, so only the unit's next batch is accepted.
         #[cfg_attr(feature = "serde", serde(default))]
         seq: u64,
+        /// Whether the unit publishes through the durable commit marker
+        /// (#2423, [`Event::DeploymentInstallCommitted`]) instead of
+        /// re-emitting its staged records: the buffer adopts it, so only a
+        /// batch of the same publication mode is accepted next. Additive:
+        /// `serde(default)` and omitted when `false`, so a legacy staged
+        /// record keeps its exact pre-#2423 encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        marked: bool,
     },
 
     /// The install staging buffer was emptied (#2387): by a `Begin` batch
@@ -1493,6 +1504,30 @@ pub enum Event {
     /// before it publishes the staged records. Additive, replay-safe new
     /// variant.
     DeploymentInstallStagingCleared {},
+
+    /// The durable commit marker of a marker-published staged install unit
+    /// (#2423, [`crate::InstallStage::MarkedCommit`]): every record staged
+    /// under `unit` (through position `seq - 1`) is published NOW, in staged
+    /// order, as if each had been journaled here as an ordinary deployment
+    /// record, and the staging buffer is emptied. Replay and the read model
+    /// publish the records they buffered from the unit's
+    /// [`Event::DeploymentInstallStaged`] frames, so this frame stays a few
+    /// bytes whatever the unit's size (the legacy `Commit` re-emits the whole
+    /// unit into one atomic frame, bounded by
+    /// [`crate::MAX_STAGED_INSTALL_BYTES`]). Partition-level; names no key.
+    /// Additive, replay-safe new variant.
+    DeploymentInstallCommitted { unit: u64, seq: u64 },
+
+    /// A leading fragment of one deployment record's serialized JSON, staged
+    /// under `unit` at position `seq` (#2420,
+    /// [`crate::InstallFragment`]): appended to the staging buffer's pending
+    /// fragment, which the record's last fragment completes and stages as an
+    /// ordinary [`Event::DeploymentInstallStaged`] record. While a fragment
+    /// is pending the unit cannot commit, so it is never published with a
+    /// partial record. Only a marker-published unit (#2423) carries
+    /// fragments. Partition-level; names no key. Additive, replay-safe new
+    /// variant.
+    DeploymentInstallFragmentStaged { unit: u64, seq: u64, bytes: String },
 
     /// The deployment partition recorded that this cluster crossed the
     /// staged-deployment-install upgrade boundary (#2387, proposed by
@@ -3084,6 +3119,8 @@ impl Event {
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}
+            | Event::DeploymentInstallCommitted { .. }
+            | Event::DeploymentInstallFragmentStaged { .. }
             | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
@@ -4414,4 +4451,19 @@ mod event_decode_tests {
             other => panic!("expected UnknownVariant, got {other:?}"),
         }
     }
+}
+
+/// Reassemble one deployment record from its install fragments (#2420,
+/// [`crate::InstallFragment`]). `None` when the bytes are not one
+/// deployment record (or the build cannot decode JSON at all, so it could
+/// never have received a fragment).
+pub(crate) fn decode_install_fragment_record(whole: &str) -> Option<Event> {
+    // No `not(serde)` twin (the clippy matrix lints engine-core with serde
+    // only): without serde the statement is compiled out and this is `None`.
+    #[cfg(feature = "serde")]
+    if let Ok(event) = decode_event_json(whole) {
+        return Some(event).filter(Event::is_deployment);
+    }
+    let _ = whole;
+    None
 }

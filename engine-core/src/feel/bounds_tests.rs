@@ -72,7 +72,16 @@ fn deepest_accepted_nesting_evaluates_on_a_worker_stack() {
     for shape in shapes {
         let expr = accepted(shape);
         let shown = expr.chars().take(20).collect::<String>();
-        assert!(run(expr).is_ok(), "deepest accepted {shown}… failed");
+        // It evaluates on the worker stack; a result deeper than the engine
+        // stores is then refused at the boundary as a typed error (#2390).
+        match run(expr) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                e.0.contains("maximum stored depth"),
+                "deepest accepted {shown}… failed: {}",
+                e.0
+            ),
+        }
     }
 }
 
@@ -638,5 +647,285 @@ fn failed_regex_compilation_is_charged_even_when_suppressed() {
             "{{p: \"(a{{1000}}){{1000}}\", r: for i in 1..200 return [][{f}]}}.r"
         ));
         assert!(e.contains("budget") || e.contains("steps"), "{f}: {e}");
+    }
+}
+
+// --- #2390 budget audit: one adversarial test per gap closed. ---
+
+/// Elapsed wall time of an evaluation, as a coarse guard that a pathological
+/// input fails fast instead of running unbounded uncharged work.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only wall-clock guard against quadratic parsing, not the apply path"
+)]
+fn timed(expr: &'static str, vars: BTreeMap<String, Value>) -> (Result<Value, FeelError>, u128) {
+    on_worker_stack(move || {
+        let t = std::time::Instant::now();
+        let r = eval(expr, &vars);
+        (r, t.elapsed().as_millis())
+    })
+}
+
+#[test]
+fn sort_comparator_arguments_are_charged_to_the_element_budget() {
+    // Each comparison hands deep copies of both items to the lambda; those
+    // copies must be charged, not only the ones the body happens to read.
+    // 500 outer items keep input construction + copy (5M) under the 10M
+    // budget, so only the comparator-argument charges can trip it.
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..5_000).map(Value::Int).collect()),
+    );
+    let (r, _) = timed("sort(for i in 1..500 return x, function(a, b) true)", vars);
+    let err = r.unwrap_err().0;
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn sort_with_a_non_total_order_never_panics() {
+    // `sort_by` may panic on a comparator that is not a total order; FEEL
+    // hands user comparators and mixed-type lists to it (#2390).
+    let items: Vec<String> = (0..2000).map(|i| ((i * 7919) % 2000).to_string()).collect();
+    let list = items.join(", ");
+    for expr in [
+        format!("sort([{list}], function(a, b) true)"),
+        format!("sort([{list}], function(a, b) a < b or b > 1500)"),
+        format!(
+            "sort([{}])",
+            (0..2000)
+                .map(|i| if i % 2 == 0 {
+                    i.to_string()
+                } else {
+                    format!("\"{i}\"")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let r = std::panic::catch_unwind(|| run(expr.clone()));
+        assert!(r.is_ok(), "panicked: {expr}");
+    }
+}
+
+#[test]
+fn sort_default_comparisons_are_charged_to_the_step_budget() {
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_string(), Value::Str("a".repeat(2_000)));
+    let (r, _) = timed("sort(for i in 1..1000 return s + string(i))", vars);
+    let err = r.unwrap_err().0;
+    assert!(err.contains("steps"), "{err}");
+}
+
+#[test]
+fn time_offset_parsing_is_linear_in_the_input() {
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "t".to_string(),
+        Value::Str(format!("00:00:00{}", "-".repeat(1_000_000))),
+    );
+    let (r, ms) = timed("time(t)", vars.clone());
+    assert!(matches!(r, Ok(Value::Null)) || r.is_err(), "{r:?}");
+    assert!(ms < 500, "time() took {ms} ms");
+    let (r, ms) = timed("date and time(\"2024-01-01T\" + t)", vars);
+    assert!(matches!(r, Ok(Value::Null)) || r.is_err(), "{r:?}");
+    assert!(ms < 500, "date and time() took {ms} ms");
+}
+
+#[test]
+fn expression_source_is_charged_to_the_element_budget() {
+    // Lexing and parsing run before the evaluation budget exists; the source
+    // length must still be bounded by it.
+    let expr = "1 ".repeat(MAX_EVAL_ELEMENTS as usize / 2 + 1);
+    let err = err_of(expr);
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn repeated_median_sorting_exhausts_the_step_budget() {
+    // #2390: `median` sorts, and its comparisons are charged like `sort`'s.
+    let e = err_of(
+        "{l: for j in 1..5000 return modulo(j * 7919, 5003), r: for i in 1..200 return median(l)}.r"
+            .to_string(),
+    );
+    assert!(e.contains("budget"), "{e}");
+    assert_eq!(
+        run("median([5, 1, 4, 2, 3])".to_string()).unwrap(),
+        Value::Int(3)
+    );
+}
+
+#[test]
+fn merge_sort_is_stable_and_ordered() {
+    assert_eq!(
+        run("sort([3, 1, 2, 1, 5, 4], function(a, b) a < b)".to_string()).unwrap(),
+        run("[1, 1, 2, 3, 4, 5]".to_string()).unwrap()
+    );
+    assert_eq!(
+        run(
+            "sort([{k:1,v:\"a\"},{k:0,v:\"b\"},{k:1,v:\"c\"}], function(a, b) a.k < b.k).v"
+                .to_string()
+        )
+        .unwrap(),
+        run("[\"b\", \"a\", \"c\"]".to_string()).unwrap()
+    );
+}
+
+#[test]
+fn sort_input_copies_are_charged_even_without_comparisons() {
+    // A singleton (or comparator-free) sort performs no comparisons, but the
+    // builtin still deep-copies its input list: that copy must be charged
+    // (#2390), or repeated singleton sorts of a large value go unaccounted.
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..5_000).map(Value::Int).collect()),
+    );
+    for expr in [
+        "for i in 1..1000 return sort([x], function(a, b) true)",
+        "for i in 1..1000 return sort([x])",
+    ] {
+        let (r, _) = timed(expr, vars.clone());
+        let Err(err) = r else {
+            panic!("{expr}: expected the element budget to trip");
+        };
+        assert!(err.0.contains("allocated elements"), "{expr}: {}", err.0);
+    }
+}
+
+#[test]
+fn median_numeric_buffer_is_charged_before_allocation() {
+    // #2390: `median` collects its items into a numeric buffer before
+    // sorting. That buffer, not only the sort scratch, must be charged up
+    // front, so a near-budget list trips the element budget before either
+    // allocation (and before any comparison could trip the step budget).
+    // The bound variable is itself charged once (n); old code then charged
+    // only the scratch (2n < budget), the fix charges buffer + scratch (3n).
+    let n = (MAX_EVAL_ELEMENTS as usize) / 4 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..n as i64).map(Value::Int).collect()),
+    );
+    let (r, _) = timed("median(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn stddev_numeric_buffer_is_charged_before_allocation() {
+    // #2390: like `median`, `stddev` collects a numeric buffer of n; the
+    // bound variable is charged n, so charging the buffer too trips 2n.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 2 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..n as i64).map(Value::Int).collect()),
+    );
+    let (r, _) = timed("stddev(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn mode_buffers_are_charged_before_allocation() {
+    // #2390: `mode` allocates a numeric buffer (n) and a counts table (up to
+    // n). All-equal values keep the quadratic scan cheap, so only the up-front
+    // charge (var n + buffer n + counts n = 3n) can trip the budget.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 3 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert("x".to_string(), Value::List(vec![Value::Int(7); n]));
+    let (r, _) = timed("mode(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn context_merge_charges_copied_entries() {
+    // #2390: `context merge` deep-copies every entry of every input context.
+    // One entry holding a string of n bytes: the variable costs ~n, so only
+    // charging the merged copy (another n) can trip the budget.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 2 + 1_000;
+    let mut vars = BTreeMap::new();
+    let mut m = BTreeMap::new();
+    m.insert("k".to_string(), Value::Str("a".repeat(n)));
+    vars.insert("x".to_string(), Value::Map(m));
+    let (r, _) = timed("context merge(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn apply_permutation_matches_gather_for_every_permutation_up_to_6() {
+    // #2390: merge_sort's final phase permutes in place (no extra buffer
+    // beyond the charged index scratch). Pin it exhaustively against the
+    // obvious gather `out[k] = items[perm[k]]`.
+    fn perms(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let mut out = Vec::new();
+        for p in perms(n - 1) {
+            for pos in 0..=p.len() {
+                let mut q = p.clone();
+                q.insert(pos, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+    for n in 0..=6 {
+        for perm in perms(n) {
+            let items: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let expected: Vec<String> = perm
+                .iter()
+                .map(|&i| items.get(i).cloned().unwrap())
+                .collect();
+            let mut got = items.clone();
+            let mut scratch = perm.clone();
+            super::builtins::apply_permutation(&mut got, &mut scratch);
+            assert_eq!(got, expected, "perm {perm:?}");
+        }
+    }
+}
+
+#[test]
+fn median_and_sort_reach_the_permutation_phase() {
+    // The in-place permutation runs on every bounded sort; unsorted inputs
+    // (odd and even length, duplicates) must still come out ordered.
+    assert_eq!(
+        run("median([9, 1, 8, 2, 7, 3])".to_string()).unwrap(),
+        Value::Int(5)
+    );
+    assert_eq!(
+        run("median([4.5, 1, 4.5, 2, 9])".to_string()).unwrap(),
+        Value::Double(4.5)
+    );
+    assert_eq!(
+        run("sort([5, 3, 9, 1, 3, 7, 0])".to_string()).unwrap(),
+        run("[0, 1, 3, 3, 5, 7, 9]".to_string()).unwrap()
+    );
+}
+
+#[test]
+fn whitespace_padding_is_charged_with_the_source() {
+    // #2390: the source bound applies to the raw expression, before the
+    // marker/whitespace strip, so padding cannot smuggle an oversized input.
+    let pad = " ".repeat(MAX_EVAL_ELEMENTS as usize + 1);
+    for expr in [
+        format!("{pad}1"),
+        format!("=1{pad}"),
+        format!("{pad}=1{pad}"),
+    ] {
+        let err = err_of(expr);
+        assert!(err.contains("allocated elements"), "{err}");
     }
 }

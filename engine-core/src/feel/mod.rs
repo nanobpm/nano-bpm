@@ -33,9 +33,10 @@
 
 mod ast;
 mod builtins;
-mod env;
+pub(crate) mod env;
 mod error;
 mod eval;
+pub(crate) use eval::MAX_EVAL_ELEMENTS;
 mod lexer;
 mod parser;
 mod regex;
@@ -47,6 +48,7 @@ mod bounds_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use env::bounded;
 pub use env::{with_env, with_host_env, EvalEnv};
 pub use error::FeelError;
 
@@ -57,7 +59,7 @@ use crate::model::Value;
 /// A single leading `=` (the Zeebe FEEL marker) is stripped so callers can pass
 /// the raw model attribute (`=amount > 10`, `=jobType`) directly.
 pub fn eval(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<Value, FeelError> {
-    Ok(evaluate(expr, ctx)?.into_value())
+    evaluate(expr, ctx)?.into_stored_value()
 }
 
 /// Evaluates a FEEL expression, returning the [`Value`] **and** the Zeebe
@@ -78,7 +80,7 @@ pub(crate) fn eval_typed(
         value::FeelVal::List(items) => items.iter().map(feel_kind).collect(),
         _ => Vec::new(),
     };
-    Ok((v.into_value(), kind, item_kinds))
+    Ok((v.into_stored_value()?, kind, item_kinds))
 }
 
 /// The Zeebe `ResultType` name of a native FEEL value.
@@ -139,8 +141,7 @@ pub fn eval_bool(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<bool, Feel
 /// (and may re-evaluate conservatively).
 pub fn referenced_variables(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    let src = strip_marker(expr);
-    if let Ok(tokens) = lexer::tokenize(src) {
+    if let Ok(tokens) = lex(expr) {
         if let Ok(node) = parser::parse(tokens) {
             collect_vars(&node, &mut out);
         }
@@ -163,7 +164,7 @@ pub fn variable_reference_root(expr: &str) -> Option<String> {
             _ => None,
         }
     }
-    let node = parser::parse(lexer::tokenize(strip_marker(expr)).ok()?).ok()?;
+    let node = parser::parse(lex(expr).ok()?).ok()?;
     root(&node).map(str::to_owned)
 }
 
@@ -191,8 +192,7 @@ pub fn secret_reference_name(s: &str) -> Option<&str> {
 /// empty set.
 pub fn literal_secret_references(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    let src = strip_marker(expr);
-    if let Ok(tokens) = lexer::tokenize(src) {
+    if let Ok(tokens) = lex(expr) {
         if let Ok(node) = parser::parse(tokens) {
             collect_secret_paths(&node, &mut out);
         }
@@ -379,8 +379,7 @@ fn collect_vars(node: &ast::Node, out: &mut std::collections::BTreeSet<String>) 
 /// evaluation itself surfaces the parse error).
 pub fn free_variables(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    let src = strip_marker(expr);
-    if let Ok(tokens) = lexer::tokenize(src) {
+    if let Ok(tokens) = lex(expr) {
         if let Ok(node) = parser::parse(tokens) {
             let mut bound = std::collections::BTreeSet::new();
             collect_free_vars(&node, &mut bound, &mut out);
@@ -533,15 +532,14 @@ fn collect_free_vars(
 /// Deploy rejects such an expression up front; any other parse failure is left
 /// to the runtime incident path.
 pub fn exceeds_max_nesting_depth(expr: &str) -> bool {
-    lexer::tokenize(strip_marker(expr)).is_ok_and(parser::exceeds_max_depth)
+    lex(expr).is_ok_and(parser::exceeds_max_depth)
 }
 
 /// The maximum FEEL expression nesting depth (#2301).
 pub const MAX_NESTING_DEPTH: usize = parser::MAX_NESTING_DEPTH;
 
 fn evaluate(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<value::FeelVal, FeelError> {
-    let src = strip_marker(expr);
-    let tokens = lexer::tokenize(src)?;
+    let tokens = lex(expr)?;
     let node = parser::parse(tokens)?;
     eval::evaluate(&node, ctx)
 }
@@ -591,10 +589,9 @@ pub fn eval_with_provenance(
     ctx: &BTreeMap<String, Value>,
     trusted_roots: impl IntoIterator<Item = String>,
 ) -> Result<EvaluatedWithProvenance, FeelError> {
-    let src = strip_marker(expr);
-    let tokens = lexer::tokenize(src)?;
+    let tokens = lex(expr)?;
     let node = parser::parse(tokens)?;
-    let value = eval::evaluate(&node, ctx)?.into_value();
+    let value = eval::evaluate(&node, ctx)?.into_stored_value()?;
 
     let trusted: BTreeSet<String> = trusted_roots.into_iter().collect();
     // Trusted attribution is an occurrence MULTISET, reconciled against the
@@ -742,6 +739,14 @@ fn count_secret_names_value(v: &Value, out: &mut BTreeMap<String, usize>) {
             .for_each(|i| count_secret_names_value(i, out)),
         _ => {}
     }
+}
+
+/// Bounds the RAW source (before the marker/whitespace strip, so padding is
+/// charged too — #2390), then strips the marker and lexes. The single entry
+/// from an expression string to tokens.
+fn lex(expr: &str) -> Result<Vec<lexer::Tok>, FeelError> {
+    eval::check_source_len(expr)?;
+    lexer::tokenize(strip_marker(expr))
 }
 
 fn strip_marker(expr: &str) -> &str {

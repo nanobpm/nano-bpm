@@ -48,6 +48,7 @@ ALL_HARNESSES=(
   definition_suspension_seed_never_drops_state
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
+  install_stage_fragment_step_never_publishes_partial
   resource_deletion_step_total_and_exact
   resource_deletion_distributed_step_is_idempotent
   resource_deletion_successor_latest_is_max_of_rest
@@ -56,6 +57,7 @@ ALL_HARNESSES=(
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
+  resource_deletion_release_step_tombstone_wins
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound
@@ -115,18 +117,28 @@ source "$here/oom.sh"
 root="$(cd "$here/../.." && pwd)"
 # Linux-only by design: the hard cap needs /proc/meminfo and util-linux setsid
 # (memguard.sh). Fail closed rather than run a harness with no memory cap.
-[[ -n "$mem_total_kb" ]] || { echo "check.sh: cannot read MemTotal from /proc/meminfo; check.sh is Linux-only (the memory cap needs it)" >&2; exit 2; }
-command -v setsid >/dev/null || { echo "check.sh: setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)" >&2; exit 2; }
+# Any failure before a harness starts is a setup failure (#2437): record it as
+# `error <harness> setup-failed` so the nightly report never blames the
+# harness bound for a host, install or toolchain problem.
+setup_failed() { # message
+  echo "check.sh: $1" >&2
+  local who="all"
+  [[ ${#HARNESSES[@]} -eq 1 ]] && who="${HARNESSES[0]}"
+  fail error "$who" setup-failed
+  exit 2
+}
+[[ -n "$mem_total_kb" ]] || setup_failed "cannot read MemTotal from /proc/meminfo; check.sh is Linux-only (the memory cap needs it)"
+command -v setsid >/dev/null || setup_failed "setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)"
 cap_kb=$(( mem_total_kb * MAX_RSS_PCT / 100 ))
 if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
-  cargo install --locked kani-verifier --version "$KANI_VERSION"
+  cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
 fi
 # Kani's backing Rust toolchain lives under ~/.rustup and is only symlinked
 # from ~/.kani, so a restored ~/.kani cache can hold dangling links. Re-run
 # setup whenever the install is absent or any link in it is broken.
 if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit)" ]]; then
   rm -rf "$HOME/.kani"
-  cargo kani setup
+  cargo kani setup || setup_failed "cargo kani setup failed"
 fi
 
 for h in "${HARNESSES[@]}"; do
@@ -185,7 +197,7 @@ for h in "${HARNESSES[@]}"; do
     (( sampled_kb > 0 )) && peak_kb="$sampled_kb"
   fi
   if [[ -z "$peak_kb" && "$REQUIRE_RSS" == 1 && $rc -eq 0 ]]; then
-    echo "::error::kani $h: peak RSS not measured (/usr/bin/time missing)"
+    echo "::error::kani $h: peak RSS not measured (neither memguard sample nor /usr/bin/time)"
     fail error "$h" "no-rss"
     exit 1
   fi

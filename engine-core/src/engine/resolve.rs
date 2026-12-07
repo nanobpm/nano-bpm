@@ -246,13 +246,9 @@ impl Engine {
             let path = io_target_segments(&m.target).join(".");
             provenance.retain(|p| !paths_overlap(&p.path, &path));
             if m.source.trim_start().starts_with('=') {
-                match crate::feel::eval_with_provenance(
-                    m.source.trim(),
-                    vars,
-                    trusted.iter().cloned(),
-                ) {
+                match crate::feel::eval_with_provenance(&m.source, vars, trusted.iter().cloned()) {
                     Ok(evaluated) => {
-                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value);
+                        Self::assign_io_target(&mut result, vars, &m.target, evaluated.value)?;
                         if !path.is_empty() && !evaluated.referenced_secrets.is_empty() {
                             provenance.push(crate::state::SecretProvenance {
                                 path,
@@ -279,7 +275,7 @@ impl Engine {
                     vars,
                     &m.target,
                     Value::Str(m.source.to_string()),
-                );
+                )?;
             }
         }
         Ok((result, provenance))
@@ -306,7 +302,7 @@ impl Engine {
         let mut result: BTreeMap<String, Value> = BTreeMap::new();
         for m in mappings {
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -339,7 +335,7 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
     ) -> Result<Value, crate::feel::FeelError> {
         if source.trim_start().starts_with('=') {
-            crate::feel::eval(source.trim(), vars)
+            crate::feel::eval(source, vars)
         } else {
             // A static literal is passed through verbatim — matching the other
             // `resolve_*` helpers (`resolve_event_name` / `resolve_job_type`),
@@ -385,7 +381,7 @@ impl Engine {
             //   drop the mapping (and, when its target supplies the input
             //   collection, fan out zero children).
             if m.source.trim_start().starts_with('=') {
-                let refs = crate::feel::free_variables(m.source.trim());
+                let refs = crate::feel::free_variables(&m.source);
                 if refs
                     .iter()
                     .any(|r| tolerated.contains(r) && !vars.contains_key(r))
@@ -394,7 +390,7 @@ impl Engine {
                 }
             }
             match Self::eval_io_mapping_source(&m.source, vars) {
-                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value),
+                Ok(value) => Self::assign_io_target(&mut result, vars, &m.target, value)?,
                 Err(err) => {
                     return Err(IoMappingFailure {
                         reason: format!(
@@ -1287,13 +1283,25 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
         target: &str,
         value: Value,
-    ) {
+    ) -> Result<(), IoMappingFailure> {
         let parts = io_target_segments(target);
-        match parts.as_slice() {
-            [] => {}
-            [single] => {
-                result.insert((*single).to_string(), value);
-            }
+        let too_deep = || IoMappingFailure {
+            reason: format!(
+                "io mapping target '{}' nests its value past the maximum stored depth of {}",
+                target,
+                crate::model::MAX_STORED_VALUE_DEPTH
+            ),
+        };
+        // Each segment past the first nests the value one level: refuse an
+        // over-long path before `set_io_path` recurses over it. Only under the
+        // replicated `Bounded` stamp: a legacy entry composes as before.
+        let bounded = crate::feel::bounded();
+        if bounded && parts.len() > crate::model::MAX_STORED_VALUE_DEPTH {
+            return Err(too_deep());
+        }
+        let (top, composed) = match parts.as_slice() {
+            [] => return Ok(()),
+            [single] => (*single, value),
             [top, rest @ ..] => {
                 let mut root = result
                     .get(*top)
@@ -1301,9 +1309,16 @@ impl Engine {
                     .cloned()
                     .unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new()));
                 Self::set_io_path(&mut root, rest, value);
-                result.insert((*top).to_string(), root);
+                (*top, root)
             }
+        };
+        // A dotted target nests the value one level per segment: refuse a
+        // composed value the journal could not decode (#2390).
+        if bounded && composed.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+            return Err(too_deep());
         }
+        result.insert(top.to_string(), composed);
+        Ok(())
     }
 
     /// Sets a nested path inside a [`Value`], coercing intermediate nodes to
@@ -1368,6 +1383,18 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_io_mapping_sources_are_charged_before_the_trim() {
+        // #2390: an `=1` source padded past the source bound must fail, not
+        // evaluate as a two-byte expression.
+        let pad = " ".repeat(crate::feel::MAX_EVAL_ELEMENTS as usize + 1);
+        let vars = BTreeMap::new();
+        for src in [format!("=1{pad}"), format!("{pad}=1")] {
+            let err = Engine::eval_io_mapping_source(&src, &vars).expect_err("must fail");
+            assert!(err.0.contains("allocated elements"), "{}", err.0);
+        }
+    }
 
     #[test]
     fn correlation_treats_whitespace_only_key_as_absent() {

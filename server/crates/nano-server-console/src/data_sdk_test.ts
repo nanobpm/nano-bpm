@@ -7,6 +7,7 @@
 // roundtrip (exec/query/tx/schema) against a temp manifest+db.
 
 import { test } from "node:test";
+import { statSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import {
   assertEquals,
@@ -18,12 +19,15 @@ import {
 } from "./test_support.ts";
 import {
   isReadStatement,
+  isWithinResolved,
+  listSources,
   openDataSource,
   resolveEnvTemplate,
   resolveSource,
   SQLITE_BUSY_TIMEOUT_MS,
   sqlCodeOnly,
   sqlIsForbidden,
+  sqliteContainedRequested,
   sqlitePath,
 } from "./data_sdk.ts";
 
@@ -65,6 +69,240 @@ test("sqlitePath keeps every previously accepted url form", () => {
   assertEquals(sqlitePath("/abs/app.db", "/proj"), "/abs/app.db");
   assertEquals(sqlitePath("file:../other/app.db", "/proj"), "/proj/../other/app.db");
   assertEquals(sqlitePath("file:./db/../x.db", "/proj"), "/proj/db/../x.db");
+});
+
+// Issue #2369: opt-in containment. Under `contained`, every escape from the
+// project root is refused with a clear error — absolute paths, `..`
+// segments, and symlinks resolved through the deepest existing ancestor.
+test("sqlitePath contained mode refuses absolute, .. and symlink escapes", async () => {
+  const { symlinkSync, realpathSync } = await import("node:fs");
+  const root = realpathSync(await makeTempDir());
+  const outside = await makeTempDir();
+  try {
+    await mkdir(`${root}/db`);
+    symlinkSync(outside, `${root}/linked`);
+    symlinkSync(`${outside}/x.db`, `${root}/file-link.db`);
+    const refused: Array<[string, RegExp]> = [
+      [`file:${outside}/abs.db`, /absolute/],
+      [`${outside}/abs.db`, /absolute/],
+      ["file:../up.db", /'\.\.'/],
+      ["file:./db/../x.db", /'\.\.'/],
+      ["file:./linked/sym.db", /symlink/],
+      ["file:./linked/deeper/new.db", /symlink/],
+      ["file:./file-link.db", /symlink/],
+    ];
+    for (const [url, why] of refused) {
+      let err: Error | undefined;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch (e) {
+        err = e as Error;
+      }
+      if (!err) throw new Error(`expected ${url} to be refused`);
+      if (!/NANOBPM_SQLITE_CONTAINED/.test(err.message) || !why.test(err.message)) {
+        throw new Error(`unclear error for ${url}: ${err.message}`);
+      }
+    }
+    // In-tree paths (existing or not) still resolve.
+    assertEquals(sqlitePath("file:./app.db", root, { contained: true }), `${root}/app.db`);
+    assertEquals(sqlitePath("file:./db/new/a.db", root, { contained: true }), `${root}/db/new/a.db`);
+    assertEquals(sqlitePath(":memory:", root, { contained: true }), ":memory:");
+    // Urban URL forms (issue #2369): contained mode is the Urban path, so
+    // `sqlite:` / `file:` with an optional `//` open the in-tree database the
+    // Urban runtime uses — an existing one, not a new `sqlite:app.db` file.
+    await writeTextFile(`${root}/app.db`, "");
+    for (const url of ["sqlite:app.db", "sqlite:./app.db", "sqlite://app.db", "sqlite://./app.db", "file://./app.db"]) {
+      const got = sqlitePath(url, root, { contained: true });
+      assertEquals(got, `${root}/app.db`);
+      if (!statSync(got).isFile()) throw new Error(`${url} did not resolve to the existing database`);
+    }
+    // Backslash separators are normalised like the Urban resolver does, so
+    // `file:db\\app.db` opens the existing `<root>/db/app.db`, not a new
+    // `<root>/db\\app.db` file on POSIX.
+    await mkdir(`${root}/db`, { recursive: true });
+    await writeTextFile(`${root}/db/app.db`, "");
+    for (const url of ["file:db\\app.db", "sqlite:.\\db\\app.db", "sqlite://db\\app.db"]) {
+      const got = sqlitePath(url, root, { contained: true });
+      assertEquals(got, `${root}/db/app.db`);
+      if (!statSync(got).isFile()) throw new Error(`${url} did not resolve to the existing database`);
+    }
+    for (const url of ["sqlite:..\\up.db", "file:db\\..\\..\\up.db", "sqlite:\\abs.db"]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
+    for (const url of [`sqlite:${outside}/abs.db`, `sqlite://${outside}/abs.db`, `file://${outside}/abs.db`]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
+    for (const url of ["sqlite:../up.db", "sqlite://../up.db"]) {
+      let refusedErr = false;
+      try {
+        sqlitePath(url, root, { contained: true });
+      } catch {
+        refusedErr = true;
+      }
+      if (!refusedErr) throw new Error(`expected ${url} to be refused`);
+    }
+    // Legacy mode keeps its historical filenames for `sqlite:` urls.
+    assertEquals(sqlitePath("sqlite:app.db", root), `${root}/sqlite:app.db`);
+    // Legacy (default) mode is unchanged for the same urls.
+    assertEquals(sqlitePath("file:../up.db", root), `${root}/../up.db`);
+    assertEquals(sqlitePath("file:./linked/sym.db", root), `${root}/linked/sym.db`);
+    assertEquals(sqlitePath(`file:${outside}/abs.db`, root, { contained: false }), `${outside}/abs.db`);
+  } finally {
+    await remove(root);
+    await remove(outside);
+  }
+});
+
+test("sqliteContainedRequested reads the manifest flag and NANOBPM_SQLITE_CONTAINED", () => {
+  const env = (v?: string) => (k: string) => (k === "NANOBPM_SQLITE_CONTAINED" ? v : undefined);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env()), false);
+  assertEquals(sqliteContainedRequested({ sources: {}, sqliteContained: true }, env()), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("1")), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("true")), true);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("0")), false);
+  assertEquals(sqliteContainedRequested({ sources: {} }, env("")), false);
+});
+
+// Review on https://github.com/nanobpm/nano-bpm/pull/2574: `data.default` is
+// an env template like `driver`/`url`. listSources (which the Data panel feeds
+// back as an explicit `source`) and openDataSource must resolve it, never hand
+// out the raw `${VAR:-app}` string as a source name.
+test("data.default env templates resolve in listSources and openDataSource", async () => {
+  const root = await makeTempDir();
+  try {
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({
+        data: {
+          default: "${NANO_TEST_UNSET_DEFAULT_2574:-app}",
+          sources: { app: { driver: "sqlite", url: "file:./app.db" } },
+        },
+      }),
+    );
+    const listed = await listSources(root);
+    assertEquals(listed.default, "app");
+    const ds = await openDataSource(undefined, { cwd: root });
+    ds.close();
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({
+        data: {
+          default: "${NANO_TEST_UNSET_DEFAULT_2574}",
+          sources: { app: { driver: "sqlite", url: "file:./app.db" } },
+        },
+      }),
+    );
+    assertEquals((await listSources(root)).default, undefined);
+  } finally {
+    await remove(root);
+  }
+});
+
+// End to end: the manifest flag makes openDataSource refuse an escaping url.
+test("openDataSource refuses an escaping sqlite url when the manifest opts in", async () => {
+  const root = await makeTempDir();
+  try {
+    await mkdir(`${root}/proj`);
+    await writeTextFile(
+      `${root}/proj/nano.app.json`,
+      JSON.stringify({
+        data: { default: "app", sqliteContained: true, sources: { app: { driver: "sqlite", url: "file:../up.db" } } },
+      }),
+    );
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+  } finally {
+    await remove(root);
+  }
+});
+
+// Review on #2574: the handle cache key carries the project root and the
+// containment mode. Two projects with the same relative url must get distinct
+// handles (dropping `root` from the key would share a.db across projects).
+test("openDataSource: same relative url in two projects never shares a cached handle", async () => {
+  const a = await tempSqliteProject();
+  const b = await tempSqliteProject();
+  const da = await openDataSource("app", { cwd: a });
+  const db = await openDataSource("app", { cwd: b });
+  try {
+    assertEquals(da === db, false, "distinct projects must not share a handle");
+    await da.exec("CREATE TABLE only_in_a (id INTEGER PRIMARY KEY)");
+    const inB = await db.query("SELECT name FROM sqlite_master WHERE name = 'only_in_a'");
+    assertEquals(inB.length, 0, "project b must not see project a's table");
+  } finally {
+    da.close();
+    if (db !== da) db.close();
+    await remove(a);
+    await remove(b);
+  }
+});
+
+// Warm-cache containment bypass: an escaping url opened in legacy mode must
+// not be reused once containment is switched on (dropping `contained` from the
+// key would hand back the cached escaping handle).
+test("openDataSource: enabling containment after a legacy open still refuses the escape", async () => {
+  const root = await makeTempDir();
+  const manifest = (contained: boolean) =>
+    JSON.stringify({
+      data: { default: "app", sqliteContained: contained, sources: { app: { driver: "sqlite", url: "file:../up.db" } } },
+    });
+  try {
+    await mkdir(`${root}/proj`);
+    await writeTextFile(`${root}/proj/nano.app.json`, manifest(false));
+    const legacy = await openDataSource(undefined, { cwd: `${root}/proj` });
+    try {
+      await writeTextFile(`${root}/proj/nano.app.json`, manifest(true));
+      await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+    } finally {
+      legacy.close();
+    }
+  } finally {
+    await remove(root);
+  }
+});
+
+// Review on #2574: under global containment (NANOBPM_SQLITE_CONTAINED=1) a
+// malformed project manifest must fail closed, not fall through to a valid
+// parent manifest (whose database lies outside the project). An absent
+// manifest still walks up as before.
+test("openDataSource: malformed manifest fails closed under NANOBPM_SQLITE_CONTAINED", async () => {
+  const root = await makeTempDir();
+  const prev = process.env.NANOBPM_SQLITE_CONTAINED;
+  try {
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({ data: { default: "app", sources: { app: { driver: "sqlite", url: "file:parent.db" } } } }),
+    );
+    await mkdir(`${root}/proj`);
+    await mkdir(`${root}/proj/sub`);
+    await writeTextFile(`${root}/proj/nano.app.json`, "{ not json");
+    process.env.NANOBPM_SQLITE_CONTAINED = "1";
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj/sub` }));
+    await mkdir(`${root}/other`);
+    const ds = await openDataSource(undefined, { cwd: `${root}/other` });
+    ds.close();
+    // A non-ENOENT read error (EISDIR: the manifest path is a directory) also
+    // fails closed rather than walking up to the parent manifest.
+    await mkdir(`${root}/dirproj`);
+    await mkdir(`${root}/dirproj/nano.app.json`);
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/dirproj` }));
+  } finally {
+    if (prev === undefined) delete process.env.NANOBPM_SQLITE_CONTAINED;
+    else process.env.NANOBPM_SQLITE_CONTAINED = prev;
+    await remove(root);
+  }
 });
 
 // Issue #2299 review (SQLite compatibility): a database created by the
@@ -402,6 +640,29 @@ test("openDataSource: SQLite roundtrip, tx, and schema", async () => {
   await remove(root);
 });
 
+test("schema() hides bookkeeping ledgers (_nano_, _urban_) but keeps lookalikes", async () => {
+  const root = await makeTempDir();
+  await writeTextFile(
+    `${root}/nano.app.json`,
+    JSON.stringify({
+      data: { default: "app", sources: { app: { driver: "sqlite", url: "file:./app.db" } } },
+    }),
+  );
+  const db = await openDataSource("app", { cwd: root });
+  // An existing Urban runtime migration ledger (issue #2369) and the console's
+  // own ledger must never surface as editable domain tables.
+  await db.exec("CREATE TABLE _urban_migrations(name TEXT PRIMARY KEY, applied_at TEXT)");
+  await db.exec("INSERT INTO _urban_migrations VALUES ('001_init.sql', 'x')");
+  await db.exec("CREATE TABLE _nano_migrations(name TEXT PRIMARY KEY, applied_at TEXT)");
+  await db.exec("CREATE TABLE orders(id INTEGER PRIMARY KEY)");
+  // `_` is a LIKE wildcard: a lookalike without the literal underscores stays.
+  await db.exec("CREATE TABLE xurbanxthing(id INTEGER PRIMARY KEY)");
+  const names = (await db.schema()).map((t) => t.name);
+  assertEquals(names, ["orders", "xurbanxthing"]);
+  db.close();
+  await remove(root);
+});
+
 test("schema() introspects foreign keys", async () => {
   const root = await makeTempDir();
   await writeTextFile(
@@ -599,4 +860,22 @@ test("openDataSource: a write contended by another connection's lock waits, then
   db.close();
   await remove(root);
   assertEquals(rows.map((x) => x.who), ["holder", "writer"]);
+});
+
+// Review on #2574: the containment prefix check must use platform path
+// semantics, so Windows separators/drives neither reject in-project paths nor
+// admit outside ones.
+test("isWithinResolved is platform-aware (posix and win32)", async () => {
+  const path = await import("node:path");
+  const w = path.win32;
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj\\db\\a.db", w), true);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj", w), true);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj2\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\other\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "D:\\proj\\a.db", w), false);
+  assertEquals(isWithinResolved("C:\\proj", "C:\\proj\\..foo.db", w), true);
+  const p = path.posix;
+  assertEquals(isWithinResolved("/proj", "/proj/db/a.db", p), true);
+  assertEquals(isWithinResolved("/proj", "/proj2/a.db", p), false);
+  assertEquals(isWithinResolved("/proj", "/other", p), false);
 });
