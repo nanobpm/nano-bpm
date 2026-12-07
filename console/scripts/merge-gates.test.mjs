@@ -247,4 +247,19 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
     [...new Set([...trigger, ".github/workflows/ci.yml"])].sort(),
     "ci.yml `site` filter must equal pages.yml push.paths + ci.yml",
   );
+  // The trigger must cover the build's non-website inputs too, so e.g. a
+  // console/package-lock.json bump cannot skip the gate (#2592 class).
+  for (const input of [
+    "console/scripts/**",
+    "console/package.json",
+    "console/package-lock.json",
+    "engine-wasm/**",
+    "engine-core/**",
+    ".github/actions/engine-wasm-pkg/**",
+  ]) {
+    assert.ok(
+      trigger.includes(input),
+      `pages.yml push.paths must cover ${input}`,
+    );
+  }
 });
