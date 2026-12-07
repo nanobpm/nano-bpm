@@ -99,7 +99,7 @@ pub fn from_config(
     if !section.enabled {
         if section.cert.is_some() || section.key.is_some() || section.ca.is_some() {
             tracing::warn!(
-                "`[cluster.mtls]` lists certificate paths but `enabled` is false; cluster mTLS is off"
+                "`[cluster.mtls]` lists certificate paths but `enabled` is false; those paths are ignored and the cluster transport is configured by the NANOBPMN_CLUSTER_TLS_* environment variables only"
             );
         }
         return Ok(None);

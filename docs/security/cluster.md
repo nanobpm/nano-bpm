@@ -78,7 +78,7 @@ mv /etc/nanobpm/cluster-secret.toml.tmp /etc/nanobpm/cluster-secret.toml
 
 ## Mutual TLS (`[cluster.mtls]`)
 
-mTLS is off by default. If the `[cluster.mtls]` section is absent, or has `enabled = false`, the cluster channel works as before: plaintext, or TLS from the `NANOBPMN_CLUSTER_TLS_*` environment variables. If the section lists paths while `enabled = false`, the node logs a warning and leaves mTLS off.
+mTLS is off by default. If the `[cluster.mtls]` section is absent, or has `enabled = false`, the cluster channel works as before: plaintext, or TLS from the `NANOBPMN_CLUSTER_TLS_*` environment variables. If the section lists paths while `enabled = false`, the node logs a warning and ignores those paths. It does not turn off TLS that the `NANOBPMN_CLUSTER_TLS_*` variables configure: if they set a CA, the internal listener still requires client certificates.
 
 ```toml
 [cluster.mtls]
