@@ -98,7 +98,9 @@ changes apply within that period, without a restart:
    current file, so they are rejected after the next poll. **An already open
    Falcon WebSocket session keeps the principal it was upgraded with** and is
    not re-checked on later frames. To cut off a leaked token completely,
-   also close its open Falcon sessions (restart the affected gateways).
+   also close its open Falcon sessions (restart the affected gateways). Pinned by
+   `revoked_token_is_refused_on_new_upgrades_but_open_session_keeps_its_principal`
+   in `server/tests/security_falcon_session.rs`.
    Check the audit log for requests made under that principal name.
 
 To move off `NANOBPM_API_TOKEN`, create a file with an entry named `default`
