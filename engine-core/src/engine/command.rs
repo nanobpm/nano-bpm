@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_dispatch, start_message_guard, step_guard,
+    publication_decision, resource_deletion, start_admission, start_dispatch, start_message_guard, step_guard,
     Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
@@ -1295,13 +1295,24 @@ impl Engine {
                 due.sort_unstable();
                 // Process-level start timers fire after the in-instance timers
                 // (deterministic by key), each creating a new instance.
-                let mut due_starts: Vec<Key> = self
-                    .state
-                    .start_timers
-                    .values()
-                    .filter(|t| t.due_at.is_some_and(|d| d <= now))
-                    .map(|t| t.timer_key)
-                    .collect();
+                // Under disk-pressure start shedding (#2277) a due start
+                // timer is held: it stays armed and fires on the first tick
+                // after pressure clears.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::TimerStart,
+                );
+                let mut due_starts: Vec<Key> = if start_decision == start_admission::StartDecision::Start
+                {
+                    self.state
+                        .start_timers
+                        .values()
+                        .filter(|t| t.due_at.is_some_and(|d| d <= now))
+                        .map(|t| t.timer_key)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 due_starts.sort_unstable();
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
@@ -2799,7 +2810,15 @@ impl Engine {
                 // for the same publish (Zeebe parity, issue #1156).
                 // Deterministic by process-definition key.
                 // The message's variables seed the new instance.
-                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription {
+                // Under disk-pressure start shedding (#2277) a message start
+                // is dropped; the publish still correlates and buffers.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::MessageStart,
+                );
+                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription
+                    || start_decision != start_admission::StartDecision::Start
+                {
                     Vec::new()
                 } else {
                     self.state
@@ -5145,6 +5164,18 @@ impl Engine {
                         return Err(EngineError::StartDispatchAckPending { delivery_key });
                     }
                     start_dispatch::ReceiveGate::Proceed => {}
+                }
+                // Disk-pressure start shedding (#2277): the sender already
+                // admitted this start, so it is refused retryably (nothing
+                // recorded) and re-driven until this partition has room. A
+                // duplicate above is still answered, so shedding never
+                // re-opens an exactly-once delivery.
+                if start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::DispatchedStart,
+                ) == start_admission::StartDecision::RejectRetryable
+                {
+                    return Err(EngineError::StartAdmissionShed { delivery_key });
                 }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
