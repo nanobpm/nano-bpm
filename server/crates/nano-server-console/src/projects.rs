@@ -4381,20 +4381,45 @@ impl<G: Send + 'static> Drop for HeldGatewayChild<'_, G> {
             let _ticket = ticket;
             loop {
                 let _ = child.start_kill();
-                if tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait())
-                    .await
-                    .is_ok()
-                {
+                let outcome = tokio::time::timeout(GATEWAY_REAP_GRACE, child.wait()).await;
+                if reap_confirmed_exit(&outcome) {
                     break;
                 }
                 tracing::error!(
                     pid = ?child.id(),
-                    "data gateway: child still alive after kill; keeping its project hold"
+                    "data gateway: child exit not confirmed after kill; keeping its project hold"
                 );
+                if matches!(outcome, Ok(Err(_))) {
+                    // A wait error returns at once: back off so the retry
+                    // loop never spins hot.
+                    tokio::time::sleep(GATEWAY_REAP_GRACE).await;
+                }
             }
             drop(hold);
             drop(_ticket);
         });
+    }
+}
+
+/// Whether a bounded `child.wait()` confirmed the child exited (#2369). Only
+/// `Ok(Ok(_))` proves exit; a timeout or a wait error must keep the project
+/// hold and the reaping ticket.
+fn reap_confirmed_exit<T, E, TO>(outcome: &Result<Result<T, E>, TO>) -> bool {
+    matches!(outcome, Ok(Ok(_)))
+}
+
+#[cfg(test)]
+mod reap_confirmed_exit_tests {
+    use super::reap_confirmed_exit;
+
+    #[test]
+    fn only_a_successful_wait_confirms_exit() {
+        let exited: Result<Result<i32, &str>, ()> = Ok(Ok(0));
+        let wait_failed: Result<Result<i32, &str>, ()> = Ok(Err("wait failed"));
+        let timed_out: Result<Result<i32, &str>, ()> = Err(());
+        assert!(reap_confirmed_exit(&exited));
+        assert!(!reap_confirmed_exit(&wait_failed));
+        assert!(!reap_confirmed_exit(&timed_out));
     }
 }
 
