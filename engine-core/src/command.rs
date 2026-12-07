@@ -1566,6 +1566,16 @@ impl Command {
         ) || self.routed_delivery_key().is_some()
     }
 
+    /// Whether this command carries a payload routed from another partition's
+    /// already-journaled event (a durable continuation), rather than a
+    /// payload entering the cluster for the first time (#2390).
+    pub fn is_routed_continuation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessageSubscription { .. } | Command::DispatchStartInstance { .. }
+        )
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies
@@ -2165,6 +2175,16 @@ impl Command {
     /// Whether any value this command carries nests deeper than
     /// [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390).
     pub fn payload_value_too_deep(&self) -> bool {
+        // A routed continuation re-delivers a payload this cluster already
+        // accepted and journaled (the routing event), possibly under an
+        // earlier `Legacy` entry. Refusing it here would strand its durable
+        // reservation or pending dispatch, which the sender keeps
+        // re-driving. The bound applies at client ingress, where the payload
+        // first enters, never to the continuation of an accepted one
+        // (#2390).
+        if self.is_routed_continuation() {
+            return false;
+        }
         let mut too_deep = false;
         self.for_each_value(&mut |v| {
             too_deep = too_deep || v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH);

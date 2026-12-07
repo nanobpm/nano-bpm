@@ -862,3 +862,55 @@ fn context_merge_charges_copied_entries() {
     };
     assert!(err.0.contains("allocated elements"), "{}", err.0);
 }
+
+#[test]
+fn apply_permutation_matches_gather_for_every_permutation_up_to_6() {
+    // #2390: merge_sort's final phase permutes in place (no extra buffer
+    // beyond the charged index scratch). Pin it exhaustively against the
+    // obvious gather `out[k] = items[perm[k]]`.
+    fn perms(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let mut out = Vec::new();
+        for p in perms(n - 1) {
+            for pos in 0..=p.len() {
+                let mut q = p.clone();
+                q.insert(pos, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+    for n in 0..=6 {
+        for perm in perms(n) {
+            let items: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let expected: Vec<String> = perm
+                .iter()
+                .map(|&i| items.get(i).cloned().unwrap())
+                .collect();
+            let mut got = items.clone();
+            let mut scratch = perm.clone();
+            super::builtins::apply_permutation(&mut got, &mut scratch);
+            assert_eq!(got, expected, "perm {perm:?}");
+        }
+    }
+}
+
+#[test]
+fn median_and_sort_reach_the_permutation_phase() {
+    // The in-place permutation runs on every bounded sort; unsorted inputs
+    // (odd and even length, duplicates) must still come out ordered.
+    assert_eq!(
+        run("median([9, 1, 8, 2, 7, 3])".to_string()).unwrap(),
+        Value::Int(5)
+    );
+    assert_eq!(
+        run("median([4.5, 1, 4.5, 2, 9])".to_string()).unwrap(),
+        Value::Double(4.5)
+    );
+    assert_eq!(
+        run("sort([5, 3, 9, 1, 3, 7, 0])".to_string()).unwrap(),
+        run("[0, 1, 3, 3, 5, 7, 9]".to_string()).unwrap()
+    );
+}

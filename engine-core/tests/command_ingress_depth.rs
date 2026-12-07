@@ -187,3 +187,60 @@ fn every_value_carrying_command_is_depth_checked() {
         assert!(c.payload_value_too_deep(), "{c:?}");
     }
 }
+
+/// Reference depth (a scalar is 1, each enclosing list/context adds one).
+fn reference_depth(v: &Value) -> usize {
+    match v {
+        Value::List(items) => 1 + items.iter().map(reference_depth).max().unwrap_or(0),
+        Value::Map(entries) => 1 + entries.values().map(reference_depth).max().unwrap_or(0),
+        _ => 1,
+    }
+}
+
+/// Every value tree of up to `depth` levels with up to two children per
+/// collection, mixing lists, contexts and scalars.
+fn shapes(depth: usize) -> Vec<Value> {
+    let mut out = vec![Value::Null, Value::Int(1)];
+    if depth <= 1 {
+        return out;
+    }
+    let inner = shapes(depth - 1);
+    out.push(Value::List(vec![]));
+    out.push(Value::Map(BTreeMap::new()));
+    for a in &inner {
+        out.push(Value::List(vec![a.clone()]));
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), a.clone());
+        out.push(Value::Map(m.clone()));
+        for b in inner.iter().take(6) {
+            out.push(Value::List(vec![b.clone(), a.clone()]));
+            m.insert("b".to_string(), b.clone());
+            out.push(Value::Map(m.clone()));
+        }
+    }
+    out
+}
+
+#[test]
+fn depth_exceeds_matches_reference_depth_exhaustively() {
+    // #2390: depth_exceeds walks with one iterator frame per nesting level
+    // (scratch bounded by depth, not width). Pin it against the recursive
+    // definition over every small shape and every threshold.
+    for v in shapes(4) {
+        let d = reference_depth(&v);
+        for max in 0..=6 {
+            assert_eq!(v.depth_exceeds(max), d > max, "{v:?} max={max}");
+        }
+    }
+    // Wide and shallow: a sibling's depth must not leak into the next.
+    let wide = Value::List(vec![
+        Value::List(vec![Value::List(vec![Value::Int(1)])]),
+        Value::Int(2),
+        Value::List(vec![]),
+    ]);
+    assert!(!wide.depth_exceeds(4));
+    assert!(wide.depth_exceeds(3));
+    let flat = Value::List((0..100_000).map(Value::Int).collect());
+    assert!(!flat.depth_exceeds(2));
+    assert!(flat.depth_exceeds(1));
+}

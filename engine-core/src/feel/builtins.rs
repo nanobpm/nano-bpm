@@ -1055,11 +1055,32 @@ where
         std::mem::swap(&mut src, &mut dst);
         width = width.saturating_mul(2);
     }
-    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    Ok(src
-        .iter()
-        .filter_map(|&i| slots.get_mut(i).and_then(Option::take))
-        .collect())
+    let mut items = items;
+    apply_permutation(&mut items, &mut src);
+    Ok(items)
+}
+
+/// Rearranges `items` so position `k` holds the item that was at `perm[k]`,
+/// in place by following the permutation's cycles with swaps. It reuses the
+/// index scratch as its visited marks (overwriting `perm`), so the final
+/// phase of [`merge_sort`] allocates nothing beyond the charged
+/// [`sort_scratch`] (#2390). An out-of-range or repeated index is skipped,
+/// never a panic.
+pub(super) fn apply_permutation<T>(items: &mut [T], perm: &mut [usize]) {
+    let n = items.len().min(perm.len());
+    let mut k = 0;
+    while k < n {
+        let mut j = k;
+        while let Some(slot) = perm.get_mut(j) {
+            let s = std::mem::replace(slot, usize::MAX);
+            if s == k || s >= n {
+                break;
+            }
+            items.swap(j, s);
+            j = s;
+        }
+        k = k.saturating_add(1);
+    }
 }
 
 /// Index slots of scratch [`merge_sort`] allocates for `n` items, charged to

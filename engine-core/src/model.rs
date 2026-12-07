@@ -95,20 +95,48 @@ impl Value {
 
     /// Whether this value nests deeper than `max` levels (a scalar is depth
     /// 1, each enclosing list or context adds one). Iterative, with an
-    /// explicit stack that stops once `max` is passed, so the check itself
-    /// can neither overflow the stack nor walk more than the allowed depth
-    /// (#2390).
+    /// explicit stack of one child iterator per open nesting level, so the
+    /// check can neither overflow the call stack nor allocate scratch
+    /// proportional to a collection's width: its scratch is bounded by
+    /// `max + 1` frames whatever the value's size (#2390).
     pub fn depth_exceeds(&self, max: usize) -> bool {
-        let mut stack: Vec<(&Value, usize)> = vec![(self, 1)];
-        while let Some((v, depth)) = stack.pop() {
-            if depth > max {
-                return true;
-            }
-            let next = depth.saturating_add(1);
+        enum Children<'a> {
+            List(std::slice::Iter<'a, Value>),
+            Map(std::collections::btree_map::Values<'a, String, Value>),
+        }
+        fn children(v: &Value) -> Option<Children<'_>> {
             match v {
-                Value::List(items) => stack.extend(items.iter().map(|i| (i, next))),
-                Value::Map(entries) => stack.extend(entries.values().map(|i| (i, next))),
-                _ => {}
+                Value::List(items) => Some(Children::List(items.iter())),
+                Value::Map(entries) => Some(Children::Map(entries.values())),
+                _ => None,
+            }
+        }
+        if max == 0 {
+            return true;
+        }
+        // `stack.len()` is the depth of the children its top frame yields.
+        let mut stack: Vec<Children<'_>> = Vec::new();
+        if let Some(c) = children(self) {
+            stack.push(c);
+        }
+        while let Some(top) = stack.last_mut() {
+            let next = match top {
+                Children::List(it) => it.next(),
+                Children::Map(it) => it.next(),
+            };
+            match next {
+                None => {
+                    stack.pop();
+                }
+                Some(child) => {
+                    // The child sits at depth `stack.len() + 1`.
+                    if stack.len() >= max {
+                        return true;
+                    }
+                    if let Some(c) = children(child) {
+                        stack.push(c);
+                    }
+                }
             }
         }
         false

@@ -223,3 +223,61 @@ fn a_mixed_log_applies_each_entry_under_its_own_mark() {
 fn the_engine_default_is_bounded() {
     assert_eq!(Engine::new().input_bounds(), InputBounds::Bounded);
 }
+
+/// A routed continuation re-delivers a payload the cluster already accepted,
+/// possibly under a `Legacy` entry before the bounds gate opened. Once the
+/// gate is open its re-drive is `Bounded`; refusing it would strand the
+/// durable reservation / pending dispatch the sender keeps re-driving
+/// (#2390). Both routed-continuation commands are exempt from the ingress
+/// depth bound, and a pre-upgrade deep payload still starts its instance.
+#[test]
+fn routed_continuations_keep_payloads_accepted_before_the_upgrade() {
+    let deep: BTreeMap<String, Value> =
+        [("v".to_string(), value_of_depth(MAX_STORED_VALUE_DEPTH + 1))].into();
+    let correlate = Command::CorrelateMessageSubscription {
+        subscription_key: 1,
+        message_key: 2,
+        instance_key: 3,
+        element_instance_key: 4,
+        element_id: "c".to_string(),
+        kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+        variables: deep.clone(),
+        delivery_key: 5,
+        ack_partition: Some(0),
+    };
+    assert!(correlate.is_routed_continuation());
+    assert!(!correlate.payload_value_too_deep());
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "p".to_string(),
+        start_element_id: "s".to_string(),
+        variables: deep,
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: 0,
+        source_definition_key: 0,
+        ack_protocol: false,
+    };
+    assert!(dispatch.is_routed_continuation());
+    let events = on_worker_stack(move || {
+        let mut engine = Engine::new();
+        engine.set_input_bounds(InputBounds::Bounded);
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("u")
+            .end_event("e")
+            .connect("s", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine.apply_command(dispatch)
+    });
+    let events = events.unwrap_or_else(|e| panic!("dispatch refused: {e}"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })),
+        "{events:?}"
+    );
+}
