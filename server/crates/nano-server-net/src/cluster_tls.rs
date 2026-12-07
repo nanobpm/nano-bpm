@@ -266,6 +266,32 @@ fn parse_env_mode(
     }
 }
 
+/// Rewrites a plaintext URL to its TLS scheme for auto-mode cluster TLS
+/// (#2575), keeping the effective port: `http://h` means port 80, so the TLS
+/// URL becomes `https://h:80` (not 443), because auto mode serves TLS on the
+/// very port the peer advertised. `http`→`https` and `ws`→`wss`; any other
+/// URL is returned unchanged. The single implementation shared by the raft
+/// dialler and the console probes.
+pub fn upgrade_plaintext_url(url: &str) -> Option<String> {
+    let (rest, scheme, default_port) = if let Some(r) = url.strip_prefix("http://") {
+        (r, "https", 80u16)
+    } else {
+        (url.strip_prefix("ws://")?, "wss", 80u16)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    let has_port = match host_part.rfind(']') {
+        Some(close) => host_part[close..].contains(':'),
+        None => host_part.contains(':'),
+    };
+    Some(if has_port {
+        format!("{scheme}://{rest}")
+    } else {
+        format!("{scheme}://{authority}:{default_port}{tail}")
+    })
+}
+
 fn mode_error_message(e: kernel::ModeError) -> String {
     use kernel::ModeError as E;
     match e {
@@ -320,6 +346,14 @@ pub fn from_config(
     };
     let section_has_paths = section.cert.is_some() || section.key.is_some() || section.ca.is_some();
     let section_paths_apply = section.enabled || section.mode == Some(M::Files);
+    // An explicit `mode = "auto"` next to certificate paths in the same
+    // section is contradictory: refuse it rather than silently dropping the
+    // paths (the legacy "ignored paths" warning covers only an unset mode).
+    if section_has_paths && section.mode == Some(M::Auto) {
+        return Err(ConfigError::Invalid(mode_error_message(
+            kernel::ModeError::AutoWithFiles,
+        )));
+    }
     if section_has_paths && !section_paths_apply {
         tracing::warn!(
             "`[cluster.mtls]` lists certificate paths but neither `mode = \"files\"` nor `enabled = true` is set; those paths are ignored"
@@ -1236,6 +1270,29 @@ impl axum::serve::Listener for TlsListener {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn upgrade_plaintext_url_preserves_effective_port() {
+        let u = |s: &str| super::upgrade_plaintext_url(s);
+        assert_eq!(u("http://node-a").as_deref(), Some("https://node-a:80"));
+        assert_eq!(
+            u("http://node-a/x?y").as_deref(),
+            Some("https://node-a:80/x?y")
+        );
+        assert_eq!(
+            u("ws://node-a/cluster").as_deref(),
+            Some("wss://node-a:80/cluster")
+        );
+        assert_eq!(
+            u("ws://n:8080/cluster").as_deref(),
+            Some("wss://n:8080/cluster")
+        );
+        assert_eq!(u("http://[::1]").as_deref(), Some("https://[::1]:80"));
+        assert_eq!(u("http://[::1]:9/p").as_deref(), Some("https://[::1]:9/p"));
+        assert_eq!(u("http://u:p@h/p").as_deref(), Some("https://u:p@h:80/p"));
+        assert_eq!(u("https://h"), None);
+        assert_eq!(u("wss://h"), None);
+    }
+
+    #[test]
     fn refuse_plaintext_peer_only_when_tls_configured() {
         assert!(super::refuse_plaintext_peer(false, true).is_err());
         assert!(super::refuse_plaintext_peer(true, true).is_ok());
@@ -1615,6 +1672,20 @@ mod tests {
                 ClusterTls::Files(_)
             ));
             assert!(super::super::from_config(&file_auto, &files, &env_files).is_err());
+            // Explicit auto + paths in the SAME section refuses too (each path).
+            for which in 0..3 {
+                let mut s = ClusterMtlsSection {
+                    mode: Some(ClusterMtlsMode::Auto),
+                    ..Default::default()
+                };
+                match which {
+                    0 => s.cert = Some(fixture("node.pem")),
+                    1 => s.key = Some(fixture("node.key")),
+                    _ => s.ca = Some(fixture("ca.pem")),
+                }
+                let err = super::super::from_config(&s, &files, &peers).unwrap_err();
+                assert!(err.to_string().contains("mode `auto`"), "{err}");
+            }
             // A partial env identity fails closed.
             let partial = ClusterTlsContext {
                 env_paths: ClusterTlsPaths {

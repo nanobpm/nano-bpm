@@ -2428,9 +2428,13 @@ fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
             auto_tls: false,
         };
     }
-    match base_url.strip_prefix("http://") {
-        Some(rest) => ProbeBase {
-            url: format!("https://{rest}"),
+    match base_url
+        .starts_with("http://")
+        .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
+        .flatten()
+    {
+        Some(url) => ProbeBase {
+            url,
             auto_tls: true,
         },
         None => ProbeBase {
@@ -7575,6 +7579,8 @@ mod peer_probe_credential_tests {
     fn auto_mode_upgrades_plaintext_probe_urls() {
         for (url, auto, want_url, want_auto) in [
             ("http://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("http://node-a", true, "https://node-a:80", true),
+            ("http://node-a/base", true, "https://node-a:80/base", true),
             ("https://n1:8443", true, "https://n1:8443", true),
             ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
             ("https://n1:8443", false, "https://n1:8443", false),

@@ -2137,11 +2137,11 @@ impl PeerSet {
     }
 }
 
-/// `ws://` → `wss://` when `upgrade` (auto-mode cluster TLS, #2575); any
-/// other URL is returned unchanged.
+/// `ws://` → `wss://` when `upgrade` (auto-mode cluster TLS, #2575), keeping
+/// the effective port; any other URL is returned unchanged.
 fn upgrade_ws_url(ws_url: &str, upgrade: bool) -> String {
-    match ws_url.strip_prefix("ws://") {
-        Some(rest) if upgrade => format!("wss://{rest}"),
+    match nano_server_net::cluster_tls::upgrade_plaintext_url(ws_url) {
+        Some(u) if upgrade && ws_url.starts_with("ws://") => u,
         _ => ws_url.to_string(),
     }
 }
@@ -2715,6 +2715,11 @@ mod tests {
             "ws://10.0.0.2:8080/cluster"
         );
         assert_eq!(upgrade_ws_url("wss://n/cluster", true), "wss://n/cluster");
+        // Implicit port 80 is kept, not silently switched to 443.
+        assert_eq!(
+            upgrade_ws_url("ws://node-a/cluster", true),
+            "wss://node-a:80/cluster"
+        );
     }
 
     /// A forwarded request to an unreachable peer fails cleanly (connect error),
