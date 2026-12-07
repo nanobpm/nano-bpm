@@ -612,6 +612,13 @@ components:
           description: >
             Back-off in milliseconds before the failed job (with retries left)
             becomes activatable again. Omit for an immediate retry.
+        variables:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: >
+            Variables set at the local scope of the job's element instance
+            (Camunda `JobFailRequest.variables`).
 
     ThrowError:
       type: object

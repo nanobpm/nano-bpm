@@ -1673,6 +1673,7 @@ async fn handle_client_frame(
             retries,
             error_message,
             retry_back_off,
+            variables,
         } => {
             let retry_back_off = retry_back_off.unwrap_or(0);
             let Some(lease_token) =
@@ -1696,12 +1697,14 @@ async fn handle_client_frame(
                             retries,
                             error_message,
                             retry_back_off,
+                            variables,
                         )
                         .await
                 });
             } else {
                 let retries = retries.unwrap_or(0);
                 let error_message = error_message.unwrap_or_default();
+                let vars = to_engine_vars(variables);
                 if !server.raft_replicated() {
                     let outcome = server
                         .fail_job_for_stream_with_lease(
@@ -1710,6 +1713,7 @@ async fn handle_client_frame(
                             retries,
                             error_message,
                             retry_back_off,
+                            vars,
                         )
                         .await;
                     pipeline_job_command(server, conn, corr, outcome);
@@ -1724,6 +1728,7 @@ async fn handle_client_frame(
                                 retries,
                                 error_message,
                                 retry_back_off,
+                                vars,
                             )
                             .await;
                         pipeline_job_command(&server, &conn, corr, outcome);
@@ -6480,6 +6485,115 @@ mod limits_tests {
             .await
             .expect("disconnect must cancel the wait and free its permit");
         }
+    }
+
+    /// Deploys `start -> service_task(fail-vars) -> end`, starts one instance
+    /// and activates its job; returns `(instance_key, job_key)`.
+    async fn failing_job_instance(server: &ServerImpl) -> (u64, String) {
+        let proc = nanobpmn_engine_core::ProcessBuilder::new("fail-vars")
+            .start_event("s")
+            .service_task("work", "fail-vars")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .expect("valid process");
+        let mut names = HashMap::new();
+        names.insert("fail-vars".to_string(), "fail-vars.bpmn".to_string());
+        server
+            .deploy_resources_locally(vec![proc], &names, Vec::new(), &HashMap::new(), "<default>")
+            .await
+            .expect("deploy succeeds");
+        let (instance_key, _) = server
+            .create_for_stream(Some("fail-vars".into()), None, Default::default())
+            .await
+            .expect("create the instance");
+        let mut jobs = Vec::new();
+        for _ in 0..200 {
+            jobs = server
+                .activate_for_stream_with_lease("fail-vars", "w", 1, 60_000, None, false)
+                .await;
+            if !jobs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let job = jobs.first().expect("the fail-vars job is activatable");
+        (instance_key, job.job_key.0.clone())
+    }
+
+    /// The instance's variables as `(scope relative to instance, name, value)`.
+    async fn variables_after_fail(
+        server: &ServerImpl,
+        instance_key: u64,
+    ) -> Vec<(bool, String, String)> {
+        for _ in 0..200 {
+            let mut vars: Vec<_> = server
+                .store
+                .instance_variables(instance_key)
+                .into_iter()
+                .map(|v| (v.scope_key == instance_key, v.name, v.value))
+                .collect();
+            if !vars.is_empty() {
+                vars.sort();
+                return vars;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Vec::new()
+    }
+
+    /// #2614: `failJob` over FALCON carries `variables` exactly like REST
+    /// `failJob` (`JobFailRequest.variables`): the same failure with the same
+    /// variables leaves the instance with the same variables on both surfaces.
+    #[tokio::test]
+    async fn falcon_fail_job_variables_match_rest_fail_job() {
+        let variables = serde_json::json!({ "attempt": 3, "reason": "upstream down" });
+
+        let rest = ServerImpl::default();
+        let (rest_instance, rest_job) = failing_job_instance(&rest).await;
+        let body: Option<crate::models::JobFailRequest> = Some(
+            serde_json::from_value(serde_json::json!({
+                "retries": 1,
+                "errorMessage": "boom",
+                "variables": variables,
+            }))
+            .expect("valid JobFailRequest"),
+        );
+        let path = crate::models::FailJobPathParams { job_key: rest_job };
+        assert!(matches!(
+            rest.fail_job_impl(&path, &body).await,
+            Ok(crate::apis::job::FailJobResponse::Status204_TheJobIsFailed)
+        ));
+        let rest_vars = variables_after_fail(&rest, rest_instance).await;
+
+        let falcon = ServerImpl::default();
+        let (falcon_instance, falcon_job) = failing_job_instance(&falcon).await;
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(4), 1);
+        let frame: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "failJob",
+            "corr": 9,
+            "jobKey": falcon_job,
+            "retries": 1,
+            "errorMessage": "boom",
+            "variables": variables,
+        }))
+        .expect("failJob frame with variables decodes");
+        handle_client_frame(&falcon, &registry, &conn, "w", frame, Channel::Client).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a failJob reply");
+        assert_eq!(status(reply), 200);
+        let falcon_vars = variables_after_fail(&falcon, falcon_instance).await;
+
+        assert!(
+            rest_vars
+                .iter()
+                .any(|(_, name, value)| name == "attempt" && value == "3"),
+            "REST failJob sets its variables: {rest_vars:?}"
+        );
+        assert_eq!(falcon_vars, rest_vars, "FALCON failJob variables == REST");
     }
 }
 

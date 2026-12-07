@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 
-fn repo_root() -> PathBuf {
+pub(crate) fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("server/ has a parent")
@@ -239,7 +239,8 @@ fn served_request_fields() -> (BTreeSet<String>, BTreeSet<String>) {
 /// the request fields reachable from its body)`. Each operation is walked with
 /// its own `visited` set, so a schema shared by several operations is attributed
 /// to every one of them.
-fn served_request_fields_by_operation() -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+pub(crate) fn served_request_fields_by_operation()
+-> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
     let served = served_operations();
     let mut spec = Spec {
         dir: build_spec_dir(),

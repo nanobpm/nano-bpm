@@ -965,11 +965,6 @@ impl TestEngine {
                 let job_key = path_key("jobKey", param(0))?;
                 let req = body::<models::JobFailRequest>(raw)?;
                 let req = req.as_ref();
-                if req.is_some_and(|r| !variables(r.variables.as_ref()).is_empty()) {
-                    return Err(Problem::invalid(
-                        "failJob: failure `variables` are not supported by the in-browser engine",
-                    ));
-                }
                 let lease = match req {
                     Some(r) => lease_token(
                         present(r.job_lease_token.as_ref()),
@@ -989,6 +984,9 @@ impl TestEngine {
                         .and_then(|r| r.retry_back_off)
                         .and_then(|b| u64::try_from(b).ok())
                         .unwrap_or(0),
+                    variables: req
+                        .map(|r| variables(r.variables.as_ref()))
+                        .unwrap_or_default(),
                 })?;
                 Ok(None)
             }

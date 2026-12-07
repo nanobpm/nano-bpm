@@ -1139,6 +1139,7 @@ impl TestEngine {
             retries,
             error_message: message.to_string(),
             retry_back_off: back_off_ms(retry_back_off_ms),
+            variables: Default::default(),
         })
         .map_err(|e| engine_err("fail error", &e))?;
         to_json(&self.snapshot_value(None))

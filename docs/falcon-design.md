@@ -275,6 +275,10 @@ await-completion durable across reconnect/failover — a parity advantage over Z
 - The REST `createProcessInstance`, `activateJobs`, `completeJob`, `failJob` endpoints **remain**
   (generated, Camunda-compatible) as the fallback/compat path; the stream is an additive hot path.
   Both ingresses share the same engine command path, so a command is never double-applied.
+- Because the frames are hand-written, their request fields are guarded against the REST requests
+  they stand in for: `server/src/falcon_rest_field_guard.rs` maps each public command frame to its
+  REST operation and fails CI when a REST request field is neither a frame field nor an explicit,
+  reasoned (or issue-tracked) exception (#2614).
 - Net spec-patch work is therefore smaller than the job-only plan assumed for the *streaming*
   part (nothing meaningful to express in OpenAPI), but the hand-written server surface is larger.
 

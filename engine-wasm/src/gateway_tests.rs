@@ -467,9 +467,9 @@ fn multipart_only_frames_on_complete_delimiter_lines() {
 }
 
 /// Review #1997: conflicting lease tokens are rejected before any mutation, on
-/// every job command; failure variables are rejected rather than dropped.
+/// every job command; failure variables are accepted.
 #[test]
-fn job_commands_reject_conflicting_lease_tokens_and_fail_variables() {
+fn job_commands_reject_conflicting_lease_tokens_and_accept_fail_variables() {
     let mut eng = TestEngine::new();
     deploy(&mut eng);
     create(&mut eng);
@@ -487,14 +487,16 @@ fn job_commands_reject_conflicting_lease_tokens_and_fail_variables() {
         let res = call(&mut eng, "POST", &format!("/v2/jobs/{job}/{suffix}"), &body);
         assert_eq!(res.status, 400, "{suffix}: {}", res.body);
     }
+    // Failure variables are accepted (#2614): the job fails with a retry
+    // left and returns to the pool; reactivate it before completing.
     let res = call(
         &mut eng,
         "POST",
         &format!("/v2/jobs/{job}/failure"),
         &json!({ "retries": 1, "variables": { "x": 1 } }),
     );
-    assert_eq!(res.status, 400, "{}", res.body);
-    // The job was never mutated: it still completes.
+    assert_eq!(res.status, 204, "{}", res.body);
+    let job = activate(&mut eng).jobs[0].job_key.0.clone();
     let res = call(
         &mut eng,
         "POST",

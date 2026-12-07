@@ -473,7 +473,7 @@ export class FalconClient extends EventEmitter {
   }
 
   /** Fails an activated job (unmetered). */
-  async failJob(jobKey: string, opts?: { retries?: number; errorMessage?: string }): Promise<void> {
+  async failJob(jobKey: string, opts?: { retries?: number; errorMessage?: string; variables?: Record<string, unknown> }): Promise<void> {
     const corr = this.nextCorr();
     await this.sendCommand(corr, {
       type: 'failJob',
@@ -481,6 +481,7 @@ export class FalconClient extends EventEmitter {
       jobKey,
       retries: opts?.retries ?? null,
       errorMessage: opts?.errorMessage ?? null,
+      ...(opts?.variables ? { variables: opts.variables } : {}),
     });
   }
 
@@ -509,7 +510,7 @@ export class FalconClient extends EventEmitter {
   }
 
   /** Fails an activated job without awaiting the ack. See {@link completeJobNoWait}. */
-  failJobNoWait(jobKey: string, opts?: { retries?: number; errorMessage?: string }): void {
+  failJobNoWait(jobKey: string, opts?: { retries?: number; errorMessage?: string; variables?: Record<string, unknown> }): void {
     const corr = this.nextCorr();
     this.sendCommandFireAndForget(corr, {
       type: 'failJob',
@@ -517,6 +518,7 @@ export class FalconClient extends EventEmitter {
       jobKey,
       retries: opts?.retries ?? null,
       errorMessage: opts?.errorMessage ?? null,
+      ...(opts?.variables ? { variables: opts.variables } : {}),
     });
   }
 
