@@ -2346,15 +2346,39 @@ async fn peer_http_get(
     base_url: &str,
     path: &str,
 ) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
-    peer_http_get_as(
+    peer_http_get_with_fallback(
         base_url,
         path,
-        select_peer_probe_credential(
-            nano_server_net::secret::outbound_peer_credential(),
-            nano_server_net::remote_auth::outbound_authorization(),
-        ),
+        nano_server_net::secret::outbound_peer_credential(),
+        nano_server_net::remote_auth::outbound_authorization(),
     )
     .await
+}
+
+/// Probes with the selected credential ([`select_peer_probe_credential`]) and,
+/// when the cluster secret was presented and the peer answered 401 while an API
+/// bearer is also configured, retries once with that bearer. A peer still on a
+/// binary that admits the cluster secret only on `/cluster` (mixed-version
+/// rolling upgrade) then keeps answering read-only topology/metrics probes.
+async fn peer_http_get_with_fallback(
+    base_url: &str,
+    path: &str,
+    cluster_secret: Option<(&'static str, String)>,
+    api_bearer: Option<String>,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    let used_secret = cluster_secret.is_some();
+    let first = peer_http_get_as(
+        base_url,
+        path,
+        select_peer_probe_credential(cluster_secret, api_bearer.clone()),
+    )
+    .await?;
+    match api_bearer {
+        Some(bearer) if used_secret && first.0 == hyper::StatusCode::UNAUTHORIZED => {
+            peer_http_get_as(base_url, path, Some(("authorization", bearer))).await
+        }
+        _ => Ok(first),
+    }
 }
 
 /// The credential a peer probe presents: the cluster secret when configured,
@@ -7376,6 +7400,84 @@ mod peer_probe_credential_tests {
         let head = server.await.unwrap();
         assert!(head.contains("authorization: bearer tok"), "{head}");
         assert!(!head.contains("x-nano-cluster-secret"), "{head}");
+    }
+
+    /// Serves `statuses.len()` sequential requests, answering each with the
+    /// given status, and returns every request head received.
+    async fn capture_seq(statuses: Vec<u16>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for code in statuses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                heads.push(String::from_utf8_lossy(&head).to_lowercase());
+            }
+            heads
+        });
+        (base, handle)
+    }
+
+    fn secret() -> Option<(&'static str, String)> {
+        Some((
+            nano_server_net::secret::CLUSTER_SECRET_HEADER,
+            "s".to_string(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn old_peer_rejecting_the_cluster_secret_is_retried_with_the_bearer() {
+        for path in ["/v2/topology", "/console/api/metrics", "/metrics"] {
+            let (base, server) = capture_seq(vec![401, 200]).await;
+            let (status, _) = super::peer_http_get_with_fallback(
+                &base,
+                path,
+                secret(),
+                Some("Bearer tok".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.as_u16(), 200, "{path}");
+            let heads = server.await.unwrap();
+            assert!(heads[0].contains("x-nano-cluster-secret: s"), "{heads:?}");
+            assert!(heads[1].contains("authorization: bearer tok"), "{heads:?}");
+            assert!(!heads[1].contains("x-nano-cluster-secret"), "{heads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_retry_without_a_bearer_or_on_non_401() {
+        let (base, server) = capture_seq(vec![401]).await;
+        let (status, _) = super::peer_http_get_with_fallback(&base, "/metrics", secret(), None)
+            .await
+            .unwrap();
+        assert_eq!(status.as_u16(), 401);
+        assert_eq!(server.await.unwrap().len(), 1);
+
+        let (base, server) = capture_seq(vec![403]).await;
+        let (status, _) = super::peer_http_get_with_fallback(
+            &base,
+            "/metrics",
+            secret(),
+            Some("Bearer tok".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.as_u16(), 403);
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[test]

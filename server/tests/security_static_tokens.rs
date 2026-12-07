@@ -171,6 +171,7 @@ fn malformed_file_refuses_startup_without_echoing_contents() {
         .env_remove("NANOBPM_API_TOKEN")
         .env("NANOBPM_CONFIG", &cfg_path)
         .env("NANOBPMN_JOURNAL", dir.path().join("journal"))
+        .env("NANOBPMN_DATA_DIR", dir.path())
         .env("PORT", "0")
         .output()
         .unwrap();

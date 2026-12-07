@@ -131,6 +131,7 @@ impl Gateway {
         }
         command
             .env("NANOBPMN_JOURNAL", dir.join("journal"))
+            .env("NANOBPMN_DATA_DIR", &dir)
             .env("PORT", "0");
         if let Some(toml) = &cfg.config_toml {
             let path = dir.join("security.toml");

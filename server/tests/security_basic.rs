@@ -149,6 +149,7 @@ fn malformed_users_file_refuses_startup_without_quoting_it() {
     let out = std::process::Command::new(support::security_parity::server_bin())
         .env("NANOBPM_CONFIG", &config)
         .env("NANOBPMN_JOURNAL", dir.path().join("journal"))
+        .env("NANOBPMN_DATA_DIR", dir.path())
         .env("PORT", "0")
         .env_remove("NANOBPM_API_TOKEN")
         .output()
