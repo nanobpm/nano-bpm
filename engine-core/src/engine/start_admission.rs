@@ -32,11 +32,11 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartTrigger {
     /// A process-level message start event matched a published message.
-    MessageStart,
+    Message,
     /// A process-level timer start event is due.
-    TimerStart,
+    Timer,
     /// A start routed from another partition (`DispatchStartInstance`).
-    DispatchedStart,
+    Dispatched,
 }
 
 /// What the engine does with one engine-internal start.
@@ -58,9 +58,9 @@ pub fn decide(shed: bool, trigger: StartTrigger) -> StartDecision {
         return StartDecision::Start;
     }
     match trigger {
-        StartTrigger::MessageStart => StartDecision::Drop,
-        StartTrigger::TimerStart => StartDecision::Hold,
-        StartTrigger::DispatchedStart => StartDecision::RejectRetryable,
+        StartTrigger::Message => StartDecision::Drop,
+        StartTrigger::Timer => StartDecision::Hold,
+        StartTrigger::Dispatched => StartDecision::RejectRetryable,
     }
 }
 
@@ -69,9 +69,9 @@ mod tests {
     use super::*;
 
     const TRIGGERS: [StartTrigger; 3] = [
-        StartTrigger::MessageStart,
-        StartTrigger::TimerStart,
-        StartTrigger::DispatchedStart,
+        StartTrigger::Message,
+        StartTrigger::Timer,
+        StartTrigger::Dispatched,
     ];
 
     #[test]
@@ -90,11 +90,11 @@ mod tests {
         // A dispatched start was admitted by its sender: it must be retried,
         // never dropped. A timer start must stay armed.
         assert_eq!(
-            decide(true, StartTrigger::DispatchedStart),
+            decide(true, StartTrigger::Dispatched),
             StartDecision::RejectRetryable
         );
-        assert_eq!(decide(true, StartTrigger::TimerStart), StartDecision::Hold);
-        assert_eq!(decide(true, StartTrigger::MessageStart), StartDecision::Drop);
+        assert_eq!(decide(true, StartTrigger::Timer), StartDecision::Hold);
+        assert_eq!(decide(true, StartTrigger::Message), StartDecision::Drop);
     }
 }
 
@@ -104,9 +104,9 @@ mod kani_proofs {
 
     fn any_trigger() -> StartTrigger {
         match kani::any::<u8>() % 3 {
-            0 => StartTrigger::MessageStart,
-            1 => StartTrigger::TimerStart,
-            _ => StartTrigger::DispatchedStart,
+            0 => StartTrigger::Message,
+            1 => StartTrigger::Timer,
+            _ => StartTrigger::Dispatched,
         }
     }
 
@@ -120,7 +120,7 @@ mod kani_proofs {
         kani::cover!(shed && d == StartDecision::Hold);
         kani::cover!(!shed && d == StartDecision::Start);
         assert_eq!(d == StartDecision::Start, !shed);
-        if trigger == StartTrigger::DispatchedStart && shed {
+        if trigger == StartTrigger::Dispatched && shed {
             assert!(d == StartDecision::RejectRetryable);
         }
     }

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_admission, start_dispatch, start_message_guard, step_guard,
-    Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
+    publication_decision, resource_deletion, start_admission, start_dispatch, start_message_guard,
+    step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -1300,19 +1300,19 @@ impl Engine {
                 // after pressure clears.
                 let start_decision = start_admission::decide(
                     self.start_admission_shed,
-                    start_admission::StartTrigger::TimerStart,
+                    start_admission::StartTrigger::Timer,
                 );
-                let mut due_starts: Vec<Key> = if start_decision == start_admission::StartDecision::Start
-                {
-                    self.state
-                        .start_timers
-                        .values()
-                        .filter(|t| t.due_at.is_some_and(|d| d <= now))
-                        .map(|t| t.timer_key)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let mut due_starts: Vec<Key> =
+                    if start_decision == start_admission::StartDecision::Start {
+                        self.state
+                            .start_timers
+                            .values()
+                            .filter(|t| t.due_at.is_some_and(|d| d <= now))
+                            .map(|t| t.timer_key)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 due_starts.sort_unstable();
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
@@ -2814,7 +2814,7 @@ impl Engine {
                 // is dropped; the publish still correlates and buffers.
                 let start_decision = start_admission::decide(
                     self.start_admission_shed,
-                    start_admission::StartTrigger::MessageStart,
+                    start_admission::StartTrigger::Message,
                 );
                 let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription
                     || start_decision != start_admission::StartDecision::Start
@@ -5172,7 +5172,7 @@ impl Engine {
                 // re-opens an exactly-once delivery.
                 if start_admission::decide(
                     self.start_admission_shed,
-                    start_admission::StartTrigger::DispatchedStart,
+                    start_admission::StartTrigger::Dispatched,
                 ) == start_admission::StartDecision::RejectRetryable
                 {
                     return Err(EngineError::StartAdmissionShed { delivery_key });

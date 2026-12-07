@@ -157,14 +157,16 @@ fn shed_dispatch_is_refused_retryably_and_starts_once_redelivered() {
 
 #[test]
 fn only_start_triggering_commands_are_stamped() {
-    assert!(Engine::command_may_start_instances(&Command::TriggerTimers {
-        now: 0
-    }));
+    assert!(Engine::command_may_start_instances(
+        &Command::TriggerTimers { now: 0 }
+    ));
     assert!(Engine::command_may_start_instances(
         &Command::correlate_message("go", "k")
     ));
     assert!(!Engine::command_may_start_instances(
         &Command::create_instance("p")
     ));
-    assert!(!Engine::command_may_start_instances(&Command::complete_job(1)));
+    assert!(!Engine::command_may_start_instances(
+        &Command::complete_job(1)
+    ));
 }

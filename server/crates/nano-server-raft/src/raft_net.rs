@@ -1236,7 +1236,8 @@ mod codec_tests {
         use nanobpmn_engine_core::Command;
         use openraft::{Entry, EntryPayload, LogId, Vote};
         let req = |shed| {
-            let mut item = crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
             item.start_admission_shed = shed;
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
