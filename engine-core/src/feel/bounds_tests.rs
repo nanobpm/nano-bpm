@@ -792,3 +792,24 @@ fn sort_input_copies_are_charged_even_without_comparisons() {
         assert!(err.0.contains("allocated elements"), "{expr}: {}", err.0);
     }
 }
+
+#[test]
+fn median_numeric_buffer_is_charged_before_allocation() {
+    // #2390: `median` collects its items into a numeric buffer before
+    // sorting. That buffer, not only the sort scratch, must be charged up
+    // front, so a near-budget list trips the element budget before either
+    // allocation (and before any comparison could trip the step budget).
+    // The bound variable is itself charged once (n); old code then charged
+    // only the scratch (2n < budget), the fix charges buffer + scratch (3n).
+    let n = (MAX_EVAL_ELEMENTS as usize) / 4 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..n as i64).map(Value::Int).collect()),
+    );
+    let (r, _) = timed("median(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}

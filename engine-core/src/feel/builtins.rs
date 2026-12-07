@@ -238,14 +238,16 @@ fn want_list(v: &FeelVal, ctx: &str) -> Result<Vec<FeelVal>, FeelError> {
 }
 
 /// A list argument that also accepts variadic scalar arguments (FEEL allows
-/// `sum(1,2,3)` as well as `sum([1,2,3])`).
-fn list_or_varargs(args: &[FeelVal]) -> Vec<FeelVal> {
+/// `sum(1,2,3)` as well as `sum([1,2,3])`). Borrowed, never copied: the
+/// aggregates only read their items, so an uncharged deep copy of a large
+/// list here would bypass the #2390 scratch budget.
+fn list_or_varargs(args: &[FeelVal]) -> &[FeelVal] {
     if args.len() == 1 {
         if let Some(FeelVal::List(items)) = args.first() {
-            return items.clone();
+            return items;
         }
     }
-    args.to_vec()
+    args
 }
 
 pub fn call(
@@ -399,12 +401,12 @@ pub fn call(
             Ok(Bool(found))
         }
         "count" => Ok(Int(want_list(&arg(&args, 0), "count")?.len() as i64)),
-        "min" => reduce_num(&list_or_varargs(&args), "min", |a, b| a.min(b)),
-        "max" => reduce_num(&list_or_varargs(&args), "max", |a, b| a.max(b)),
+        "min" => reduce_num(list_or_varargs(&args), "min", |a, b| a.min(b)),
+        "max" => reduce_num(list_or_varargs(&args), "max", |a, b| a.max(b)),
         "sum" => {
             let items = list_or_varargs(&args);
             let mut total = 0.0;
-            for it in &items {
+            for it in items {
                 total += want_num(it, "sum")?;
             }
             Ok(FeelVal::num(total))
@@ -415,7 +417,7 @@ pub fn call(
                 return Ok(Null);
             }
             let mut total = 1.0;
-            for it in &items {
+            for it in items {
                 total *= want_num(it, "product")?;
             }
             Ok(FeelVal::num(total))
@@ -426,16 +428,16 @@ pub fn call(
                 return Ok(Null);
             }
             let mut total = 0.0;
-            for it in &items {
+            for it in items {
                 total += want_num(it, "mean")?;
             }
             Ok(FeelVal::num(total / items.len() as f64))
         }
-        "median" => median(&list_or_varargs(&args), ctx),
-        "stddev" => stddev(&list_or_varargs(&args)),
-        "mode" => mode(&list_or_varargs(&args), ctx),
-        "all" | "and" => bool_reduce(&list_or_varargs(&args), true),
-        "any" | "or" => bool_reduce(&list_or_varargs(&args), false),
+        "median" => median(list_or_varargs(&args), ctx),
+        "stddev" => stddev(list_or_varargs(&args)),
+        "mode" => mode(list_or_varargs(&args), ctx),
+        "all" | "and" => bool_reduce(list_or_varargs(&args), true),
+        "any" | "or" => bool_reduce(list_or_varargs(&args), false),
         "sublist" => sublist(&args),
         "append" => {
             let mut list = want_list(&arg(&args, 0), "append")?;
@@ -612,7 +614,7 @@ pub fn call(
             let mut out = BTreeMap::new();
             for a in list_or_varargs(&args) {
                 if let Context(m) = a {
-                    out.extend(m);
+                    out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
             Ok(Context(out))
@@ -754,6 +756,12 @@ fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, Feel
     if items.is_empty() {
         return Ok(FeelVal::Null);
     }
+    if super::env::bounded() {
+        // Charge the numeric buffer and the sort scratch before allocating
+        // either, so a near-budget input fails without the allocation (#2390).
+        ctx.budget
+            .charge(items.len().saturating_add(sort_scratch(items.len())))?;
+    }
     let nums: Vec<f64> = items
         .iter()
         .map(|v| want_num(v, "median"))
@@ -886,8 +894,8 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
 
 /// `median`'s sort under the #2390 bounds: charged per comparison like
 /// `sort`, and total (`f64::total_cmp`, merge sort).
+/// The buffer and scratch are charged by the caller, [`median`].
 fn median_sort_bounded(nums: Vec<f64>, ctx: &mut super::eval::Ctx) -> Result<Vec<f64>, FeelError> {
-    ctx.budget.charge(sort_scratch(nums.len()))?;
     merge_sort(nums, |a, b| {
         ctx.budget.work(1)?;
         Ok(a.total_cmp(b) == std::cmp::Ordering::Less)
