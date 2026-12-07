@@ -908,7 +908,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_REPLICATED_LENIENT_COMPLETION,
         FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
         FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -989,6 +990,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // the previous release's limits on a peer without them.
             if item.stored_value_bounds && !required.contains(&FEATURE_STORED_VALUE_BOUNDS) {
                 required.push(FEATURE_STORED_VALUE_BOUNDS);
+            }
+            // #2277: a peer without it ignores the start-admission stamp and
+            // would start the instances every other replica withholds.
+            if item.start_admission_shed && !required.contains(&FEATURE_START_ADMISSION_SHED) {
+                required.push(FEATURE_START_ADMISSION_SHED);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1222,6 +1228,33 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #2277: an entry stamped with the disk-pressure start admission never
+    /// ships to a peer that would ignore the stamp and start the instances
+    /// every other replica withholds; an unstamped entry requires nothing.
+    #[test]
+    fn a_shed_stamped_entry_requires_start_admission_shed() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |shed| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.start_admission_shed = shed;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -1242,6 +1275,7 @@ mod codec_tests {
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
                     stored_value_bounds: false,
+                    start_admission_shed: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1785,6 +1819,7 @@ mod codec_tests {
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
                         stored_value_bounds: false,
+                        start_admission_shed: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

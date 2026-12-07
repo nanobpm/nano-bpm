@@ -151,6 +151,15 @@ pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 /// does not advertise it.
 pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
 
+/// Disk-pressure start admission (#2277): this binary honours an entry's
+/// `start_admission_shed` stamp, withholding the engine-internal starts
+/// (message starts, timer starts, routed start dispatches) of a command the
+/// leader proposed under disk pressure. A previous release ignores the stamp
+/// and would start them, so replicas would diverge: the Raft leader stamps an
+/// entry only while every member advertises this, and a stamped entry never
+/// ships to a peer that does not advertise it.
+pub const FEATURE_START_ADMISSION_SHED: &str = "start-admission-shed-v1";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
@@ -278,6 +287,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_FAIL_JOB_VARIABLES,
+    FEATURE_START_ADMISSION_SHED,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
