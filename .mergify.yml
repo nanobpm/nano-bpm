@@ -158,6 +158,12 @@ merge_protections:
       - or:
           - check-success=console (journey e2e)
           - check-skipped=console (journey e2e)
+      # The nanobpm.io site build pages.yml deploys (#2592): without it a
+      # Dependabot bump that broke website/demo merged green and froze the
+      # site. Change-gated on the `site` filter, so accept skipped too.
+      - or:
+          - check-success=site (pages build)
+          - check-skipped=site (pages build)
       # Promoted to a required gate by the epic #1119 retro: this is the only
       # merge gate on the console `tsc -p tsconfig.test.json` type surface and
       # the `git diff --exit-code -- src/gen` client-drift guard. It was

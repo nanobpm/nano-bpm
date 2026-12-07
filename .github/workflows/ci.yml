@@ -73,6 +73,7 @@ jobs:
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
+      site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -126,6 +127,13 @@ jobs:
               # merge-gates.test.mjs reads every workflow file, so any
               # workflow change is a guard input.
               - '.github/workflows/**'
+              # It also walks the local composite-action graph (site build
+              # inputs), so an action-only change must run the guard too.
+              - '.github/actions/**'
+              # ...and the engine-wasm Cargo path-dep graph: any crate manifest
+              # can add a path dep the site build compiles, so a manifest-only
+              # change must re-run the guard (it would otherwise skip it).
+              - '**/Cargo.toml'
               # The console SPA imports spec-app's committed `dist/` (the Urban
               # App manifest types), so a spec-app change can alter the console
               # typecheck surface — re-run the console job to validate against it.
@@ -235,6 +243,49 @@ jobs:
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
               - '.github/actions/wasm-pack-cache/**'
+              - '.github/workflows/ci.yml'
+            # The nanobpm.io site build (#2592): EXACTLY pages.yml's `push.paths`
+            # trigger list, plus ci.yml itself. merge-gates.test.mjs fails if
+            # the two lists drift, so every change that would trigger a deploy
+            # is built on its PR first.
+            site:
+              - 'website/**'
+              - 'USERGUIDE.md'
+              - 'docs/**'
+              - 'console/scripts/**'
+              - 'console/package.json'
+              - 'console/package-lock.json'
+              # console's `file:` deps (console/package.json) are build inputs.
+              - 'spec-app/**'
+              - 'process-explorer/**'
+              # engine-wasm/scripts/stamp-pkg.mjs stamps the version from it.
+              - 'server/Cargo.toml'
+              - 'engine-wasm/**'
+              - 'engine-core/**'
+              - '.github/actions/engine-wasm-pkg/**'
+              - 'read-model/**'
+              - 'spec/**'
+              - 'Makefile'
+              - 'scripts/**'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.github/actions/rest-codegen/**'
+              - '.github/actions/openapi-generator-cache/**'
+              - '.github/actions/build-tools/**'
+              - '.github/actions/wasm-pack-cache/**'
+              - 'spec-patches/**'
+              - 'openapi-generator-config.yaml'
+              - '.cargo/config.toml'
+              - 'server/crates/nano-agent-command/**'
+              - 'server/crates/nano-request-diagnostics/**'
+              - 'server/crates/nano-search/**'
+              - 'server/crates/nano-server-storage/**'
+              - 'server/crates/nano-tls/**'
+              - 'server/crates/nano-server-net/**'
+              - 'spec-app/nano-app.schema.json'
+              - 'console/src/moddle/nanoShapes.ts'
+              - '.github/workflows/pages.yml'
+              - '.github/actions/site-build/**'
               - '.github/workflows/ci.yml'
             # True unless EVERY changed file is pure presentation/frontend — the
             # marketing website (`website/**`), the console landing page HTML
@@ -517,6 +568,8 @@ jobs:
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
         run: node --test scripts/deploy-guards.test.mjs
+      - name: Pages deploy-failure alert opens, updates and closes one issue (#2592)
+        run: node --test scripts/pages-deploy-alert.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
         # README.md, docs/upgrading.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored
@@ -1026,6 +1079,22 @@ jobs:
         # Same for the shared Videos section (website/data/videos.json ->
         # videos.gen.html, spliced into the console landing page).
         run: git diff --exit-code -- server/crates/nano-server-console/src/landscape.gen.html server/crates/nano-server-console/src/videos.gen.html
+
+  site:
+    # The SAME build pages.yml deploys (.github/actions/site-build), run on
+    # every PR touching a pages.yml trigger path (#2592). Before this, no PR
+    # check built website/demo, so a Dependabot major bump with an unmet peer
+    # went green, merged, and broke every deploy for days. Required gate
+    # (skip-tolerant: change-gated on the `site` filter).
+    name: site (pages build)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/site-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   website-snippet:
     name: website snippet (typecheck)

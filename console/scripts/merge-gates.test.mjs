@@ -214,3 +214,140 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
       ),
     );
 });
+
+test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () => {
+  const load = (f) =>
+    yaml.load(
+      readFileSync(
+        new URL(`../../.github/workflows/${f}`, import.meta.url),
+        "utf8",
+      ),
+    );
+  const pages = load("pages.yml");
+  const ci = load("ci.yml");
+  // One build definition, used by both workflows.
+  const action = "./.github/actions/site-build";
+  assert.ok(
+    pages.jobs.build.steps.some((s) => s.uses === action),
+    "pages.yml must build via site-build",
+  );
+  const site = Object.values(ci.jobs).find(
+    (j) => j.name === "site (pages build)",
+  );
+  assert.ok(
+    site?.steps.some((s) => s.uses === action),
+    "ci.yml site job must build via site-build",
+  );
+  // The PR filter is exactly the deploy trigger paths (plus ci.yml itself).
+  const step = ci.jobs.changes.steps.find((s) => s.id === "filter");
+  const filter = yaml.load(step.with.filters).site;
+  const trigger = pages.on.push.paths;
+  assert.deepEqual(
+    [...filter].sort(),
+    [...new Set([...trigger, ".github/workflows/ci.yml"])].sort(),
+    "ci.yml `site` filter must equal pages.yml push.paths + ci.yml",
+  );
+  // The trigger must cover the build's non-website inputs too, so e.g. a
+  // console/package-lock.json bump cannot skip the gate (#2592 class).
+  for (const input of [
+    "console/scripts/**",
+    "console/package.json",
+    "console/package-lock.json",
+    "engine-wasm/**",
+    "engine-core/**",
+    ".github/actions/engine-wasm-pkg/**",
+  ]) {
+    assert.ok(
+      trigger.includes(input),
+      `pages.yml push.paths must cover ${input}`,
+    );
+  } // Transitive class: every local composite action the site build reaches
+  // (site-build -> engine-wasm-pkg -> rest-codegen -> ...) is a build input,
+  // so walk the `uses: ./.github/actions/*` graph and require each in the
+  // trigger — a newly nested action cannot silently skip the gate.
+  const seen = new Set();
+  const walk = (dir) => {
+    if (seen.has(dir)) return;
+    seen.add(dir);
+    const def = yaml.load(
+      readFileSync(new URL(`../../${dir}/action.yml`, import.meta.url), "utf8"),
+    );
+    for (const s of def.runs?.steps ?? []) {
+      const u = String(s.uses ?? "");
+      if (u.startsWith("./.github/actions/")) walk(u.slice(2));
+    }
+  };
+  walk(".github/actions/site-build");
+  for (const dir of seen)
+    assert.ok(
+      trigger.includes(`${dir}/**`),
+      `pages.yml push.paths must cover transitive action ${dir}/**`,
+    );
+  // Non-action inputs of `make console-wasm` / rest-codegen.
+  for (const input of [
+    "Makefile",
+    "read-model/**",
+    "spec/**",
+    "scripts/**",
+    "pyproject.toml",
+    "uv.lock",
+    "spec-patches/**",
+    "openapi-generator-config.yaml",
+    ".cargo/config.toml",
+  ])
+    assert.ok(
+      trigger.includes(input),
+      `pages.yml push.paths must cover ${input}`,
+    );
+  // Transitive class: every `file:` dep of console/package.json is
+  // installed into the build, so its whole directory is an input.
+  const consolePkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  for (const deps of [
+    consolePkg.dependencies,
+    consolePkg.devDependencies,
+    consolePkg.optionalDependencies,
+  ])
+    for (const spec of Object.values(deps ?? {})) {
+      const m = /^(?:file|link):\.\.\/([^/]+)/.exec(String(spec));
+      if (m)
+        assert.ok(
+          trigger.includes(`${m[1]}/**`),
+          `pages.yml push.paths must cover console file: dep ${m[1]}/**`,
+        );
+    }
+  // engine-wasm/scripts/stamp-pkg.mjs derives the pkg version from it.
+  assert.ok(
+    trigger.includes("server/Cargo.toml"),
+    "pages.yml push.paths must cover server/Cargo.toml",
+  );
+  // Transitive class: every crate engine-wasm path-depends on (and, through
+  // them, their own path deps) is compiled into the wasm the site serves.
+  const crates = new Set();
+  const walkCrate = (dir) => {
+    if (crates.has(dir)) return;
+    const manifest = new URL(`../../${dir}/Cargo.toml`, import.meta.url);
+    // `generated*/` is gitignored codegen output; its inputs (spec/**,
+    // spec-patches/**, openapi-generator-config.yaml, scripts/**) are
+    // asserted above.
+    if (/^generated(-[a-z]+)?$/.test(dir)) return;
+    crates.add(dir);
+    const toml = readFileSync(manifest, "utf8");
+    for (const m of toml.matchAll(/\{[^}]*\bpath\s*=\s*"([^"]+)"/g)) {
+      const parts = `${dir}/${m[1]}`.split("/");
+      const out = [];
+      for (const p of parts) {
+        if (p === "..") out.pop();
+        else if (p !== "." && p !== "") out.push(p);
+      }
+      walkCrate(out.join("/"));
+    }
+  };
+  walkCrate("engine-wasm");
+  for (const dir of crates)
+    assert.ok(
+      trigger.includes(`${dir}/**`),
+      `pages.yml push.paths must cover engine-wasm path dep ${dir}/**`,
+    );
+});
