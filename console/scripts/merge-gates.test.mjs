@@ -261,5 +261,39 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
       trigger.includes(input),
       `pages.yml push.paths must cover ${input}`,
     );
-  }
+  } // Transitive class: every local composite action the site build reaches
+  // (site-build -> engine-wasm-pkg -> rest-codegen -> ...) is a build input,
+  // so walk the `uses: ./.github/actions/*` graph and require each in the
+  // trigger — a newly nested action cannot silently skip the gate.
+  const seen = new Set();
+  const walk = (dir) => {
+    if (seen.has(dir)) return;
+    seen.add(dir);
+    const def = yaml.load(
+      readFileSync(new URL(`../../${dir}/action.yml`, import.meta.url), "utf8"),
+    );
+    for (const s of def.runs?.steps ?? []) {
+      const u = String(s.uses ?? "");
+      if (u.startsWith("./.github/actions/")) walk(u.slice(2));
+    }
+  };
+  walk(".github/actions/site-build");
+  for (const dir of seen)
+    assert.ok(
+      trigger.includes(`${dir}/**`),
+      `pages.yml push.paths must cover transitive action ${dir}/**`,
+    );
+  // Non-action inputs of `make console-wasm` / rest-codegen.
+  for (const input of [
+    "Makefile",
+    "read-model/**",
+    "spec/**",
+    "scripts/**",
+    "pyproject.toml",
+    "uv.lock",
+  ])
+    assert.ok(
+      trigger.includes(input),
+      `pages.yml push.paths must cover ${input}`,
+    );
 });
