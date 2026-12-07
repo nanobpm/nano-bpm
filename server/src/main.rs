@@ -41004,6 +41004,12 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Closes pipes this unit-test binary inherited from a sibling test before
+/// `main` (#2618): shares the e2e harnesses' one implementation.
+#[cfg(test)]
+#[path = "../tests/common/inherited_pipes.rs"]
+mod inherited_pipes;
+
 #[cfg(test)]
 mod clustered_startup_tests {
     use super::*;
