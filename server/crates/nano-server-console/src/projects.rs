@@ -1951,7 +1951,7 @@ fn heal_package_json_npm_deps(dir: &Path) -> std::io::Result<()> {
     if added {
         let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
         out.push('\n');
-        std::fs::write(&pkg_path, out)?;
+        publish_atomic(&pkg_path, out)?;
     }
     Ok(())
 }
@@ -3513,6 +3513,37 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     ensure_project_sdk_in(name, &dir)
 }
 
+/// Publish `body` at `path` so a concurrent reader (a gateway child importing
+/// the SDK while another request re-materialises it, issue #2369) only ever
+/// sees the old or the new complete file, never a truncated one: unchanged
+/// content is left untouched, otherwise the bytes go to a unique sibling temp
+/// file that is atomically renamed over `path`.
+fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (path, body) = (path.as_ref(), body.as_ref());
+    if std::fs::read(path).is_ok_and(|cur| cur == body) {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// [`ensure_project_sdk`] into an already-resolved (pinned) project directory.
 /// Never recreates the project itself (issue #2369): a directory deleted before
 /// materialisation fails with `NotFound` instead of being resurrected by
@@ -3526,33 +3557,33 @@ fn ensure_project_sdk_in(name: &str, dir: &Path) -> std::io::Result<()> {
     }
     let nano = dir.join(GEN_DIR);
     std::fs::create_dir_all(&nano)?;
-    std::fs::write(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
-    std::fs::write(nano.join("app-pages.ts"), APP_PAGES_TS)?;
-    std::fs::write(nano.join("data-cli.ts"), DATA_CLI_TS)?;
-    std::fs::write(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
+    publish_atomic(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
+    publish_atomic(nano.join("app-pages.ts"), APP_PAGES_TS)?;
+    publish_atomic(nano.join("data-cli.ts"), DATA_CLI_TS)?;
+    publish_atomic(nano.join("domain-types.ts"), DOMAIN_TYPES_TS)?;
     // Seed the typed data-object accessor only when absent, so a reified,
     // per-table `domain.ts` (written by the `domaintypes` op) is not clobbered by
     // SDK re-materialisation (ADR 0029 §6).
     let domain_ts = nano.join("domain.ts");
     if !domain_ts.exists() {
-        std::fs::write(&domain_ts, DOMAIN_TS_STUB)?;
+        publish_atomic(&domain_ts, DOMAIN_TS_STUB)?;
     }
     // The typed `defineWorker` wrapper (ADR 0033 §3) is static — write it every
     // run like the rest of the SDK. Its IO map (`worker-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `domain.ts`) so the
     // wrapper's type import resolves before the first reification.
-    std::fs::write(nano.join("workers.ts"), WORKERS_TS)?;
+    publish_atomic(nano.join("workers.ts"), WORKERS_TS)?;
     let workers_dts = nano.join("worker-io.d.ts");
     if !workers_dts.exists() {
-        std::fs::write(&workers_dts, WORKERS_DTS_STUB)?;
+        publish_atomic(&workers_dts, WORKERS_DTS_STUB)?;
     }
     // The typed `publishMessage` wrapper (ADR 0040 slice 2) is static — write it
     // every run; its payload map (`message-io.d.ts`) is reified by the
     // `domaintypes` op, so seed it only when absent (mirrors `worker-io.d.ts`).
-    std::fs::write(nano.join("messages.ts"), MESSAGES_TS)?;
+    publish_atomic(nano.join("messages.ts"), MESSAGES_TS)?;
     let messages_dts = nano.join("message-io.d.ts");
     if !messages_dts.exists() {
-        std::fs::write(&messages_dts, MESSAGES_DTS_STUB)?;
+        publish_atomic(&messages_dts, MESSAGES_DTS_STUB)?;
     }
     // The start-payload map (`start-io.d.ts`: the none start events' input
     // envelopes, keyed by process) is reified by the `domaintypes` op; seed it
@@ -3560,30 +3591,30 @@ fn ensure_project_sdk_in(name: &str, dir: &Path) -> std::io::Result<()> {
     // before the first reification.
     let starts_dts = nano.join("start-io.d.ts");
     if !starts_dts.exists() {
-        std::fs::write(&starts_dts, STARTS_DTS_STUB)?;
+        publish_atomic(&starts_dts, STARTS_DTS_STUB)?;
     }
     // The typed model-metadata accessor (`@nanobpm/meta`, ADR 0040 §5) is reified by
     // the `domaintypes` op; seed it only when absent (mirrors `domain.ts`) so the
     // `meta()` import resolves before the first reification.
     let meta_ts = nano.join("meta.ts");
     if !meta_ts.exists() {
-        std::fs::write(&meta_ts, META_TS_STUB)?;
+        publish_atomic(&meta_ts, META_TS_STUB)?;
     }
-    std::fs::write(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
-    std::fs::write(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
-    std::fs::write(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
-    std::fs::write(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
+    publish_atomic(nano.join("node-loader.mjs"), NODE_LOADER_MJS)?;
+    publish_atomic(nano.join("node-register.mjs"), NODE_REGISTER_MJS)?;
+    publish_atomic(nano.join("llm-worker.ts"), LLM_WORKER_TS)?;
+    publish_atomic(nano.join("worker-sdk.ts"), WORKER_SDK_TS)?;
     // Seed the standard-tooling config (VS Code / `tsc`) and the Node-first
     // project manifest for projects scaffolded before these existed. Seed-once so
     // a maker's own `tsconfig.json`/`package.json` edits (extra deps, options)
     // survive SDK re-materialisation.
     let tsconfig = dir.join("tsconfig.json");
     if !tsconfig.exists() {
-        std::fs::write(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
+        publish_atomic(&tsconfig, gendir(PROJECT_TSCONFIG_JSON))?;
     }
     let package_json = dir.join("package.json");
     if !package_json.exists() {
-        std::fs::write(
+        publish_atomic(
             &package_json,
             project_package_json(name, &required_npm_deps(dir)),
         )?;
@@ -16562,5 +16593,72 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             Some(libc::SIGKILL),
             "child {pid} should have been killed by SIGKILL from the backstop"
         );
+    }
+}
+
+#[cfg(test)]
+mod publish_atomic_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test module")]
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("nano-publish-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Issue #2369: a reader racing SDK re-materialisation must never observe a
+    /// truncated or partial module — only a complete old or new body.
+    #[test]
+    fn concurrent_publish_never_exposes_partial_file() {
+        let dir = Scratch::new("race");
+        let path = dir.path().join("worker-sdk.ts");
+        let a = "a".repeat(1 << 20);
+        let b = "b".repeat(1 << 20);
+        publish_atomic(&path, &a).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, a, b, stop) = (path.clone(), a.clone(), b.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    publish_atomic(&path, if i % 2 == 0 { &b } else { &a }).unwrap();
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let got = std::fs::read_to_string(&path).unwrap();
+            assert!(got == a || got == b, "partial read of {} bytes", got.len());
+        }
+        writer.join().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked");
+    }
+
+    #[test]
+    fn unchanged_content_is_not_rewritten() {
+        let dir = Scratch::new("same");
+        let path = dir.path().join("x.ts");
+        publish_atomic(&path, "same").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        publish_atomic(&path, "same").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), ino);
     }
 }
