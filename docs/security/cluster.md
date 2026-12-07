@@ -65,6 +65,17 @@ Rotate one node at a time. Every node keeps accepting every other node's `curren
 
 Wait at least one poll period between steps. Do not start step 3 until every node has finished step 2.
 
+**Replace the file atomically; never edit it in place.** A poll can land while an editor or a `>` redirect is half-way through rewriting the file. A partial file that fails to parse is ignored (the node keeps its last good set), but a partial file that still parses, such as only the `current = "NEW"` line of step 2, is loaded and rejects peers still presenting `OLD`. Write the new contents to a temporary file in the same directory, then rename it over the old one, so a poll sees either the whole old file or the whole new one:
+
+```sh
+(umask 077; cat > /etc/nanobpm/cluster-secret.toml.tmp <<'EOF'
+current = "NEW"
+next    = "OLD"
+EOF
+)
+mv /etc/nanobpm/cluster-secret.toml.tmp /etc/nanobpm/cluster-secret.toml
+```
+
 ## Mutual TLS (`[cluster.mtls]`)
 
 mTLS is off by default. If the `[cluster.mtls]` section is absent, or has `enabled = false`, the cluster channel works as before: plaintext, or TLS from the `NANOBPMN_CLUSTER_TLS_*` environment variables. If the section lists paths while `enabled = false`, the node logs a warning and leaves mTLS off.
