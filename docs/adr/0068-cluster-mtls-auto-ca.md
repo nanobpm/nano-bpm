@@ -26,7 +26,9 @@ Cluster transport has three modes, chosen by `[cluster.mtls] mode` or `NANOBPMN_
   leaf is re-issued at half its lifetime, or when the secret set changes; only new handshakes
   see the new leaf, so established links are never dropped. Every accepted secret (`current`
   and `next` of the secret file) yields a trusted CA, so a secret rotation does not split the
-  cluster.
+  cluster. The node re-checks the secret set every 2 s (the secret file's reload poll), so
+  removing a secret from the file revokes its CA for new handshakes within a few seconds, with
+  no restart; links already established under the removed secret are not torn down.
 - **`files`**: an operator-held CA (`cert`, `key`, `ca`), with the `cluster-tls init/issue`
   subcommand to generate P-384 material. Selected automatically when certificate files are set.
 - **`off`**: plaintext, with a loud startup warning. For rolling upgrades from releases without

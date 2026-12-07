@@ -7,6 +7,8 @@
 //! * with `[cluster.mtls]` absent, a node with peers runs auto mode (#2575):
 //!   a peer holding a leaf from the secret-derived CA is admitted, plaintext
 //!   and other-secret peers are refused;
+//! * rewriting the secret file from `[old, new]` to `[new]` revokes the old
+//!   secret's CA at the TLS handshake with no restart;
 //! * `mode = "off"` keeps the plaintext transport;
 //! * a P-256 cluster CA refuses startup.
 
@@ -30,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use common::server_command;
 use nano_server_net::cluster_tls::{AutoTls, ClusterTls, ClusterTlsPaths, client_config, rustls};
+use nano_server_net::secret::ClusterSecretSet;
 use ports::reserve_ports;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -294,4 +297,65 @@ fn cluster_mtls_enabled_without_files_refuses_startup() {
         assert!(Instant::now() < deadline, "gateway did not refuse to start");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// #2575: auto-mode trust follows the hot-reloaded secret file at the TLS
+/// layer. With `[old, new]` both secrets' CAs admit peers; once the file is
+/// rewritten to `[new]` (no restart), an old-secret peer is refused at the
+/// handshake within a bounded wait while a new-secret peer is still admitted.
+#[test]
+fn auto_mode_secret_rotation_revokes_the_old_ca_at_the_tls_layer() {
+    const OLD: &str = "mtls-rotation-old-secret";
+    const NEW: &str = "mtls-rotation-new-secret";
+    let dir = tempfile::tempdir().unwrap();
+    let secret_file = dir.path().join("cluster-secret.toml");
+    std::fs::write(
+        &secret_file,
+        format!("current = \"{OLD}\"\nnext = \"{NEW}\"\n"),
+    )
+    .unwrap();
+    let toml = format!(
+        "[cluster.secret]\nfile = {:?}\n",
+        secret_file.display().to_string()
+    );
+    let (_gw, internal) = boot(dir.path(), Some(toml));
+    // A mid-rotation peer: its leaf is derived from `current`, and it trusts
+    // the CAs of both secrets (as the node's own `[old, new]` file does).
+    let peer = |current: &str, other: &str| {
+        let set = ClusterSecretSet::with_accepted(current, vec![other.as_bytes().to_vec()]);
+        let auto = AutoTls::from_set(set, "1").unwrap();
+        ClusterTls::Auto(std::sync::Arc::new(auto))
+            .client_config()
+            .unwrap()
+            .unwrap()
+    };
+    let (old_peer, new_peer) = (peer(OLD, NEW), peer(NEW, OLD));
+    // TLS admitted both; the secret check still runs inside the tunnel.
+    assert_eq!(
+        eventually(|| tls_upgrade_with(internal, old_peer.clone())),
+        Some(401),
+        "old-secret peer admitted while OLD is accepted"
+    );
+    assert_eq!(
+        tls_upgrade_with(internal, new_peer.clone()),
+        Some(401),
+        "new-secret peer admitted while NEW is accepted"
+    );
+
+    std::fs::write(&secret_file, format!("current = \"{NEW}\"\n")).unwrap();
+
+    // Bounded wait for the revocation to reach the TLS trust store.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tls_upgrade_with(internal, old_peer.clone()).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "old-secret peer still admitted at the TLS layer 30 s after revocation"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        tls_upgrade_with(internal, new_peer.clone()),
+        Some(401),
+        "new-secret peer still admitted after the rotation"
+    );
 }

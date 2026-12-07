@@ -191,6 +191,12 @@ impl ClusterTls {
     }
 }
 
+/// How often the auto-mode rotation task re-checks the secret set. It matches
+/// the secret file's reload poll, so removing a secret from the file revokes
+/// its CA at the TLS layer within about two poll periods, with no restart. A
+/// check is a hash of the secret set when nothing changed.
+pub const AUTO_ROTATION_CHECK_PERIOD: Duration = crate::security::reload::DEFAULT_POLL_PERIOD;
+
 /// Spawns the auto-mode leaf rotation task (no-op in any other mode). Must be
 /// called inside a tokio runtime. Rotation swaps the identity used for *new*
 /// handshakes only, so established peer links are never dropped.
@@ -199,7 +205,7 @@ pub fn spawn_rotation() {
         return;
     };
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(AUTO_ROTATION_CHECK_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -517,9 +523,19 @@ struct AutoMaterial {
 impl AutoTls {
     /// Auto-mode material for a single `secret`, issued now (tests, tooling).
     pub fn from_secret(secret: &[u8], node_label: &str) -> Result<Self, ClusterTlsError> {
-        let shared = Arc::new(crate::secret::SharedClusterSecrets::new(
+        Self::from_set(
             crate::secret::ClusterSecretSet::single(secret.to_vec()),
-        ));
+            node_label,
+        )
+    }
+
+    /// Auto-mode material for a fixed secret `set` (leaf from its `current`,
+    /// trust in every accepted secret's CA), issued now (tests, tooling).
+    pub fn from_set(
+        set: crate::secret::ClusterSecretSet,
+        node_label: &str,
+    ) -> Result<Self, ClusterTlsError> {
+        let shared = Arc::new(crate::secret::SharedClusterSecrets::new(set));
         Self::new(
             shared,
             node_label.to_string(),
