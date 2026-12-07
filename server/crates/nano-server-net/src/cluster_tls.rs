@@ -643,7 +643,7 @@ impl AutoTls {
             .with_cert_resolver(
                 Arc::clone(&self.identity) as Arc<dyn rustls::server::ResolvesServerCert>
             );
-        Ok(Arc::new(config))
+        Ok(Arc::new(without_server_resumption(config)))
     }
 
     /// The peer uplink's configuration: trusts only the derived CAs, verifies
@@ -664,7 +664,44 @@ impl AutoTls {
             .with_client_cert_resolver(
                 Arc::clone(&self.identity) as Arc<dyn rustls::client::ResolvesClientCert>
             );
-        Ok(Arc::new(config))
+        Ok(Arc::new(without_client_resumption(config)))
+    }
+}
+
+/// Auto-mode trust rotates under long-lived cached configs, so a resumed
+/// session would skip certificate verification against the *current* roots:
+/// a peer whose CA was retired could resume, and an outbound link could send
+/// the new cluster secret to it. Every handshake must therefore be a full one.
+fn without_server_resumption(mut config: rustls::ServerConfig) -> rustls::ServerConfig {
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+    config
+}
+
+/// Client side of [`without_server_resumption`].
+fn without_client_resumption(mut config: rustls::ClientConfig) -> rustls::ClientConfig {
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+/// A ticketer that never issues tickets (rustls's default server config has none,
+/// set explicitly so a future builder default cannot re-enable resumption).
+#[derive(Debug)]
+struct NoTickets;
+
+impl rustls::server::ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 }
 
@@ -1880,6 +1917,52 @@ mod tests {
                 )
                 .await
             );
+        }
+
+        /// Reconnects through the same configs and reports both sides' handshake kind.
+        async fn second_handshake_kinds(
+            server: std::sync::Arc<rustls::ServerConfig>,
+            client: std::sync::Arc<rustls::ClientConfig>,
+        ) -> (Option<rustls::HandshakeKind>, Option<rustls::HandshakeKind>) {
+            let mut kinds = (None, None);
+            for _ in 0..2 {
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&server));
+                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(&client));
+                let srv = tokio::spawn(async move {
+                    let mut tls = acceptor.accept(a).await.unwrap();
+                    let mut buf = [0u8; 1];
+                    tls.read_exact(&mut buf).await.unwrap();
+                    tls.write_all(&buf).await.unwrap();
+                    tls.flush().await.unwrap();
+                    tls.get_ref().1.handshake_kind()
+                });
+                let name = rustls::pki_types::ServerName::try_from("10.0.0.7").unwrap();
+                let mut tls = connector.connect(name, b).await.unwrap();
+                tls.write_all(b"x").await.unwrap();
+                tls.flush().await.unwrap();
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.unwrap();
+                let client_kind = tls.get_ref().1.handshake_kind();
+                kinds = (client_kind, srv.await.unwrap());
+            }
+            kinds
+        }
+
+        /// Trust rotates under cached configs, so a resumed session would skip
+        /// verification against the current roots (a retired-CA peer could
+        /// resume, or receive the new secret). Every handshake must be full.
+        #[tokio::test]
+        async fn auto_mode_never_resumes_a_session() {
+            let a = auto(b"shared-secret", &[], "0");
+            let b = auto(b"shared-secret", &[], "1");
+            let (client, server) = second_handshake_kinds(
+                a.server_config(pq()).unwrap(),
+                b.client_config(pq()).unwrap(),
+            )
+            .await;
+            assert_eq!(client, Some(rustls::HandshakeKind::Full));
+            assert_eq!(server, Some(rustls::HandshakeKind::Full));
         }
 
         #[tokio::test]
