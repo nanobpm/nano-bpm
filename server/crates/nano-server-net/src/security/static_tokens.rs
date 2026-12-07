@@ -1032,9 +1032,6 @@ mod tests {
         assert!(parse_tokens_file(b"").unwrap().names().is_empty());
     }
 
-    /// A reload replaces the whole set, and with it the verified-digest
-    /// cache: an argon2 bearer already served from the cache must be revoked
-    /// once its entry is removed from the file.
     #[test]
     fn file_backed_bearer_is_always_expensive_across_reloads() {
         // A reload between `is_expensive` and `authenticate` must not let an
@@ -1066,6 +1063,9 @@ mod tests {
         assert!(!p.is_expensive(&RequestParts::new(&h, None, "/x", None)));
     }
 
+    /// A reload replaces the whole set, and with it the verified-digest
+    /// cache: an argon2 bearer already served from the cache must be revoked
+    /// once its entry is removed from the file.
     #[test]
     fn file_reload_revokes_cached_argon2_token() {
         let dir = tempfile::tempdir().unwrap();
