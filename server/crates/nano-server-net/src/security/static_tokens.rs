@@ -415,12 +415,21 @@ impl AuthProvider for StaticTokensProvider {
     }
 
     /// An uncached argon2 verification is expensive, so the gate runs it on
-    /// the bounded blocking pool rather than an async worker. Classified
-    /// against the current snapshot: after a reload swaps the set, its empty
-    /// cache makes every argon2 bearer expensive again.
+    /// the bounded blocking pool rather than an async worker. A fixed set is
+    /// classified against its (immutable) snapshot. A hot-reloaded file is
+    /// classified conservatively: `authenticate` takes its own snapshot, so a
+    /// reload landing between the two calls could add an argon2 entry (or
+    /// drop the cache) after a cheap verdict and run argon2 on an async
+    /// worker outside the gate's permit. Every non-empty bearer is therefore
+    /// expensive for a file-backed provider.
     fn is_expensive(&self, req: &RequestParts<'_>) -> bool {
-        req.bearer()
-            .is_some_and(|b| !b.is_empty() && needs_argon2(&self.snapshot(), b.as_bytes()))
+        req.bearer().is_some_and(|b| {
+            !b.is_empty()
+                && match &self.source {
+                    Source::Fixed(s) => needs_argon2(s, b.as_bytes()),
+                    Source::File(_) => true,
+                }
+        })
     }
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
@@ -1026,6 +1035,37 @@ mod tests {
     /// A reload replaces the whole set, and with it the verified-digest
     /// cache: an argon2 bearer already served from the cache must be revoked
     /// once its entry is removed from the file.
+    #[test]
+    fn file_backed_bearer_is_always_expensive_across_reloads() {
+        // A reload between `is_expensive` and `authenticate` must not let an
+        // argon2 verification escape the gate: classification is conservative
+        // for file-backed sets, even when the current file has no argon2 entry.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.toml");
+        publish(&path, entry("beta", BETA, "")).unwrap();
+        let files = WatchedFileFactory::new(std::time::Duration::from_millis(20));
+        let section = StaticTokensSection {
+            file: Some(path.clone()),
+        };
+        let p = from_config_with_env(&section, &files, None)
+            .unwrap()
+            .unwrap();
+        for t in [BETA, ALPHA] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {t}").parse().unwrap(),
+            );
+            assert!(p.is_expensive(&RequestParts::new(&h, None, "/x", None)));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer ".parse().unwrap(),
+        );
+        assert!(!p.is_expensive(&RequestParts::new(&h, None, "/x", None)));
+    }
+
     #[test]
     fn file_reload_revokes_cached_argon2_token() {
         let dir = tempfile::tempdir().unwrap();
