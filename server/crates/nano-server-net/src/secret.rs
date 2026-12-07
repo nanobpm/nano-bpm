@@ -88,18 +88,19 @@ impl ClusterSecretSet {
         )
     }
 
-    /// [`Self::from_config`] with the env value passed in. A `file` is not yet
-    /// supported (phase 5b); otherwise the env secret (blank = unset) backs a
-    /// one-secret set, or `Ok(None)` when unset.
+    /// [`Self::from_config`] with the env value passed in. A `file` wins: it
+    /// is loaded through `files` (a [`WatchedFile`](crate::security::WatchedFile),
+    /// so a rotation needs no restart) in the [`parse_secret_file`] format.
+    /// Otherwise the env secret (blank = unset) backs a one-secret set, or
+    /// `Ok(None)` when unset.
     pub fn from_config_with_env(
         section: &crate::security::config::ClusterSecretSection,
-        _files: &crate::security::WatchedFileFactory,
+        files: &crate::security::WatchedFileFactory,
         env: Option<&str>,
     ) -> Result<Option<Arc<SharedClusterSecrets>>, crate::security::ConfigError> {
-        if section.file.is_some() {
-            return Err(crate::security::ConfigError::NotYetSupported(
-                "cluster.secret.file",
-            ));
+        if let Some(path) = &section.file {
+            let watched = files.watch(path.clone(), parse_secret_file)?;
+            return Ok(Some(Arc::new(SharedClusterSecrets::watched(watched))));
         }
         Ok(env
             .filter(|s| !s.is_empty())
@@ -107,28 +108,111 @@ impl ClusterSecretSet {
     }
 }
 
+/// Parses a `[cluster.secret] file`: a strict TOML subset of two keys,
+///
+/// ```toml
+/// current = "s3cr3t-presented-and-accepted"
+/// next    = "s3cr3t-also-accepted-optional"
+/// ```
+///
+/// with blank lines and `#` comment lines allowed. Values are double-quoted
+/// basic strings of visible ASCII (0x21..=0x7E) without `"` or `\`, so
+/// every value round-trips through the cluster-secret HTTP header. `current` is required and
+/// non-empty; each key appears at most once. The error never quotes the file.
+pub fn parse_secret_file(bytes: &[u8]) -> Result<ClusterSecretSet, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
+    let mut current: Option<&str> = None;
+    let mut next: Option<&str> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lineno = i.saturating_add(1);
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {lineno}: expected `key = \"value\"`"))?;
+        let value = value.trim();
+        let inner = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .filter(|v| {
+                // Header-safe: visible ASCII only, so the secret round-trips
+                // through the cluster-secret HTTP header (no NUL/control,
+                // space or non-ASCII byte that dialing or `to_str` rejects).
+                v.bytes()
+                    .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+            })
+            .ok_or_else(|| {
+                format!(
+                    "line {lineno}: value must be a double-quoted string of visible ASCII \
+                     without `\"`, `\\` or spaces"
+                )
+            })?;
+        let slot = match key.trim() {
+            "current" => &mut current,
+            "next" => &mut next,
+            _ => {
+                return Err(format!(
+                    "line {lineno}: unknown key (expected current/next)"
+                ));
+            }
+        };
+        if slot.replace(inner).is_some() {
+            return Err(format!("line {lineno}: duplicate key"));
+        }
+    }
+    let current = current
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| "`current` is required and non-empty".to_string())?;
+    let others = match next {
+        Some("") => return Err("`next`, when present, must be non-empty".to_string()),
+        Some(n) => vec![n.as_bytes().to_vec()],
+        None => Vec::new(),
+    };
+    Ok(ClusterSecretSet::with_accepted(current.as_bytes(), others))
+}
+
+#[derive(Debug)]
+enum Source {
+    Fixed(Arc<ClusterSecretSet>),
+    Watched(crate::security::WatchedFile<ClusterSecretSet>),
+}
+
 /// A swappable handle to the live [`ClusterSecretSet`]: readers take an `Arc`
-/// snapshot, a reloader [`store`](Self::store)s a new set.
+/// snapshot. It is either fixed (env shorthand, [`store`](Self::store)d by
+/// hand) or backed by a hot-reloaded `[cluster.secret] file`, whose last good
+/// value every read sees.
 #[derive(Debug)]
 pub struct SharedClusterSecrets {
-    inner: RwLock<Arc<ClusterSecretSet>>,
+    inner: RwLock<Source>,
 }
 
 impl SharedClusterSecrets {
     pub fn new(set: ClusterSecretSet) -> Self {
         Self {
-            inner: RwLock::new(Arc::new(set)),
+            inner: RwLock::new(Source::Fixed(Arc::new(set))),
+        }
+    }
+
+    /// A set that follows a hot-reloaded secret file.
+    pub fn watched(file: crate::security::WatchedFile<ClusterSecretSet>) -> Self {
+        Self {
+            inner: RwLock::new(Source::Watched(file)),
         }
     }
 
     /// The current set.
     pub fn load(&self) -> Arc<ClusterSecretSet> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+        match &*self.inner.read().unwrap_or_else(|e| e.into_inner()) {
+            Source::Fixed(set) => set.clone(),
+            Source::Watched(file) => file.snapshot(),
+        }
     }
 
-    /// Replaces the set (rotation).
+    /// Replaces the set (rotation). Detaches a watched file.
     pub fn store(&self, set: ClusterSecretSet) {
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Source::Fixed(Arc::new(set));
     }
 
     /// Shorthand for `load().accept(presented)`.
@@ -262,16 +346,157 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(s.accept(b"abc"));
-        let file = ClusterSecretSection {
-            file: Some("/s".into()),
-        };
-        assert_eq!(
-            ClusterSecretSet::from_config_with_env(&file, &f, Some("abc")).unwrap_err(),
-            crate::security::ConfigError::NotYetSupported("cluster.secret.file")
-        );
         let shared = SharedClusterSecrets::new(ClusterSecretSet::single("a"));
         shared.store(ClusterSecretSet::single("b"));
         assert!(shared.accept(b"b") && !shared.accept(b"a"));
         assert_eq!(shared.current_string(), "b");
+    }
+
+    #[test]
+    fn secret_file_parses_current_and_next() {
+        use super::parse_secret_file;
+        let set =
+            parse_secret_file(b"# rotation\ncurrent = \"old-secret\"\n\nnext = \"new-secret\"\n")
+                .unwrap();
+        assert_eq!(set.current(), b"old-secret");
+        assert!(set.accept(b"old-secret") && set.accept(b"new-secret"));
+        assert!(!set.accept(b"other"));
+        let only = parse_secret_file(b"current = \"a\"").unwrap();
+        assert!(only.accept(b"a") && !only.accept(b""));
+    }
+
+    #[test]
+    fn malformed_secret_files_are_rejected_without_quoting_them() {
+        use super::parse_secret_file;
+        for bad in [
+            &b""[..],
+            b"next = \"n\"\n",
+            b"current = \"\"\n",
+            b"current = \"a\"\nnext = \"\"\n",
+            b"current = \"a\"\ncurrent = \"b\"\n",
+            b"current = a-secret-value\n",
+            b"current = \"a\\\"b\"\n",
+            b"previous = \"a-secret-value\"\n",
+            b"a-secret-value\n",
+            b"\xff\xfe",
+            b"current = \"a-secret-value\x00\"\n",
+            b"current = \"a-secret-value\x07\"\n",
+            b"current = \"a-secret-value\tx\"\n",
+            b"current = \"a-secret-value x\"\n",
+            "current = \"a-secret-value\u{e9}\"\n".as_bytes(),
+            b"current = \"ok\"\nnext = \"a-secret-value\x01\"\n",
+        ] {
+            let err = parse_secret_file(bad).unwrap_err();
+            assert!(!err.contains("a-secret-value"), "{err}");
+        }
+    }
+
+    /// Every file the strict parser accepts is valid TOML with the same
+    /// meaning, so operators can treat it as TOML.
+    #[test]
+    fn secret_file_format_is_a_toml_subset() {
+        use super::parse_secret_file;
+        for ok in [
+            "current = \"c\"\n",
+            "  current=\"c-1_2\"  \n# x\nnext = \"n\"\n",
+            "next = \"n\"\ncurrent = \"c\"\n",
+        ] {
+            let ours = parse_secret_file(ok.as_bytes()).unwrap();
+            let t: toml::Table = toml::from_str(ok).unwrap();
+            let cur = t["current"].as_str().unwrap();
+            assert_eq!(ours.current(), cur.as_bytes());
+            if let Some(n) = t.get("next") {
+                assert!(ours.accept(n.as_str().unwrap().as_bytes()));
+            }
+        }
+    }
+
+    /// The rotation runbook, node by node: every pair of nodes keeps
+    /// accepting each other's presented secret at every step.
+    #[test]
+    fn nodes_rotated_one_at_a_time_keep_talking() {
+        use super::parse_secret_file;
+        let start = "current = \"old\"\n";
+        let stage = "current = \"old\"\nnext = \"new\"\n";
+        let flip = "current = \"new\"\nnext = \"old\"\n";
+        let done = "current = \"new\"\n";
+        let mut nodes = [start; 3];
+        let check = |nodes: &[&str; 3]| {
+            let sets: Vec<_> = nodes
+                .iter()
+                .map(|f| parse_secret_file(f.as_bytes()).unwrap())
+                .collect();
+            for a in &sets {
+                for b in &sets {
+                    assert!(b.accept(a.current()), "a peer stopped talking: {nodes:?}");
+                }
+            }
+        };
+        check(&nodes);
+        for target in [stage, flip, done] {
+            for i in 0..nodes.len() {
+                nodes[i] = target;
+                check(&nodes);
+            }
+        }
+        // Only `new` is left: `old` is revoked.
+        assert!(!parse_secret_file(done.as_bytes()).unwrap().accept(b"old"));
+    }
+
+    #[test]
+    fn secret_file_backs_a_hot_reloaded_set_and_wins_over_env() {
+        use std::time::{Duration, Instant};
+
+        use super::ClusterSecretSet;
+        use crate::security::WatchedFileFactory;
+        use crate::security::config::ClusterSecretSection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster-secret.toml");
+        std::fs::write(&path, "current = \"old\"\nnext = \"new\"\n").unwrap();
+        let f = WatchedFileFactory::new(Duration::from_millis(20));
+        let section = ClusterSecretSection {
+            file: Some(path.clone()),
+        };
+        let shared = ClusterSecretSet::from_config_with_env(&section, &f, Some("env-secret"))
+            .unwrap()
+            .unwrap();
+        assert!(shared.accept(b"old") && shared.accept(b"new"));
+        assert!(!shared.accept(b"env-secret"), "the file wins over the env");
+        assert_eq!(shared.current_string(), "old");
+
+        std::fs::write(&path, "current = \"new\"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shared.accept(b"old") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!shared.accept(b"old") && shared.accept(b"new"));
+        assert_eq!(shared.current_string(), "new");
+
+        // A malformed rewrite keeps the last good set.
+        std::fs::write(&path, "current = oops\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(shared.accept(b"new"));
+        assert_eq!(shared.current_string(), "new");
+    }
+
+    #[test]
+    fn unreadable_or_malformed_secret_file_fails_startup() {
+        use super::ClusterSecretSet;
+        use crate::security::config::ClusterSecretSection;
+        use crate::security::{ConfigError, WatchedFileFactory};
+        let dir = tempfile::tempdir().unwrap();
+        let f = WatchedFileFactory::default();
+        let missing = ClusterSecretSection {
+            file: Some(dir.path().join("absent.toml")),
+        };
+        assert!(matches!(
+            ClusterSecretSet::from_config_with_env(&missing, &f, None),
+            Err(ConfigError::File { .. })
+        ));
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, "current = top-secret-value\n").unwrap();
+        let bad = ClusterSecretSection { file: Some(path) };
+        let err = ClusterSecretSet::from_config_with_env(&bad, &f, None).unwrap_err();
+        assert!(!err.to_string().contains("top-secret-value"));
     }
 }

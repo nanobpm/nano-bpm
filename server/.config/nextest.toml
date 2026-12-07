@@ -44,11 +44,19 @@
 # not the many fast `*pack_*` logic tests elsewhere in the crate.
 [test-groups]
 serial-heavy = { max-threads = 1 }
+# The real-binary security e2e harnesses (#2567) each boot full server
+# processes (one per test, several per mTLS test). Bound them to one test at a
+# time so they can never stack several servers on the runner at once.
+real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'binary(cluster_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
+
+[[profile.default.overrides]]
+filter = 'binary(security_cluster_mtls) or binary(security_cluster_secret)'
+test-group = 'real-binary-security'
 
 # A test whose process exits while something still holds its stdout/stderr open
 # (a leaked child process or inherited handle) is a defect, not a warning (#1474).
