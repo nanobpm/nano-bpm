@@ -274,11 +274,29 @@ export interface WorkerDecl {
 /// Walk up from `startDir` to the first directory containing `nano.app.json` and
 /// return that directory (the project root) plus its `data` block. Workers run
 /// with their cwd inside `workers/<name>/`, so the manifest sits above them.
+function isNotFound(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  const name = (e as { name?: unknown } | null)?.name;
+  return code === "ENOENT" || code === "ENOTDIR" || name === "NotFound";
+}
+
 async function findManifest(startDir: string): Promise<ManifestLocation> {
   let dir = startDir.replace(/\/+$/, "");
   for (let i = 0; i < 12; i++) {
+    let text: string | undefined;
     try {
-      const text = await RT.readTextFile(`${dir}/nano.app.json`);
+      text = await RT.readTextFile(`${dir}/nano.app.json`);
+    } catch (e) {
+      // Only an ABSENT manifest means "keep walking up". Any other read error
+      // (EACCES, EISDIR, ...) under global containment fails closed: skipping
+      // it would select a parent project's manifest and database (#2574).
+      if (!isNotFound(e) && sqliteContainedRequested({ sources: {} }, (k) => RT.env(k))) {
+        throw new Error(
+          `cannot read ${dir}/nano.app.json under ${SQLITE_CONTAINED_ENV}=1: ${String(e)}`,
+        );
+      }
+    }
+    if (text !== undefined) try {
       const json = JSON.parse(text) as {
         data?: ManifestData;
         types?: Record<string, unknown>;
@@ -300,8 +318,14 @@ async function findManifest(startDir: string): Promise<ManifestLocation> {
         types: json.types ?? {},
         workers: Array.isArray(json.workers) ? json.workers : [],
       };
-    } catch {
-      // not here — keep walking up
+    } catch (e) {
+      // A present-but-malformed manifest: under global containment fail
+      // closed rather than fall through to a parent manifest (#2574).
+      if (sqliteContainedRequested({ sources: {} }, (k) => RT.env(k))) {
+        throw new Error(
+          `malformed ${dir}/nano.app.json under ${SQLITE_CONTAINED_ENV}=1: ${String(e)}`,
+        );
+      }
     }
     const slash = dir.lastIndexOf("/");
     if (slash <= 0) break;

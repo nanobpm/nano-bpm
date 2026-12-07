@@ -272,6 +272,34 @@ test("openDataSource: enabling containment after a legacy open still refuses the
   }
 });
 
+// Review on #2574: under global containment (NANOBPM_SQLITE_CONTAINED=1) a
+// malformed project manifest must fail closed, not fall through to a valid
+// parent manifest (whose database lies outside the project). An absent
+// manifest still walks up as before.
+test("openDataSource: malformed manifest fails closed under NANOBPM_SQLITE_CONTAINED", async () => {
+  const root = await makeTempDir();
+  const prev = process.env.NANOBPM_SQLITE_CONTAINED;
+  try {
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({ data: { default: "app", sources: { app: { driver: "sqlite", url: "file:parent.db" } } } }),
+    );
+    await mkdir(`${root}/proj`);
+    await mkdir(`${root}/proj/sub`);
+    await writeTextFile(`${root}/proj/nano.app.json`, "{ not json");
+    process.env.NANOBPM_SQLITE_CONTAINED = "1";
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj/sub` }));
+    await mkdir(`${root}/other`);
+    const ds = await openDataSource(undefined, { cwd: `${root}/other` });
+    ds.close();
+  } finally {
+    if (prev === undefined) delete process.env.NANOBPM_SQLITE_CONTAINED;
+    else process.env.NANOBPM_SQLITE_CONTAINED = prev;
+    await remove(root);
+  }
+});
+
 // Issue #2299 review (SQLite compatibility): a database created by the
 // previous release — opened with plain `new DatabaseSync(path)`, at each url
 // form that release accepted — opens through openDataSource with its data
