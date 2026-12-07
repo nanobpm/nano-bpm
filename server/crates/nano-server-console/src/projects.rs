@@ -3532,12 +3532,34 @@ fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Re
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let res = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, path));
+    // Exclusively create the temp file (`create_new` = O_CREAT|O_EXCL, which
+    // never follows a pre-existing symlink), retrying on a name collision, and
+    // only ever clean up a file this call created.
+    let mut attempts = 0u32;
+    let (tmp, mut file) = loop {
+        let tmp = parent.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let res = {
+        use std::io::Write;
+        file.write_all(body).and_then(|()| file.sync_all())
+    };
+    drop(file);
+    let res = res.and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -16649,6 +16671,29 @@ mod publish_atomic_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp files leaked");
+    }
+
+    /// A precreated symlink at a predicted temp name must never be followed:
+    /// the outside file stays intact and the SDK path is never a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn predicted_temp_symlink_is_never_followed() {
+        let dir = Scratch::new("symlink");
+        let outside = Scratch::new("symlink-victim");
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        for seq in 0..64u64 {
+            let tmp = dir
+                .path()
+                .join(format!(".m.ts.{}.{seq}.tmp", std::process::id()));
+            std::os::unix::fs::symlink(&victim, tmp).unwrap();
+        }
+        let path = dir.path().join("m.ts");
+        let _ = publish_atomic(&path, "sdk body");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            assert!(!meta.file_type().is_symlink(), "published a symlink");
+        }
     }
 
     #[test]
