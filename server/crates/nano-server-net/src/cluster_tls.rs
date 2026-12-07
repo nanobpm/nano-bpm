@@ -1027,7 +1027,18 @@ pub fn client_config_with_mode(
 pub struct TlsListener {
     rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     local_addr: SocketAddr,
-    acceptor_task: tokio::task::AbortHandle,
+    _acceptor_task: Arc<AcceptorGuard>,
+}
+
+/// Aborts the accept loop once every listener fed by it is dropped. Shared
+/// by both halves of [`split_public_listener`], so one half ending (e.g. the
+/// TLS side's `serve` returning) never stops the other half accepting.
+struct AcceptorGuard(tokio::task::AbortHandle);
+
+impl Drop for AcceptorGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl TlsListener {
@@ -1070,7 +1081,7 @@ impl TlsListener {
         Ok(Self {
             rx,
             local_addr,
-            acceptor_task,
+            _acceptor_task: Arc::new(AcceptorGuard(acceptor_task)),
         })
     }
 }
@@ -1089,13 +1100,7 @@ pub fn is_tls_client_hello(first: u8) -> bool {
 pub struct SniffedPlainListener {
     rx: mpsc::Receiver<(TcpStream, SocketAddr)>,
     local_addr: SocketAddr,
-    acceptor_task: tokio::task::AbortHandle,
-}
-
-impl Drop for SniffedPlainListener {
-    fn drop(&mut self) {
-        self.acceptor_task.abort();
-    }
+    _acceptor_task: Arc<AcceptorGuard>,
 }
 
 impl axum::serve::Listener for SniffedPlainListener {
@@ -1129,6 +1134,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Snif
 /// console probes); every other connection is
 /// yielded untouched by the [`SniffedPlainListener`] (the public HTTP app).
 /// Peers keep dialling the same `NANOBPMN_NODES` address, now over TLS.
+///
+/// The first-byte peek takes no handshake slot, and a TLS handshake that finds
+/// every slot busy is dropped rather than waited for, so idle or slow clients
+/// can never block the accept loop and starve the public plaintext API.
 pub fn split_public_listener(
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,
@@ -1147,13 +1156,11 @@ pub fn split_public_listener(
                     continue;
                 }
             };
-            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-                return;
-            };
             let _ = stream.set_nodelay(true);
             let acceptor = acceptor.clone();
             let conn_plain = plain_tx.clone();
             let conn_tls = tls_tx.clone();
+            let slots = Arc::clone(&slots);
             tokio::spawn(async move {
                 let mut first = [0u8; 1];
                 let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
@@ -1161,11 +1168,12 @@ pub fn split_public_listener(
                     return;
                 }
                 if !is_tls_client_hello(first[0]) {
-                    drop(permit);
                     let _ = conn_plain.send((stream, addr)).await;
                     return;
                 }
-                let _permit = permit;
+                let Ok(_permit) = slots.try_acquire_owned() else {
+                    return;
+                };
                 if let Ok(Ok(tls)) =
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                 {
@@ -1178,16 +1186,17 @@ pub fn split_public_listener(
         }
     })
     .abort_handle();
+    let guard = Arc::new(AcceptorGuard(acceptor_task));
     let tls = TlsListener {
         rx: tls_rx,
         local_addr,
-        acceptor_task: acceptor_task.clone(),
+        _acceptor_task: Arc::clone(&guard),
     };
     Ok((
         SniffedPlainListener {
             rx: plain_rx,
             local_addr,
-            acceptor_task,
+            _acceptor_task: guard,
         },
         tls,
     ))
@@ -1198,12 +1207,6 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
         crate::PeerAddr(*stream.remote_addr())
-    }
-}
-
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.acceptor_task.abort();
     }
 }
 
@@ -1949,5 +1952,60 @@ mod tests {
                 "no key material in the error"
             );
         }
+    }
+
+    fn sniff_fixture_config() -> Arc<rustls::ServerConfig> {
+        let paths = ClusterTlsPaths {
+            cert: Some(fixture("node.pem")),
+            key: Some(fixture("node.key")),
+            ca: Some(fixture("ca.pem")),
+        };
+        server_config(&paths).unwrap().unwrap()
+    }
+
+    async fn plain_roundtrip(addr: SocketAddr, plain: &mut SniffedPlainListener) {
+        use axum::serve::Listener as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (mut served, _) = tokio::time::timeout(Duration::from_secs(5), plain.accept())
+            .await
+            .expect("plaintext connection must be yielded");
+        let mut buf = [0u8; 3];
+        served.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET");
+    }
+
+    /// Idle connections that never send a byte (preconnects, slowloris) and
+    /// stalled TLS handshakes must not starve the public plaintext API.
+    #[tokio::test]
+    async fn sniffed_listener_survives_idle_and_stalled_tls_floods() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut plain, _tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        plain_roundtrip(addr, &mut plain).await;
+        // Fill every handshake slot with a TLS record header that never completes.
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[TLS_HANDSHAKE_RECORD]).await.unwrap();
+            held.push(s);
+        }
+        plain_roundtrip(addr, &mut plain).await;
+    }
+
+    /// Dropping the TLS half (its `serve` ending) must not stop the plain half.
+    #[tokio::test]
+    async fn sniffed_plain_half_outlives_tls_half() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut plain, tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
+        drop(tls);
+        tokio::task::yield_now().await;
+        plain_roundtrip(addr, &mut plain).await;
     }
 }
