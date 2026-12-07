@@ -2349,9 +2349,23 @@ async fn peer_http_get(
     peer_http_get_as(
         base_url,
         path,
-        nano_server_net::secret::outbound_peer_credential(),
+        select_peer_probe_credential(
+            nano_server_net::secret::outbound_peer_credential(),
+            nano_server_net::remote_auth::outbound_authorization(),
+        ),
     )
     .await
+}
+
+/// The credential a peer probe presents: the cluster secret when configured,
+/// else the shared `NANOBPM_API_TOKEN` bearer (token-only clusters, #2299,
+/// which the `/cluster` dial also supports). OIDC/basic credentials are never
+/// forwarded.
+fn select_peer_probe_credential(
+    cluster_secret: Option<(&'static str, String)>,
+    api_bearer: Option<String>,
+) -> Option<(&'static str, String)> {
+    cluster_secret.or_else(|| api_bearer.map(|b| ("authorization", b)))
 }
 
 /// [`peer_http_get`] with an explicit peer credential `(header, value)`.
@@ -2389,7 +2403,8 @@ async fn peer_http_get_as(
         // cluster secret (the receiving gate admits it on the read-only probe
         // routes only), plus the cluster mTLS client identity presented by
         // `peer_probe_tls` when configured. So probes work whatever API auth
-        // the peers use (file tokens, OIDC, basic).
+        // the peers use (file tokens, OIDC, basic). Token-only clusters fall
+        // back to the shared API bearer (`select_peer_probe_credential`).
         if let Some((name, value)) = credential {
             req = req.header(name, value);
         }
@@ -7349,5 +7364,36 @@ mod peer_probe_credential_tests {
         let head = server.await.unwrap();
         assert!(!head.contains("authorization:"), "{head}");
         assert!(!head.contains("x-nano-cluster-secret"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn token_only_cluster_probes_fall_back_to_the_api_bearer() {
+        let cred = super::select_peer_probe_credential(None, Some("Bearer tok".to_string()));
+        let (base, server) = capture_one().await;
+        super::peer_http_get_as(&base, "/metrics", cred)
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        assert!(head.contains("authorization: bearer tok"), "{head}");
+        assert!(!head.contains("x-nano-cluster-secret"), "{head}");
+    }
+
+    #[test]
+    fn cluster_secret_wins_over_the_api_bearer() {
+        let cred = super::select_peer_probe_credential(
+            Some((
+                nano_server_net::secret::CLUSTER_SECRET_HEADER,
+                "s".to_string(),
+            )),
+            Some("Bearer tok".to_string()),
+        );
+        assert_eq!(
+            cred,
+            Some((
+                nano_server_net::secret::CLUSTER_SECRET_HEADER,
+                "s".to_string()
+            ))
+        );
+        assert_eq!(super::select_peer_probe_credential(None, None), None);
     }
 }
