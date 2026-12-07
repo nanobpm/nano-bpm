@@ -1439,6 +1439,15 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::MessageCorrelationAckV2Activated { partition: 1 },
         // #2387 staged-deployment-install latch record (additive variant).
         Event::DeploymentInstallStagingActivated { partition: 0 },
+        // #2423 marker-published staged install unit (additive variant and
+        // additive `marked` field, every field non-default).
+        Event::DeploymentInstallStaged {
+            records: Vec::new(),
+            unit: 3,
+            seq: 1,
+            marked: true,
+        },
+        Event::DeploymentInstallCommitted { unit: 3, seq: 2 },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).
         Event::StartDispatchAckActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).
@@ -1738,6 +1747,25 @@ fn determinism_corpus_shapes_are_pinned_to_version() {
         &event_shapes_golden_name(),
         &canonical_json(&determinism_compare::shape_list(&events)),
     );
+}
+
+/// #2423: a pre-#2423 `DeploymentInstallStaged` (no `marked`) decodes as a
+/// legacy (unmarked) unit, and an unmarked record still serializes without
+/// the field, byte-identical to its pre-#2423 encoding.
+#[test]
+fn pre_2423_deployment_install_staged_decodes_as_legacy() {
+    let old = r#"{"DeploymentInstallStaged":{"records":[],"unit":4,"seq":1}}"#;
+    let decoded = nanobpmn_engine_core::decode_event_json(old).expect("decode old record");
+    assert_eq!(
+        decoded,
+        Event::DeploymentInstallStaged {
+            records: Vec::new(),
+            unit: 4,
+            seq: 1,
+            marked: false,
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded).expect("serialize"), old);
 }
 
 /// The #1300 additive `message_start` field defaults when absent: a pre-#1300

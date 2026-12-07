@@ -562,6 +562,7 @@ fn staged_install_ever_used_survives_drain_and_snapshot() {
             records: Vec::new(),
             unit: 7,
             seq: 0,
+            marked: false,
         },
         Event::DeploymentInstallStagingCleared {},
     ]);
@@ -594,4 +595,241 @@ fn activate_deployment_install_staging_latches_once_and_replays() {
     assert!(again.is_empty(), "one-way latch: {again:?}");
     let replayed = Engine::replay_partition(0, first);
     assert!(replayed.deployment_install_staging_ever_used());
+}
+
+/// #2423: a marker-published unit's `Commit` journals ONE fixed-size
+/// `DeploymentInstallCommitted` (not the whole unit), publishes exactly what
+/// the legacy re-emitting `Commit` publishes, and replay rebuilds the same
+/// state from the marker.
+#[test]
+fn a_marked_commit_publishes_the_staged_unit_through_a_small_marker() {
+    let (batch1, batch2) = caller_then_callee();
+    // Legacy baseline: the re-emitting commit.
+    let mut legacy = Engine::with_partition(1);
+    staged(&mut legacy, &batch1, crate::InstallStage::Begin { unit: 1 });
+    staged(
+        &mut legacy,
+        &batch2,
+        crate::InstallStage::Commit { unit: 1, seq: 1 },
+    );
+
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    assert!(matches!(
+        journal.as_slice(),
+        [Event::DeploymentInstallStaged { marked: true, .. }]
+    ));
+    assert!(p1.state().staged_deployment_install_marked);
+    assert!(p1
+        .apply_command(Command::create_instance("caller"))
+        .is_err());
+    let committed = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    );
+    let mut expected = vec![Event::DeploymentInstallCommitted { unit: 1, seq: 1 }];
+    expected.extend(batch2.iter().cloned());
+    assert_eq!(committed, expected, "no staged record is re-emitted");
+    journal.extend(committed);
+    assert!(p1.state().staged_deployment_install.is_empty());
+    assert!(!p1.state().staged_deployment_install_marked);
+    assert_eq!(p1.state().process_versions, legacy.state().process_versions);
+    assert_eq!(p1.state().processes, legacy.state().processes);
+    let created = p1
+        .apply_command(Command::create_instance("caller"))
+        .unwrap();
+    assert!(
+        !created
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. })),
+        "after the marker the caller resolves its callee: {created:?}"
+    );
+    // Replay of the journal (staged frames + marker) rebuilds the same state.
+    let replayed = Engine::replay_partition(1, journal);
+    assert_eq!(
+        replayed.state().process_versions,
+        legacy.state().process_versions
+    );
+    assert!(replayed.state().staged_deployment_install.is_empty());
+    assert_eq!(replayed.state().staged_deployment_install_bytes, 0);
+}
+
+/// #2423: the publication modes never mix inside one unit: a legacy
+/// `Commit` cannot publish a marked unit, nor a marked one a legacy unit.
+#[test]
+fn a_commit_of_the_other_publication_mode_publishes_nothing() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    let none = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::Commit { unit: 1, seq: 1 },
+    );
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(p1.state().staged_deployment_install, batch1);
+    let mut p2 = Engine::with_partition(1);
+    staged(&mut p2, &batch1, crate::InstallStage::Begin { unit: 1 });
+    let none = staged(
+        &mut p2,
+        &batch2,
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    );
+    assert!(none.is_empty(), "{none:?}");
+    assert!(p2.state().process_versions.is_empty());
+}
+
+/// #2423 (lifts the #2387 refusal): a marker-published unit is NOT bounded
+/// by one atomic journal frame. A unit whose staged total is already past
+/// `MAX_STAGED_INSTALL_BYTES` (standing in for gigabytes of staged records)
+/// still accepts a `Continue` and commits, and the commit frame is a few
+/// bytes whatever the unit's size.
+#[cfg(feature = "serde")]
+#[test]
+fn a_marked_unit_past_the_legacy_frame_bound_installs() {
+    use crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES;
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    p1.state.staged_deployment_install_bytes = MAX_STAGED_INSTALL_BYTES - 1;
+    let continued = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+    );
+    assert!(matches!(
+        continued.as_slice(),
+        [Event::DeploymentInstallStaged { marked: true, .. }]
+    ));
+    assert!(p1.state().staged_deployment_install_bytes > MAX_STAGED_INSTALL_BYTES);
+    let committed = staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 2 },
+    );
+    assert_eq!(
+        committed,
+        vec![Event::DeploymentInstallCommitted { unit: 1, seq: 2 }]
+    );
+    let frame: u64 = committed
+        .iter()
+        .map(|e| serde_json::to_vec(e).map_or(u64::MAX, |v| v.len() as u64))
+        .sum();
+    assert!(frame < 128, "the commit frame stays small: {frame} bytes");
+    assert!(p1.apply_command(Command::create_instance("caller")).is_ok());
+}
+
+/// #2423 large-unit install: a marked unit of many batches, each carrying a
+/// big definition, whose summed records far exceed any single batch,
+/// publishes every record through one marker, and the marker frame does not
+/// grow with the unit.
+#[cfg(feature = "serde")]
+#[test]
+fn a_large_marked_unit_installs_with_a_constant_size_commit_frame() {
+    let mut p0 = Engine::new();
+    let mut records = Vec::new();
+    for i in 0..40 {
+        let mut b = ProcessBuilder::new(format!("big{i}")).start_event("start");
+        let mut prev = "start".to_string();
+        for t in 0..25 {
+            let id = format!("task_{t}_{}", "x".repeat(200));
+            b = b.service_task(&id, "work").connect(&prev, &id);
+            prev = id;
+        }
+        let def = b.end_event("end").connect(&prev, "end").build().unwrap();
+        let deployed = p0.apply_command(Command::DeployProcess(def)).unwrap();
+        records.extend(deployed.into_iter().filter(Event::is_deployment));
+    }
+    let total: u64 = records.iter().map(Event::install_record_frame_bytes).sum();
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = Vec::new();
+    let n = records.len() as u64;
+    for (i, record) in records.iter().enumerate() {
+        let i = i as u64;
+        let stage = if i == 0 {
+            crate::InstallStage::MarkedBegin { unit: 9 }
+        } else {
+            crate::InstallStage::MarkedContinue { unit: 9, seq: i }
+        };
+        journal.extend(staged(&mut p1, std::slice::from_ref(record), stage));
+        assert!(
+            p1.state().process_versions.is_empty(),
+            "invisible until commit"
+        );
+    }
+    let committed = staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::MarkedCommit { unit: 9, seq: n },
+    );
+    let frame = serde_json::to_vec(&committed).unwrap().len() as u64;
+    assert!(
+        frame * 1000 < total,
+        "commit frame {frame} B is independent of the {total} B unit"
+    );
+    journal.extend(committed);
+    assert_eq!(p1.state().process_versions.len(), 40);
+    let replayed = Engine::replay_partition(1, journal);
+    assert_eq!(
+        replayed.state().process_versions,
+        p1.state().process_versions
+    );
+    for i in 0..40 {
+        assert!(p1
+            .apply_command(Command::create_instance(format!("big{i}")))
+            .is_ok());
+    }
+}
+
+/// #2423 review: a marked unit must surface as a host feature requirement
+/// (a snapshot holding it needs a marker-capable peer) and the requirement is
+/// STICKY: a retained Raft snapshot may still hold the unit mid-stage after
+/// the live engine committed it, so the latch survives the commit and a
+/// snapshot restart. A legacy unit never sets it.
+#[cfg(feature = "serde")]
+#[test]
+fn commit_marker_latch_is_sticky_across_commit_and_restart() {
+    let (records, _) = caller_then_callee();
+    let mut legacy = Engine::with_partition(1);
+    staged(
+        &mut legacy,
+        &records,
+        crate::InstallStage::Begin { unit: 1 },
+    );
+    assert!(!legacy.deployment_install_commit_marker_ever_used());
+    let mut e = Engine::with_partition(1);
+    assert!(!e.deployment_install_commit_marker_ever_used());
+    let mut journal = staged(
+        &mut e,
+        &records,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    assert!(e.deployment_install_commit_marker_ever_used());
+    journal.extend(staged(
+        &mut e,
+        &[],
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    ));
+    assert!(
+        e.deployment_install_commit_marker_ever_used(),
+        "sticky past the commit"
+    );
+    let json = serde_json::to_string(&e.snapshot()).expect("serialize");
+    let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+    assert!(recovered.deployment_install_commit_marker_ever_used());
+    let replayed = Engine::replay_partition(1, journal);
+    assert!(replayed.deployment_install_commit_marker_ever_used());
 }

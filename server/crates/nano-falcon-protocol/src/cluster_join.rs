@@ -178,6 +178,14 @@ pub const FEATURE_RESOURCE_DELETION: &str = "resource-deletion-v1";
 /// keeps the previous (unstaged, `Publish`-only) format, and an entry
 /// carrying a staged batch never ships to a peer that does not advertise it.
 pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v1";
+/// The durable deployment-install commit marker (#2423): this binary decodes
+/// and applies the marker-published staged stages (`MarkedBegin`,
+/// `MarkedContinue`, `MarkedCommit`; entry version 4, partition-install frame
+/// version 3) and `Event::DeploymentInstallCommitted`. The reconciler
+/// proposes a staged unit in that family only while every member advertises
+/// this (else the legacy re-emitting family, bounded by one atomic journal
+/// frame), and an entry carrying one never ships to a peer that does not.
+pub const FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER: &str = "deployment-install-commit-marker-v1";
 /// The cross-partition start fence of resource deletion (#2279): this binary
 /// decodes and applies `Command::FenceResourceDeletion` /
 /// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
@@ -234,6 +242,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
+    FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
     FEATURE_DEFINITION_HISTORY_LISTING,

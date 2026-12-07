@@ -887,12 +887,26 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     });
     // #2387: an over-limit unit stages its batches and publishes on commit.
     g.push(Command::InstallDeployment {
-        events: late_install,
+        events: late_install.clone(),
         stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
     });
     g.push(Command::InstallDeployment {
         events: Vec::new(),
         stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
+    });
+    // #2423: a marker-published unit commits through one small
+    // `DeploymentInstallCommitted` instead of re-emitting its records.
+    g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedBegin { unit: 2 },
+    });
+    g.push(Command::InstallDeployment {
+        events: late_install,
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 1 },
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedCommit { unit: 2, seq: 2 },
     });
     let to_cancel = g.push(create(
         "messaging",

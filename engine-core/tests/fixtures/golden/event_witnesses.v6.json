@@ -313,6 +313,20 @@
     }
   },
   {
+    "DeploymentInstallStaged": {
+      "marked": true,
+      "records": [],
+      "seq": 1,
+      "unit": 3
+    }
+  },
+  {
+    "DeploymentInstallCommitted": {
+      "seq": 2,
+      "unit": 3
+    }
+  },
+  {
     "StartDispatchAckActivated": {
       "partition": 1
     }

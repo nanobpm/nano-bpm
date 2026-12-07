@@ -1863,6 +1863,22 @@ impl Command {
                         h.key(*unit);
                         h.key(*seq);
                     }
+                    // #2423: the marker-published family hashes apart from
+                    // the legacy one, so the two never share an identity.
+                    crate::InstallStage::MarkedBegin { unit } => {
+                        h.str("stage:marked-begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::MarkedContinue { unit, seq } => {
+                        h.str("stage:marked-continue");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                    crate::InstallStage::MarkedCommit { unit, seq } => {
+                        h.str("stage:marked-commit");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
                 }
                 for event in events {
                     h.key(event.max_key());

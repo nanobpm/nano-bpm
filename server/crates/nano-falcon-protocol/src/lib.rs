@@ -694,6 +694,10 @@ pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
 /// (unknown version) instead of ignoring the stage and publishing the batch
 /// at once.
 pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a
+/// MARKER-PUBLISHED staged batch (#2423): a peer predating the commit marker
+/// refuses it (unknown version).
+pub const INSTALL_INTO_PARTITION_VERSION_MARKED: u32 = 3;
 
 /// The frame version an install batch at `stage` is sent under (#2387): the
 /// single derivation used both by the sender and by the receiver's check,
@@ -702,6 +706,8 @@ pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
 pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallStage) -> u32 {
     if stage.is_publish() {
         INSTALL_INTO_PARTITION_VERSION
+    } else if stage.is_marked() {
+        INSTALL_INTO_PARTITION_VERSION_MARKED
     } else {
         INSTALL_INTO_PARTITION_VERSION_STAGED
     }
