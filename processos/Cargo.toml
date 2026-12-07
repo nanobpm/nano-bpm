@@ -24,7 +24,7 @@ nano-tls = { path = "../server/crates/nano-tls", features = ["reqwest"] }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "io-util", "time"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # HTTP client for the read/control contracts and the LLM hypothesis providers.
 # Localhost gateway + local llama.cpp are plain HTTP, but Anthropic (and most
 # hosted model APIs) require HTTPS — so we enable the pure-Rust rustls backend

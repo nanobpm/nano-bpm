@@ -7,7 +7,7 @@ description = "The ONE formatter/sanitiser of request-decoding diagnostics share
 
 # Leaf crate (serde_json only): links into the lean wasm32 engine-wasm build.
 [dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 
 [lints.rust]
 warnings = "deny"

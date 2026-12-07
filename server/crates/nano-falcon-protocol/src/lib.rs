@@ -1899,3 +1899,67 @@ pub fn cluster_secret_from_env() -> Option<String> {
         .ok()
         .filter(|s| !s.is_empty())
 }
+
+/// RUSTSEC-2026-0650 / RUSTSEC-2026-0649 (#2617): nesting a value under the
+/// private `$serde_json::private::RawValue` key bypassed the 128-level
+/// recursion limit, so an untrusted frame could overflow the stack. Both
+/// directions of the Falcon wire (and the `RawValue`-carrying `ServerFrame`)
+/// must reject such a frame with an error, on a deliberately small stack.
+#[cfg(test)]
+mod rawvalue_nesting_advisory_tests {
+    use super::*;
+
+    const LAYERS: usize = 8;
+
+    fn nested_raw_value_payload() -> String {
+        // Upstream regression shape (serde-rs/json#1383): each layer is the
+        // private RawValue key whose *string* holds 120 nested arrays wrapping
+        // the previous layer, so every layer restarts the 128-deep budget.
+        let mut nested = "1".to_string();
+        for _ in 0..LAYERS {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    fn on_small_stack(f: impl FnOnce() -> bool + Send + 'static) -> bool {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("decoder must not overflow the stack")
+    }
+
+    #[test]
+    fn client_frame_rejects_nested_private_raw_value() {
+        // The attacker-controlled spot: instance variables on a createInstance.
+        let text = format!(
+            "{{\"type\":\"createInstance\",\"corr\":1,\"variables\":{{\"v\":{}}}}}",
+            nested_raw_value_payload()
+        );
+        assert!(on_small_stack(move || serde_json::from_str::<ClientFrame>(
+            &text
+        )
+        .is_err()));
+    }
+
+    #[test]
+    fn server_frame_rejects_nested_private_raw_value() {
+        let text = format!(
+            "{{\"type\":\"job\",\"job\":{}}}",
+            nested_raw_value_payload()
+        );
+        assert!(on_small_stack(move || serde_json::from_str::<ServerFrame>(
+            &text
+        )
+        .is_err()));
+        let text = nested_raw_value_payload();
+        assert!(on_small_stack(
+            move || serde_json::from_str::<Value>(&text).is_err()
+        ));
+    }
+}

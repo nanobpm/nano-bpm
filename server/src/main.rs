@@ -29,6 +29,8 @@ mod publication_gate_retry_after_tests;
 #[cfg(test)]
 mod request_field_guard;
 mod response_contract;
+#[cfg(test)]
+mod rest_json_nesting_advisory_tests;
 mod retry_after;
 mod secrets;
 mod stub_impls;

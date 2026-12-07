@@ -42,7 +42,7 @@ getrandom = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-webpki-roots-no-provider", "http2", "stream"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "io-util", "process"] }
 tokio-tungstenite = "0.29"
 tracing = "0.1"
