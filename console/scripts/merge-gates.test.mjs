@@ -214,3 +214,37 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
       ),
     );
 });
+
+test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () => {
+  const load = (f) =>
+    yaml.load(
+      readFileSync(
+        new URL(`../../.github/workflows/${f}`, import.meta.url),
+        "utf8",
+      ),
+    );
+  const pages = load("pages.yml");
+  const ci = load("ci.yml");
+  // One build definition, used by both workflows.
+  const action = "./.github/actions/site-build";
+  assert.ok(
+    pages.jobs.build.steps.some((s) => s.uses === action),
+    "pages.yml must build via site-build",
+  );
+  const site = Object.values(ci.jobs).find(
+    (j) => j.name === "site (pages build)",
+  );
+  assert.ok(
+    site?.steps.some((s) => s.uses === action),
+    "ci.yml site job must build via site-build",
+  );
+  // The PR filter is exactly the deploy trigger paths (plus ci.yml itself).
+  const step = ci.jobs.changes.steps.find((s) => s.id === "filter");
+  const filter = yaml.load(step.with.filters).site;
+  const trigger = pages.on.push.paths;
+  assert.deepEqual(
+    [...filter].sort(),
+    [...new Set([...trigger, ".github/workflows/ci.yml"])].sort(),
+    "ci.yml `site` filter must equal pages.yml push.paths + ci.yml",
+  );
+});

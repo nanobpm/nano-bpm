@@ -1,0 +1,60 @@
+# The ONE nanobpm.io site build (#2592). pages.yml deploys its output and the
+# `site (pages build)` job in ci.yml runs it on every PR that touches a
+# pages.yml trigger path, so a PR can never go green on a change that breaks
+# the deploy (e.g. a Dependabot major bump in website/demo with an unmet peer,
+# which froze nanobpm.io for days). Do not copy these steps elsewhere: call
+# this action.
+name: Build nanobpm.io site
+description: Build website/_site exactly as the Pages deploy does.
+inputs:
+  github-token:
+    description: Token for website/build.mjs's live nano-coder docs fetch.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      with:
+        # build.mjs imports the .ts moddle descriptor directly, so it needs a
+        # Node with TypeScript type-stripping on by default (>= 23.6).
+        node-version: '24'
+    - name: Build live demo (website/demo)
+      # The ADR 0043 Bojtos in-browser demo, served at /demo/. It consumes the
+      # published npm `@nanobpm/bojtos-*` and `@nanobpm/engine-wasm` packages,
+      # so this step does not build the wasm.
+      shell: bash
+      working-directory: website/demo
+      run: |
+        npm ci
+        npm run build
+    - name: Build engine-wasm/pkg (the console's same-commit engine dep, #1871)
+      # console/package.json depends on @nanobpm/engine-wasm via
+      # `file:../engine-wasm/pkg` (a gitignored build output, #668).
+      uses: ./.github/actions/engine-wasm-pkg
+    - name: Build bundled docs (served at /docs on nanobpm.io)
+      # Same generator the gateway uses to embed /docs in the app: one
+      # generator, two surfaces.
+      shell: bash
+      working-directory: console
+      run: |
+        npm ci
+        DOCS_SITE_BUILD=1 node scripts/build-docs.mjs
+    - name: Build whitepaper (served at /whitepaper on nanobpm.io)
+      shell: bash
+      working-directory: console
+      run: node scripts/build-whitepaper.mjs
+    - name: Install website build deps (markdown-it for /nano-coder/docs/)
+      shell: bash
+      run: npm ci --prefix website
+    - name: Build site
+      # CI=true makes a failed nano-coder docs fetch fatal, so a broken fetch
+      # never deploys silently.
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node website/build.mjs
+    - name: Mirror the blessed install script (nano-workforce/install.sh, pinned)
+      # Serves https://nanobpm.io/install.sh as the pinned, checksum-verified
+      # bytes (#2289). Bump with: website/mirror-install-sh.sh --bump <commit>
+      shell: bash
+      run: website/mirror-install-sh.sh website/_site

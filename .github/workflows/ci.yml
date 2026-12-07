@@ -73,6 +73,7 @@ jobs:
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
+      site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -235,6 +236,22 @@ jobs:
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
               - '.github/actions/wasm-pack-cache/**'
+              - '.github/workflows/ci.yml'
+            # The nanobpm.io site build (#2592): EXACTLY pages.yml's `push.paths`
+            # trigger list, plus ci.yml itself. merge-gates.test.mjs fails if
+            # the two lists drift, so every change that would trigger a deploy
+            # is built on its PR first.
+            site:
+              - 'website/**'
+              - 'USERGUIDE.md'
+              - 'docs/**'
+              - 'console/scripts/build-docs.mjs'
+              - 'console/scripts/docs-render.mjs'
+              - 'console/scripts/build-whitepaper.mjs'
+              - 'spec-app/nano-app.schema.json'
+              - 'console/src/moddle/nanoShapes.ts'
+              - '.github/workflows/pages.yml'
+              - '.github/actions/site-build/**'
               - '.github/workflows/ci.yml'
             # True unless EVERY changed file is pure presentation/frontend — the
             # marketing website (`website/**`), the console landing page HTML
@@ -1026,6 +1043,22 @@ jobs:
         # Same for the shared Videos section (website/data/videos.json ->
         # videos.gen.html, spliced into the console landing page).
         run: git diff --exit-code -- server/crates/nano-server-console/src/landscape.gen.html server/crates/nano-server-console/src/videos.gen.html
+
+  site:
+    # The SAME build pages.yml deploys (.github/actions/site-build), run on
+    # every PR touching a pages.yml trigger path (#2592). Before this, no PR
+    # check built website/demo, so a Dependabot major bump with an unmet peer
+    # went green, merged, and broke every deploy for days. Required gate
+    # (skip-tolerant: change-gated on the `site` filter).
+    name: site (pages build)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/site-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   website-snippet:
     name: website snippet (typecheck)
