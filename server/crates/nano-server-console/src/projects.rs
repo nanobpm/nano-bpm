@@ -7949,10 +7949,43 @@ struct ProjectInner {
     /// predates the handshake). Atomic so [`ProjectSupervisor::app_ui`] can read
     /// it without awaiting. Cleared on each (re)start and on exit.
     detected_port: AtomicU32,
+    /// Project name, used to tag on-disk log records.
+    project: String,
+    /// Persistent rotating on-disk copy of every log line (#962), or `None`
+    /// in tests that build a bare inner.
+    file_sink: Option<super::app_log::AppLogSink>,
+}
+
+/// One NDJSON record in a project's on-disk app log.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppLogRecord<'a> {
+    ts_ms: u64,
+    project: &'a str,
+    stream: &'a str,
+    text: &'a str,
 }
 
 impl ProjectInner {
+    /// An inner whose log lines are also persisted to
+    /// `<logs dir>/app-<project>.log`.
+    fn for_project(name: &str) -> Arc<Self> {
+        Self::build(Some((
+            name.to_string(),
+            super::app_log::AppLogSink::for_project(name),
+        )))
+    }
+
+    #[cfg(test)]
     fn new() -> Arc<Self> {
+        Self::build(None)
+    }
+
+    fn build(sink: Option<(String, super::app_log::AppLogSink)>) -> Arc<Self> {
+        let (project, file_sink) = match sink {
+            Some((n, s)) => (n, Some(s)),
+            None => (String::new(), None),
+        };
         let (logs_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             phase: Mutex::new(Phase::Stopped),
@@ -7965,6 +7998,8 @@ impl ProjectInner {
             logs_tx,
             log_ring: Mutex::new(VecDeque::with_capacity(LOG_RING_CAP)),
             detected_port: AtomicU32::new(0),
+            project,
+            file_sink,
         })
     }
 
@@ -7980,6 +8015,17 @@ impl ProjectInner {
                 ring.pop_front();
             }
             ring.push_back(line.clone());
+        }
+        if let Some(sink) = &self.file_sink {
+            let rec = AppLogRecord {
+                ts_ms: line.ts_ms,
+                project: &self.project,
+                stream: &line.stream,
+                text: &line.text,
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                sink.write_line(&json);
+            }
         }
         let _ = self.logs_tx.send(line);
     }
@@ -8321,7 +8367,7 @@ impl ProjectSupervisor {
     async fn entry(&self, name: &str) -> Arc<ProjectInner> {
         let mut map = self.projects.lock().await;
         map.entry(name.to_string())
-            .or_insert_with(ProjectInner::new)
+            .or_insert_with(|| ProjectInner::for_project(name))
             .clone()
     }
 
@@ -10351,6 +10397,51 @@ mod tests {
             );
             assert!(phase.is_terminal(), "{phase:?} is terminal");
         }
+    }
+
+    #[tokio::test]
+    async fn push_log_tees_to_the_on_disk_app_log() {
+        // #962: the ring and SSE are unchanged, and every line also lands in
+        // the persistent per-project NDJSON file.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-push-log-tee-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("app-proj.log");
+        let sink = super::super::app_log::AppLogSink::open(
+            path.clone(),
+            super::super::app_log::Rotation::default(),
+        );
+        let inner = ProjectInner::build(Some(("proj".to_string(), sink)));
+        for i in 0..(LOG_RING_CAP + 4) {
+            inner.push_log("err", format!("warn {i}")).await;
+        }
+        let mut rx = inner.logs_tx.subscribe();
+        inner.push_log("err", "last".to_string()).await;
+        assert_eq!(inner.log_ring.lock().await.len(), LOG_RING_CAP);
+        assert_eq!(
+            rx.recv().await.map(|l| l.text).ok().as_deref(),
+            Some("last")
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lines = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            if lines.len() == LOG_RING_CAP + 5 {
+                break lines;
+            }
+            assert!(std::time::Instant::now() < deadline, "app log incomplete");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        // Lines rolled off the ring are still on disk.
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["project"], "proj");
+        assert_eq!(first["stream"], "err");
+        assert_eq!(first["text"], "warn 0");
+        assert!(first["tsMs"].as_u64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

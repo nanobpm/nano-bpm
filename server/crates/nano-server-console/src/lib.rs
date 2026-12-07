@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub mod agent_brief;
+pub mod app_log;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
