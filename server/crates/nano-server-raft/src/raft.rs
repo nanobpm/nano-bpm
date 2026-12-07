@@ -4830,7 +4830,6 @@ impl Batcher {
                 }
                 let mut items: Vec<ReplicatedCommand> =
                     subs.iter().map(|s| s.item.clone()).collect();
-                let n = items.len();
                 // Rolling-upgrade gate for envelope deadline stamps (#1856
                 // review): a member that does not advertise the capability
                 // would ignore them and diverge, so strip until every member
@@ -4944,6 +4943,31 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds);
+                }
+                // Refuse a too-deep payload BEFORE it reaches the log (#2390
+                // review): its tagged Raft encoding nests deeper than the
+                // decoder's recursion limit, so once persisted it would wedge
+                // replication and log recovery before the engine's apply-time
+                // guard ever ran. Pre-log, so no replica sees the entry.
+                let (items, subs, n) = {
+                    let mut kept_items = Vec::with_capacity(items.len());
+                    let mut kept_subs = Vec::with_capacity(subs.len());
+                    for (item, s) in items.into_iter().zip(subs) {
+                        match pre_log_rejection(&item) {
+                            Some(rejected) => {
+                                let _ = s.resp.send(Ok(rejected));
+                            }
+                            None => {
+                                kept_items.push(item);
+                                kept_subs.push(s);
+                            }
+                        }
+                    }
+                    let n = kept_items.len();
+                    (kept_items, kept_subs, n)
+                };
+                if n == 0 {
+                    continue;
                 }
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
@@ -5088,6 +5112,27 @@ impl Batcher {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?
     }
+}
+
+/// The rejection a proposed entry gets BEFORE it is written to the Raft log,
+/// or `None` to propose it (#2390 review). Under the replicated `Bounded`
+/// stamp, a payload nested past [`nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH`]
+/// is refused here with the same mapped status the engine's apply-time guard
+/// returns: its tagged log encoding would exceed the JSON decoder's recursion
+/// limit, so persisting it would make the log itself undecodable. A legacy
+/// (unmarked) entry proposes exactly as the previous release did.
+fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.stored_value_bounds || !item.command.payload_value_too_deep() {
+        return None;
+    }
+    let e = nanobpmn_engine_core::EngineError::ValueTooDeep {
+        max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+    };
+    Some(ReplicatedItem {
+        events: Vec::new(),
+        error: Some(engine_error_status_for(item.command.kind(), &e)),
+        deployment: None,
+    })
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -11447,6 +11492,53 @@ mod tests {
     /// #2390 wire shape of the input-bounds mark: omitted when unset (so an
     /// entry is byte-identical to the previous release's), round-trips when
     /// set, decodes as unset when absent, and is counted by `approx_bytes`.
+    fn nested_list_command(depth: usize) -> Command {
+        let mut v = nanobpmn_engine_core::Value::Int(1);
+        for _ in 0..depth {
+            v = nanobpmn_engine_core::Value::List(vec![v]);
+        }
+        Command::create_instance_with(
+            "p",
+            std::collections::BTreeMap::from([("x".to_string(), v)]),
+        )
+    }
+
+    /// #2390 review: a client value nested 100 lists deep is plain-JSON
+    /// decodable, but its tagged log encoding is not, so it must be refused
+    /// before `client_write` rather than at apply time.
+    #[test]
+    fn too_deep_payload_is_refused_before_the_log() {
+        let mut marked = ReplicatedCommand::new(nested_list_command(100), 1);
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            serde_json::from_str::<ReplicatedCommand>(&json).is_err(),
+            "the tagged entry must exceed the decoder limit (else this guard is moot)"
+        );
+        // Legacy (unmarked) entries propose exactly as before.
+        assert!(pre_log_rejection(&marked).is_none());
+        marked.enable_stored_value_bounds();
+        let rejected = pre_log_rejection(&marked).expect("refused pre-log");
+        assert!(rejected.events.is_empty());
+        let expected = engine_error_status_for(
+            marked.command.kind(),
+            &nanobpmn_engine_core::EngineError::ValueTooDeep {
+                max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+            },
+        );
+        assert_eq!(rejected.error, Some(expected));
+        assert_eq!(rejected.error.as_ref().map(|e| e.0), Some(400));
+
+        // At the bound (the leaf counts as a level) it proposes and decodes.
+        let mut at_bound = ReplicatedCommand::new(
+            nested_list_command(nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH - 1),
+            1,
+        );
+        at_bound.enable_stored_value_bounds();
+        assert!(pre_log_rejection(&at_bound).is_none());
+        let json = serde_json::to_string(&at_bound).unwrap();
+        serde_json::from_str::<ReplicatedCommand>(&json).expect("at-bound entry decodes");
+    }
+
     #[test]
     fn stored_value_bounds_mark_wire_shape() {
         let plain = ReplicatedCommand::new(Command::create_instance("p"), 1);
