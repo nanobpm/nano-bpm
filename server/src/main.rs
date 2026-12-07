@@ -40520,6 +40520,11 @@ async fn main() {
                 Ok(Ok(_))
             ),
         };
+    // One shutdown notification drains every listener (#2575): the companion
+    // serves the same app as the primary, so its in-flight requests must drain
+    // gracefully and be awaited before `main` returns, like the primary's.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut companion_task = None;
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
@@ -40529,26 +40534,34 @@ async fn main() {
                 // gets the same TLS/plaintext split and peer router as the
                 // primary listener.
                 let sniffed = sniffed_cluster_router.clone().zip(cluster_tls.clone());
-                tokio::spawn(async move {
+                let companion_rx = shutdown_rx.clone();
+                companion_task = Some(tokio::spawn(async move {
                     let served = match sniffed {
                         Some((cluster_router, tls)) => {
                             match nano_server_net::cluster_tls::split_public_listener(
                                 companion, tls,
                             ) {
                                 Ok((plain, tls_listener)) => {
-                                    tokio::spawn(serve_cluster_tls_side(
+                                    let tls_side = tokio::spawn(serve_cluster_tls_side(
                                         tls_listener,
                                         cluster_router,
                                         companion_app.clone(),
                                         loopback,
-                                        std::future::pending(),
+                                        shutdown_wait(companion_rx.clone()),
                                     ));
-                                    axum::serve(
+                                    let served = axum::serve(
                                         plain,
                                         companion_app
                                             .into_make_service_with_connect_info::<PeerAddr>(),
                                     )
-                                    .await
+                                    .with_graceful_shutdown(shutdown_wait(companion_rx))
+                                    .await;
+                                    if let Err(e) = tls_side.await {
+                                        tracing::error!(
+                                            "loopback companion TLS task on {loopback} failed: {e}"
+                                        );
+                                    }
+                                    served
                                 }
                                 Err(e) => Err(e),
                             }
@@ -40558,13 +40571,14 @@ async fn main() {
                                 NoDelayListener(companion),
                                 companion_app.into_make_service_with_connect_info::<PeerAddr>(),
                             )
+                            .with_graceful_shutdown(shutdown_wait(companion_rx))
                             .await
                         }
                     };
                     if let Err(e) = served {
                         tracing::error!("loopback companion listener {loopback} failed: {e}");
                     }
-                });
+                }));
                 tracing::info!("internal clients reach the gateway on {loopback}");
             }
             Err(e) => tracing::warn!(
@@ -40594,7 +40608,6 @@ async fn main() {
         // also serves public routes (e.g. activate-jobs long polls), so it must
         // drain gracefully and be awaited before `main` returns, or runtime
         // shutdown would abort its in-flight requests.
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let tls_side = tokio::spawn(serve_cluster_tls_side(
             tls_listener,
             cluster_router,
@@ -40616,6 +40629,7 @@ async fn main() {
         if let Err(e) = tls_side.await {
             tracing::error!("cluster TLS listener task on {addr} failed: {e}");
         }
+        await_companion(companion_task).await;
         return;
     }
     #[allow(
@@ -40626,9 +40640,23 @@ async fn main() {
         NoDelayListener(listener),
         app.into_make_service_with_connect_info::<PeerAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
     .await
     .expect("server error");
+    await_companion(companion_task).await;
+}
+
+/// Awaits the loopback companion's drain (#2575) so `main` never returns, and
+/// the runtime never aborts, while it still has in-flight requests.
+async fn await_companion(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task
+        && let Err(e) = task.await
+    {
+        tracing::error!("loopback companion listener task failed: {e}");
+    }
 }
 
 /// Serves the TLS side of a sniffed public listener (#2575): the `/cluster`

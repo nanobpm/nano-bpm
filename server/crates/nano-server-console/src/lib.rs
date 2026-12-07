@@ -2428,8 +2428,12 @@ fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
             auto_tls: false,
         };
     }
-    match base_url
-        .starts_with("http://")
+    let has_scheme = |scheme: &str| {
+        base_url
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    };
+    match has_scheme("http://")
         .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
         .flatten()
     {
@@ -2439,7 +2443,7 @@ fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
         },
         None => ProbeBase {
             url: base_url.to_string(),
-            auto_tls: base_url.starts_with("https://"),
+            auto_tls: has_scheme("https://"),
         },
     }
 }
@@ -7582,6 +7586,9 @@ mod peer_probe_credential_tests {
             ("http://node-a", true, "https://node-a:80", true),
             ("http://node-a/base", true, "https://node-a:80/base", true),
             ("https://n1:8443", true, "https://n1:8443", true),
+            ("HTTPS://n1:8443", true, "HTTPS://n1:8443", true),
+            ("HTTP://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("Https://n1:8443", true, "Https://n1:8443", true),
             ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
             ("https://n1:8443", false, "https://n1:8443", false),
         ] {

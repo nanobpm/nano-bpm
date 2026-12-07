@@ -279,10 +279,16 @@ fn parse_env_mode(
 /// URL is returned unchanged. The single implementation shared by the raft
 /// dialler and the console probes.
 pub fn upgrade_plaintext_url(url: &str) -> Option<String> {
-    let (rest, scheme, default_port) = if let Some(r) = url.strip_prefix("http://") {
+    // Schemes are case-insensitive (RFC 3986 §3.1): `HTTP://` is upgraded too.
+    let strip = |prefix: &str| {
+        url.get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| url.get(prefix.len()..))
+    };
+    let (rest, scheme, default_port) = if let Some(r) = strip("http://") {
         (r, "https", 80u16)
     } else {
-        (url.strip_prefix("ws://")?, "wss", 80u16)
+        (strip("ws://")?, "wss", 80u16)
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
@@ -1326,6 +1332,8 @@ mod tests {
     fn upgrade_plaintext_url_preserves_effective_port() {
         let u = |s: &str| super::upgrade_plaintext_url(s);
         assert_eq!(u("http://node-a").as_deref(), Some("https://node-a:80"));
+        assert_eq!(u("HTTP://node-a").as_deref(), Some("https://node-a:80"));
+        assert_eq!(u("Ws://n:8080/c").as_deref(), Some("wss://n:8080/c"));
         assert_eq!(
             u("http://node-a/x?y").as_deref(),
             Some("https://node-a:80/x?y")
