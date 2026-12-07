@@ -5405,6 +5405,21 @@ impl ServerImpl {
     }
 }
 
+/// The one predicate behind a node's own cluster-feature support (#2471,
+/// #2585): shared by [`ServerImpl::locally_supports_cluster_feature`] and the
+/// Raft transport's capability gates, so the two cannot drift.
+fn local_cluster_feature_supported(
+    advertise: &std::sync::atomic::AtomicBool,
+    withheld: &std::sync::RwLock<Vec<&'static str>>,
+    feature: &str,
+) -> bool {
+    advertise.load(std::sync::atomic::Ordering::Relaxed)
+        && !withheld
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&feature)
+}
+
 /// Synthesises the deployment events needed to replicate the deployment
 /// partition's resource definitions to the other partitions. Reads the
 /// deployment partition's engine state (its definitions survive its own journal
@@ -5421,21 +5436,6 @@ impl ServerImpl {
 /// distribution replicates every deployed version to every partition). The
 /// appliers are idempotent per key and retain every version in their own
 /// `*_versions` map, so re-installing an already-known version is a no-op.
-/// The one predicate behind a node's own cluster-feature support (#2471,
-/// #2585): shared by [`ServerImpl::locally_supports_cluster_feature`] and the
-/// Raft transport's capability gates, so the two cannot drift.
-fn local_cluster_feature_supported(
-    advertise: &std::sync::atomic::AtomicBool,
-    withheld: &std::sync::RwLock<Vec<&'static str>>,
-    feature: &str,
-) -> bool {
-    advertise.load(std::sync::atomic::Ordering::Relaxed)
-        && !withheld
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&feature)
-}
-
 fn deployment_replication_events(deploy_journal: &Journal) -> Vec<Event> {
     deployment_replication_events_from_state(deploy_journal.engine().state())
 }
