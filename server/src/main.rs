@@ -6721,10 +6721,12 @@ impl ReadExporterCfg {
     /// exporter refuses unauthenticated batches, so a missing secret is logged
     /// as an error. A clear-text `http://` endpoint off loopback is warned
     /// about: batches and the secret would cross the network unencrypted.
-    fn transport_secret(endpoint: &str) -> Option<String> {
+    /// `who` names the caller and `endpoint_var` the env var that configured
+    /// `endpoint`, so diagnostics point at the variable the operator set.
+    fn transport_secret(endpoint: &str, who: &str, endpoint_var: &str) -> Option<String> {
         if remote_sink::endpoint_is_insecure(endpoint) {
             tracing::warn!(
-                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
+                "{who}: {endpoint_var} {} is plain http to a non-loopback host; batches and the exporter secret travel unencrypted — use https://",
                 ReadExporterCfg::endpoint_for_log(Some(endpoint))
             );
         }
@@ -6733,13 +6735,13 @@ impl ReadExporterCfg {
             Some(Ok(s)) => Some(s.to_string()),
             Some(Err(e)) => {
                 tracing::error!(
-                    "read-model exporter: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
+                    "{who}: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
                 );
                 None
             }
             None => {
                 tracing::error!(
-                    "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+                    "{who}: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
                 );
                 None
             }
@@ -6750,7 +6752,7 @@ impl ReadExporterCfg {
         match endpoint {
             Some(ep) => std::sync::Arc::new(remote_sink::HttpBatchTransport::new(
                 ep.clone(),
-                Self::transport_secret(ep),
+                Self::transport_secret(ep, "read-model exporter", "NANOBPMN_EXPORTER_ENDPOINT"),
                 Self::transport_capacity(),
                 Self::transport_concurrency(),
             )),
@@ -7392,7 +7394,11 @@ fn spawn_adaptive_pruner(
                 .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
             ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
                 endpoint.clone(),
-                ReadExporterCfg::transport_secret(endpoint),
+                ReadExporterCfg::transport_secret(
+                    endpoint,
+                    "history archive",
+                    "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                ),
                 partition,
                 history_archive_timeout(),
             )

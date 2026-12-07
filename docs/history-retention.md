@@ -118,7 +118,10 @@ target instead of a directory. If both are set, the directory wins.
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is
 ack-gated in the same way: the journal-compaction watermark advances only once
 nano-exporter has acknowledged a batch, through the contiguous acknowledged
-prefix, so compaction never passes an undelivered batch.
+prefix, so compaction never passes a batch that is still retryable. One
+exception: a batch nano-exporter rejects permanently (a non-retryable `4xx`)
+is counted as dropped and resolved, so the watermark moves past it; that loss
+is visible in the server's dropped-batch counter, not silent.
 
 ### A blocked archive target
 

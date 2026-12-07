@@ -279,8 +279,33 @@ pub struct ExporterArchive {
     secret: Option<String>,
     partition: u64,
     timeout: std::time::Duration,
+    max_body: usize,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
+}
+
+/// Default byte budget for one archive POST: well under nano-exporter's
+/// default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB), so a batch of large
+/// records is split instead of being rejected with 413 on every pass.
+pub const DEFAULT_EXPORTER_ARCHIVE_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Splits `lines` into NDJSON bodies of at most `budget` bytes each,
+/// preserving order. A single line larger than the budget goes alone.
+fn ndjson_chunks(lines: &[String], budget: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in lines {
+        let need = line.len().saturating_add(1);
+        if !cur.is_empty() && cur.len().saturating_add(need) > budget {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 impl ExporterArchive {
@@ -306,21 +331,33 @@ impl ExporterArchive {
             secret,
             partition,
             timeout,
+            max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
             client,
             rt,
         })
     }
 
-    /// Ships one eviction batch; `Ok` only once nano-exporter acknowledged it.
+    /// Overrides the per-POST byte budget (match nano-exporter's
+    /// `NANO_EXPORTER_MAX_BODY_BYTES` if it was lowered).
+    #[must_use]
+    pub fn with_max_body(mut self, max_body: usize) -> Self {
+        self.max_body = max_body.max(1);
+        self
+    }
+
+    /// Ships one eviction batch; `Ok` only once nano-exporter acknowledged
+    /// every chunk of it. The batch is split under the per-POST byte budget;
+    /// a failed chunk fails the whole batch, so the eviction rolls back and
+    /// the already-acked chunks are re-sent later (duplicates, never a loss:
+    /// archive ids are idempotent).
     pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
-        if lines.is_empty() {
-            return Ok(());
+        for body in ndjson_chunks(lines, self.max_body) {
+            self.post(body)?;
         }
-        let mut body = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
-        for line in lines {
-            body.push_str(line);
-            body.push('\n');
-        }
+        Ok(())
+    }
+
+    fn post(&mut self, body: String) -> io::Result<()> {
         let mut req = self
             .client
             .post(&self.endpoint)
@@ -1449,5 +1486,44 @@ mod tests {
         )
         .unwrap();
         assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+    }
+
+    #[test]
+    fn ndjson_chunks_split_under_budget_preserving_order() {
+        let lines: Vec<String> = (0..5).map(|i| format!("{{\"k\":{i}}}")).collect();
+        // each line is 7 bytes + newline = 8
+        let chunks = ndjson_chunks(&lines, 16);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.len() <= 16));
+        assert_eq!(
+            chunks.concat(),
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>()
+        );
+        // oversized single line goes alone; empty input yields no POST
+        assert_eq!(ndjson_chunks(&lines[..2], 1).len(), 2);
+        assert!(ndjson_chunks(&[], 16).is_empty());
+    }
+
+    #[test]
+    fn exporter_archive_splits_a_batch_over_max_body_into_acked_posts() {
+        let (a1, r1) = one_shot_http("HTTP/1.1 204 No Content");
+        let lines = vec![
+            r#"{"instanceKey":1}"#.to_string(),
+            r#"{"instanceKey":2}"#.to_string(),
+        ];
+        // First POST goes to a server that acks; with a budget fitting one
+        // line, the second POST needs another ack and the server is gone, so
+        // the batch as a whole is NOT acknowledged.
+        let mut a = ExporterArchive::new(
+            format!("http://{a1}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_max_body(20);
+        assert!(a.append(&lines).is_err());
+        let req = r1.recv().unwrap();
+        assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
     }
 }

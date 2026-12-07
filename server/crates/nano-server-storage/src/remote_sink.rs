@@ -17,8 +17,9 @@
 //! is **ack-gated** for [`RemoteSink`] (#2271): the compaction watermark
 //! advances only once the transport reports the batch acknowledged by the
 //! remote target (see [`AckTracker`]), and only through the contiguous prefix of
-//! acknowledged batches, so the journal can never compact past a batch the
-//! exporter has not durably accepted. [`TeeSink`] keeps its local sink as the
+//! acknowledged batches, so the journal never compacts past a batch the
+//! exporter has not durably accepted, except one it permanently rejected (a
+//! non-retryable 4xx), which is counted as dropped and resolved. [`TeeSink`] keeps its local sink as the
 //! watermark owner, so its remote mirror is not ack-gated.
 
 use std::collections::BTreeSet;
