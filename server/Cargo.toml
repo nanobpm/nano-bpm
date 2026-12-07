@@ -87,7 +87,7 @@ http = "1"
 # detect an oversized body before consuming it (issue #1594).
 http-body = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # YAML for the optional runtime config file (ADR 0035). Chosen over TOML to match
 # the Kubernetes ecosystem operators deploy into. Only used to parse a small,
 # flat observability config at startup — no hot-path involvement.
@@ -124,7 +124,7 @@ libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 # Drives the response-contract guard end-to-end in unit tests: `ServiceExt::oneshot`
 # feeds a crafted request through a real axum Router + the guard layer so the
 # middleware's routing (MatchedPath), status/schema lookup, and 500-on-violation

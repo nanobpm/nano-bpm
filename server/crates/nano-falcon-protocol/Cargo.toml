@@ -11,7 +11,7 @@ description = "Falcon protocol wire types of the nanobpm gateway server (ADR 006
 # the wire.
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # Derives the wire JSON Schema of the frames (#2536) that the AsyncAPI spec
 # guard compares `docs/falcon.asyncapi.yaml` against field by field.
 schemars = { version = "1", features = ["derive"] }
@@ -23,7 +23,7 @@ nano-version-stamp = { path = "../nano-version-stamp" }
 # The build script parses the divergence allowlist to derive the upgrade
 # boundary table (#1702).
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+serde_json = { version = "1.0.157" }
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
