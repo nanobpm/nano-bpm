@@ -4290,20 +4290,38 @@ fn classify_contained_targets(is_sqlite: &[bool]) -> ContainedTargets {
 /// `request.source`, else `data.default`; with neither, every source is
 /// returned (fail closed, see below). A target the manifest does not declare is omitted:
 /// the embedded gateway reports it.
-fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String, String)> {
-    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let Some(data) = manifest.as_ref().and_then(|m| m.get("data")) else {
-        return Vec::new();
+///
+/// An unreadable or malformed `nano.app.json` is an `Err` (fail closed): treating
+/// it as "no targets" would classify the op as sqlite and dispatch it to the
+/// embedded gateway, whose manifest lookup skips the malformed file and can
+/// select a PARENT manifest, so containment would admit the parent's database.
+fn contained_op_targets(
+    dir: &Path,
+    request: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
+    let path = dir.join("nano.app.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} cannot be read: {e}",
+            path.display()
+        )
+    })?;
+    let manifest = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: {e}",
+            path.display()
+        )
+    })?;
+    let Some(data) = manifest.get("data") else {
+        return Ok(Vec::new());
     };
     let Some(sources) = data.get("sources").and_then(|s| s.as_object()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     // `sources` is metadata-only: it opens no database, so there is nothing to
     // contain or refuse, and the Data panel needs it to list every source.
     if request.get("op").and_then(|v| v.as_str()) == Some("sources") {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let driver_of = |raw: &serde_json::Value| match raw.get("driver") {
         Some(serde_json::Value::String(d)) => resolve_env_template(d),
@@ -4317,18 +4335,18 @@ fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String,
     // source, so a mixed-driver manifest is refused instead of misrouted, and a
     // uniform one is classified correctly whichever source the runtime picks.
     if explicit.is_none() || request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
-        return sources
+        return Ok(sources
             .iter()
             .map(|(name, raw)| (name.clone(), driver_of(raw)))
-            .collect();
+            .collect());
     }
-    explicit
+    Ok(explicit
         .and_then(|n| {
             sources
                 .get(n)
                 .map(|raw| vec![(n.to_string(), driver_of(raw))])
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// The op's explicit target: `request.source`, else `data.default` resolved as
@@ -4370,7 +4388,7 @@ fn pin_contained_source(dir: &Path, request: &mut serde_json::Value) {
 /// as legacy (`Ok(false)`), or is refused because its sources mix sqlite and
 /// non-sqlite drivers (`Err`, naming the op and every source with its driver).
 fn contained_op_decision(dir: &Path, request: &serde_json::Value) -> Result<bool, String> {
-    let targets = contained_op_targets(dir, request);
+    let targets = contained_op_targets(dir, request)?;
     let flags: Vec<bool> = targets.iter().map(|(_, d)| d == "sqlite").collect();
     match classify_contained_targets(&flags) {
         ContainedTargets::Sqlite => Ok(true),
@@ -13566,6 +13584,42 @@ mod tests {
         assert_eq!(
             classify_contained_targets(&[false, true]),
             ContainedTargets::Mixed
+        );
+    }
+
+    #[test]
+    fn contained_op_decision_fails_closed_on_unreadable_or_malformed_manifest() {
+        // #2369: with containment on, a malformed child manifest beneath a valid
+        // parent must be refused before dispatch, not classified as sqlite (the
+        // embedded gateway would skip it and contain to the PARENT's database).
+        let _g = lock();
+        let parent = temp_root();
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            parent.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(child.join("nano.app.json"), "{ not json").unwrap();
+        let env_on = |k: &str| (k == "NANOBPM_SQLITE_CONTAINED").then(|| "1".to_string());
+        assert!(sqlite_contained_requested(&child, env_on));
+        for op in ["tables", "query", "domaintypes", "sources"] {
+            let req = serde_json::json!({"op": op, "source": "app"});
+            let err = contained_op_decision(&child, &req).unwrap_err();
+            assert!(err.contains("malformed"), "{op}: {err}");
+            assert!(!err.contains("parent.db"), "{op}: {err}");
+        }
+        // unreadable (absent) manifest: refused too
+        let empty = parent.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = contained_op_decision(&empty, &serde_json::json!({"op":"tables"})).unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        // the valid parent still classifies normally
+        assert_eq!(
+            contained_op_decision(&parent, &serde_json::json!({"op":"tables"})),
+            Ok(true)
         );
     }
 
