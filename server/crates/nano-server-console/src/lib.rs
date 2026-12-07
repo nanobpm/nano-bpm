@@ -2409,23 +2409,33 @@ fn select_peer_probe_credential(
 #[derive(Debug, PartialEq, Eq)]
 struct ProbeBase {
     url: String,
-    /// `http://` was upgraded to the cluster's auto-mode mutual TLS.
-    auto_upgraded: bool,
+    /// The probe uses the cluster's auto-mode mutual TLS identity and trust:
+    /// an `http://` URL upgraded to TLS, or an `https://` URL, which in auto
+    /// mode is the same secret-derived listener.
+    auto_tls: bool,
 }
 
 /// In auto cluster-TLS mode (#2575) an `http://` peer URL is probed over
 /// TLS on the same host and port, exactly as the `/cluster` uplink dials it,
 /// so the cluster secret the probe presents never crosses the wire in the
-/// clear. Every other URL is probed as given.
-fn probe_base_url(base_url: &str, upgrade_plaintext: bool) -> ProbeBase {
-    match base_url.strip_prefix("http://") {
-        Some(rest) if upgrade_plaintext => ProbeBase {
-            url: format!("https://{rest}"),
-            auto_upgraded: true,
-        },
-        _ => ProbeBase {
+/// clear. An `https://` peer in auto mode presents the same secret-derived
+/// certificate and requires a client certificate, so it gets the same auto
+/// client configuration. Outside auto mode every URL is probed as given.
+fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
+    if !auto_mode {
+        return ProbeBase {
             url: base_url.to_string(),
-            auto_upgraded: false,
+            auto_tls: false,
+        };
+    }
+    match base_url.strip_prefix("http://") {
+        Some(rest) => ProbeBase {
+            url: format!("https://{rest}"),
+            auto_tls: true,
+        },
+        None => ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: base_url.starts_with("https://"),
         },
     }
 }
@@ -2465,7 +2475,7 @@ async fn peer_http_get_as(
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
     let secure = uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
-    let tls_config = if base.auto_upgraded {
+    let tls_config = if base.auto_tls {
         auto_probe_tls()?
     } else {
         nano_server_net::cluster_tls::refuse_plaintext_peer(secure, transport.is_enabled())?;
@@ -7558,27 +7568,24 @@ mod peer_probe_credential_tests {
     }
 
     /// #2575: in auto mode an `http://` peer is probed over the cluster TLS,
-    /// so the secret the probe carries never leaves in the clear.
+    /// so the secret the probe carries never leaves in the clear; an
+    /// `https://` peer in auto mode presents the same secret-derived listener,
+    /// so it gets the auto client identity too (not WebPKI with no identity).
     #[test]
     fn auto_mode_upgrades_plaintext_probe_urls() {
-        assert_eq!(
-            super::probe_base_url("http://10.0.0.2:8080", true),
-            super::ProbeBase {
-                url: "https://10.0.0.2:8080".to_string(),
-                auto_upgraded: true
-            }
-        );
-        for (url, auto) in [
-            ("http://10.0.0.2:8080", false),
-            ("https://n1:8443", true),
-            ("https://n1:8443", false),
+        for (url, auto, want_url, want_auto) in [
+            ("http://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("https://n1:8443", true, "https://n1:8443", true),
+            ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
+            ("https://n1:8443", false, "https://n1:8443", false),
         ] {
             assert_eq!(
                 super::probe_base_url(url, auto),
                 super::ProbeBase {
-                    url: url.to_string(),
-                    auto_upgraded: false
-                }
+                    url: want_url.to_string(),
+                    auto_tls: want_auto
+                },
+                "{url} auto={auto}"
             );
         }
     }

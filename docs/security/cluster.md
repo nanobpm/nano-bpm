@@ -65,6 +65,8 @@ Rotate one node at a time. Every node keeps accepting every other node's `curren
 
 Wait at least one poll period between steps. Do not start step 3 until every node has finished step 2.
 
+**In cluster TLS auto mode, wait longer.** The node rereads the secret file every poll period, but it applies the new CA trust and re-issues its certificate on a separate refresh that runs every 60 seconds. So after step 1 (on the last node) and after each node's step 2, wait at least **70 seconds** (one TLS refresh plus a poll period) before the next step. Otherwise a node can present a `NEW` certificate before another node trusts `NEW`, or `OLD` can be retired while a node still presents an `OLD` certificate, and reconnects are rejected until the refresh runs.
+
 **Replace the file atomically; never edit it in place.** A poll can land while an editor or a `>` redirect is half-way through rewriting the file. A partial file that fails to parse is ignored (the node keeps its last good set), but a partial file that still parses, such as only the `current = "NEW"` line of step 2, is loaded and rejects peers still presenting `OLD`. Write the new contents to a temporary file in the same directory, then rename it over the old one, so a poll sees either the whole old file or the whole new one:
 
 ```sh
@@ -108,7 +110,7 @@ Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384
 
 #### Secret rotation in auto mode
 
-Every secret the node accepts (`current` and `next` in the [secret file](#secret-file-rotatable)) yields a trusted CA, and the node certificate is signed by the `current` one. Mutual TLS needs trust in both directions, so follow the [rotation runbook](#rotation-runbook) in order: first add `next` on **every** node, then switch `current` node by node, then drop the old secret. Nodes pick up the change within a minute, without a restart. Switching `current` on one node before every node accepts the new secret splits the cluster until they do.
+Every secret the node accepts (`current` and `next` in the [secret file](#secret-file-rotatable)) yields a trusted CA, and the node certificate is signed by the `current` one. Mutual TLS needs trust in both directions, so follow the [rotation runbook](#rotation-runbook) in order: first add `next` on **every** node, then switch `current` node by node, then drop the old secret. Nodes pick up the change within about a minute, without a restart; the runbook gives the [waits auto mode needs](#rotation-runbook) between steps. Switching `current` on one node before every node accepts the new secret splits the cluster until they do.
 
 ### Files mode: your own CA
 

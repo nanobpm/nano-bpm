@@ -156,6 +156,11 @@ pub fn build_cluster(
         env.cluster_secret.as_deref(),
     )?;
     let tls_ctx = ClusterTlsContext {
+        has_peers: cluster_tls_has_peers(
+            tls_ctx.has_peers,
+            tls_ctx.has_probe_peers,
+            secrets.is_some(),
+        ),
         secrets: secrets.clone(),
         ..tls_ctx
     };
@@ -169,6 +174,15 @@ pub fn build_cluster(
 pub fn install_cluster(setup: &ClusterSetup) {
     nano_server_net::secret::install_cluster_secrets(setup.secrets.clone());
     cluster_tls::install(setup.tls.clone());
+}
+
+/// Whether this process has cluster peers for the TLS mode decision: a
+/// multi-node topology, or a standalone console whose probes carry a
+/// configured cluster secret (#2629 review: never send it over plain HTTP).
+/// A secret-less standalone console authenticates with the API bearer and
+/// keeps its existing transport.
+fn cluster_tls_has_peers(topology_peers: bool, probe_peers: bool, has_secret: bool) -> bool {
+    topology_peers || (probe_peers && has_secret)
 }
 
 /// The loaded config, after precedence.
@@ -195,13 +209,20 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
         tracing::warn!("{w}");
     }
     let files = WatchedFileFactory::default();
-    // Cluster TLS (#2575) defaults to auto mode when the topology has peers.
+    // Cluster TLS (#2575) defaults to auto mode when this process talks to
+    // peers: a multi-node topology, or a standalone console's probe targets
+    // (which carry the cluster secret too, so must never select plaintext).
     let topology = nano_server_runtime::cluster::Topology::from_env(1);
-    let tls_ctx = ClusterTlsContext::from_env(
-        !topology.is_single_node(),
-        None,
-        topology.node_id.to_string(),
-    );
+    let standalone =
+        nano_server_runtime::runtime_config::ObservabilityConfig::resolve().is_standalone_console();
+    let tls_ctx = ClusterTlsContext {
+        has_probe_peers: standalone,
+        ..ClusterTlsContext::from_env(
+            !topology.is_single_node(),
+            None,
+            topology.node_id.to_string(),
+        )
+    };
     let cluster = build_cluster(&file, &env, &files, tls_ctx)?;
     install_cluster(&cluster);
     Ok(Loaded {
@@ -217,6 +238,27 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// #2629 review: a standalone console's peers count as peers, so auto
+    /// cluster TLS is selected instead of probing with the secret over HTTP.
+    #[test]
+    fn standalone_console_peers_count_for_cluster_tls() {
+        for topo in [false, true] {
+            for probe in [false, true] {
+                for secret in [false, true] {
+                    assert_eq!(
+                        cluster_tls_has_peers(topo, probe, secret),
+                        topo || (probe && secret),
+                        "topo={topo} probe={probe} secret={secret}"
+                    );
+                }
+            }
+        }
+        assert!(
+            cluster_tls_has_peers(false, true, true),
+            "standalone + secret"
+        );
+    }
 
     /// Malformed configs must never echo a rejected value (Serde messages and
     /// TOML excerpts both do), across the type-mismatch, syntax and

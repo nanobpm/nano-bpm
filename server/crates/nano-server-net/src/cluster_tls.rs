@@ -221,6 +221,10 @@ pub struct ClusterTlsContext {
     pub env_paths: ClusterTlsPaths,
     /// The topology names more than one node.
     pub has_peers: bool,
+    /// A standalone console probes peers (`--console-peer` /
+    /// `NANOBPMN_CONSOLE_STANDALONE`). Its probes carry the cluster secret
+    /// when one is configured, so with a secret it counts as having peers.
+    pub has_probe_peers: bool,
     /// The cluster secret set (auto mode derives its CA from it).
     pub secrets: Option<Arc<crate::secret::SharedClusterSecrets>>,
     /// This node's label in auto-mode leaf subjects (e.g. its node id).
@@ -238,6 +242,7 @@ impl ClusterTlsContext {
             env_mode: std::env::var(CLUSTER_TLS_MODE_ENV).ok(),
             env_paths: ClusterTlsPaths::from_env(),
             has_peers,
+            has_probe_peers: false,
             secrets,
             node_label,
         }

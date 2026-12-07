@@ -267,6 +267,13 @@ pub fn cert_curve(der: &[u8]) -> Result<KeyCurve, CaError> {
     })
 }
 
+/// A certificate's SubjectPublicKeyInfo, DER.
+pub fn cert_spki_der(der: &[u8]) -> Result<Vec<u8>, CaError> {
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(der).map_err(|e| err("parse certificate", e))?;
+    Ok(cert.public_key().raw.to_vec())
+}
+
 /// A certificate's validity window, Unix seconds `(not_before, not_after)`.
 pub fn cert_validity(der: &[u8]) -> Result<(i64, i64), CaError> {
     let (_, cert) =
@@ -455,6 +462,16 @@ fn cli_issue(
             "the CA in ca.pem is not ECDSA P-384; create one with `cluster-tls init`".into(),
         );
     }
+    // Every precondition is checked before any output is written.
+    if cert_spki_der(&ca_der).map_err(|e| e.to_string())? != ca_key.public_key_der() {
+        return Err("ca-key.pem does not match ca.pem (different key pair)".into());
+    }
+    let (ca_not_before, ca_not_after) = cert_validity(&ca_der).map_err(|e| e.to_string())?;
+    if kernel::classify_expiry(now.unix_timestamp(), ca_not_before, ca_not_after, 0)
+        == kernel::ExpiryClass::Expired
+    {
+        return Err("the CA in ca.pem is not valid now (expired or not yet valid)".into());
+    }
     // Re-signing the CA's own parameters yields an issuer with the same
     // subject and key, so issued leaves chain to the on-disk ca.pem.
     let params = CertificateParams::from_ca_cert_pem(&ca_pem)
@@ -466,7 +483,6 @@ fn cli_issue(
         cert: ca_cert,
         key: ca_key,
     };
-    let (_, ca_not_after) = cert_validity(&ca_der).map_err(|e| e.to_string())?;
     let mut not_after = now + time::Duration::days(days);
     if not_after.unix_timestamp() > ca_not_after {
         not_after = OffsetDateTime::from_unix_timestamp(ca_not_after).map_err(|e| e.to_string())?;
@@ -602,5 +618,66 @@ mod tests {
             run_cli(&s(&["init", "--p256"]), now).is_err(),
             "no P-256 option"
         );
+    }
+
+    fn issue_args(ca: &Path, out: &Path) -> Vec<String> {
+        [
+            "issue",
+            "--ca",
+            ca.to_str().unwrap(),
+            "--node",
+            "node-a",
+            "--san",
+            "localhost",
+            "--out",
+            out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect()
+    }
+
+    /// #2629 review: a `ca-key.pem` from another CA must be refused before
+    /// anything is written, not silently re-signed into a different issuer.
+    #[test]
+    fn cli_issue_refuses_mismatched_ca_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = OffsetDateTime::now_utc();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        for d in [&a, &b] {
+            run_cli(
+                &["init".into(), "--out".into(), d.to_str().unwrap().into()],
+                now,
+            )
+            .unwrap();
+        }
+        std::fs::copy(b.join("ca-key.pem"), a.join("ca-key.pem")).unwrap();
+        let out = dir.path().join("node");
+        let e = run_cli(&issue_args(&a, &out), now).unwrap_err();
+        assert!(e.contains("does not match"), "{e}");
+        assert!(!out.join("node-a.pem").exists() && !out.join("node-a-key.pem").exists());
+    }
+
+    /// #2629 review: an expired (or not yet valid) CA must be refused before
+    /// anything is written, never clamp the leaf's expiry into the past.
+    #[test]
+    fn cli_issue_refuses_ca_outside_its_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        let created = OffsetDateTime::now_utc();
+        run_cli(
+            &["init".into(), "--out".into(), ca.to_str().unwrap().into()],
+            created,
+        )
+        .unwrap();
+        let ca_der = CertificateDer::from_pem_file(ca.join("ca.pem")).unwrap();
+        let (nb, na) = cert_validity(&ca_der).unwrap();
+        for at in [na + 60, nb - 86_400] {
+            let now = OffsetDateTime::from_unix_timestamp(at).unwrap();
+            let out = dir.path().join(format!("node-{at}"));
+            let e = run_cli(&issue_args(&ca, &out), now).unwrap_err();
+            assert!(e.contains("not valid"), "{e}");
+            assert!(!out.exists(), "nothing may be written");
+        }
     }
 }

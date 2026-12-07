@@ -442,8 +442,12 @@ mod kani_proofs {
         let c: [u8; P384_SCALAR_LEN] = kani::any();
         if is_valid_p384_scalar(&c) {
             assert!(c != [0u8; P384_SCALAR_LEN]);
-            assert!(c != P384_ORDER);
-            assert!(c[0] <= P384_ORDER[0]);
+            // Full big-endian `c < n`: the first differing byte decides.
+            let mut i = 0;
+            while i < P384_SCALAR_LEN && c[i] == P384_ORDER[i] {
+                i += 1;
+            }
+            assert!(i < P384_SCALAR_LEN && c[i] < P384_ORDER[i]);
         }
         kani::cover!(is_valid_p384_scalar(&c));
     }
