@@ -60,4 +60,6 @@ test('alert job runs after failed build/deploy jobs on main and calls the script
   assert.match(job, /if:\s*\$\{\{\s*always\(\)\s*&&\s*github\.ref == 'refs\/heads\/main'\s*\}\}/);
   assert.match(job, /needs\.build\.result == 'success' && needs\.deploy\.result == 'success'/);
   assert.match(job, /run:\s*scripts\/pages-deploy-alert\.sh/);
+  // Job-level permissions replace the workflow block: checkout needs contents: read.
+  assert.match(job, /permissions:\s*\n\s+contents: read\s*\n\s+issues: write/);
 });
