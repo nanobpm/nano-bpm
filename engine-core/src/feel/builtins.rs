@@ -941,10 +941,20 @@ fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelErr
     if !super::env::bounded() {
         return legacy_sort(args, ctx);
     }
-    let list = want_list(&arg(args, 0), "sort")?;
     // The input is deep-copied into the result whether or not any comparison
-    // runs (a singleton or empty sort makes none): charge that copy (#2390).
-    ctx.budget.charge_copies(list.iter())?;
+    // runs (a singleton or empty sort makes none): borrow the argument, charge
+    // that copy before allocating it, and copy it exactly once (#2390).
+    let list = match args.first() {
+        Some(FeelVal::List(items)) => {
+            ctx.budget.charge_copies(items.iter())?;
+            items.clone()
+        }
+        None | Some(FeelVal::Null) => return want_list(&FeelVal::Null, "sort").map(FeelVal::List),
+        Some(scalar) => {
+            ctx.budget.charge_copy(scalar)?;
+            vec![scalar.clone()]
+        }
+    };
     ctx.budget.charge(sort_scratch(list.len()))?;
     let sorted = match args.get(1) {
         Some(FeelVal::Function(f)) => {
