@@ -293,6 +293,11 @@ test("openDataSource: malformed manifest fails closed under NANOBPM_SQLITE_CONTA
     await mkdir(`${root}/other`);
     const ds = await openDataSource(undefined, { cwd: `${root}/other` });
     ds.close();
+    // A non-ENOENT read error (EISDIR: the manifest path is a directory) also
+    // fails closed rather than walking up to the parent manifest.
+    await mkdir(`${root}/dirproj`);
+    await mkdir(`${root}/dirproj/nano.app.json`);
+    await assertRejects(() => openDataSource(undefined, { cwd: `${root}/dirproj` }));
   } finally {
     if (prev === undefined) delete process.env.NANOBPM_SQLITE_CONTAINED;
     else process.env.NANOBPM_SQLITE_CONTAINED = prev;

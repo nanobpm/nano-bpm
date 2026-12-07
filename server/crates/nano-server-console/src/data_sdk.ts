@@ -271,15 +271,15 @@ export interface WorkerDecl {
   headerKeys?: string[];
 }
 
-/// Walk up from `startDir` to the first directory containing `nano.app.json` and
-/// return that directory (the project root) plus its `data` block. Workers run
-/// with their cwd inside `workers/<name>/`, so the manifest sits above them.
 function isNotFound(e: unknown): boolean {
   const code = (e as { code?: unknown } | null)?.code;
   const name = (e as { name?: unknown } | null)?.name;
   return code === "ENOENT" || code === "ENOTDIR" || name === "NotFound";
 }
 
+/// Walk up from `startDir` to the first directory containing `nano.app.json` and
+/// return that directory (the project root) plus its `data` block. Workers run
+/// with their cwd inside `workers/<name>/`, so the manifest sits above them.
 async function findManifest(startDir: string): Promise<ManifestLocation> {
   let dir = startDir.replace(/\/+$/, "");
   for (let i = 0; i < 12; i++) {
