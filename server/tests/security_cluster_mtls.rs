@@ -15,35 +15,25 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 mod server_guard;
 
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::server_command;
 use nano_server_net::cluster_tls::{ClusterTlsPaths, client_config, rustls};
+use ports::reserve_ports;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 use server_guard::ServerGuard;
 
 const SECRET: &str = "mtls-e2e-cluster-secret";
-
-/// Reserves `N` distinct free ports: every listener stays bound until all
-/// `N` are picked, so two calls cannot hand back the same port.
-fn reserve_ports<const N: usize>() -> [u16; N] {
-    let listeners: Vec<TcpListener> = (0..N)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let mut ports = [0u16; N];
-    for (p, l) in ports.iter_mut().zip(&listeners) {
-        *p = l.local_addr().unwrap().port();
-    }
-    ports
-}
 
 struct Ca {
     cert: Certificate,

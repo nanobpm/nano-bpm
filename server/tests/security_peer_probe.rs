@@ -12,6 +12,8 @@
     reason = "non-production target (integration tests)"
 )]
 
+#[path = "support/ports.rs"]
+mod ports;
 #[allow(dead_code, reason = "shared helpers this harness does not use")]
 mod server_guard;
 #[allow(
@@ -21,27 +23,15 @@ mod server_guard;
 mod support;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use ports::reserve_ports;
 use server_guard::ServerGuard;
 use support::mock_idp::MockIdp;
 
 const SECRET: &str = "peer-probe-cluster-secret-0123456789";
-
-/// Reserves `N` distinct free ports: every listener stays bound until all
-/// `N` are picked, so two calls cannot hand back the same port.
-fn reserve_ports<const N: usize>() -> [u16; N] {
-    let listeners: Vec<TcpListener> = (0..N)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let mut ports = [0u16; N];
-    for (p, l) in ports.iter_mut().zip(&listeners) {
-        *p = l.local_addr().unwrap().port();
-    }
-    ports
-}
 
 /// Sends a raw request; returns `(status, body)`.
 fn request(port: u16, raw: &str) -> Option<(u16, String)> {
