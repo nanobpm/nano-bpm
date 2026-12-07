@@ -890,6 +890,33 @@ test('no workflow or release script disables npm provenance', () => {
   assert.deepEqual(offenders, []);
 });
 
+// Portability (#2403): the script and its fixture tests run on macOS (BSD
+// userland) as well as Linux CI, so GNU-only constructs are banned.
+const GNU_ONLY = [
+  [/\bfind\b[^\n]*-printf\b/, 'find -printf'],
+  [/\bsed\s+(?:-[a-zA-Z]*\s+)*-i(?:\s|$)/, 'sed -i (in-place differs between GNU and BSD)'],
+  [/\breadlink\s+-f\b/, 'readlink -f'],
+  [/\bstat\s+(?:-c|--format)\b/, 'stat -c'],
+  [/\bdate\s+-d\b/, 'date -d'],
+  [/\bgrep\s+(?:-[a-zA-Z]*P|--perl-regexp)\b/, 'grep -P'],
+];
+function gnuOnlyViolations(text) {
+  return text.split('\n').filter((l) => !/^\s*#/.test(l))
+    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
+}
+
+test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'publish-release-assets.sh');
+  assert.deepEqual(gnuOnlyViolations(readFileSync(script, 'utf8')), []);
+});
+
+test('gnuOnlyViolations flags each banned construct and ignores comments', () => {
+  for (const l of ["find . -printf '%f'", 'sed -i s/a/b/ f', 'readlink -f x', 'stat -c %s f', 'date -d now', 'grep -P x f']) {
+    assert.equal(gnuOnlyViolations(l).length, 1, l);
+  }
+  assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
+});
+
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
 // directory. `release/.draft` marks a draft; `release/.state.<name>` overrides
 // an asset's upload state; `release/.nodigest` hides digests (older GitHub);
