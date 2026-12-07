@@ -6435,7 +6435,10 @@ mod limits_tests {
     }
 
     /// The instance's variables as `(scope relative to instance, name, value)`.
-    async fn variables_after_fail(server: &ServerImpl, instance_key: u64) -> Vec<(bool, String, String)> {
+    async fn variables_after_fail(
+        server: &ServerImpl,
+        instance_key: u64,
+    ) -> Vec<(bool, String, String)> {
         for _ in 0..200 {
             let mut vars: Vec<_> = server
                 .store
@@ -6497,7 +6500,9 @@ mod limits_tests {
         let falcon_vars = variables_after_fail(&falcon, falcon_instance).await;
 
         assert!(
-            rest_vars.iter().any(|(_, name, value)| name == "attempt" && value == "3"),
+            rest_vars
+                .iter()
+                .any(|(_, name, value)| name == "attempt" && value == "3"),
             "REST failJob sets its variables: {rest_vars:?}"
         );
         assert_eq!(falcon_vars, rest_vars, "FALCON failJob variables == REST");

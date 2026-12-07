@@ -2613,7 +2613,8 @@ impl Command {
         retry_back_off: i64,
         variables: BTreeMap<String, Value>,
     ) -> Self {
-        let mut command = Self::fail_job_with_backoff(job_key, retries, error_message, retry_back_off);
+        let mut command =
+            Self::fail_job_with_backoff(job_key, retries, error_message, retry_back_off);
         if let Command::FailJob { variables: v, .. } = &mut command {
             *v = variables;
         }

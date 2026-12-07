@@ -18,6 +18,8 @@ mod consumers;
 mod deploy_leader_probe;
 mod error_parity;
 mod falcon;
+#[cfg(test)]
+mod falcon_rest_field_guard;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
@@ -16947,6 +16949,7 @@ impl ServerImpl {
     }
 
     /// Forwards a `failJob` to the peer owning the job.
+    #[allow(clippy::too_many_arguments)]
     async fn forward_fail_job(
         &self,
         node: u32,
@@ -17143,6 +17146,7 @@ impl ServerImpl {
 
     /// Stream-path forward of a `failJob` to the peer owning the job. See
     /// [`forward_complete_job_stream`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn forward_fail_job_stream(
         &self,
         node: u32,
@@ -31081,8 +31085,8 @@ impl ServerImpl {
             0,
             Default::default(),
         )
-            .await
-            .map(|(_, commit)| commit)
+        .await
+        .map(|(_, commit)| commit)
     }
 
     pub(crate) async fn fail_job_for_stream_with_lease(
@@ -61125,7 +61129,14 @@ mod clustered_startup_tests {
                 }
                 "fail" => {
                     node0
-                        .fail_job_for_stream_with_lease(job_key, None, 0, "boom".into(), 0, Default::default())
+                        .fail_job_for_stream_with_lease(
+                            job_key,
+                            None,
+                            0,
+                            "boom".into(),
+                            0,
+                            Default::default(),
+                        )
                         .await
                 }
                 _ => {
