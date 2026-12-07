@@ -59,7 +59,7 @@ A `principal` grant names the provider that authenticated the caller, so the sam
 
 - An unqualified `principal` owner (e.g. `owner-id = "alice"`) is a **startup error** naming the expected form. An OIDC issuer `name` may not contain `:`.
 - The built-in ids (`loopback`, `anonymous`, `metrics`) are reserved: an external identity whose id is one of them (e.g. an OIDC token with `sub = "loopback"`) is **rejected at authentication** (`401`), so it can never pick up the built-in principal's grants.
-- `group` and `tenant` owners are not namespaced.
+- `group` and `tenant` owners are **deliberately not namespaced**: they are organisation-wide labels shared by every provider, so a `group = "admins"` grant applies to any caller whose groups include `admins`, whichever issuer asserted it. A group or tenant claim is therefore only as trustworthy as the least-trusted provider that emits it: configure `groups-claim` only on `[[security.oidc]]` entries you trust to assert your organisation's group names (OIDC sets no tenants; basic users get theirs from the users file) (pinned by `group_and_tenant_grants_are_shared_across_providers`).
 
 ## Implementation
 

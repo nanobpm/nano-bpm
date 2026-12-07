@@ -397,6 +397,43 @@ mod tests {
         assert_eq!(a.authorize(&st, &Action::Work, &job), Decision::Deny);
     }
 
+    /// Group and tenant owners are deliberately shared across providers
+    /// (docs/security/authorizations.md): a group name is an organisation-wide
+    /// label, so the same `admins` group asserted by two issuers is one group.
+    /// Operators who do not trust an issuer's group claim must not configure
+    /// `groups-claim` for it. This pins that choice so a change is deliberate.
+    #[test]
+    fn group_and_tenant_grants_are_shared_across_providers() {
+        let a = GrantsAuthorizer::new(&section(
+            false,
+            vec![
+                grant(
+                    OwnerType::Group,
+                    "admins",
+                    ResourceType::Job,
+                    &[],
+                    &[Action::Work],
+                ),
+                grant(
+                    OwnerType::Tenant,
+                    "acme",
+                    ResourceType::Job,
+                    &[],
+                    &[Action::Read],
+                ),
+            ],
+        ));
+        let job = res(ResourceType::Job, None, None);
+        for issuer in ["corp", "partner"] {
+            let mut p = Principal::new("bob", PrincipalKind::User, "oidc")
+                .with_namespace(format!("oidc:{issuer}"));
+            p.groups = vec!["admins".into()];
+            p.tenants = vec!["acme".into()];
+            assert_eq!(a.authorize(&p, &Action::Work, &job), Decision::Allow);
+            assert_eq!(a.authorize(&p, &Action::Read, &job), Decision::Allow);
+        }
+    }
+
     /// A `loopback` grant reaches only the built-in loopback principal, never
     /// an external identity whose raw id is `loopback`.
     #[test]
