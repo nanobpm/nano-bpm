@@ -39,6 +39,8 @@ tracing = "0.1"
 toml = "0.8"
 
 [dev-dependencies]
+# `ws`: the public-TLS end-to-end test upgrades a WebSocket over `wss://`.
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

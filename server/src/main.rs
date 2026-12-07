@@ -40441,8 +40441,15 @@ async fn main() {
     #[cfg(feature = "console")]
     nano_server_console::workers::set_gateway_port(local_port);
 
+    let public_tls = security_config.public_tls.clone();
+    let scheme = if public_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     tracing::info!(
-        "NanoBPM gateway REST stub server listening on http://{addr}{}",
+        tls = public_tls.is_some(),
+        "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
         nanobpm_gateway_rest::BASE_PATH
     );
 
@@ -40452,7 +40459,7 @@ async fn main() {
     // self-contained distribution.
     #[cfg(feature = "console")]
     {
-        let base = format!("http://127.0.0.1:{local_port}");
+        let base = format!("{scheme}://127.0.0.1:{local_port}");
         println!("\nNano BPM is up:");
         println!("  Landing page   {base}/");
         println!("  Why Nano BPM   {base}/features");
@@ -40511,17 +40518,44 @@ async fn main() {
         }
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
-    )]
-    axum::serve(
-        NoDelayListener(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("server error");
+    match public_tls {
+        // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
+        // on this one port. Loopback clients that dial plaintext (in-process
+        // workers, trigger drivers, console proxies) are still served.
+        Some(tls) => {
+            #[allow(
+                clippy::expect_used,
+                reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+            )]
+            let tls_listener =
+                nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
+                    .expect("public TLS listener");
+            #[allow(
+                clippy::expect_used,
+                reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+            )]
+            axum::serve(
+                tls_listener,
+                app.into_make_service_with_connect_info::<PeerAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .expect("server error");
+        }
+        None => {
+            #[allow(
+                clippy::expect_used,
+                reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+            )]
+            axum::serve(
+                NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<PeerAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .expect("server error");
+        }
+    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,

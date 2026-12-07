@@ -13,6 +13,7 @@
 //! [`Connected`]: axum::extract::connect_info::Connected
 
 pub mod cluster_tls;
+pub mod public_tls;
 pub mod remote_auth;
 pub mod secret;
 pub mod security;
@@ -72,6 +73,18 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDe
     for PeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelayListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
+/// `ConnectInfo<PeerAddr>` for the public listener when native TLS is on
+/// (issue #2627).
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, cluster_tls::TlsListener>,
+    > for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, cluster_tls::TlsListener>) -> Self {
         PeerAddr(*stream.remote_addr())
     }
 }

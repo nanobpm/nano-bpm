@@ -43,9 +43,9 @@ pub const CLUSTER_TLS_CA_ENV: &str = "NANOBPMN_CLUSTER_TLS_CA";
 
 /// A TLS handshake that has not finished within this bound is dropped, so a
 /// silent client cannot hold a handshake slot forever.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent in-progress handshakes on the internal listener.
-const MAX_CONCURRENT_HANDSHAKES: usize = 256;
+pub(crate) const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 
 /// Why the cluster TLS configuration could not be loaded.
 #[derive(Debug)]
@@ -191,14 +191,7 @@ impl ClusterTlsPaths {
         let Some(ca) = &self.ca else {
             return Ok(None);
         };
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in load_certs(ca)? {
-            roots.add(cert).map_err(|e| ClusterTlsError::Pem {
-                path: ca.clone(),
-                detail: e.to_string(),
-            })?;
-        }
-        Ok(Some(roots))
+        load_roots(ca).map(Some)
     }
 }
 
@@ -208,7 +201,7 @@ fn provider(mode: nano_tls::PqMode) -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(nano_tls::provider_for(mode))
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
+pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
     let certs = CertificateDer::pem_file_iter(path)
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())
         .map_err(|e| ClusterTlsError::Pem {
@@ -224,7 +217,7 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsErr
     Ok(certs)
 }
 
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterTlsError> {
+pub(crate) fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterTlsError> {
     PrivateKeyDer::from_pem_file(path).map_err(|e| ClusterTlsError::Pem {
         path: path.to_path_buf(),
         detail: e.to_string(),
@@ -269,25 +262,62 @@ pub fn server_config_with_mode(
         }
         return Ok(None);
     };
-    let builder = rustls::ServerConfig::builder_with_provider(provider(mode))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-    let builder = match paths.ca_roots()? {
-        Some(roots) => {
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider(mode),
-            )
-            .build()
-            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-            builder.with_client_cert_verifier(verifier)
-        }
-        None => builder.with_no_client_auth(),
-    };
+    let builder = server_builder(mode, paths.ca_roots()?, true)?;
     let config = builder
         .with_single_cert(certs, key)
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
     Ok(Some(Arc::new(config)))
+}
+
+/// THE single server-side rustls builder (issue #2627): the cluster listener
+/// and the public client listener ([`crate::public_tls`]) both start here, so
+/// the post-quantum key-exchange policy (`NANOBPMN_TLS_PQ`, #2451) and the
+/// P-256 denial (#2581) come from one place and cannot drift apart.
+///
+/// `client_roots` turns on client-certificate verification against those
+/// roots; `client_cert_required = false` makes it optional (an anonymous
+/// client is accepted, a presented certificate must still verify).
+pub(crate) fn server_builder(
+    mode: nano_tls::PqMode,
+    client_roots: Option<rustls::RootCertStore>,
+    client_cert_required: bool,
+) -> Result<
+    rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
+    ClusterTlsError,
+> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider(mode))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    Ok(match client_roots {
+        Some(roots) => {
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(mode),
+            );
+            let verifier = if client_cert_required {
+                verifier
+            } else {
+                verifier.allow_unauthenticated()
+            };
+            let verifier = verifier
+                .build()
+                .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    })
+}
+
+/// Loads every certificate of a PEM CA bundle into a root store.
+pub(crate) fn load_roots(path: &Path) -> Result<rustls::RootCertStore, ClusterTlsError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in load_certs(path)? {
+        roots.add(cert).map_err(|e| ClusterTlsError::Pem {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    }
+    Ok(roots)
 }
 
 /// The peer uplink's TLS configuration for dialling `wss://` peers. Trusts the
@@ -323,6 +353,110 @@ pub fn client_config_with_mode(
     Ok(Arc::new(config))
 }
 
+/// The first byte of every TLS connection: a handshake record (RFC 8446 §5.1).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// A connection a [`TlsListener`] hands to axum: TLS-terminated, or (only on a
+/// listener built with [`TlsListener::with_loopback_plaintext`], and only from
+/// a loopback peer) plaintext.
+pub enum ServedStream {
+    Tls(Box<TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl ServedStream {
+    /// The verified client certificate chain, when the client presented one.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        match self {
+            Self::Tls(tls) => tls.get_ref().1.peer_certificates(),
+            Self::Plain(_) => None,
+        }
+    }
+
+    /// Whether the connection is TLS-terminated.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+}
+
+impl tokio::io::AsyncRead for ServedStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for ServedStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.is_write_vectored(),
+            Self::Plain(s) => s.is_write_vectored(),
+        }
+    }
+}
+
+/// Whether a connection whose first byte is `first` (from `peer`) is served:
+/// as TLS (`Some(true)`), as plaintext (`Some(false)`), or dropped (`None`).
+/// Plaintext is only ever admitted from a loopback peer, and only when the
+/// listener opted in. The single classification rule of [`TlsListener`].
+pub fn classify_first_byte(first: u8, peer: SocketAddr, loopback_plaintext: bool) -> Option<bool> {
+    if first == TLS_HANDSHAKE_RECORD {
+        Some(true)
+    } else if loopback_plaintext && peer.ip().is_loopback() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// An [`axum::serve::Listener`] that terminates TLS on every accepted
 /// connection (with `TCP_NODELAY`, like [`crate::NoDelayListener`]).
 ///
@@ -331,7 +465,7 @@ pub fn client_config_with_mode(
 /// example, a client certificate from another CA) drops the connection before
 /// any HTTP is read.
 pub struct TlsListener {
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    rx: mpsc::Receiver<(ServedStream, SocketAddr)>,
     local_addr: SocketAddr,
     acceptor_task: tokio::task::AbortHandle,
 }
@@ -340,6 +474,26 @@ impl TlsListener {
     /// Wraps `listener`, terminating TLS with `config`. Must be called inside a
     /// tokio runtime.
     pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
+        Self::build(listener, config, false)
+    }
+
+    /// Like [`Self::new`], but a connection from a loopback peer that does not
+    /// open with a TLS handshake is served as plaintext on the same port
+    /// (issue #2627: in-process workers, trigger drivers and console proxies
+    /// dial `http://127.0.0.1:<port>`). Any other non-TLS connection is
+    /// dropped before HTTP is read.
+    pub fn with_loopback_plaintext(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        Self::build(listener, config, true)
+    }
+
+    fn build(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        loopback_plaintext: bool,
+    ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let (tx, rx) = mpsc::channel(64);
@@ -361,10 +515,24 @@ impl TlsListener {
                 let conn_tx = tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Ok(Ok(tls)) =
-                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-                    {
-                        let _ = conn_tx.send((tls, addr)).await;
+                    let served = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        let mut first = [0u8; 1];
+                        match stream.peek(&mut first).await {
+                            Ok(1) => {}
+                            _ => return None,
+                        }
+                        match classify_first_byte(first[0], addr, loopback_plaintext)? {
+                            true => acceptor
+                                .accept(stream)
+                                .await
+                                .ok()
+                                .map(|tls| ServedStream::Tls(Box::new(tls))),
+                            false => Some(ServedStream::Plain(stream)),
+                        }
+                    })
+                    .await;
+                    if let Ok(Some(served)) = served {
+                        let _ = conn_tx.send((served, addr)).await;
                     }
                 });
                 if tx.is_closed() {
@@ -388,7 +556,7 @@ impl Drop for TlsListener {
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = ServedStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
