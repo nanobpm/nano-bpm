@@ -74,7 +74,7 @@ audiences = ["nanobpm"]
 client-id-claim = "azp"
 groups-claim = "groups"
 username-claim = "sub"
-prefer-username-claim = true               # prefer `preferred_username` over username-claim
+prefer-username-claim = true               # prefer username-claim (`sub` here) over client-id-claim
 jwks-uri = "https://idp.example.com/jwks"  # optional; default from discovery
 additional-jwks-uris = []
 
