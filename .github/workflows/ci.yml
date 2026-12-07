@@ -251,6 +251,11 @@ jobs:
               - 'console/scripts/**'
               - 'console/package.json'
               - 'console/package-lock.json'
+              # console's `file:` deps (console/package.json) are build inputs.
+              - 'spec-app/**'
+              - 'process-explorer/**'
+              # engine-wasm/scripts/stamp-pkg.mjs stamps the version from it.
+              - 'server/Cargo.toml'
               - 'engine-wasm/**'
               - 'engine-core/**'
               - '.github/actions/engine-wasm-pkg/**'

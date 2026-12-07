@@ -299,6 +299,29 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
       trigger.includes(input),
       `pages.yml push.paths must cover ${input}`,
     );
+  // Transitive class: every `file:` dep of console/package.json is
+  // installed into the build, so its whole directory is an input.
+  const consolePkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  for (const deps of [
+    consolePkg.dependencies,
+    consolePkg.devDependencies,
+    consolePkg.optionalDependencies,
+  ])
+    for (const spec of Object.values(deps ?? {})) {
+      const m = /^(?:file|link):\.\.\/([^/]+)/.exec(String(spec));
+      if (m)
+        assert.ok(
+          trigger.includes(`${m[1]}/**`),
+          `pages.yml push.paths must cover console file: dep ${m[1]}/**`,
+        );
+    }
+  // engine-wasm/scripts/stamp-pkg.mjs derives the pkg version from it.
+  assert.ok(
+    trigger.includes("server/Cargo.toml"),
+    "pages.yml push.paths must cover server/Cargo.toml",
+  );
   // Transitive class: every crate engine-wasm path-depends on (and, through
   // them, their own path deps) is compiled into the wasm the site serves.
   const crates = new Set();
