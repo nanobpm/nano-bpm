@@ -81,15 +81,20 @@ pub fn is_configured(section: &ServerTlsSection) -> bool {
 }
 
 /// The effective settings: the config file's `[server.tls]` when it sets
-/// anything, else the environment.
-pub fn effective(file: &ServerTlsSection, env: ServerTlsSection) -> ServerTlsSection {
+/// anything, else the environment. An invalid environment only fails when it
+/// would actually be used: once `[server.tls]` is set the env is ignored, so
+/// its parse error is ignored too (with the same warning).
+pub fn effective(
+    file: &ServerTlsSection,
+    env: Result<ServerTlsSection, ConfigError>,
+) -> Result<ServerTlsSection, ConfigError> {
     if is_configured(file) {
-        if is_configured(&env) {
+        if env.as_ref().map_or(true, is_configured) {
             tracing::warn!(
                 "`[server.tls]` is configured; the NANOBPMN_TLS_* environment variables are ignored"
             );
         }
-        file.clone()
+        Ok(file.clone())
     } else {
         env
     }
@@ -296,8 +301,18 @@ mod tests {
             key: Some("/e.key".into()),
             ..Default::default()
         };
-        assert_eq!(effective(&file, env.clone()), file);
-        assert_eq!(effective(&ServerTlsSection::default(), env.clone()), env);
+        assert_eq!(effective(&file, Ok(env.clone())).unwrap(), file);
+        assert_eq!(
+            effective(&ServerTlsSection::default(), Ok(env.clone())).unwrap(),
+            env
+        );
+        // An invalid env is ignored when the file section wins, and fatal
+        // only when the env would be used.
+        let bad = from_lookup(|n| (n == TLS_CLIENT_AUTH_ENV).then(|| "bogus".to_string()));
+        assert!(bad.is_err());
+        assert_eq!(effective(&file, bad).unwrap(), file);
+        let bad = from_lookup(|n| (n == TLS_CLIENT_AUTH_ENV).then(|| "bogus".to_string()));
+        assert!(effective(&ServerTlsSection::default(), bad).is_err());
     }
 
     #[test]

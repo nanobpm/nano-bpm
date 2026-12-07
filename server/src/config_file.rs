@@ -217,7 +217,7 @@ pub fn build_public_tls(
     files: &WatchedFileFactory,
 ) -> Result<Option<Arc<nano_server_net::public_tls::ServerConfigTls>>, ConfigError> {
     use nano_server_net::public_tls;
-    let section = public_tls::effective(&file.server.tls, public_tls::from_lookup(env)?);
+    let section = public_tls::effective(&file.server.tls, public_tls::from_lookup(env))?;
     public_tls::server_config(&section, files)
 }
 

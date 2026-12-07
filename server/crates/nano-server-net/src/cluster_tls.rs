@@ -446,11 +446,12 @@ impl tokio::io::AsyncWrite for ServedStream {
 /// Whether a connection whose first byte is `first` (from `peer`) is served:
 /// as TLS (`Some(true)`), as plaintext (`Some(false)`), or dropped (`None`).
 /// Plaintext is only ever admitted from a loopback peer, and only when the
-/// listener opted in. The single classification rule of [`TlsListener`].
+/// listener opted in. An IPv4-mapped IPv6 peer (`::ffff:127.0.0.1`, how a
+/// dual-stack `::` listener sees IPv4 loopback) counts as loopback. The single classification rule of [`TlsListener`].
 pub fn classify_first_byte(first: u8, peer: SocketAddr, loopback_plaintext: bool) -> Option<bool> {
     if first == TLS_HANDSHAKE_RECORD {
         Some(true)
-    } else if loopback_plaintext && peer.ip().is_loopback() {
+    } else if loopback_plaintext && peer.ip().to_canonical().is_loopback() {
         Some(false)
     } else {
         None

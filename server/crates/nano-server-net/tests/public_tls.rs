@@ -220,6 +220,14 @@ fn non_loopback_plaintext_is_dropped() {
     assert_eq!(classify_first_byte(b'G', remote, true), None);
     assert_eq!(classify_first_byte(b'G', local, true), Some(false));
     assert_eq!(classify_first_byte(b'G', local, false), None);
+    // Dual-stack `::` listener: IPv6 and IPv4-mapped loopback are loopback,
+    // a mapped non-loopback address is not.
+    for addr in ["[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
+        let peer: SocketAddr = addr.parse().unwrap();
+        assert_eq!(classify_first_byte(b'G', peer, true), Some(false), "{addr}");
+    }
+    let mapped_remote: SocketAddr = "[::ffff:203.0.113.7]:5000".parse().unwrap();
+    assert_eq!(classify_first_byte(b'G', mapped_remote, true), None);
 }
 
 /// The public listener's key-exchange groups are derived from the same
