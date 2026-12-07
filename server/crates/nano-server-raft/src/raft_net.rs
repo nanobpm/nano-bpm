@@ -902,8 +902,8 @@ impl RaftTransport for PeerTransport {
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
-        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_EVENT_GATEWAY_RUNTIME,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
+        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -1019,6 +1019,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 // ships to a peer that does not advertise staging.
                 // #2423: a marker-published staged batch needs the commit
                 // marker, which a staging-only replica cannot decode.
+                // #2420: a fragment-carrying batch needs fragment
+                // reassembly, which a marker-only replica would skip.
+                Command::InstallDeployment {
+                    fragment: Some(_), ..
+                } => FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
                 Command::InstallDeployment { stage, .. } if stage.is_marked() => {
                     FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER
                 }
@@ -1420,6 +1425,7 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::InstallDeployment {
                     events: Vec::new(),
                     stage,
+                    fragment: None,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
                 "{stage:?}"
@@ -1430,6 +1436,7 @@ mod codec_tests {
                 required_features_for(&req(vec![entry(Command::InstallDeployment {
                     events: Vec::new(),
                     stage: marked,
+                    fragment: None,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER],
                 "{marked:?}"
@@ -1439,8 +1446,22 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::InstallDeployment {
                 events: Vec::new(),
                 stage: nanobpmn_engine_core::InstallStage::Publish,
+                fragment: None,
             })]))
             .is_empty()
+        );
+        // #2420: a fragment-carrying batch never ships to a peer that does
+        // not reassemble fragments.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+                fragment: Some(nanobpmn_engine_core::InstallFragment {
+                    bytes: "{".to_string(),
+                    last: false,
+                }),
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
         );
         // The partition-0 staging latch never ships to a pre-staging peer.
         assert_eq!(

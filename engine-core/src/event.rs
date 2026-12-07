@@ -1518,6 +1518,17 @@ pub enum Event {
     /// Additive, replay-safe new variant.
     DeploymentInstallCommitted { unit: u64, seq: u64 },
 
+    /// A leading fragment of one deployment record's serialized JSON, staged
+    /// under `unit` at position `seq` (#2420,
+    /// [`crate::InstallFragment`]): appended to the staging buffer's pending
+    /// fragment, which the record's last fragment completes and stages as an
+    /// ordinary [`Event::DeploymentInstallStaged`] record. While a fragment
+    /// is pending the unit cannot commit, so it is never published with a
+    /// partial record. Only a marker-published unit (#2423) carries
+    /// fragments. Partition-level; names no key. Additive, replay-safe new
+    /// variant.
+    DeploymentInstallFragmentStaged { unit: u64, seq: u64, bytes: String },
+
     /// The deployment partition recorded that this cluster crossed the
     /// staged-deployment-install upgrade boundary (#2387, proposed by
     /// [`crate::Command::ActivateDeploymentInstallStaging`]). One-way latch,
@@ -3109,6 +3120,7 @@ impl Event {
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}
             | Event::DeploymentInstallCommitted { .. }
+            | Event::DeploymentInstallFragmentStaged { .. }
             | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
@@ -4439,4 +4451,19 @@ mod event_decode_tests {
             other => panic!("expected UnknownVariant, got {other:?}"),
         }
     }
+}
+
+/// Reassemble one deployment record from its install fragments (#2420,
+/// [`crate::InstallFragment`]). `None` when the bytes are not one
+/// deployment record (or the build cannot decode JSON at all, so it could
+/// never have received a fragment).
+pub(crate) fn decode_install_fragment_record(whole: &str) -> Option<Event> {
+    // No `not(serde)` twin (the clippy matrix lints engine-core with serde
+    // only): without serde the statement is compiled out and this is `None`.
+    #[cfg(feature = "serde")]
+    if let Ok(event) = decode_event_json(whole) {
+        return Some(event).filter(Event::is_deployment);
+    }
+    let _ = whole;
+    None
 }

@@ -282,6 +282,11 @@ pub const ENTRY_VERSION_STAGED_INSTALL: u32 = 3;
 /// replica predating the durable commit marker cannot publish the unit, so
 /// it rejects the entry (unknown version) instead of diverging.
 pub const ENTRY_VERSION_MARKED_INSTALL: u32 = 4;
+/// The entry format carrying a [`Command::InstallDeployment`] batch with a
+/// record FRAGMENT (#2420). A replica predating fragmentation would drop the
+/// fragment and stage an empty batch, so it rejects the entry (unknown
+/// version) instead of diverging.
+pub const ENTRY_VERSION_FRAGMENT_INSTALL: u32 = 5;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -296,6 +301,9 @@ fn is_legacy_entry_version(version: &u32) -> bool {
 /// one, so the two cannot drift.
 pub fn entry_version_for(command: &Command) -> u32 {
     match command {
+        Command::InstallDeployment {
+            fragment: Some(_), ..
+        } => ENTRY_VERSION_FRAGMENT_INSTALL,
         Command::InstallDeployment { stage, .. } if stage.is_marked() => {
             ENTRY_VERSION_MARKED_INSTALL
         }
@@ -592,7 +600,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.entry_version != expected {
             return Err(format!(
                 "replicated entry version {} does not match its `{}` command (expected {expected}; \
-                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_STAGED_INSTALL})",
+                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_FRAGMENT_INSTALL})",
                 wire.entry_version,
                 command.kind()
             ));
@@ -3921,6 +3929,9 @@ pub fn replicated_command_limit_bytes() -> u64 {
 pub struct InstallBatch {
     pub events: Vec<nanobpmn_engine_core::Event>,
     pub stage: nanobpmn_engine_core::InstallStage,
+    /// A slice of one near-limit record's JSON (#2420), carried instead of
+    /// whole records.
+    pub fragment: Option<nanobpmn_engine_core::InstallFragment>,
 }
 
 impl InstallBatch {
@@ -3929,6 +3940,7 @@ impl InstallBatch {
         Command::InstallDeployment {
             events: self.events.clone(),
             stage: self.stage,
+            fragment: self.fragment.clone(),
         }
     }
 }
@@ -3964,7 +3976,7 @@ pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<InstallBatch> {
-    chunk_install_deployment_for(events, limit, true, false)
+    chunk_install_deployment_for(events, limit, true, false, false)
 }
 
 /// [`chunk_install_deployment`] on either side of the staging upgrade
@@ -3986,13 +3998,25 @@ pub fn chunk_install_deployment(
 /// so the unit is not bounded by one atomic journal frame. Below it the
 /// legacy (re-emitting) staged family is proposed. The cut is identical;
 /// [`staged_install_envelope_bytes`] measures both families.
+///
+/// `fragments` (#2420, only meaningful with `staging` and `marker`) is
+/// `true` once every member advertises
+/// [`FEATURE_DEPLOYMENT_INSTALL_FRAGMENT`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT):
+/// a staged record too large for a staged batch on its own (it fits a
+/// `Publish` batch, whose envelope is narrower, but not the staged one) is
+/// cut into [`InstallFragment`](nanobpmn_engine_core::InstallFragment)s of
+/// its serialized JSON across consecutive batches of its unit, which the
+/// partition reassembles before staging it. The unit still publishes only
+/// through its marker, so no partial record or unit is ever visible.
 pub fn chunk_install_deployment_for(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
     staging: bool,
     marker: bool,
+    fragments: bool,
 ) -> Vec<InstallBatch> {
-    let mut batches = chunk_install_deployment_staged(events, limit);
+    let fragments = staging && marker && fragments;
+    let mut batches = chunk_install_deployment_staged(events, limit, fragments);
     for batch in &mut batches {
         batch.stage = if staging {
             batch.stage.with_marker(marker)
@@ -4006,6 +4030,7 @@ pub fn chunk_install_deployment_for(
 fn chunk_install_deployment_staged(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
+    fragments: bool,
 ) -> Vec<InstallBatch> {
     use nanobpmn_engine_core::InstallStage;
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
@@ -4069,6 +4094,7 @@ fn chunk_install_deployment_staged(
     let publish = |events: Vec<nanobpmn_engine_core::Event>| InstallBatch {
         events,
         stage: InstallStage::Publish,
+        fragment: None,
     };
     let mut current = Vec::new();
     let (mut exact, mut approx) = (env_exact, env_approx);
@@ -4103,6 +4129,7 @@ fn chunk_install_deployment_staged(
                 Command::InstallDeployment {
                     events: records.clone(),
                     stage: InstallStage::Publish,
+                    fragment: None,
                 },
                 u64::MAX,
             );
@@ -4121,12 +4148,40 @@ fn chunk_install_deployment_staged(
         let unit = install_unit_id(install_attempt_nonce(), &group);
         let (mut sx, mut sa) = staged_env;
         for (event, e_exact, e_approx) in group {
+            // A record too large for a staged batch on its own (#2420): its
+            // JSON rides in fragments on batches of their own.
+            let alone_over = staged_env.0.saturating_add(e_exact) > limit
+                || staged_env.1.saturating_add(e_approx) > limit;
+            let pieces = if fragments && alone_over {
+                install_fragments(&event, limit)
+            } else {
+                None
+            };
+            if let Some(pieces) = pieces {
+                if !current.is_empty() {
+                    batches.push(InstallBatch {
+                        events: std::mem::take(&mut current),
+                        stage: InstallStage::Continue { unit, seq: 0 },
+                        fragment: None,
+                    });
+                }
+                for fragment in pieces {
+                    batches.push(InstallBatch {
+                        events: Vec::new(),
+                        stage: InstallStage::Continue { unit, seq: 0 },
+                        fragment: Some(fragment),
+                    });
+                }
+                (sx, sa) = staged_env;
+                continue;
+            }
             let over = sx.saturating_add(e_exact) > limit || sa.saturating_add(e_approx) > limit;
             if !current.is_empty() && over {
                 batches.push(InstallBatch {
                     events: std::mem::take(&mut current),
                     // Renumbered below, once the run's length is known.
                     stage: InstallStage::Continue { unit, seq: 0 },
+                    fragment: None,
                 });
                 (sx, sa) = staged_env;
             }
@@ -4134,10 +4189,17 @@ fn chunk_install_deployment_staged(
             sa = sa.saturating_add(e_approx);
             current.push(event);
         }
-        batches.push(InstallBatch {
-            events: std::mem::take(&mut current),
-            stage: InstallStage::Commit { unit, seq: 0 },
-        });
+        // A fragment never rides the commit (the partition refuses it), so
+        // a run ending in one commits through an empty batch.
+        let ends_in_fragment =
+            batches.last().is_some_and(|b| b.fragment.is_some()) && batches.len() > first;
+        if !current.is_empty() || ends_in_fragment || batches.len() == first {
+            batches.push(InstallBatch {
+                events: std::mem::take(&mut current),
+                stage: InstallStage::Commit { unit, seq: 0 },
+                fragment: None,
+            });
+        }
         (exact, approx) = (env_exact, env_approx);
         let staged = batches.get_mut(first..).unwrap_or_default();
         if let [only] = staged {
@@ -4164,6 +4226,76 @@ fn chunk_install_deployment_staged(
         batches.push(publish(current));
     }
     batches
+}
+
+/// Cuts one near-limit record's serialized JSON into the
+/// [`InstallFragment`](nanobpmn_engine_core::InstallFragment)s of a staged
+/// run (#2420), each sized so its batch — at the widest marker-published
+/// envelope, in BOTH admission measures (the exact serialized length, with
+/// the fragment's JSON escaping, and `approx_bytes`) — fits `limit`. Cuts
+/// fall on char boundaries, so every fragment is a valid string; the last
+/// one is flagged. `None` when not even a one-char fragment fits.
+fn install_fragments(
+    event: &nanobpmn_engine_core::Event,
+    limit: u64,
+) -> Option<Vec<nanobpmn_engine_core::InstallFragment>> {
+    use nanobpmn_engine_core::{InstallFragment, InstallStage};
+    let json = serde_json::to_string(event).ok()?;
+    let empty = ReplicatedCommand::new(
+        Command::InstallDeployment {
+            events: Vec::new(),
+            stage: InstallStage::MarkedContinue {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+            fragment: Some(InstallFragment {
+                bytes: String::new(),
+                last: true,
+            }),
+        },
+        u64::MAX,
+    );
+    let (env_exact, env_approx) = (serialized_len(&empty), empty.approx_bytes());
+    let budget_exact = limit.checked_sub(env_exact)?;
+    let budget_approx = limit.checked_sub(env_approx)?;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let (mut exact, mut raw) = (0u64, 0u64);
+    for (i, c) in json.char_indices() {
+        let c_exact = json_escaped_len(c);
+        let c_raw = c.len_utf8() as u64;
+        if exact.saturating_add(c_exact) > budget_exact || raw.saturating_add(c_raw) > budget_approx
+        {
+            if i == start {
+                return None;
+            }
+            pieces.push(InstallFragment {
+                bytes: json.get(start..i)?.to_string(),
+                last: false,
+            });
+            start = i;
+            (exact, raw) = (0, 0);
+            if c_exact > budget_exact || c_raw > budget_approx {
+                return None;
+            }
+        }
+        exact = exact.saturating_add(c_exact);
+        raw = raw.saturating_add(c_raw);
+    }
+    pieces.push(InstallFragment {
+        bytes: json.get(start..)?.to_string(),
+        last: true,
+    });
+    Some(pieces)
+}
+
+/// The length of `c` inside a JSON string as `serde_json` writes it.
+fn json_escaped_len(c: char) -> u64 {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8() as u64,
+    }
 }
 
 /// A fresh nonce for one staging ATTEMPT (#2387): two reconciler runs of an
@@ -4253,6 +4385,7 @@ fn install_envelope_bytes(stage: nanobpmn_engine_core::InstallStage) -> (u64, u6
         Command::InstallDeployment {
             events: Vec::new(),
             stage,
+            fragment: None,
         },
         u64::MAX,
     );
@@ -4292,6 +4425,7 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     let approx = Command::InstallDeployment {
         events: vec![event.clone()],
         stage: nanobpmn_engine_core::InstallStage::Publish,
+        fragment: None,
     }
     .approx_bytes();
     (exact, approx)
@@ -4340,6 +4474,7 @@ pub fn oversized_install_record(
         Command::InstallDeployment {
             events: records,
             stage: nanobpmn_engine_core::InstallStage::Publish,
+            fragment: None,
         },
         u64::MAX,
     );
@@ -6486,6 +6621,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: Vec::new(),
                     stage,
+                    fragment: None,
                 },
                 0,
             )
@@ -6721,6 +6857,120 @@ mod tests {
         }
     }
 
+    /// #2420 near-limit regression: a legacy (already committed) deployment
+    /// whose records each fit a `Publish` batch but not the wider staged
+    /// envelope could not be staged at all — the staged batch carrying the
+    /// record alone was over the limit, so admission refused it and the
+    /// reconciler could never install the deployment. With fragmentation
+    /// every batch is admitted, for every limit from the record's `Publish`
+    /// bound up past its staged bound (the defect class: any record in the
+    /// gap), and the unit still publishes whole, only on its marker.
+    #[test]
+    fn a_near_limit_record_is_fragmented_across_admitted_staged_batches() {
+        use nanobpmn_engine_core::{Event as E, InstallStage as S};
+        let process = |pdk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: 7,
+            process_definition_key: pdk,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}\"\\{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let legacy = vec![process(71, "near-a"), process(72, "near-b")];
+        let need = |stage: S| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: legacy[..1].to_vec(),
+                    stage,
+                    fragment: None,
+                },
+                u64::MAX,
+            ))
+        };
+        let publish_need = need(S::Publish);
+        let staged_need = need(S::MarkedContinue {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        });
+        assert!(staged_need > publish_need);
+        let admits = |batch: &InstallBatch, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(batch.command(), u64::MAX);
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        // Without fragmentation the record cannot be staged in the gap: the
+        // defect this fixes.
+        let stuck = chunk_install_deployment_for(legacy.clone(), publish_need, true, true, false);
+        assert!(stuck.iter().any(|b| !admits(b, publish_need)));
+        for limit in [
+            publish_need,
+            publish_need + 1,
+            staged_need - 1,
+            staged_need + 40,
+        ] {
+            let batches = chunk_install_deployment_for(legacy.clone(), limit, true, true, true);
+            assert!(
+                batches.iter().all(|b| admits(b, limit)),
+                "limit {limit}: every batch is admitted"
+            );
+            assert!(batches.iter().all(|b| b.stage.is_marked()));
+            // Wherever the unfragmented cut would be refused, the record is
+            // fragmented instead (the chunker sizes the staged envelope
+            // conservatively, so it may also split just below the edge).
+            let unfragmented =
+                chunk_install_deployment_for(legacy.clone(), limit, true, true, false);
+            if unfragmented.iter().any(|b| !admits(b, limit)) {
+                assert!(
+                    batches.iter().any(|b| b.fragment.is_some()),
+                    "limit {limit}: the near-limit record is fragmented"
+                );
+            }
+            for batch in &batches {
+                let item = ReplicatedCommand::new(batch.command(), 1);
+                let want = if batch.fragment.is_some() {
+                    ENTRY_VERSION_FRAGMENT_INSTALL
+                } else {
+                    ENTRY_VERSION_MARKED_INSTALL
+                };
+                assert_eq!(item.entry_version, want);
+                let wire = serde_json::to_string(&item).unwrap();
+                let decoded: ReplicatedCommand = serde_json::from_str(&wire).unwrap();
+                assert_eq!(decoded.command, batch.command());
+            }
+            // Applied in order, nothing is visible before the marker, and
+            // the marker publishes exactly the legacy deployment.
+            let mut engine = nanobpmn_engine_core::Engine::with_partition(1);
+            let last = batches.len() - 1;
+            for (i, batch) in batches.iter().enumerate() {
+                let out = engine.apply_command(batch.command()).unwrap();
+                assert!(!out.is_empty(), "limit {limit}: batch {i} was refused");
+                let visible = [71u64, 72]
+                    .iter()
+                    .filter(|k| engine.state().process_versions.contains_key(k))
+                    .count();
+                assert_eq!(visible, if i == last { 2 } else { 0 }, "batch {i}");
+            }
+            let mut whole = nanobpmn_engine_core::Engine::with_partition(1);
+            whole
+                .apply_command(Command::InstallDeployment {
+                    events: legacy.clone(),
+                    stage: S::Publish,
+                    fragment: None,
+                })
+                .unwrap();
+            assert_eq!(engine.state().processes, whole.state().processes);
+        }
+        // Below the marker boundary fragments are never proposed.
+        for (staging, marker) in [(false, true), (true, false)] {
+            let batches =
+                chunk_install_deployment_for(legacy.clone(), publish_need, staging, marker, true);
+            assert!(batches.iter().all(|b| b.fragment.is_none()));
+        }
+    }
+
     #[test]
     fn install_deployment_batches_each_fit_the_admission_limit() {
         let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
@@ -6742,6 +6992,7 @@ mod tests {
             Command::InstallDeployment {
                 events: events.clone(),
                 stage: Default::default(),
+                fragment: None,
             },
             0,
         );
@@ -6826,6 +7077,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -6904,6 +7156,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -6981,6 +7234,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: evs,
                     stage: S::Publish,
+                    fragment: None,
                 },
                 u64::MAX,
             ))
@@ -7035,8 +7289,8 @@ mod tests {
         // pre-staging replica would refuse or misread.
         for input in [seed.clone(), legacy.clone()] {
             let limit = one(input[..2].to_vec()) + 200;
-            let staged = chunk_install_deployment_for(input.clone(), limit, true, false);
-            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false, true);
+            let staged = chunk_install_deployment_for(input.clone(), limit, true, false, false);
+            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false, true, true);
             assert!(staged.iter().any(|b| b.stage != S::Publish), "staged above");
             assert_eq!(staged.len(), legacy_fmt.len());
             for (a, b) in staged.iter().zip(&legacy_fmt) {
@@ -7050,7 +7304,7 @@ mod tests {
             // #2423: above the commit-marker boundary the SAME cut is
             // proposed in the marker-published family, under its own entry
             // version, and every batch still fits the limit.
-            let marked = chunk_install_deployment_for(input.clone(), limit, true, true);
+            let marked = chunk_install_deployment_for(input.clone(), limit, true, true, false);
             assert_eq!(marked.len(), staged.len());
             for (m, s) in marked.iter().zip(&staged) {
                 assert_eq!(m.events, s.events, "the same cut in both families");
@@ -7098,6 +7352,7 @@ mod tests {
             Command::InstallDeployment {
                 events: vec![def("a")],
                 stage: Default::default(),
+                fragment: None,
             },
             u64::MAX,
         ));
@@ -7130,6 +7385,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: vec![ev.clone()],
                     stage,
+                    fragment: None,
                 },
                 u64::MAX,
             )
@@ -7199,6 +7455,7 @@ mod tests {
             Command::InstallDeployment {
                 events: vec![ev.clone()],
                 stage: Default::default(),
+                fragment: None,
             },
             u64::MAX,
         );
@@ -7209,6 +7466,7 @@ mod tests {
                 Command::InstallDeployment {
                     events: vec![ev.clone()],
                     stage: Default::default(),
+                    fragment: None,
                 },
                 u64::MAX,
             );
@@ -7256,6 +7514,7 @@ mod tests {
             Command::InstallDeployment {
                 events: Vec::new(),
                 stage: Default::default(),
+                fragment: None,
             },
             10,
         );
@@ -14797,6 +15056,7 @@ mod tests {
         Command::InstallDeployment {
             events: vec![staged_record(id, key)],
             stage,
+            fragment: None,
         }
     }
 

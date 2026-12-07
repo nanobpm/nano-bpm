@@ -262,6 +262,118 @@ pub fn install_step(
     }
 }
 
+/// A fragment of ONE deployment record's serialized JSON (#2420), carried by
+/// a marker-published staged [`crate::Command::InstallDeployment`] batch
+/// whose record fits a `Publish` batch but not the wider staged envelope.
+/// The fragments of one record travel in consecutive batches of its unit;
+/// the `last` one completes the record, which is then staged like a whole
+/// carried record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstallFragment {
+    /// The next slice of the record's serialized JSON (cut on a character
+    /// boundary).
+    pub bytes: String,
+    /// This slice completes the record.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub last: bool,
+}
+
+impl InstallFragment {
+    /// The kernel-facing shape of an optional fragment.
+    pub fn shape(fragment: Option<&InstallFragment>) -> FragmentShape {
+        match fragment {
+            None => FragmentShape::None,
+            Some(f) if f.last => FragmentShape::Last,
+            Some(_) => FragmentShape::Partial,
+        }
+    }
+}
+
+/// Whether an install batch carries a fragment of one deployment record's
+/// serialized bytes (#2420), and if so whether it is the fragment that
+/// completes the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FragmentShape {
+    /// No fragment: the batch carries whole records only.
+    None,
+    /// A fragment that does not complete its record.
+    Partial,
+    /// The fragment that completes (and so stages) its record.
+    Last,
+}
+
+/// The fragment facts of one install batch (#2420), gathered by the
+/// engine's `InstallDeployment` handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentInput {
+    /// The batch's fragment, if any.
+    pub shape: FragmentShape,
+    /// The batch also carries whole records.
+    pub carries_records: bool,
+    /// The staging buffer holds a record's leading fragments (not yet
+    /// completed).
+    pub pending: bool,
+    /// The batch's fragment is well formed: a `Last` fragment reassembles,
+    /// with the pending ones, into one deployment record. Always `true` for
+    /// `None`/`Partial`.
+    pub valid: bool,
+}
+
+/// [`install_step`] for a batch that may carry a record fragment (#2420).
+///
+/// A record that fits a `Publish` batch but not the wider staged envelope is
+/// staged as consecutive fragments of its serialized bytes, each in its own
+/// marker-published `MarkedBegin`/`MarkedContinue` batch carrying no whole
+/// record; the `Last` fragment reassembles and stages it. A fragment is
+/// accepted only in that shape (and, when `Last`, only if it reassembles);
+/// any other fragment batch does nothing. While a record is half-staged,
+/// only the unit's next fragment (or a `Begin` of another unit, which
+/// discards) is accepted: a whole-record `Continue` or a `Commit` does
+/// nothing, so a unit is never published with a partial record. Otherwise
+/// the step is exactly [`install_step`].
+pub fn install_step_fragmented(
+    stage: InstallStage,
+    has_staged: bool,
+    staged_unit: u64,
+    staged_seq: u64,
+    staged_marked: bool,
+    fragment: FragmentInput,
+) -> InstallStep {
+    let base = install_step(stage, has_staged, staged_unit, staged_seq, staged_marked);
+    match fragment.shape {
+        FragmentShape::None => {
+            let resumes_pending = has_staged
+                && fragment.pending
+                && !matches!(
+                    stage,
+                    InstallStage::Publish
+                        | InstallStage::Begin { .. }
+                        | InstallStage::MarkedBegin { .. }
+                );
+            if resumes_pending {
+                NOTHING
+            } else {
+                base
+            }
+        }
+        FragmentShape::Partial | FragmentShape::Last => {
+            let shape_ok = matches!(
+                stage,
+                InstallStage::MarkedBegin { .. } | InstallStage::MarkedContinue { .. }
+            );
+            if shape_ok && !fragment.carries_records && fragment.valid {
+                base
+            } else {
+                NOTHING
+            }
+        }
+    }
+}
+
 /// The largest payload one atomic journal frame can carry: the frame header
 /// stores payload lengths as `u32`. The single source of truth for the
 /// storage layer's frame cap (`nano-server-storage`'s `frame_atomic`) and

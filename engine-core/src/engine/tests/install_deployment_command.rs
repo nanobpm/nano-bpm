@@ -35,6 +35,7 @@ fn install(engine: &mut Engine, events: &[Event]) -> Vec<Event> {
         .apply_command(Command::InstallDeployment {
             stage: Default::default(),
             events: events.to_vec(),
+            fragment: None,
         })
         .expect("an install is never rejected")
 }
@@ -208,6 +209,7 @@ fn staged(engine: &mut Engine, events: &[Event], stage: crate::InstallStage) -> 
         .apply_command(Command::InstallDeployment {
             events: events.to_vec(),
             stage,
+            fragment: None,
         })
         .expect("an install is never rejected")
 }
@@ -503,6 +505,7 @@ fn a_staged_batch_that_would_outgrow_one_journal_frame_is_refused() {
             .apply_command(Command::InstallDeployment {
                 events: batch2.clone(),
                 stage,
+                fragment: None,
             })
             .unwrap_err();
         assert!(
@@ -832,4 +835,198 @@ fn commit_marker_latch_is_sticky_across_commit_and_restart() {
     assert!(recovered.deployment_install_commit_marker_ever_used());
     let replayed = Engine::replay_partition(1, journal);
     assert!(replayed.deployment_install_commit_marker_ever_used());
+}
+
+#[cfg(feature = "serde")]
+fn fragmented(
+    engine: &mut Engine,
+    bytes: &str,
+    last: bool,
+    stage: crate::InstallStage,
+) -> Vec<Event> {
+    engine
+        .apply_command(Command::InstallDeployment {
+            events: Vec::new(),
+            stage,
+            fragment: Some(crate::InstallFragment {
+                bytes: bytes.to_string(),
+                last,
+            }),
+        })
+        .expect("an install is never rejected")
+}
+
+/// Cut `record`'s serialized JSON into `parts` slices on char boundaries.
+#[cfg(feature = "serde")]
+fn slices(record: &Event, parts: usize) -> Vec<String> {
+    let json = serde_json::to_string(record).unwrap();
+    let chars: Vec<char> = json.chars().collect();
+    let size = chars.len().div_ceil(parts);
+    chars.chunks(size).map(|c| c.iter().collect()).collect()
+}
+
+/// #2420 near-limit regression: a record that fits a `Publish` batch but not
+/// the wider staged envelope is staged as fragments across consecutive
+/// marker-published batches. Nothing is visible until the unit commits; the
+/// commit publishes exactly what an unfragmented unit publishes, and replay
+/// of the journal (fragment frames + marker) rebuilds the same state.
+#[cfg(feature = "serde")]
+#[test]
+fn a_fragmented_record_stages_and_publishes_whole_with_its_unit() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut whole = Engine::with_partition(1);
+    staged(
+        &mut whole,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    staged(
+        &mut whole,
+        &batch2,
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 1 },
+    );
+
+    // The callee's records: each one cut into three fragments.
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    let mut seq = 0u64;
+    for record in &batch2 {
+        let parts = slices(record, 3);
+        let count = parts.len();
+        for (i, part) in parts.iter().enumerate() {
+            seq += 1;
+            let last = i + 1 == count;
+            let out = fragmented(
+                &mut p1,
+                part,
+                last,
+                crate::InstallStage::MarkedContinue { unit: 1, seq },
+            );
+            if last {
+                assert_eq!(
+                    out,
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![record.clone()],
+                        unit: 1,
+                        seq,
+                        marked: true,
+                    }]
+                );
+                assert!(p1.state().staged_deployment_install_fragment.is_empty());
+            } else {
+                assert!(matches!(
+                    out.as_slice(),
+                    [Event::DeploymentInstallFragmentStaged { .. }]
+                ));
+                // A half-staged record is invisible, and blocks the commit.
+                assert!(p1
+                    .apply_command(Command::create_instance("callee"))
+                    .is_err());
+            }
+            journal.extend(out);
+        }
+    }
+    let committed = staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::MarkedCommit {
+            unit: 1,
+            seq: seq + 1,
+        },
+    );
+    assert_eq!(
+        committed,
+        vec![Event::DeploymentInstallCommitted {
+            unit: 1,
+            seq: seq + 1
+        }]
+    );
+    journal.extend(committed);
+    assert_eq!(p1.state().process_versions, whole.state().process_versions);
+    assert_eq!(p1.state().processes, whole.state().processes);
+    assert!(p1.apply_command(Command::create_instance("caller")).is_ok());
+    let replayed = Engine::replay_partition(1, journal);
+    assert_eq!(
+        replayed.state().process_versions,
+        whole.state().process_versions
+    );
+    assert!(replayed.state().staged_deployment_install.is_empty());
+    assert!(replayed
+        .state()
+        .staged_deployment_install_fragment
+        .is_empty());
+    // The fragment peer requirement is sticky past the commit (#2420).
+    assert!(replayed.deployment_install_fragment_ever_used());
+    assert!(!whole.deployment_install_fragment_ever_used());
+}
+
+/// #2420: a unit is never published with a partial record. While a record
+/// is half-staged, a `Commit` (or a whole-record `Continue`) does nothing; a
+/// last fragment that does not reassemble into a deployment record stages
+/// nothing (so the commit cannot follow); a fragment outside a
+/// marker-published `Begin`/`Continue` does nothing; and a `Begin` of a new
+/// unit discards the pending fragment.
+#[cfg(feature = "serde")]
+#[test]
+fn a_half_staged_record_never_publishes() {
+    let (batch1, batch2) = caller_then_callee();
+    let parts = slices(&batch2[batch2.len() - 1], 2);
+    let mut p1 = Engine::with_partition(1);
+    staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 1 },
+    );
+    fragmented(
+        &mut p1,
+        &parts[0],
+        false,
+        crate::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+    );
+    let none = staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 2 },
+    );
+    assert!(none.is_empty(), "commit over a pending fragment: {none:?}");
+    let none = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::MarkedContinue { unit: 1, seq: 2 },
+    );
+    assert!(
+        none.is_empty(),
+        "whole records over a pending one: {none:?}"
+    );
+    // A last fragment that does not reassemble is refused.
+    let none = fragmented(
+        &mut p1,
+        "garbage",
+        true,
+        crate::InstallStage::MarkedContinue { unit: 1, seq: 2 },
+    );
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(p1.state().staged_deployment_install_seq, 1);
+    // Fragments only ride marker-published Begin/Continue batches.
+    for stage in [
+        crate::InstallStage::Publish,
+        crate::InstallStage::Continue { unit: 1, seq: 2 },
+        crate::InstallStage::MarkedCommit { unit: 1, seq: 2 },
+    ] {
+        let none = fragmented(&mut p1, &parts[1], true, stage);
+        assert!(none.is_empty(), "{stage:?}: {none:?}");
+    }
+    assert!(p1.state().process_versions.is_empty());
+    // A new unit's Begin discards the stale pending fragment.
+    let began = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::MarkedBegin { unit: 2 },
+    );
+    assert_eq!(began[0], Event::DeploymentInstallStagingCleared {});
+    assert!(p1.state().staged_deployment_install_fragment.is_empty());
 }

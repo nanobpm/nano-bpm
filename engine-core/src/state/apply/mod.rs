@@ -33,6 +33,7 @@ fn clear_staged_install(state: &mut State) {
     state.staged_deployment_install_seq = 0;
     state.staged_deployment_install_bytes = 0;
     state.staged_deployment_install_marked = false;
+    state.staged_deployment_install_fragment.clear();
 }
 
 /// Applies a single [`Event`] to [`State`]. This is the sole mutator of engine
@@ -94,6 +95,9 @@ pub fn apply(state: &mut State, event: &Event) {
             state.staged_deployment_install_marker_ever_used |= *marked;
             state.staged_deployment_install_ever_used = true;
             state.staged_deployment_install_seq = *seq;
+            // A record completed from fragments (#2420) is staged here, so
+            // its pending fragments are spent.
+            state.staged_deployment_install_fragment.clear();
             for record in records {
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
@@ -102,6 +106,17 @@ pub fn apply(state: &mut State, event: &Event) {
             state
                 .staged_deployment_install
                 .extend(records.iter().cloned());
+        }
+        // A leading record fragment (#2420): only marker-published units
+        // carry fragments.
+        Event::DeploymentInstallFragmentStaged { unit, seq, bytes } => {
+            state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_marked = true;
+            state.staged_deployment_install_marker_ever_used = true;
+            state.staged_deployment_install_ever_used = true;
+            state.staged_deployment_install_seq = *seq;
+            state.staged_deployment_install_fragment.push_str(bytes);
+            state.staged_deployment_install_fragment_ever_used = true;
         }
         Event::DeploymentInstallStagingActivated { .. } => {
             state.staged_deployment_install_ever_used = true;

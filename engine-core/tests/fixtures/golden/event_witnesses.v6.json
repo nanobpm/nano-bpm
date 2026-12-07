@@ -327,6 +327,13 @@
     }
   },
   {
+    "DeploymentInstallFragmentStaged": {
+      "bytes": "{\"ProcessDeployed\":",
+      "seq": 1,
+      "unit": 3
+    }
+  },
+  {
     "StartDispatchAckActivated": {
       "partition": 1
     }

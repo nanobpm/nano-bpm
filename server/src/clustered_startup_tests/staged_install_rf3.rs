@@ -127,7 +127,7 @@ async fn install(
     let mut last = Err((503, "never tried".to_string()));
     for _ in 0..200 {
         last = via
-            .install_through_partition_log(TARGET, events.to_vec(), stage)
+            .install_through_partition_log(TARGET, events.to_vec(), stage, None)
             .await;
         match &last {
             Err((503, _)) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
@@ -541,6 +541,7 @@ async fn rf3_mid_stage_restart_recovers_staging_and_finishes_the_unit() {
         .apply_command(nanobpmn_engine_core::Command::InstallDeployment {
             events: batch2,
             stage: InstallStage::Commit { unit: UNIT, seq: 1 },
+            fragment: None,
         })
         .expect("the recovered engine finishes the unit");
     let s = engine.snapshot().state;

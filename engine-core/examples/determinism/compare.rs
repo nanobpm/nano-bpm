@@ -295,6 +295,11 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("staged_deployment_install_seq", FieldRule::Exact),
     ("staged_deployment_install_bytes", FieldRule::Exact),
     ("staged_deployment_install_marked", FieldRule::Exact),
+    ("staged_deployment_install_fragment", FieldRule::Exact),
+    (
+        "staged_deployment_install_fragment_ever_used",
+        FieldRule::Exact,
+    ),
     (
         "staged_deployment_install_marker_ever_used",
         FieldRule::Exact,

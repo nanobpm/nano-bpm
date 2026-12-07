@@ -63,6 +63,7 @@ async fn featureless_leader_never_stamps_a_capability_it_lacks() {
             2,
             events.clone(),
             nanobpmn_engine_core::InstallStage::Publish,
+            None,
         )
         .await
         .expect("the legacy leader installs into its own partition");
