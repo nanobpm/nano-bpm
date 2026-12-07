@@ -36,6 +36,7 @@ mod builtins;
 pub(crate) mod env;
 mod error;
 mod eval;
+pub(crate) use eval::MAX_EVAL_ELEMENTS;
 mod lexer;
 mod parser;
 mod regex;

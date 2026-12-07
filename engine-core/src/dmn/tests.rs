@@ -366,3 +366,38 @@ fn collect_aggregation_past_the_stored_depth_fails_the_decision() {
     );
     assert!(!result.is_failure());
 }
+
+#[test]
+fn decision_copies_are_charged_to_one_shared_budget() {
+    // #2390: each FEEL expression gets a fresh budget, so the DMN layer's own
+    // copies (audit trail, rule outputs, COLLECT aggregation) must be charged
+    // to one budget shared across the decision evaluation. 100 matching rules
+    // each returning a 1 MB input would otherwise retain over 300 MB.
+    let rules: String = (0..100).map(|_| rule("&gt; 1", "big")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let big = Value::Str("x".repeat(1_000_000));
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+    );
+    let failure = result.failure.expect("must exceed the retained budget");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.failed_decision_id, "dec");
+
+    // A table well inside the budget still evaluates.
+    let big = Value::Str("x".repeat(200_000));
+    let rules: String = (0..2).map(|_| rule("&gt; 1", "big")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+    );
+    assert!(result.failure.is_none());
+    assert!(result.decision_output == Value::List(vec![big.clone(), big]));
+}

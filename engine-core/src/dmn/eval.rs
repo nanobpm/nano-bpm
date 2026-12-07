@@ -41,6 +41,7 @@ pub fn evaluate(
     let mut evaluated = Vec::new();
     let mut done = BTreeSet::new();
     let mut on_stack = BTreeSet::new();
+    let mut retained = Retained::default();
 
     match eval_decision(
         drg,
@@ -49,6 +50,7 @@ pub fn evaluate(
         &mut evaluated,
         &mut done,
         &mut on_stack,
+        &mut retained,
     ) {
         Ok(output) => DecisionEvaluationResult {
             decision_id: decision_id.to_string(),
@@ -65,6 +67,44 @@ pub fn evaluate(
     }
 }
 
+/// The bytes one decision evaluation retains across all its decisions (#2390):
+/// every FEEL expression gets a fresh FEEL budget, so the copies the DMN layer
+/// keeps (audit trail, per-rule outputs, hit-policy aggregation, context
+/// bindings) are charged here, against the same limit as one FEEL evaluation.
+/// Only `Bounded` environments enforce it; `Legacy` keeps the old behaviour.
+#[derive(Default)]
+struct Retained {
+    bytes: u64,
+}
+
+impl Retained {
+    /// Charges `copies` copies of `v` before they are made.
+    fn charge(
+        &mut self,
+        v: &Value,
+        copies: u64,
+        decision: &Decision,
+    ) -> Result<(), EvaluationFailure> {
+        if !crate::feel::env::bounded() {
+            return Ok(());
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(v.approx_bytes().saturating_mul(copies));
+        if self.bytes > crate::feel::MAX_EVAL_ELEMENTS {
+            return Err(EvaluationFailure {
+                message: format!(
+                    "evaluating decision '{}' exceeded the budget of {} retained bytes",
+                    decision.id,
+                    crate::feel::MAX_EVAL_ELEMENTS
+                ),
+                failed_decision_id: decision.id.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Recursively evaluates a decision and its requirements, binding each result
 /// into `ctx` under the decision's result name. Appends an [`EvaluatedDecision`]
 /// for every decision it evaluates (including a failing one).
@@ -75,6 +115,7 @@ fn eval_decision(
     evaluated: &mut Vec<EvaluatedDecision>,
     done: &mut BTreeSet<String>,
     on_stack: &mut BTreeSet<String>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     let decision = drg.decision(decision_id).ok_or_else(|| EvaluationFailure {
         message: format!("no decision found with id '{decision_id}'"),
@@ -115,10 +156,10 @@ fn eval_decision(
             });
         }
         // A failing requirement has already audited itself as the last entry.
-        eval_decision(drg, required, ctx, evaluated, done, on_stack)?;
+        eval_decision(drg, required, ctx, evaluated, done, on_stack, retained)?;
     }
 
-    let result = eval_logic(decision, ctx, evaluated).and_then(|output| {
+    let result = eval_logic(decision, ctx, evaluated, retained).and_then(|output| {
         // Hit-policy aggregation composes rule outputs into new nesting
         // levels: bound the decision output the engine will store (#2390).
         // Legacy entries keep the previous behaviour.
@@ -179,6 +220,7 @@ fn eval_logic(
     decision: &Decision,
     ctx: &BTreeMap<String, Value>,
     evaluated: &mut Vec<EvaluatedDecision>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     match &decision.logic {
         DecisionLogic::LiteralExpression(text) => {
@@ -189,6 +231,8 @@ fn eval_logic(
                 ),
                 failed_decision_id: decision.id.clone(),
             })?;
+            // The audit copy and the context binding.
+            retained.charge(&output, 2, decision)?;
             evaluated.push(EvaluatedDecision {
                 decision_id: decision.id.clone(),
                 decision_name: decision.name.clone(),
@@ -201,7 +245,9 @@ fn eval_logic(
             });
             Ok(output)
         }
-        DecisionLogic::DecisionTable(table) => eval_table(decision, table, ctx, evaluated),
+        DecisionLogic::DecisionTable(table) => {
+            eval_table(decision, table, ctx, evaluated, retained)
+        }
         DecisionLogic::Unsupported(kind) => Err(EvaluationFailure {
             message: format!(
                 "decision '{}' has an unsupported decision type '{}'",
@@ -217,6 +263,7 @@ fn eval_table(
     table: &DecisionTable,
     ctx: &BTreeMap<String, Value>,
     evaluated: &mut Vec<EvaluatedDecision>,
+    retained: &mut Retained,
 ) -> Result<Value, EvaluationFailure> {
     let fail = |message: String| EvaluationFailure {
         message,
@@ -237,6 +284,8 @@ fn eval_table(
                 ))
             })?
         };
+        // The audit copy plus the matching copy.
+        retained.charge(&value, 2, decision)?;
         evaluated_inputs.push(EvaluatedInput {
             input_id: input.id.clone(),
             input_name: input.label.clone(),
@@ -277,6 +326,9 @@ fn eval_table(
                     ))
                 })?
             };
+            // The audit copy, the per-output copy and the row copy, charged
+            // before any of them is made.
+            retained.charge(&value, 3, decision)?;
             evaluated_outputs.push(EvaluatedOutput {
                 output_id: output.id.clone(),
                 output_name: output.name.clone(),
@@ -296,6 +348,8 @@ fn eval_table(
 
     // 3. Apply the hit policy.
     let (output, selected) = apply_hit_policy(table, &matched, &fail)?;
+    // The aggregated output, its audit copy and the context binding.
+    retained.charge(&output, 3, decision)?;
 
     evaluated.push(EvaluatedDecision {
         decision_id: decision.id.clone(),

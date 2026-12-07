@@ -246,11 +246,7 @@ impl Engine {
             let path = io_target_segments(&m.target).join(".");
             provenance.retain(|p| !paths_overlap(&p.path, &path));
             if m.source.trim_start().starts_with('=') {
-                match crate::feel::eval_with_provenance(
-                    m.source.trim(),
-                    vars,
-                    trusted.iter().cloned(),
-                ) {
+                match crate::feel::eval_with_provenance(&m.source, vars, trusted.iter().cloned()) {
                     Ok(evaluated) => {
                         Self::assign_io_target(&mut result, vars, &m.target, evaluated.value)?;
                         if !path.is_empty() && !evaluated.referenced_secrets.is_empty() {
@@ -339,7 +335,7 @@ impl Engine {
         vars: &BTreeMap<String, Value>,
     ) -> Result<Value, crate::feel::FeelError> {
         if source.trim_start().starts_with('=') {
-            crate::feel::eval(source.trim(), vars)
+            crate::feel::eval(source, vars)
         } else {
             // A static literal is passed through verbatim — matching the other
             // `resolve_*` helpers (`resolve_event_name` / `resolve_job_type`),
@@ -385,7 +381,7 @@ impl Engine {
             //   drop the mapping (and, when its target supplies the input
             //   collection, fan out zero children).
             if m.source.trim_start().starts_with('=') {
-                let refs = crate::feel::free_variables(m.source.trim());
+                let refs = crate::feel::free_variables(&m.source);
                 if refs
                     .iter()
                     .any(|r| tolerated.contains(r) && !vars.contains_key(r))
@@ -1387,6 +1383,18 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_io_mapping_sources_are_charged_before_the_trim() {
+        // #2390: an `=1` source padded past the source bound must fail, not
+        // evaluate as a two-byte expression.
+        let pad = " ".repeat(crate::feel::MAX_EVAL_ELEMENTS as usize + 1);
+        let vars = BTreeMap::new();
+        for src in [format!("=1{pad}"), format!("{pad}=1")] {
+            let err = Engine::eval_io_mapping_source(&src, &vars).expect_err("must fail");
+            assert!(err.0.contains("allocated elements"), "{}", err.0);
+        }
+    }
 
     #[test]
     fn correlation_treats_whitespace_only_key_as_absent() {

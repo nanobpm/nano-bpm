@@ -100,7 +100,7 @@ pub(crate) fn evaluate_or_failure(
             item_kinds: Vec::new(),
         });
     }
-    crate::feel::eval_typed(raw.trim(), vars)
+    crate::feel::eval_typed(raw, vars)
         .map(|(value, kind, item_kinds)| Evaluated {
             value,
             kind,
@@ -455,6 +455,18 @@ pub(crate) fn evaluate_timer<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_expressions_are_charged_before_the_trim() {
+        // #2390: engine callers must hand FEEL the raw source, so padding
+        // cannot bypass the source-length bound.
+        let pad = " ".repeat(crate::feel::MAX_EVAL_ELEMENTS as usize + 1);
+        let v = BTreeMap::new();
+        for raw in [format!("=1{pad}"), format!("{pad}=1")] {
+            let err = evaluate_or_failure(&raw, &v).expect_err("must fail");
+            assert!(format!("{err:?}").contains("allocated elements"));
+        }
+    }
 
     #[test]
     fn evaluate_long_rejects_non_finite_static_values() {
