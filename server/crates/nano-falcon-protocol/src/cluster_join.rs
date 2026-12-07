@@ -240,6 +240,15 @@ pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing
 /// listing) fails the collection closed during a rolling upgrade.
 pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v2-fenced";
 
+/// Failure variables on `FailJob` (#2614): this binary decodes and applies
+/// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
+/// frame. An older binary ignores the field, so its replica would diverge and
+/// a forward to it would acknowledge the failure without the write. A gateway
+/// accepts a variables-bearing failure only while every peer advertises this,
+/// an entry carrying one never ships to a peer that does not, and a forward
+/// carrying one is never sent to a peer that does not.
+pub const FEATURE_FAIL_JOB_VARIABLES: &str = "fail-job-variables-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -268,6 +277,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
+    FEATURE_FAIL_JOB_VARIABLES,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

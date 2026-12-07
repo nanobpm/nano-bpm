@@ -828,6 +828,12 @@ pub enum ClientFrame {
         /// Skipped when absent so backoff-less frames stay byte-identical.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_back_off: Option<i64>,
+        /// Variables instantiated at the local scope of the job's element
+        /// instance (Camunda `JobFailRequest.variables`, #2614), forwarded to
+        /// the owning peer. `None`/skipped for a bare failure (byte-unchanged
+        /// hot path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variables: Option<Map<String, Value>>,
     },
     /// Throw a BPMN error from an activated job (unmetered drain).
     #[serde(rename_all = "camelCase")]
