@@ -806,3 +806,144 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
     assert_replicas_agree(nodes).await;
     shutdown(nodes, handles).await;
 }
+
+async fn released_attempt(node: &ServerImpl, p: u64, definition: Key) -> u64 {
+    node.engine_handle_for(p)
+        .expect("replica engine exists")
+        .with(move |j| {
+            j.engine()
+                .state()
+                .deletion_fence_released_attempt(definition)
+        })
+        .await
+}
+
+/// #2432: the attempt's deciding `DeleteResource` commits on partition 0's
+/// NEW leader while the owner is cut off, so the owner never sees it: its
+/// replica has no tombstone. A missing local tombstone is not proof the
+/// decision failed. When the owner rejoins and settles the attempt as if the
+/// decision had failed, the abort is decided where it is ordered, after the
+/// decision in partition 0's log: it releases nothing and queues no
+/// release, so no partition's fence is ever lifted without the deletion.
+/// Creation stays refused throughout, and every partition ends with the
+/// tombstone (delivered from the decision's durable outbox), never with a
+/// lifted fence and a live definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
+async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort() {
+    let (n0, n1, n2, handles) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    let held = definition_key(&n0, "fence-held").await;
+    let pipelines = hold_pipelines(nodes).await;
+    let owner = leader_node(nodes, 0);
+    assert!(propose_at(owner, 0, begin(held), 1).await.is_none());
+    let attempt = held_attempt(owner, 0, held).await.expect("attempt opened");
+    for p in 1..3u64 {
+        assert!(
+            propose_at(leader_node(nodes, p), p, fence(held, attempt), 1)
+                .await
+                .is_none()
+        );
+    }
+    applied_barrier(&nodes).await;
+
+    // The owner is cut off before it decides; the survivors' new partition-0
+    // leader commits the attempt's deciding entry.
+    let dead = node_id(owner) as usize;
+    cut(nodes, dead).await;
+    let alive: Vec<&ServerImpl> = (0..3).filter(|i| *i != dead).map(|i| nodes[i]).collect();
+    let p0 = survivors_leader(&alive, 0).await;
+    let decide_attempt = Command::DeleteResource {
+        resource_key: held,
+        distributed: None,
+        attempt,
+        delete_history: false,
+    };
+    assert_eq!(
+        propose_at(p0, 0, decide_attempt, FAR_FUTURE).await,
+        None,
+        "the deciding entry commits on the new leader"
+    );
+    let owner = nodes[dead];
+    assert!(
+        !fence_view(owner, 0)
+            .await
+            .contains(&format!("{held}: Process")),
+        "the cut owner has no local tombstone: {}",
+        fence_view(owner, 0).await
+    );
+
+    // The owner rejoins and settles the attempt as if its decision failed:
+    // it logs the abort through partition 0's current leader.
+    rejoin(nodes, dead).await;
+    await_agreed_leaders(&nodes).await;
+    let abort = Command::FenceResourceDeletion {
+        resource_key: held,
+        release: true,
+        attempt,
+    };
+    assert_eq!(
+        propose_at(leader_node(nodes, 0), 0, abort, FAR_FUTURE).await,
+        None
+    );
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        let view = fence_view(n, 0).await;
+        assert!(
+            view.contains(&format!("{held}: Process")),
+            "node {} p0 holds the tombstone: {view}",
+            node_id(n)
+        );
+        assert!(
+            released_attempt(n, 0, held).await < attempt,
+            "the late abort released nothing on p0: {view}"
+        );
+        for p in 1..3u64 {
+            // Nothing was delivered yet (the pipelines are held, so the
+            // outbox is not drained): the fence is still held there.
+            if !fence_view(n, p).await.contains(&format!("{held}: Process")) {
+                assert_eq!(
+                    held_attempt(n, p, held).await,
+                    Some(attempt),
+                    "node {} p{p} keeps the fence until the tombstone: {}",
+                    node_id(n),
+                    fence_view(n, p).await
+                );
+            }
+        }
+    }
+    for p in 1..3u64 {
+        let refused = propose_at(leader_node(nodes, p), p, create(held), FAR_FUTURE).await;
+        assert!(refused.is_some(), "no creation on p{p}: {refused:?}");
+    }
+
+    // The decision's durable outbox delivers the tombstone everywhere.
+    drop(pipelines);
+    for p in 1..3u64 {
+        for n in nodes {
+            let mut done = false;
+            for _ in 0..1500 {
+                leader_node(nodes, 0)
+                    .reconcile_resource_deletion_attempts()
+                    .await;
+                if fence_view(n, p).await.contains(&format!("{held}: Process"))
+                    && held_attempt(n, p, held).await.is_none()
+                {
+                    done = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(done, "node {} p{p}: {}", node_id(n), fence_view(n, p).await);
+        }
+    }
+    for p in 1..3u64 {
+        let refused = propose_at(leader_node(nodes, p), p, create(held), FAR_FUTURE).await;
+        assert!(
+            refused.is_some(),
+            "the deleted definition starts nothing on p{p}: {refused:?}"
+        );
+    }
+    assert_replicas_agree(nodes).await;
+    shutdown(nodes, handles).await;
+}

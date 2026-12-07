@@ -278,3 +278,32 @@ fn resource_deletion_cleanup_intent_iff_committed() {
     );
     kani::cover!(!intent && delete_history && kind.is_none());
 }
+
+/// #2432: a release is decided against the log's own state. On a
+/// tombstoned partition it is always `Decided` (never releases, never
+/// queues), so an abort ordered after the deciding entry lifts no fence;
+/// otherwise it releases exactly when `release_emits`, and queues the owed
+/// releases only on the deployment partition for an attempt-bound release.
+#[kani::proof]
+fn resource_deletion_release_step_tombstone_wins() {
+    let partition: u64 = kani::any();
+    let tombstoned: bool = kani::any();
+    let held: Option<u64> = kani::any();
+    let released: u64 = kani::any();
+    let attempt: u64 = kani::any();
+    let step = release_step(partition, tombstoned, held, released, attempt);
+    let releases = matches!(step, ReleaseStep::Release | ReleaseStep::ReleaseAndQueue);
+    if tombstoned {
+        assert!(step == ReleaseStep::Decided);
+    } else {
+        assert!(step != ReleaseStep::Decided);
+        assert!(releases == release_emits(held, released, attempt));
+    }
+    if step == ReleaseStep::ReleaseAndQueue {
+        assert!(partition == 0 && attempt != 0);
+    }
+    kani::cover!(step == ReleaseStep::Decided);
+    kani::cover!(step == ReleaseStep::NoOp);
+    kani::cover!(step == ReleaseStep::Release);
+    kani::cover!(step == ReleaseStep::ReleaseAndQueue);
+}

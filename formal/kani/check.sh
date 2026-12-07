@@ -56,6 +56,7 @@ ALL_HARNESSES=(
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
+  resource_deletion_release_step_tombstone_wins
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound

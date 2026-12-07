@@ -3861,7 +3861,21 @@ impl Engine {
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 if release {
-                    if !tombstoned && resource_deletion::release_emits(held, released, attempt) {
+                    // Decide: the pure kernel (#2432). The tombstone wins: a
+                    // release ordered after the deciding entry releases
+                    // nothing, whatever its proposer saw locally.
+                    let step = resource_deletion::release_step(
+                        self.partition_id,
+                        tombstoned,
+                        held,
+                        released,
+                        attempt,
+                    );
+                    if matches!(
+                        step,
+                        resource_deletion::ReleaseStep::Release
+                            | resource_deletion::ReleaseStep::ReleaseAndQueue
+                    ) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
@@ -3875,7 +3889,7 @@ impl Engine {
                         // attempt's logged abort: the releases it owes every
                         // other partition are queued in the same command, so
                         // they are durable the moment the abort is (#2447).
-                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                        if step == resource_deletion::ReleaseStep::ReleaseAndQueue {
                             let mut target = 1;
                             while target < self.num_partitions {
                                 self.emit(
