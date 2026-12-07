@@ -821,7 +821,7 @@ export async function openDataSource(
   }
   const resolved = resolveSource(srcName, raw, (k) => RT.env(k));
   const contained = sqliteContainedRequested(data, (k) => RT.env(k));
-  const key = `${resolved.driver}::${resolved.url}::${root}::${contained}`;
+  const key = JSON.stringify([resolved.driver, resolved.url, root, contained]);
   const hit = CACHE.get(key);
   if (hit) return hit;
 

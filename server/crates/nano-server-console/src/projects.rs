@@ -3510,6 +3510,20 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     let dir = project_dir(name).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid project name")
     })?;
+    ensure_project_sdk_in(name, &dir)
+}
+
+/// [`ensure_project_sdk`] into an already-resolved (pinned) project directory.
+/// Never recreates the project itself (issue #2369): a directory deleted before
+/// materialisation fails with `NotFound` instead of being resurrected by
+/// `create_dir_all`.
+fn ensure_project_sdk_in(name: &str, dir: &Path) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "project directory no longer exists",
+        ));
+    }
     let nano = dir.join(GEN_DIR);
     std::fs::create_dir_all(&nano)?;
     std::fs::write(nano.join("data-sdk.ts"), DATA_SDK_TS)?;
@@ -3571,7 +3585,7 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     if !package_json.exists() {
         std::fs::write(
             &package_json,
-            project_package_json(name, &required_npm_deps(&dir)),
+            project_package_json(name, &required_npm_deps(dir)),
         )?;
     }
     // Heal projects scaffolded before deps were derived from `node.json`: add any
@@ -3579,7 +3593,7 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
     // materialises it and the Node fallback loader resolves the stripped `npm:`
     // specifier (issue #437). Additive + no-op when already covered — this runs
     // on every project build, so a pre-existing broken project self-heals.
-    heal_package_json_npm_deps(&dir)?;
+    heal_package_json_npm_deps(dir)?;
     Ok(())
 }
 
@@ -4870,7 +4884,22 @@ async fn run_data_op_inner(
     // specifiers resolve. Node has no capability sandbox; the gateway only
     // touches the project dir.
     let node = workers::usable_node().ok_or(DataError::NoRuntime)?;
-    ensure_project_sdk(project).map_err(|e| DataError::Gateway(format!("materialise SDK: {e}")))?;
+    // Materialise into the pinned directory under a checked lifecycle hold
+    // (issue #2369), so a delete/rename either drains this write or has already
+    // revoked the lease; the hold is dropped before admission waits.
+    {
+        let _hold = match lease.as_ref() {
+            Some(l) => Some(l.hold(data_gateway_limiter()).ok_or(DataError::NoProject)?),
+            None => None,
+        };
+        if is_urban && !name_still_binds() {
+            return Err(DataError::NoProject);
+        }
+        ensure_project_sdk_in(project, &dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound if !dir.is_dir() => DataError::NoProject,
+            _ => DataError::Gateway(format!("materialise SDK: {e}")),
+        })?;
+    }
     let cli = dir.join(GEN_DIR).join("data-cli.ts");
 
     let mut c = Command::new(node);
@@ -15522,6 +15551,18 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
     /// build: a project with an SDK `node.json` but a depless `package.json`
     /// (the exact #437 state on disk) gains the missing dep via
     /// `ensure_project_sdk`, without clobbering the maker's other fields.
+    /// #2369: materialising the SDK into a pinned directory deleted after it
+    /// was resolved must fail `NotFound`, never recreate the project.
+    #[test]
+    fn ensure_project_sdk_in_never_resurrects_a_deleted_project() {
+        let _g = lock();
+        let root = temp_root();
+        let dir = root.join("gone");
+        let err = ensure_project_sdk_in("gone", &dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.exists(), "deleted project was recreated");
+    }
+
     #[test]
     fn ensure_project_sdk_heals_a_depless_package_json() {
         let _g = lock();
