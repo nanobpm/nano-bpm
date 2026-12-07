@@ -40541,6 +40541,7 @@ async fn main() {
                                         cluster_router,
                                         companion_app.clone(),
                                         loopback,
+                                        std::future::pending(),
                                     ));
                                     axum::serve(
                                         plain,
@@ -40589,20 +40590,32 @@ async fn main() {
         tracing::info!(
             "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
         );
-        tokio::spawn(serve_cluster_tls_side(
+        // One shutdown notification drives both halves (#2575): the TLS side
+        // also serves public routes (e.g. activate-jobs long polls), so it must
+        // drain gracefully and be awaited before `main` returns, or runtime
+        // shutdown would abort its in-flight requests.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let tls_side = tokio::spawn(serve_cluster_tls_side(
             tls_listener,
             cluster_router,
             app.clone(),
             addr,
+            shutdown_wait(shutdown_rx),
         ));
         #[allow(
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
         axum::serve(plain, app.into_make_service_with_connect_info::<PeerAddr>())
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            })
             .await
             .expect("server error");
+        if let Err(e) = tls_side.await {
+            tracing::error!("cluster TLS listener task on {addr} failed: {e}");
+        }
         return;
     }
     #[allow(
@@ -40626,11 +40639,15 @@ async fn serve_cluster_tls_side(
     cluster_router: axum::Router,
     app: axum::Router,
     addr: SocketAddr,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) {
     let peer_app = cluster_router
         .merge(app)
         .into_make_service_with_connect_info::<PeerAddr>();
-    if let Err(e) = axum::serve(tls_listener, peer_app).await {
+    if let Err(e) = axum::serve(tls_listener, peer_app)
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
         tracing::error!("cluster TLS listener on {addr} failed: {e}");
     }
 }
@@ -40666,6 +40683,12 @@ fn install_panic_hook() {
         );
         default(info);
     }));
+}
+
+/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
+/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
+async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|down| *down).await;
 }
 
 async fn shutdown_signal() {
@@ -80357,5 +80380,41 @@ mod install_commit_outcome_tests {
         assert!(
             install_commit_outcome(InstallStage::MarkedContinue { unit: 5, seq: 1 }, &[]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_shutdown_tests {
+    use super::shutdown_wait;
+
+    /// #2575: the TLS half of a sniffed public listener must drain on the same
+    /// shutdown notification as the plaintext half, so `main` can await both.
+    #[tokio::test]
+    async fn one_shutdown_notification_releases_every_waiter() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let a = tokio::spawn(shutdown_wait(rx.clone()));
+        let b = tokio::spawn(shutdown_wait(rx));
+        tokio::task::yield_now().await;
+        assert!(
+            !a.is_finished() && !b.is_finished(),
+            "must wait for the signal"
+        );
+        tx.send(true).expect("receivers alive");
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            a.await.expect("a");
+            b.await.expect("b");
+        });
+        assert!(both.await.is_ok(), "both halves drain on one notification");
+    }
+
+    /// A dropped sender (the plaintext server panicked/returned) still
+    /// releases the TLS half instead of wedging shutdown forever.
+    #[tokio::test]
+    async fn dropped_sender_releases_waiter() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_wait(rx))
+            .await
+            .expect("released");
     }
 }
