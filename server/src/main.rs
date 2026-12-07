@@ -5405,6 +5405,21 @@ impl ServerImpl {
     }
 }
 
+/// The one predicate behind a node's own cluster-feature support (#2471,
+/// #2585): shared by [`ServerImpl::locally_supports_cluster_feature`] and the
+/// Raft transport's capability gates, so the two cannot drift.
+fn local_cluster_feature_supported(
+    advertise: &std::sync::atomic::AtomicBool,
+    withheld: &std::sync::RwLock<Vec<&'static str>>,
+    feature: &str,
+) -> bool {
+    advertise.load(std::sync::atomic::Ordering::Relaxed)
+        && !withheld
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&feature)
+}
+
 /// Synthesises the deployment events needed to replicate the deployment
 /// partition's resource definitions to the other partitions. Reads the
 /// deployment partition's engine state (its definitions survive its own journal
@@ -6145,7 +6160,14 @@ impl ServerImpl {
     /// node's Raft RPCs to peers over the Falcon protocol. Built from the node's
     /// existing peer uplinks, so a target Raft node id maps straight onto a peer.
     pub fn raft_transport(&self) -> Arc<dyn crate::raft_net::RaftTransport> {
-        Arc::new(crate::raft_net::PeerTransport::new(self.peers.clone()))
+        let advertise = self.advertise_cluster_features.clone();
+        let withheld = self.withheld_cluster_features.clone();
+        Arc::new(crate::raft_net::PeerTransport::new(
+            self.peers.clone(),
+            Arc::new(move |feature: &str| {
+                local_cluster_feature_supported(&advertise, &withheld, feature)
+            }),
+        ))
     }
 
     /// [`Self::raft_transport`] for a Raft group about to START replicating
@@ -28415,13 +28437,11 @@ impl ServerImpl {
     /// `/cluster` handshake response, so local decisions and advertisement
     /// cannot drift.
     fn locally_supports_cluster_feature(&self, feature: &str) -> bool {
-        self.advertise_cluster_features
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && !self
-                .withheld_cluster_features
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&feature)
+        local_cluster_feature_supported(
+            &self.advertise_cluster_features,
+            &self.withheld_cluster_features,
+            feature,
+        )
     }
 
     /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
@@ -40736,6 +40756,7 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
 mod clustered_startup_tests {
     use super::*;
 
+    mod legacy_member_gates_rf3;
     mod message_delivery_rf3;
     mod resource_deletion_fence_rf3;
     mod rf3_harness;

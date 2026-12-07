@@ -4414,9 +4414,9 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
-/// Whether every member of `raft`'s current membership other than itself is
-/// known (via `transport`) to support `feature` (#1664). Unknown counts as
-/// unsupported.
+/// Whether every member of `raft`'s current membership — itself included
+/// (#2585) — is known (via `transport`) to support `feature` (#1664).
+/// Unknown counts as unsupported.
 async fn all_members_support(
     raft: &openraft::Raft<RaftConfig>,
     transport: &dyn RaftTransport,
@@ -4448,6 +4448,11 @@ async fn checked_members_support(
         )
     };
     let checked: BTreeSet<NodeId> = members.iter().copied().collect();
+    // The local member counts too (#2585): a leader on a release without
+    // `feature` must not stamp it, however upgraded its peers are.
+    if !transport.local_supports(feature) {
+        return (false, checked);
+    }
     for id in members.into_iter().filter(|id| *id != me) {
         if !transport.peer_supports(id, feature).await {
             return (false, checked);
@@ -12398,6 +12403,80 @@ mod tests {
 
         for p in parts {
             p.raft.shutdown().await.expect("clean shutdown");
+        }
+    }
+
+    /// An in-process transport whose LOCAL member runs an older binary
+    /// (#2585): every peer advertises every capability, this node none.
+    struct LocalLacks {
+        inner: crate::raft_net::LocalCluster,
+        local: bool,
+    }
+
+    impl RaftTransport for LocalLacks {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn local_supports(&self, _feature: &'static str) -> bool {
+            self.local
+        }
+    }
+
+    /// #2585: a capability gate counts the local member. A leader whose own
+    /// binary lacks the feature never opens it, however upgraded its peers
+    /// are — else it stamps entries its upgraded followers then require of
+    /// it, and they cut it off on every partition.
+    #[tokio::test]
+    async fn capability_gates_count_the_local_member() {
+        use nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK as F;
+        for local in [false, true] {
+            let cluster = crate::raft_net::LocalCluster::default();
+            let transport: Arc<dyn RaftTransport> = Arc::new(LocalLacks {
+                inner: cluster.clone(),
+                local,
+            });
+            let mut parts = Vec::new();
+            for id in 0u64..3 {
+                let p = RaftPartition::bootstrap_member(
+                    id,
+                    0,
+                    DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+                    transport.clone(),
+                    None,
+                    false,
+                )
+                .await
+                .expect("boot member");
+                cluster.register(0, id, p.raft.clone());
+                parts.push(p);
+            }
+            let mut members = BTreeMap::new();
+            for id in 0u64..3 {
+                members.insert(id, BasicNode::new(format!("local-{id}")));
+            }
+            parts[0].initialize(members).await.expect("form group");
+            assert_eq!(
+                all_members_support(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "group gate with local support {local}"
+            );
+            assert_eq!(
+                cluster_capability_gate(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "cluster gate with local support {local}"
+            );
+            for p in parts {
+                p.raft.shutdown().await.expect("clean shutdown");
+            }
         }
     }
 
