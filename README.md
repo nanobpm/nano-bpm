@@ -713,7 +713,7 @@ recorded traffic against "harvest now, decrypt later".
 
 | Variable | Description |
 |---|---|
-| `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, classical groups (X25519, P-256, P-384) as fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: classical groups only. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
+| `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, then X25519, then P-384 (`secp384r1`) as classical fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: X25519, then P-384. No mode offers a P-256 (`secp256r1`) group, classical or hybrid. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
 
 - **Client-facing TLS is the reverse proxy's job.** Nano's public HTTP listener
   is plaintext; terminate TLS in front of it with a proxy that already does the
@@ -723,6 +723,12 @@ recorded traffic against "harvest now, decrypt later".
   size and SHA-256 are already post-quantum safe.
 - **Clients:** use Node 24 or later for the c8ctl plugin and JS clients, so their
   TLS stack offers `X25519MLKEM768` too.
+- **No P-256 key exchange.** Every mode drops classical P-256 ECDHE and the
+  `secp256r1MLKEM768` hybrid (`DENIED_GROUPS` in `nano-tls`), because traffic
+  recorded over a weakened P-256 could be decrypted later. As a consequence,
+  outbound HTTPS to a third-party server that supports *only* P-256 key
+  exchange fails the handshake. This should be very rare, since X25519 is
+  supported by every modern TLS stack.
 - Post-quantum signatures and certificates (ML-DSA) are not in use yet: the
   certificate ecosystem is not ready.
 
