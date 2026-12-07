@@ -26,7 +26,7 @@ use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
     AgentHistoryRole, AgentInstance, AgentInstanceStatus, Event, IncidentKind, IncidentState,
     JobKind, JobState, Key, LOCAL_MASK, ListenerEventType, ProcessInstanceState,
-    TaskListenerEventType, UserTaskState, Value, partition_of,
+    TaskListenerEventType, UserTaskState, Value, compose_key, partition_of,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -926,6 +926,36 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 5] = [
     "message_correlation_definitions",
     "correlated_message_subscriptions",
 ];
+
+/// Opaque resume point of the archived-correlation orphan GC scan (#2291),
+/// returned in [`CorrelationGcPage::next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorrelationGcCursor(i64);
+
+/// Outcome of one bounded page of
+/// [`ReadStore::gc_orphaned_archived_correlations`] (#2291).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorrelationGcPage {
+    /// Distinct instance keys examined.
+    pub scanned: usize,
+    /// Archived correlation rows deleted as orphans.
+    pub deleted: usize,
+    /// Where the next page resumes; `None` once the scan reached the end.
+    pub next: Option<CorrelationGcCursor>,
+}
+
+/// The orphan decision of the archived-correlation GC (#2291), kept pure and
+/// total: an archived correlation row may be deleted only when its owning
+/// instance is not live, not retained in the terminal archive, AND the owning
+/// shard has provably projected past the instance's creation (a newer
+/// same-partition instance is live). Any missing proof keeps the row.
+pub(crate) const fn correlation_instance_provably_absent(
+    live: bool,
+    archived: bool,
+    newer_projected: bool,
+) -> bool {
+    !live && !archived && newer_projected
+}
 
 /// Creates (idempotently) the connection-local TEMP table that records the
 /// keys of every correlation history row projected in the current export
@@ -4247,6 +4277,170 @@ impl ReadStore {
             }
         }
         Ok(rows)
+    }
+
+    /// Owner-side half of the archived-correlation orphan GC (#2291): for each
+    /// of `keys` (instances minted by this shard's partition), whether the
+    /// instance is **provably** neither live nor retained here.
+    ///
+    /// An instance is provably absent only when all of these hold:
+    /// * it is not in the live store,
+    /// * it is not in the durable terminal archive (every terminal instance is
+    ///   captured there and only a history deletion, #1948, removes it), and
+    /// * the live store already holds a **newer** instance of the same
+    ///   partition. Keys are minted monotonically per partition and projected in
+    ///   journal order, so a newer projected key proves this shard has projected
+    ///   past the instance's creation — a lagging projection, an in-flight
+    ///   journal replay after [`Self::reset`], or the empty window of a
+    ///   below-floor reseed can never make a live instance look absent.
+    ///
+    /// Without an archive (in-memory store) nothing is provable: every entry is
+    /// `false`. The decision itself is `correlation_instance_provably_absent`.
+    pub fn instances_provably_absent(&self, keys: &[Key]) -> rusqlite::Result<Vec<bool>> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(vec![false; keys.len()]);
+        };
+        let mut live_and_newer = Vec::with_capacity(keys.len());
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
+            // Same-partition keys share their high bits, so their signed (i64
+            // bit-pattern) order equals their unsigned order and a range scan on
+            // the primary key is exact.
+            let mut newer = conn.prepare_cached(
+                "SELECT 1 FROM process_instances WHERE key > ?1 AND key <= ?2 LIMIT 1",
+            )?;
+            for &k in keys {
+                let partition_max = compose_key(partition_of(k), LOCAL_MASK);
+                let is_live = live.exists(params![k as i64])?;
+                let has_newer = newer.exists(params![k as i64, partition_max as i64])?;
+                live_and_newer.push((is_live, has_newer));
+            }
+        }
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut archived = conn.prepare("SELECT 1 FROM process_instances WHERE key = ?1")?;
+        let mut out = Vec::with_capacity(keys.len());
+        for (&k, &(is_live, has_newer)) in keys.iter().zip(&live_and_newer) {
+            let is_archived = archived.exists(params![k as i64])?;
+            out.push(correlation_instance_provably_absent(
+                is_live,
+                is_archived,
+                has_newer,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// One bounded page of the archived-correlation orphan GC (#2291).
+    ///
+    /// Since #2147 no rebuild path deletes archived correlation history, so rows
+    /// from discarded history (a journal-start replay after a truncated log) and
+    /// rows on a message shard whose instance lives on another shard (and was
+    /// later history-deleted there) would be retained forever. This scans at
+    /// most `limit` distinct instance keys of this shard's archived correlation
+    /// rows, strictly after `cursor`, asks `provably_absent` — which must route
+    /// each key to its OWNING shard's [`Self::instances_provably_absent`] and
+    /// answer `false` for any shard it cannot consult — and deletes the archived
+    /// rows of the instances it reports provably absent. A row the live store
+    /// still holds is never deleted (it is not the archive's sole copy anyway
+    /// and is re-archived on the next reseed). The predicate is called without
+    /// this store's locks held, so it may consult this very store.
+    ///
+    /// `next` is `None` once the scan reached the last key (the caller restarts
+    /// from the beginning on its next cycle).
+    pub fn gc_orphaned_archived_correlations<F>(
+        &self,
+        cursor: Option<CorrelationGcCursor>,
+        limit: usize,
+        mut provably_absent: F,
+    ) -> rusqlite::Result<CorrelationGcPage>
+    where
+        F: FnMut(&[Key]) -> rusqlite::Result<Vec<bool>>,
+    {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(CorrelationGcPage::default());
+        };
+        if limit == 0 {
+            return Ok(CorrelationGcPage::default());
+        }
+        let after = cursor.map(|c| c.0).unwrap_or(i64::MIN);
+        let raw: Vec<i64> = {
+            let conn =
+                Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT instance_key FROM correlated_message_subscriptions \
+                 WHERE instance_key > ?1 ORDER BY instance_key LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        let next = if raw.len() < limit {
+            None
+        } else {
+            raw.last().map(|&k| CorrelationGcCursor(k))
+        };
+        if raw.is_empty() {
+            return Ok(CorrelationGcPage {
+                scanned: 0,
+                deleted: 0,
+                next,
+            });
+        }
+        let keys: Vec<Key> = raw.iter().map(|&k| k as Key).collect();
+        let verdicts = provably_absent(&keys)?;
+        // A short or missing verdict is "not provable": keep the row.
+        let orphans: Vec<i64> = raw
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| verdicts.get(*i).copied().unwrap_or(false))
+            .map(|(_, &k)| k)
+            .collect();
+        let mut deleted = 0usize;
+        if !orphans.is_empty() {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            attach_archive(&conn, archive)?;
+            let result = (|| -> rusqlite::Result<usize> {
+                let mut n = 0usize;
+                for k in &orphans {
+                    n += conn.execute(
+                        "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
+                         WHERE a.instance_key = ?1 AND NOT EXISTS ( \
+                           SELECT 1 FROM main.correlated_message_subscriptions m \
+                           WHERE m.message_key = a.message_key \
+                             AND m.subscription_key = a.subscription_key)",
+                        params![k],
+                    )?;
+                }
+                Ok(n)
+            })();
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            deleted = result?;
+        }
+        Ok(CorrelationGcPage {
+            scanned: raw.len(),
+            deleted,
+            next,
+        })
+    }
+
+    /// Every correlation history row in this shard's durable terminal archive
+    /// (#2291 tests and diagnostics), whether or not the live store also holds
+    /// it. Empty without an archive.
+    pub fn archived_correlated_message_subscriptions(
+        &self,
+    ) -> rusqlite::Result<Vec<CorrelatedMessageSubscriptionRow>> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(Vec::new());
+        };
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+        ))?;
+        let rows = stmt.query_map([], map_correlated_message_subscription)?;
+        rows.collect()
     }
 
     pub fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow> {
@@ -17101,6 +17295,226 @@ mod element_instance_tests {
         let base = std::env::temp_dir().join(format!("nanobpm-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    /// #2291: a top-level instance creation with an arbitrary key.
+    fn created_key(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    /// #2291: runs GC pages over `shard` until the scan wraps, routing every
+    /// ownership question to `owner`. Returns the rows deleted.
+    fn gc_all(shard: &ReadStore, owner: &ReadStore, limit: usize) -> usize {
+        let mut cursor = None;
+        let mut deleted = 0;
+        loop {
+            let page = shard
+                .gc_orphaned_archived_correlations(cursor, limit, |keys| {
+                    owner.instances_provably_absent(keys)
+                })
+                .unwrap();
+            deleted += page.deleted;
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return deleted,
+            }
+        }
+    }
+
+    fn archived_sub_keys(shard: &ReadStore) -> Vec<Key> {
+        let mut keys: Vec<Key> = shard
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .iter()
+            .map(|r| r.subscription_key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn orphan_decision_requires_every_proof() {
+        // #2291: exhaustive truth table of the pure orphan decision — only an
+        // instance neither live nor archived, on a shard that has projected
+        // past its creation, is collectable.
+        for live in [false, true] {
+            for archived in [false, true] {
+                for newer in [false, true] {
+                    assert_eq!(
+                        super::correlation_instance_provably_absent(live, archived, newer),
+                        !live && !archived && newer,
+                        "live={live} archived={archived} newer={newer}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gc_collects_a_cross_shard_row_whose_instance_is_gone_from_its_owner() {
+        // #2291: the history row of a cross-shard consumption lives in the
+        // message shard's (B) archive. Once the owning shard (A) has provably
+        // projected past the instance and retains it nowhere (e.g. its history
+        // was deleted), the archived row is an orphan and is collected.
+        let base = temp_base("2291-cross");
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_001, 61);
+        shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_001]);
+
+        // Owner has projected nothing: no proof, keep.
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        // Owner holds the instance live: keep.
+        shard_a.export(&[&deploy(), &created()]).unwrap();
+        shard_a.export(&[&created_key(INST + 5)]).unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_001]);
+        // Owner deletes the instance's history: now provably orphaned.
+        shard_a
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: INST }])
+            .unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 1);
+        assert!(archived_sub_keys(&shard_b).is_empty());
+        // ... and archive replay no longer resurrects it.
+        shard_b.replay_terminal_archive().unwrap();
+        assert!(shard_b.correlated_message_subscriptions().is_empty());
+        drop((shard_a, shard_b));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_a_row_whose_instance_is_retained_in_the_owners_archive() {
+        // #2291: an instance evicted below the snapshot floor survives only in
+        // its owner's terminal archive; its correlation row is NOT an orphan.
+        let base = temp_base("2291-retained");
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_002, 62);
+        shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset_for_reseed().unwrap();
+        shard_a
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+                &created_key(INST + 5),
+            ])
+            .unwrap();
+        // Below-floor reseed of the owner: live store wiped, the newer instance
+        // reseeded from engine state; INST lives only in the archive.
+        shard_a.reset_for_reseed().unwrap();
+        shard_a.export(&[&created_key(INST + 5)]).unwrap();
+        assert!(shard_a.process_instance(INST).is_none());
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_002]);
+        drop((shard_a, shard_b));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_collects_discarded_history_after_a_journal_start_replay() {
+        // #2291: a journal-start replay after a truncated log discards the
+        // instance; once the replay has projected past it, the archived row of
+        // the discarded history is collected on the instance's own shard —
+        // and a lagging replay (nothing newer projected yet) keeps it.
+        let base = temp_base("2291-discarded");
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let mut events = vec![deploy(), created()];
+        events.extend(remote_correlation_events(7_100_003, 63));
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        shard.reset().unwrap();
+        assert_eq!(gc_all(&shard, &shard, 16), 0, "replay has not caught up");
+        shard.export(&[&deploy(), &created_key(INST + 9)]).unwrap();
+        assert_eq!(gc_all(&shard, &shard, 16), 1);
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_never_deletes_an_archived_row_the_live_store_still_holds() {
+        // #2291: even under a (wrong) absent verdict, a row the live store
+        // holds is not the archive's sole copy and must stay archived.
+        let base = temp_base("2291-live");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_004, 64);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_pages_are_bounded_and_resume_from_the_cursor() {
+        // #2291: each page examines at most `limit` instances and the cursor
+        // walks the whole archive across pages.
+        let base = temp_base("2291-pages");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        for i in 0..3u64 {
+            let mut evs = remote_correlation_events(7_100_010 + i, 70 + i);
+            for e in &mut evs {
+                match e {
+                    Event::MessageSubscriptionCreated { instance_key, .. }
+                    | Event::RemoteMessageCorrelation { instance_key, .. } => {
+                        *instance_key = INST + i
+                    }
+                    _ => {}
+                }
+            }
+            shard.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        }
+        shard.reset_for_reseed().unwrap();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = shard
+                .gc_orphaned_archived_correlations(cursor, 2, |keys| {
+                    assert!(keys.len() <= 2);
+                    seen.extend_from_slice(keys);
+                    Ok(vec![true; keys.len()])
+                })
+                .unwrap();
+            match page.next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec![INST, INST + 1, INST + 2]);
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_is_a_no_op_without_an_archive() {
+        let store = ReadStore::open(None).unwrap();
+        assert_eq!(
+            store.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        let page = store
+            .gc_orphaned_archived_correlations(None, 16, |_| panic!("no archive, no scan"))
+            .unwrap();
+        assert_eq!(page, super::CorrelationGcPage::default());
     }
 
     #[test]

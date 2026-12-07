@@ -111,6 +111,19 @@ does. Each append therefore runs on its own thread and is bounded by
 - When the blocked append returns, eviction resumes. Its batch was rolled back
   already and is archived again, so the archive may hold a duplicate.
 
+## Archived correlation history GC
+
+Correlation history (`correlated_message_subscriptions`) is written through to
+each shard's terminal archive, because for an instance evicted below the
+snapshot floor the archive is its only copy. A background GC
+(`NANOBPMN_CORRELATION_GC_INTERVAL_SECS`, default `300`, `0` disables) removes
+an archived row only once its instance is **provably** gone: the instance's
+owning shard holds it neither live nor in its archive, and has already
+projected a newer instance of the same partition (so projection lag, a journal
+replay or a reseed in progress never qualifies). Rows whose owning partition
+is not hosted on this node, and rows the live store still holds, are kept.
+Each pass examines at most 512 archived instances per shard.
+
 ## Observability (Prometheus)
 
 | Metric | Meaning |

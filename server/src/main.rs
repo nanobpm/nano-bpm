@@ -6961,7 +6961,53 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
+    spawn_correlation_orphan_gc(Arc::downgrade(&server.store));
     server
+}
+
+/// Archived instances examined per shard per GC pass (#2291).
+const CORRELATION_GC_BATCH: usize = 512;
+
+/// How often the archived-correlation orphan GC runs (#2291):
+/// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
+fn correlation_gc_interval() -> Option<std::time::Duration> {
+    let secs = std::env::var("NANOBPMN_CORRELATION_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
+/// one page of at most [`CORRELATION_GC_BATCH`] archived instances per shard
+/// is checked against its owning shard and provably orphaned rows are deleted
+/// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
+/// weak reference and exits once the read model is dropped.
+fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
+    let Some(interval) = correlation_gc_interval() else {
+        tracing::info!("archived-correlation orphan GC: disabled");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("nanobpmn-corr-gc".into())
+        .spawn(move || {
+            let mut cursors = Vec::new();
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else { break };
+                let deleted =
+                    store.gc_orphaned_archived_correlations(&mut cursors, CORRELATION_GC_BATCH);
+                if deleted > 0 {
+                    tracing::info!(
+                        deleted,
+                        "archived-correlation orphan GC removed orphaned history rows (#2291)"
+                    );
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("archived-correlation orphan GC not started: {e}");
+    }
 }
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
