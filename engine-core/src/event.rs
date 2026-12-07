@@ -4458,13 +4458,12 @@ mod event_decode_tests {
 /// deployment record (or the build cannot decode JSON at all, so it could
 /// never have received a fragment).
 pub(crate) fn decode_install_fragment_record(whole: &str) -> Option<Event> {
+    // No `not(serde)` twin (the clippy matrix lints engine-core with serde
+    // only): without serde the statement is compiled out and this is `None`.
     #[cfg(feature = "serde")]
-    {
-        decode_event_json(whole).ok().filter(Event::is_deployment)
+    if let Ok(event) = decode_event_json(whole) {
+        return Some(event).filter(Event::is_deployment);
     }
-    #[cfg(not(feature = "serde"))]
-    {
-        let _ = whole;
-        None
-    }
+    let _ = whole;
+    None
 }
