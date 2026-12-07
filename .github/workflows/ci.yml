@@ -568,6 +568,8 @@ jobs:
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
         run: node --test scripts/deploy-guards.test.mjs
+      - name: Pages deploy-failure alert opens, updates and closes one issue (#2592)
+        run: node --test scripts/pages-deploy-alert.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
         # README.md, docs/upgrading.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored

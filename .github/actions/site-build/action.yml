@@ -10,6 +10,11 @@ inputs:
   github-token:
     description: Token for website/build.mjs's live nano-coder docs fetch.
     required: true
+  cache-scope:
+    description: >-
+      Cache policy (#2286), forwarded to every cache-bearing nested action.
+      'ci' (default) uses the shared CI caches; any other value starts cold.
+    default: 'ci'
 runs:
   using: composite
   steps:
@@ -31,6 +36,8 @@ runs:
       # console/package.json depends on @nanobpm/engine-wasm via
       # `file:../engine-wasm/pkg` (a gitignored build output, #668).
       uses: ./.github/actions/engine-wasm-pkg
+      with:
+        cache-scope: ${{ inputs.cache-scope }}
     - name: Build bundled docs (served at /docs on nanobpm.io)
       # Same generator the gateway uses to embed /docs in the app: one
       # generator, two surfaces.

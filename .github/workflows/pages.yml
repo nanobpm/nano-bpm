@@ -123,22 +123,11 @@ jobs:
       RESULT: ${{ (needs.build.result == 'success' && needs.deploy.result == 'success') && 'success' || 'failure' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts/pages-deploy-alert.sh
+          sparse-checkout-cone-mode: false
       - name: Open, update or close the tracking issue
-        run: |
-          set -euo pipefail
-          label=pages-deploy-failure
-          open=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
-          if [ "$RESULT" = success ]; then
-            if [ -n "$open" ]; then
-              gh issue close "$open" --comment "Pages deploy succeeded again: $RUN_URL"
-            fi
-            exit 0
-          fi
-          if [ -n "$open" ]; then
-            gh issue comment "$open" --body "Pages deploy failed again: $RUN_URL"
-          else
-            gh label create "$label" --color B60205 --description "nanobpm.io Pages deploy is failing" 2>/dev/null || true
-            gh issue create --label "$label" \
-              --title "nanobpm.io Pages deploy is failing" \
-              --body "The Pages deploy on main failed: $RUN_URL. nanobpm.io is not receiving merged changes until this is fixed. This issue closes itself on the next successful deploy."
-          fi
+        # Logic lives in the script so scripts/pages-deploy-alert.test.mjs can
+        # exercise every branch with a stubbed gh.
+        run: scripts/pages-deploy-alert.sh
