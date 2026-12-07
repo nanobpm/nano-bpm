@@ -7,6 +7,10 @@
     reason = "non-production target (integration tests)"
 )]
 
+#[allow(
+    unused_imports,
+    reason = "support re-exports helpers this harness does not use"
+)]
 mod support;
 
 use std::path::Path;
