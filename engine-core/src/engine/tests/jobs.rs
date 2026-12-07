@@ -4000,28 +4000,31 @@ fn fail_job_with_variables_sets_them_on_the_jobs_local_scope() {
             job_key, 2, "flaky", 0, vars,
         ))
         .unwrap();
-    // The write is exactly what a LOCAL `SetVariables` on the job's element
-    // instance produces (a task without its own variable scope collapses to
-    // the enclosing one, as everywhere else in the engine).
-    let mut reference = Engine::new();
-    let ref_job = activated_payment_job(&mut reference);
-    let ref_eik = reference.job(ref_job).unwrap().element_instance_key;
-    assert_eq!(ref_eik, eik);
-    let mut ref_vars = BTreeMap::new();
-    ref_vars.insert("attempt".to_string(), Value::Int(3));
-    let expected = reference
-        .apply_command(Command::SetVariables {
-            scope_key: ref_eik,
-            variables: ref_vars,
-            local: true,
-        })
-        .unwrap();
-    assert!(!expected.is_empty());
+    // The write lands on the task's OWN scope: a task without a registered
+    // scope gets one first, so the failure variables never collapse into —
+    // and overwrite — the enclosing (here: root) scope (#2614 review).
+    let created_at = log
+        .iter()
+        .position(
+            |e| matches!(e, Event::VariableScopeCreated { scope_key, .. } if *scope_key == eik),
+        )
+        .unwrap_or_else(|| panic!("task scope registered: {log:?}"));
     let set_at = log
         .iter()
-        .position(|e| *e == expected[0])
-        .unwrap_or_else(|| panic!("local-scope variable write expected: {log:?}"));
-    assert_eq!(&log[set_at..set_at + expected.len()], &expected[..]);
+        .position(|e| {
+            matches!(e, Event::ScopedVariablesUpdated { scope_key, variables, .. }
+                if *scope_key == eik && variables.get("attempt") == Some(&Value::Int(3)))
+        })
+        .unwrap_or_else(|| panic!("task-local variable write expected: {log:?}"));
+    assert!(
+        created_at < set_at,
+        "scope registered before the write: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|e| matches!(e, Event::VariablesUpdated { .. })
+            || matches!(e, Event::ScopedVariablesUpdated { scope_key, .. } if *scope_key != eik)),
+        "no write outside the task scope: {log:?}"
+    );
     let failed_at = log
         .iter()
         .position(|e| matches!(e, Event::JobFailed { .. }))

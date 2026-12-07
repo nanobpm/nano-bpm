@@ -1425,12 +1425,14 @@ impl Engine {
                 // Camunda `JobFailRequest.variables` (#2614): instantiated at
                 // the LOCAL scope of the job's element instance, before the
                 // failure is recorded (Zeebe's JobFailProcessor order).
+                // A task without a registered variable scope gets one first
+                // (`local_element_variable_events` registers it), so the write
+                // never collapses into — and overwrites — the enclosing scope.
                 if !variables.is_empty() {
-                    for event in self.propagated_updates(
+                    for event in self.local_element_variable_events(
                         instance_key,
                         element_instance_key,
                         variables,
-                        true,
                         &[],
                     ) {
                         self.emit(&mut log, event);

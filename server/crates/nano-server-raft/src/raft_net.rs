@@ -903,12 +903,12 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_MESSAGE_BUFFERING,
+        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
+        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_REPLICATED_LENIENT_COMPLETION,
+        FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
+        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1008,6 +1008,10 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     terminate_suspended: true,
                     ..
                 } => FEATURE_CANCEL_SUSPENDED_INSTANCE,
+                // #2614: a legacy peer ignores failure variables and diverges.
+                Command::FailJob { ref variables, .. } if !variables.is_empty() => {
+                    FEATURE_FAIL_JOB_VARIABLES
+                }
                 Command::AcknowledgeMessageCorrelation { .. }
                 | Command::ResumeMessageSubscription { .. }
                 | Command::ConfirmMessageSubscriptionResume { .. }
@@ -1566,6 +1570,17 @@ mod codec_tests {
                 Vec::<&str>::new()
             );
         }
+        // #2614: a variables-bearing failure never ships to a peer that
+        // would ignore the variables; a bare failure requires nothing.
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("x".to_string(), nanobpmn_engine_core::Value::Int(1));
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::fail_job_with_variables(
+                1, 1, "e", 0, vars
+            ))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES]
+        );
+        assert!(required_features_for(&req(vec![entry(Command::fail_job(1, 1, "e"))])).is_empty());
         // #1863: a SUSPENDED-terminating cancel never ships to a peer that
         // would reject it; the legacy cancel requires nothing.
         assert_eq!(

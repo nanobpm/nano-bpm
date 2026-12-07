@@ -11638,6 +11638,31 @@ impl ServerImpl {
         // scope of the job's element instance. Empty for a bare failure.
         let body_variables = body.as_ref().and_then(|b| b.variables.as_ref());
         let variables = body_variables.map(from_object_map).unwrap_or_default();
+        // A failure payload nested past the stored-depth bound is invalid input
+        // on every path (direct, Raft, peer-forward): refuse it with a 400
+        // here, before routing, so no path maps the engine's refusal to a 500
+        // (#2614 review; same pre-check as signal broadcast, #2390).
+        if Command::fail_job_with_variables(job_key, retries, String::new(), 0, variables.clone())
+            .payload_value_too_deep()
+        {
+            let e = EngineError::ValueTooDeep {
+                max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+            };
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                e.to_string(),
+            )));
+        }
+
+        if let Err((_, detail)) = self
+            .fail_job_variables_cluster_ready(!variables.is_empty())
+            .await
+        {
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                detail,
+            )));
+        }
 
         if let Some(node) = self.route_by_leader(job_key) {
             return Ok(self
@@ -22527,6 +22552,32 @@ impl ServerImpl {
         ))
     }
 
+    /// Rolling-upgrade gate of failure variables (#2614): a variables-bearing
+    /// `FailJob` is accepted only while every peer advertises
+    /// [`FEATURE_FAIL_JOB_VARIABLES`](nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES),
+    /// so no legacy replica applies it without the write (digest divergence)
+    /// and no legacy owner acknowledges it without the write. A failure
+    /// without variables needs nothing. Trivially ready on a single node.
+    pub(crate) async fn fail_job_variables_cluster_ready(
+        &self,
+        has_variables: bool,
+    ) -> Result<(), (u16, String)> {
+        if !has_variables
+            || self
+                .peers
+                .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES)
+                .await
+        {
+            return Ok(());
+        }
+        Err((
+            503,
+            "job failure variables unavailable: a peer does not support them yet \
+             (rolling upgrade in progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
     /// Applies `Command::DeleteResource` on this node only, as the
     /// deploy-partition owner, and fans the `ResourceDeleted` event out like a
     /// deployment; never forwards (the peer-frame handler calls this, so two
@@ -31098,6 +31149,8 @@ impl ServerImpl {
         retry_back_off: i64,
         variables: std::collections::BTreeMap<String, Value>,
     ) -> JobStreamOutcome {
+        self.fail_job_variables_cluster_ready(!variables.is_empty())
+            .await?;
         let command = job_command_with_lease(
             Command::fail_job_with_variables(
                 job_key,
@@ -42429,6 +42482,49 @@ mod clustered_startup_tests {
         assert_eq!(err.0, 503, "{err:?}");
         assert!(!server.peers.requires_feature(F));
         assert!(!server.peers.requires_feature(FF));
+    }
+
+    /// #2614 rolling upgrade: a variables-bearing job failure is refused 503
+    /// (before any proposal or apply) while a peer lacks failure-variable
+    /// support; a bare failure is never gated; a fully upgraded cluster
+    /// accepts it.
+    #[tokio::test]
+    async fn fail_job_variables_gate_on_peer_capability() {
+        use nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES as F;
+        let topology = || cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[]).await;
+        }
+        assert!(server.fail_job_variables_cluster_ready(false).await.is_ok());
+        let err = server
+            .fail_job_variables_cluster_ready(true)
+            .await
+            .expect_err("legacy peers must refuse failure variables");
+        assert_eq!(err.0, 503, "{err:?}");
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("x".to_string(), Value::Int(1));
+        match server
+            .fail_job_for_stream_with_lease(7, None, 1, String::new(), 0, vars)
+            .await
+        {
+            Err((status, detail)) => assert_eq!(status, 503, "{detail}"),
+            Ok(_) => panic!("stream path is gated too"),
+        }
+
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[F]).await;
+        }
+        assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
     }
 
     /// Applies `command` on this server's partition `p`.
@@ -72596,6 +72692,37 @@ mod expression_conditional_tests {
         match srv.broadcast_signal_impl(&body(max)).await.unwrap() {
             Resp::Status200_TheSignalWasBroadcast(_) => {}
             other => panic!("expected 200, got {other:?}"),
+        }
+    }
+
+    /// #2614 review: failure variables nested past the stored-depth bound are
+    /// invalid input, answered `400` before routing — never the `500` the
+    /// direct / Raft / peer-forward error mappings would give the engine's
+    /// `ValueTooDeep` refusal. The key need not exist: validation comes first.
+    #[tokio::test]
+    async fn fail_job_rejects_too_deep_variables_with_400() {
+        use apis::job::FailJobResponse as Resp;
+        let srv = server();
+        let mut v = serde_json::json!(1);
+        for _ in 0..nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH {
+            v = serde_json::json!([v]);
+        }
+        let body = Some(
+            serde_json::from_value(serde_json::json!({ "retries": 1, "variables": { "v": v } }))
+                .unwrap(),
+        );
+        match srv
+            .fail_job_impl(
+                &models::FailJobPathParams {
+                    job_key: "1".to_string(),
+                },
+                &body,
+            )
+            .await
+            .unwrap()
+        {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+            other => panic!("expected 400, got {other:?}"),
         }
     }
 

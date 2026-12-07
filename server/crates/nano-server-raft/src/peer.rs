@@ -1243,6 +1243,14 @@ impl PeerLink {
         retry_back_off: i64,
         variables: Option<serde_json::Map<String, Value>>,
     ) -> Result<PeerResult, PeerError> {
+        // #2614 rolling upgrade: an owner without failure-variable support
+        // would ignore the field and acknowledge the failure without the
+        // write. Refuse pre-send (retryable, definitely not applied).
+        if variables.as_ref().is_some_and(|v| !v.is_empty())
+            && !self.supports(nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES)
+        {
+            return Err(PeerError::NotSent);
+        }
         self.request_within(fast_forward_timeout(), |corr| ClientFrame::FailJob {
             corr,
             job_key,
@@ -2921,6 +2929,46 @@ mod tests {
         peers.require_feature(F).await;
         assert!(peers.raft_link(1).await.is_ok());
         assert!(peers.link(1).await.is_ok());
+    }
+
+    /// #2614 rolling upgrade: a variables-bearing `failJob` is never forwarded
+    /// to an owner that does not advertise failure variables (it would ack
+    /// without the write) — refused pre-send as retryable `NotSent`. A bare
+    /// failure is unaffected (it reaches the link, whose closed lane fails).
+    #[tokio::test]
+    async fn fail_job_with_variables_is_not_forwarded_to_a_legacy_owner() {
+        use nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES as F;
+        let peers = peers_with_dead_peer();
+        peers.seed_link_with_features(1, &[]).await;
+        let link = peers.link(1).await.expect("seeded link");
+        let mut vars = serde_json::Map::new();
+        vars.insert("x".into(), Value::from(1));
+        let err = link
+            .fail_job("1".into(), None, 1, String::new(), 0, Some(vars.clone()))
+            .await
+            .expect_err("legacy owner must be refused");
+        assert!(matches!(err, PeerError::NotSent), "{err}");
+        assert!(!err.outcome_unknown());
+
+        // An empty map is a bare failure: no capability needed.
+        let err = link
+            .fail_job(
+                "1".into(),
+                None,
+                1,
+                String::new(),
+                0,
+                Some(serde_json::Map::new()),
+            )
+            .await
+            .expect_err("closed seeded lane");
+        let _ = err;
+
+        // A peer advertising the feature is not refused by the gate.
+        let peers = peers_with_dead_peer();
+        peers.seed_link_with_features(1, &[F]).await;
+        let link = peers.link(1).await.expect("seeded link");
+        assert!(link.supports(F));
     }
 
     /// Two-node topology whose peer node 1 points at a dead port, for exercising
