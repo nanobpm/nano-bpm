@@ -17,7 +17,7 @@ nanobpmn-read-model = { path = "../../../read-model", features = ["native"] }
 prometheus = { version = "0.13", default-features = false }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["sync", "rt", "time"] }
 tracing = "0.1"
 anyhow = "1.0.102"

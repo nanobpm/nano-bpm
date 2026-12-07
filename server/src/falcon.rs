@@ -638,7 +638,7 @@ struct CsState {
     /// cluster router; when set, a connecting peer must present it in the
     /// `x-nano-cluster-secret` header or the upgrade is refused with `401`.
     /// `None` disables the check (single-node/dev). See ADR 0039.
-    cluster_secret: Option<Arc<str>>,
+    cluster_secret: Option<Arc<nano_server_net::secret::SharedClusterSecrets>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,7 +682,7 @@ pub fn router(server: ServerImpl, registry: Arc<Registry>) -> Router {
 pub fn cluster_router(
     server: ServerImpl,
     registry: Arc<Registry>,
-    secret: Option<String>,
+    secret: Option<Arc<nano_server_net::secret::SharedClusterSecrets>>,
 ) -> Router {
     let state = CsState {
         server,
@@ -690,7 +690,7 @@ pub fn cluster_router(
         submission_window: submission_window_from_env(),
         limits: FalconLimits::cluster(),
         channel: Channel::Cluster,
-        cluster_secret: secret.map(Arc::from),
+        cluster_secret: secret,
     };
     Router::new()
         .route(
@@ -813,8 +813,12 @@ fn reaper_interval_ms() -> u64 {
 async fn ws_handler(
     State(state): State<CsState>,
     Query(params): Query<ConnectParams>,
+    principal: Option<axum::Extension<nano_server_net::security::Principal>>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // The principal the security gate admitted on the upgrade (epic #2533) is
+    // kept for the session; each frame is authorized against it.
+    let principal = principal.map(|axum::Extension(p)| p);
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
     let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
@@ -830,7 +834,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker).await
+        handle_socket(socket, state, worker, principal).await
     })
 }
 
@@ -849,7 +853,7 @@ async fn cluster_ws_handler(
             .get(CLUSTER_SECRET_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !nano_server_net::secret_eq(presented.as_bytes(), expected.as_bytes()) {
+        if !expected.accept(presented.as_bytes()) {
             use axum::response::IntoResponse as _;
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -908,7 +912,7 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker));
+    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -932,7 +936,12 @@ async fn cluster_ws_handler(
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
-async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: CsState,
+    default_worker: String,
+    principal: Option<nano_server_net::security::Principal>,
+) {
     let CsState {
         server,
         registry,
@@ -983,7 +992,16 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
     // grant would believe they hold twice the window the server enforces.
     conn.send(welcome_frame(submission_window));
 
-    reader_loop(stream, &server, &registry, &conn, &default_worker, channel).await;
+    reader_loop(
+        stream,
+        &server,
+        &registry,
+        &conn,
+        &default_worker,
+        channel,
+        principal.as_ref(),
+    )
+    .await;
 
     // Disconnect: drop the connection from the registry. Jobs already pushed but
     // not completed are reclaimed by lease-deadline expiry (the periodic tick),
@@ -1027,6 +1045,17 @@ async fn writer_task(
     let _ = sink.close().await;
 }
 
+/// The 403 for a parsed frame refused before dispatch. Keeps the frame's
+/// correlation id so the caller can match the denial to its pending request
+/// (`0` is reserved for uncorrelated frames and unparseable input).
+fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
+    ServerFrame::CommandResult {
+        corr: frame.corr(),
+        status: 403,
+        body: Some(Value::String(reason.to_string())),
+    }
+}
+
 async fn reader_loop(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
     server: &ServerImpl,
@@ -1034,6 +1063,7 @@ async fn reader_loop(
     conn: &Arc<Connection>,
     default_worker: &str,
     channel: Channel,
+    principal: Option<&nano_server_net::security::Principal>,
 ) {
     loop {
         let message = tokio::select! {
@@ -1067,13 +1097,16 @@ async fn reader_loop(
                 // authenticated `/cluster` channel instead.
                 if channel == Channel::Client && !frame.is_public() {
                     crate::metrics::record_stream_frame("rejected_peer_frame");
-                    conn.send(ServerFrame::CommandResult {
-                        corr: 0,
-                        status: 403,
-                        body: Some(Value::String(
-                            "frame type not permitted on the client channel".to_string(),
-                        )),
-                    });
+                    conn.send(reject_frame(
+                        &frame,
+                        "frame type not permitted on the client channel",
+                    ));
+                    continue;
+                }
+                if let Some(p) = principal
+                    && !crate::security_gate::authorize_frame(p, &frame)
+                {
+                    refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
                 handle_client_frame(server, registry, conn, default_worker, frame, channel).await;
@@ -3030,6 +3063,27 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
             None
         }
     }
+}
+
+/// Refuses a frame the session principal is not authorized for.
+///
+/// A refused `CreateInstance` is still metered like every other refusal path:
+/// the client spent a submission credit to send it, so the credit is consumed
+/// and handed back. Otherwise a principal without create rights would drain
+/// the client's window with denied creates, and its later creates would hang
+/// waiting for credits instead of getting their `403`.
+fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
+    crate::metrics::record_stream_frame("rejected_forbidden");
+    if matches!(frame, ClientFrame::CreateInstance { .. })
+        && consume_submission_credit(
+            &conn.submission_outstanding,
+            conn.limits.enforce_submission_window,
+        )
+        .is_some()
+    {
+        grant_submission_credit_if_clear(server, conn, 1);
+    }
+    conn.send(reject_frame(frame, "forbidden"));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -6304,6 +6358,40 @@ mod limits_tests {
     }
 
     #[tokio::test]
+    async fn forbidden_creates_hand_their_credit_back() {
+        // One-credit window: every denied create must replenish the credit,
+        // or the next create hangs instead of getting its 403.
+        let server = ServerImpl::default();
+        let (conn, mut rx) = conn_with(limits(4), 1);
+        conn.submission_outstanding.store(1, Ordering::Relaxed);
+        let create = ClientFrame::CreateInstance {
+            corr: 7,
+            process_definition_id: Some("p".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+        };
+        for _ in 0..3 {
+            refuse_forbidden_frame(&server, &conn, &create);
+            assert!(matches!(
+                rx.try_recv().ok(),
+                Some(ServerFrame::SubmissionCredits { n: 1 })
+            ));
+            assert_eq!(status(rx.try_recv().ok()), 403);
+            assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 1);
+        }
+        // A non-create frame spends no credit, so none is handed back.
+        refuse_forbidden_frame(&server, &conn, &ClientFrame::Heartbeat);
+        assert!(!matches!(
+            rx.try_recv().ok(),
+            Some(ServerFrame::SubmissionCredits { .. })
+        ));
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn awaits_past_the_cap_are_refused() {
         let server = ServerImpl::default();
         let registry = Registry::new();
@@ -6506,5 +6594,33 @@ mod limits_tests {
             "REST failJob sets its variables: {rest_vars:?}"
         );
         assert_eq!(falcon_vars, rest_vars, "FALCON failJob variables == REST");
+    }
+}
+
+#[cfg(test)]
+mod reject_frame_tests {
+    use nano_falcon_protocol::ReadKind;
+
+    use super::*;
+
+    /// A denied, correlated frame keeps its correlation id on the 403; only an
+    /// uncorrelated frame gets `0`.
+    #[test]
+    fn denial_preserves_the_correlation_id() {
+        let frame = ClientFrame::GetByKey {
+            corr: 42,
+            kind: ReadKind::Incident,
+            key: 7,
+        };
+        match reject_frame(&frame, "forbidden") {
+            ServerFrame::CommandResult { corr, status, .. } => {
+                assert_eq!((corr, status), (42, 403));
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+        match reject_frame(&ClientFrame::Heartbeat, "forbidden") {
+            ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
+            other => panic!("unexpected frame {other:?}"),
+        }
     }
 }

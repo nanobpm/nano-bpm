@@ -40,6 +40,7 @@ on:
       - 'engine-core/src/engine/token_flow/kani_proofs.rs'
       - 'engine-core/src/engine/stranded_completion.rs'
       - 'engine-core/src/engine/stranded_completion/kani_proofs.rs'
+      - 'server/crates/nano-server-net/src/security/chain.rs'
 
 permissions:
   contents: read

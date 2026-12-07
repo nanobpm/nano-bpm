@@ -27,7 +27,7 @@ camunda-orchestration-sdk = "10.1.0"
 # Default `Authorization: Bearer` header for token-protected nodes (src/gateway_auth.rs).
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
-serde_json = "1"
+serde_json = "1.0.157"
 
 [profile.release]
 opt-level = 3

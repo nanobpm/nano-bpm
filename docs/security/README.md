@@ -1,0 +1,148 @@
+# Gateway security
+
+This page is part of the pluggable security provider epic (https://github.com/nanobpm/nano-bpm/issues/2533).
+
+## Overview
+
+All inbound traffic passes through one choke point, `server/src/security_gate.rs`. That covers:
+
+- REST requests.
+- The Falcon WebSocket upgrade (`/falcon`). The principal admitted at the upgrade is kept for the session, and each frame is authorized against it.
+- `/metrics`, which can be made exempt.
+- The console, which is merged into the same router.
+
+The gate does two things:
+
+1. **Authentication.** An ordered chain of providers (`nano_server_net::security`) is tried in turn. Each provider returns one of three results:
+   - `None`: the request does not carry this provider's kind of credential, so the next provider is tried.
+   - `Some(Ok(principal))`: the request is admitted.
+   - `Some(Err(reason))`: the request is rejected, and no later provider is tried.
+
+   The decision itself is a pure, total kernel (`security/chain.rs`). It has unit tests, a proptest and a Kani harness.
+2. **Authorization.** The request or frame is mapped to an `(Action, Resource)` pair (`server/src/security_mapping.rs`), and the `Authorizer` decides. By default that is `AllowAuthenticated`.
+
+The gate fails closed. If the gateway binds to a non-loopback address and no configured provider can admit remote callers, it refuses to start.
+
+## Providers
+
+| name | what it does | status |
+|---|---|---|
+| `loopback` | Admits direct loopback requests: no proxy headers, and a loopback `Host`/`Origin`. | available |
+| `static-tokens` | Bearer tokens. `NANOBPM_API_TOKEN` becomes the token named `default`; it must be at least 32 characters and is compared in constant time. | env token available; the token file is covered in [static-tokens.md](static-tokens.md) |
+| `oidc` | JWTs from the configured issuers. | [oidc.md](oidc.md) |
+| `basic` | Users authenticated with `Authorization: Basic`. | [basic.md](basic.md) |
+| `none` | Admits everyone as anonymous and logs a loud warning. It is only used when listed explicitly; it is never the default. | available |
+
+The default chain is `["loopback", "static-tokens"]`, which matches today's behaviour. `/health` and webhook ingress are exempt from authentication. On `/cluster`, a peer that presents the cluster secret is admitted ([cluster.md](cluster.md)).
+
+## Config file
+
+The config file is TOML. The gateway looks for it in this order:
+
+1. `--config <path>`, if `<path>` ends in `.toml`. If it has another extension, it is the YAML runtime config, not this file.
+2. The `NANOBPM_CONFIG` environment variable.
+3. No file: the gateway runs on environment variables only, as it does today.
+
+Settings in the file take precedence over environment variables:
+
+- `NANOBPM_API_TOKEN` is shorthand for the static-tokens token named `default`.
+- `NANOBPMN_CLUSTER_SECRET` is shorthand for a single cluster secret.
+
+If the file configures the same setting, the file wins, and a startup warning names the overridden variable (never its value).
+
+The gateway refuses to start, and names the offending key, if the file:
+
+- cannot be read or is malformed,
+- contains an unknown key or a bad enum value,
+- contains a section whose feature is not implemented yet.
+
+### Schema
+
+Order matters: the chain stops at the first provider that decides. `static-tokens` rejects every unmatched Bearer token, so list `oidc` before it; `oidc` abstains on tokens that are not JWTs from a configured issuer, letting opaque tokens fall through to `static-tokens`.
+
+```toml
+[security]
+providers = ["loopback", "oidc", "static-tokens", "basic"]  # order = chain order
+
+[security.static-tokens]
+file = "/etc/nanobpm/tokens.toml"          # hashed tokens, hot reloaded
+
+[[security.oidc]]                          # any number of issuers
+name = "corp"
+issuer = "https://idp.example.com"
+audiences = ["nanobpm"]
+client-id-claim = "azp"
+groups-claim = "groups"
+username-claim = "sub"
+prefer-username-claim = true               # prefer username-claim (`sub` here) over client-id-claim
+jwks-uri = "https://idp.example.com/jwks"  # optional; default from discovery
+additional-jwks-uris = []
+
+[security.basic]
+file = "/etc/nanobpm/users.toml"
+
+[security.authorizations]
+enabled = false
+multi-tenancy-checks-enabled = false
+[[security.authorizations.grants]]
+owner-type = "group"                       # principal | group | tenant
+owner-id = "ops"
+resource-type = "PROCESS_INSTANCE"
+resource-ids = ["*"]
+permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
+
+[security.metrics]
+exempt = false                             # true: /metrics needs no credentials
+
+[cluster.secret]
+file = "/etc/nanobpm/cluster-secret.toml"  # current + next, for rotation
+
+[cluster.mtls]
+enabled = false
+cert = "/etc/nanobpm/node.pem"
+key = "/etc/nanobpm/node.key"
+ca = "/etc/nanobpm/ca.pem"
+```
+
+`security/config.rs` only checks that the file is well formed. If a section is present but its feature is not implemented yet, startup fails with `not yet supported: <key>`. That error comes from the module's own `from_config`, not from the schema.
+
+## The `from_config` seam
+
+Each feature module exposes one constructor:
+
+```rust
+pub fn from_config(section: &<ItsSection>, files: &WatchedFileFactory)
+    -> Result<Option<Arc<...>>, ConfigError>
+```
+
+| module | section type | called by |
+|---|---|---|
+| `security::static_tokens` | `StaticTokensSection` | the provider registry |
+| `security::oidc` | `[OidcIssuerSection]` | the provider registry |
+| `security::basic` | `BasicSection` | the provider registry |
+| `security::authorizer` | `AuthorizationsSection` | `security_gate::build_authorizer`, only when `enabled` is true |
+| `secret::ClusterSecretSet` | `ClusterSecretSection` | `config_file::build_cluster` |
+| `cluster_tls` | `ClusterMtlsSection` | `config_file::build_cluster` |
+
+If a module's section is absent from the file, `from_config` returns `Ok(None)`. The exceptions are static-tokens and the cluster secret, which fall back to their environment variables instead. To enable a feature, a slice fills in its module's constructor; the call sites stay the same.
+
+`WatchedFileFactory::watch(path, parse)` loads a file and re-reads it on a fixed poll period. The period defaults to 2 s and is clamped between 10 ms and 60 s. If a reload finds the file malformed or unreadable, the last good value is kept and the error is logged without the file's contents. Readers get an `Arc` snapshot of the current value.
+
+## CLI
+
+```sh
+echo -n "$SECRET"   | nanobpm-gateway-rest-server security hash --kind token     # static-tokens
+echo -n "$PASSWORD" | nanobpm-gateway-rest-server security hash --kind password  # basic
+```
+
+## Observability
+
+- Authentication failures are logged with the provider and the reason, never the credentials.
+- `/metrics` exposes:
+  - auth-failure counters by provider and reason,
+  - per-principal request counters, with bounded cardinality.
+
+## Tests
+
+- `server/tests/support/security_parity.rs` provides `assert_rest_falcon_same_decision(server_cfg, request_credentials, expected)`, which checks that REST and Falcon reach the same decision.
+- `server/tests/security_chain.rs` covers the provider chain end to end.

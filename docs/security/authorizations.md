@@ -1,0 +1,66 @@
+# Authorizations
+
+Part of https://github.com/nanobpm/nano-bpm/issues/2533. For the config file and the `from_config` seam, see [README.md](README.md).
+
+Authentication decides *who* is calling. Authorization decides what that caller may do. By default (`[security.authorizations]` absent, or `enabled = false`) every authenticated caller may do anything (`AllowAuthenticated`), which is today's behaviour.
+
+With `enabled = true` the gateway uses the **grants authorizer**, modelled on Camunda 8 `camunda.security.authorizations`. Anything that is not granted is refused with `403`, over REST and over Falcon (the WebSocket upgrade and each frame).
+
+```toml
+[security.authorizations]
+enabled = true
+multi-tenancy-checks-enabled = false  # true is refused at startup for now
+
+# The token `default` may read cluster/system resources (topology, status, ...).
+[[security.authorizations.grants]]
+owner-type = "principal"        # principal | group | tenant
+owner-id = "static:default"     # provider-qualified, see below
+resource-type = "SYSTEM"
+resource-ids = ["*"]            # "*" or empty = every id
+permissions = ["READ"]
+
+# Members of group `workers` may activate/complete jobs.
+[[security.authorizations.grants]]
+owner-type = "group"
+owner-id = "workers"
+resource-type = "JOB"
+permissions = ["WORK"]
+
+# Every principal in tenant `acme` may start and read process instances.
+# (Creation maps to PROCESS_INSTANCE today, not PROCESS_DEFINITION as in
+# Camunda; see security_mapping.rs. Specific resource-ids match nothing yet.)
+[[security.authorizations.grants]]
+owner-type = "tenant"
+owner-id = "acme"
+resource-type = "PROCESS_INSTANCE"
+resource-ids = ["*"]
+permissions = ["CREATE_PROCESS_INSTANCE", "READ"]
+```
+
+## Semantics
+
+- A grant applies to a principal when its owner matches: `principal` = the **provider-qualified** principal id; `group` = one of the principal's groups; `tenant` = one of the principal's tenants.
+- A request is allowed when some applicable grant has the request's resource type, covers its resource id (`*`/empty covers every id; a grant listing specific ids does not cover a request whose id is unknown at the gate), and includes the action.
+- Resource types and permissions use the names of `ResourceType` / `Action` in `server/crates/nano-server-net/src/security/authz.rs` (SCREAMING_SNAKE_CASE). How each REST route and Falcon frame maps onto them is in `server/src/security_mapping.rs`. For example, `GET /v2/topology` and the Falcon upgrade are `READ` on `SYSTEM`.
+- `multi-tenancy-checks-enabled = true` is **refused at startup** (`not yet supported`) for now: the route/frame mapping does not yet resolve a request's target tenant, so the check could only pass every request. The kernel already implements it (a resource carrying a tenant is refused unless the principal is a member of that tenant, whatever the grants say); it is enabled once the mapping carries tenants.
+- The mapping does not yet resolve resource ids either, so a grant listing specific `resource-ids` currently matches nothing (fail closed). Use `*`/empty until id resolution lands.
+- Loopback callers are principals too: once authorizations are enabled, grant to principal `loopback` explicitly if local tools need access.
+
+## Principal ids are namespaced by provider
+
+A `principal` grant names the provider that authenticated the caller, so the same name from two identity sources is two different principals (no cross-issuer privilege leak):
+
+| Caller | `owner-id` |
+|---|---|
+| static token named `ci` | `static:ci` |
+| basic user `alice` | `basic:alice` |
+| OIDC subject/client `alice` from the `[[security.oidc]]` entry named `corp` | `oidc:corp:alice` |
+| built-in loopback / anonymous / metrics-exempt caller | `loopback` / `anonymous` / `metrics` |
+
+- An unqualified `principal` owner (e.g. `owner-id = "alice"`) is a **startup error** naming the expected form. An OIDC issuer `name` may not contain `:`.
+- The built-in ids (`loopback`, `anonymous`, `metrics`) are reserved: an external identity whose id is one of them (e.g. an OIDC token with `sub = "loopback"`) is **rejected at authentication** (`401`), so it can never pick up the built-in principal's grants.
+- `group` and `tenant` owners are **deliberately not namespaced**: they are organisation-wide labels shared by every provider, so a `group = "admins"` grant applies to any caller whose groups include `admins`, whichever issuer asserted it. A group or tenant claim is therefore only as trustworthy as the least-trusted provider that emits it: configure `groups-claim` only on `[[security.oidc]]` entries you trust to assert your organisation's group names (OIDC sets no tenants; basic users get theirs from the users file) (pinned by `group_and_tenant_grants_are_shared_across_providers`).
+
+## Implementation
+
+`authorizer.rs` is the collector: it resolves the principal and resource strings into dense inputs. `authorizer_kernel.rs` holds the pure, total decision `decide`, which has unit tests, an equivalence proptest against a string-level reference, and the Kani harness `authorizer_decide_sound_and_complete` (`formal/kani/check.sh authorizer_decide_sound_and_complete`).

@@ -2140,7 +2140,7 @@ fn cluster_tls_client()
     > = std::sync::OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
             if !paths.is_configured() {
                 return Ok(None);
             }

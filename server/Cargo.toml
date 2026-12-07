@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -87,7 +87,7 @@ http = "1"
 # detect an oversized body before consuming it (issue #1594).
 http-body = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # YAML for the optional runtime config file (ADR 0035). Chosen over TOML to match
 # the Kubernetes ecosystem operators deploy into. Only used to parse a small,
 # flat observability config at startup — no hot-path involvement.
@@ -109,6 +109,8 @@ anyhow = "1.0.102"
 
 base64 = "0.22.1"
 tower-http = { version = "0.7.0", features = ["cors"] }
+# Security config file (epic #2533): `--security-config <path>` TOML.
+toml = "0.8"
 # Unix filesystem stats (statvfs) for the disk-relative adaptive read-model
 # retention watermark. Unix-only; the feature falls back to a fixed default off
 # Unix (e.g. MSVC).
@@ -124,7 +126,7 @@ libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["use_std", "stats"] }
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 # Drives the response-contract guard end-to-end in unit tests: `ServiceExt::oneshot`
 # feeds a crafted request through a real axum Router + the guard layer so the
 # middleware's routing (MatchedPath), status/schema lookup, and 500-on-violation
@@ -143,6 +145,12 @@ tokio = { version = "1", features = ["test-util"] }
 # The server/wasm conformance suite (#1936, src/wasm_conformance_tests.rs) runs the
 # same scenarios through the REST router and the in-browser `TestEngine`.
 nanobpmn-engine-wasm = { path = "../engine-wasm", features = ["read-model"] }
+# Security provider epic (#2533) test support: secret-free log assertions, test
+# certificates for cluster mTLS, JWT minting for the in-process mock IdP.
+tracing-test = "0.2"
+rcgen = "0.13"
+jsonwebtoken = "9.3"
+tempfile = "3"
 
 # The self-contained single-node distribution: bundle the web console (cluster
 # console, BPMN modeler, process-instance explorer, embedded workers) into the

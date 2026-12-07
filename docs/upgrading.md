@@ -126,6 +126,14 @@ On every node:
    every node: members send it on their calls to each other.
 4. Stop all nodes, upgrade all of them, start them.
 
+**Rolling out mutual TLS (`[cluster.mtls]`).** A node with mTLS on accepts
+only peers that present a certificate from the cluster CA, so enable it on
+**all** peers before any node enforces it. Put the certificate, key, CA and
+the `[cluster.mtls]` section on every node first, then restart them together.
+Do not restart one node at a time: a node with mTLS and a node without it
+cannot talk to each other, so a partial rollout splits the cluster. See
+[Cluster security](security/cluster.md#mutual-tls-clustermtls).
+
 See [Cluster configuration](../README.md#cluster-configuration) for every
 variable.
 
