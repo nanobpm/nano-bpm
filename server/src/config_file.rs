@@ -51,10 +51,36 @@ pub fn config_path(args: &[String], env: Option<&str>) -> Option<PathBuf> {
 
 /// Parses and shape-validates the file's text.
 pub fn parse(text: &str) -> Result<FileConfig, ConfigError> {
-    let cfg: FileConfig = toml::from_str(text)
-        .map_err(|e| ConfigError::Invalid(format!("config file: {}", e.message())))?;
+    let cfg: FileConfig = toml::from_str(text).map_err(|e| redacted_parse_error(text, &e))?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// A parse error that carries only the error's LOCATION, never its message.
+///
+/// Both the TOML source excerpt and Serde's messages embed rejected values
+/// (e.g. `invalid type: string "https://user:pass@host", expected a sequence`),
+/// and this error is logged and printed at startup, so any value-bearing text
+/// could leak credentials. The location is enough to find the mistake.
+fn redacted_parse_error(text: &str, e: &toml::de::Error) -> ConfigError {
+    match e.span() {
+        Some(span) => {
+            let start = span.start.min(text.len());
+            let before = text.get(..start).unwrap_or("");
+            let line = before.matches('\n').count().saturating_add(1);
+            let col = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |l| l.chars().count())
+                .saturating_add(1);
+            ConfigError::Invalid(format!(
+                "config file: invalid TOML or unexpected value at line {line}, column {col} (value redacted)"
+            ))
+        }
+        None => ConfigError::Invalid(
+            "config file: invalid TOML or unexpected value (value redacted)".to_owned(),
+        ),
+    }
 }
 
 /// Reads and parses `path`; `None` = the default (empty) config.
@@ -182,6 +208,31 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Malformed configs must never echo a rejected value (Serde messages and
+    /// TOML excerpts both do), across the type-mismatch, syntax and
+    /// unknown-variant shapes.
+    #[test]
+    fn parse_errors_never_echo_rejected_values() {
+        const CRED: &str = "https://alice:s3cr3t-pw@idp.example/jwks";
+        let cases = [
+            format!("[security.oidc]\nadditional-jwks-uris = \"{CRED}\"\n"),
+            format!("[security]\nprovider = 42\nx = \"{CRED}\n"),
+            format!("[security.oidc]\nissuer = [\"{CRED}\"]\n"),
+            format!("\"{CRED}\" = 1\n"),
+        ];
+        for text in &cases {
+            let Err(ConfigError::Invalid(msg)) = parse(text) else {
+                panic!("malformed config must be rejected: {text}");
+            };
+            assert!(!msg.contains("s3cr3t"), "leaked value: {msg}");
+            assert!(!msg.contains("alice"), "leaked value: {msg}");
+        }
+        let Err(ConfigError::Invalid(msg)) = parse("a = 1\n[b\n") else {
+            panic!("syntax error must be rejected");
+        };
+        assert!(msg.contains("line 2"), "location kept: {msg}");
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
