@@ -493,6 +493,15 @@ pub trait RaftTransport: Send + Sync + 'static {
     fn cluster_supports<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
+    /// Whether THIS node's own binary supports cluster `feature` (#2585).
+    /// Every capability gate counts the local member too: a leader running a
+    /// release without `feature` must never stamp it into an entry, or each
+    /// upgraded follower records `feature` as required on receipt and, since
+    /// that requirement is node-wide, refuses its links to this member for
+    /// every partition. In-process transports are this same binary: `true`.
+    fn local_supports(&self, _feature: &'static str) -> bool {
+        true
+    }
 }
 
 /// Feeds an inbound RPC into a local Raft instance and returns its response. The
@@ -798,11 +807,19 @@ impl RaftTransport for LocalCluster {
 #[derive(Clone)]
 pub struct PeerTransport {
     peers: PeerSet,
+    /// This node's own feature support (#2585), the answer to
+    /// [`RaftTransport::local_supports`].
+    local: LocalFeatureSupport,
 }
 
+/// Whether this node's own binary supports a cluster feature (#2585). Always
+/// `true` in production; a mixed-version test models an older release by
+/// answering `false` for the features that release lacks.
+pub type LocalFeatureSupport = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl PeerTransport {
-    pub fn new(peers: PeerSet) -> Self {
-        Self { peers }
+    pub fn new(peers: PeerSet, local: LocalFeatureSupport) -> Self {
+        Self { peers, local }
     }
 }
 
@@ -873,6 +890,10 @@ impl RaftTransport for PeerTransport {
 
     fn peer_supports<'a>(&'a self, target: NodeId, feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async move { self.peers.peer_advertises(target as u32, feature).await })
+    }
+
+    fn local_supports(&self, feature: &'static str) -> bool {
+        (self.local)(feature)
     }
 }
 
