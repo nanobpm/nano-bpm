@@ -4250,6 +4250,101 @@ fn force_contained_urban_dry_run(
     }
 }
 
+/// What sqlite containment means for one datasource op's target sources
+/// (issue #2369, operator decision on https://github.com/nanobpm/nano-bpm/pull/2574).
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
+enum ContainedTargets {
+    /// Every target is sqlite (or there is none to classify): contained, so the
+    /// embedded gateway, which enforces containment, serves it.
+    Sqlite,
+    /// No target is sqlite (e.g. Postgres): containment does not apply, so the
+    /// op routes as in legacy mode (the toolkit, unchanged).
+    NonSqlite,
+    /// The targets mix sqlite and non-sqlite sources: refused (fail closed).
+    Mixed,
+}
+
+/// Pure kernel: classify an op's targets from one `is_sqlite` flag per target.
+fn classify_contained_targets(is_sqlite: &[bool]) -> ContainedTargets {
+    let mut sqlite = 0usize;
+    let mut i = 0usize;
+    while i < is_sqlite.len() {
+        if is_sqlite[i] {
+            sqlite = sqlite.saturating_add(1);
+        }
+        i += 1;
+    }
+    if sqlite == is_sqlite.len() {
+        ContainedTargets::Sqlite
+    } else if sqlite == 0 {
+        ContainedTargets::NonSqlite
+    } else {
+        ContainedTargets::Mixed
+    }
+}
+
+/// Collector: the `(name, driver)` of every source `request` targets, with the
+/// driver resolved as the runtime resolves it (`resolve_env_template`). The
+/// `domaintypes` op spans every declared source; any other op targets
+/// `request.source`, else `data.default`, else the first source (as
+/// `openDataSource` picks). A target the manifest does not declare is omitted:
+/// the embedded gateway reports it.
+fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String, String)> {
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(data) = manifest.as_ref().and_then(|m| m.get("data")) else {
+        return Vec::new();
+    };
+    let Some(sources) = data.get("sources").and_then(|s| s.as_object()) else {
+        return Vec::new();
+    };
+    let driver_of = |raw: &serde_json::Value| match raw.get("driver") {
+        Some(serde_json::Value::String(d)) => resolve_env_template(d),
+        _ => String::new(),
+    };
+    if request.get("op").and_then(|v| v.as_str()) == Some("domaintypes") {
+        return sources
+            .iter()
+            .map(|(name, raw)| (name.clone(), driver_of(raw)))
+            .collect();
+    }
+    let name = request
+        .get("source")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("default").and_then(|v| v.as_str()))
+        .or_else(|| sources.keys().next().map(String::as_str));
+    name.and_then(|n| {
+        sources
+            .get(n)
+            .map(|raw| vec![(n.to_string(), driver_of(raw))])
+    })
+    .unwrap_or_default()
+}
+
+/// Decide whether a contained project's op is contained (`Ok(true)`), routes
+/// as legacy (`Ok(false)`), or is refused because its sources mix sqlite and
+/// non-sqlite drivers (`Err`, naming the op and every source with its driver).
+fn contained_op_decision(dir: &Path, request: &serde_json::Value) -> Result<bool, String> {
+    let targets = contained_op_targets(dir, request);
+    let flags: Vec<bool> = targets.iter().map(|(_, d)| d == "sqlite").collect();
+    match classify_contained_targets(&flags) {
+        ContainedTargets::Sqlite => Ok(true),
+        ContainedTargets::NonSqlite => Ok(false),
+        ContainedTargets::Mixed => {
+            let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let list: Vec<String> = targets.iter().map(|(n, d)| format!("{n} ({d})")).collect();
+            Err(format!(
+                "datasource op \"{op}\" refused: sqlite path containment is on and its sources \
+                 mix sqlite and non-sqlite drivers: {}. Split the op per source or turn \
+                 containment off (nano.app.json data.sqliteContained / NANOBPM_SQLITE_CONTAINED)",
+                list.join(", ")
+            ))
+        }
+    }
+}
+
 /// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
 /// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
 /// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
@@ -4958,7 +5053,11 @@ async fn run_data_op_inner(
     if is_urban && !name_still_binds() {
         return Err(DataError::NoProject);
     }
-    let contained = is_urban && sqlite_contained_requested(&dir, |k| std::env::var(k).ok());
+    // #2369: containment applies only to sqlite targets; non-sqlite targets
+    // route to the toolkit unchanged, and a mixed-driver op fails closed.
+    let contained = is_urban
+        && sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
+        && contained_op_decision(&dir, &request).map_err(DataError::Gateway)?;
     match data_gateway_path(is_urban, urban.is_some(), contained) {
         DataGatewayPath::UrbanData => {
             let urban = urban.ok_or_else(|| {
@@ -13401,6 +13500,86 @@ mod tests {
             .await;
         assert!(matches!(r, Err(DataError::NoProject)));
         assert!(!marker.exists(), "gateway spawned after invalidation");
+    }
+
+    #[test]
+    fn classify_contained_targets_covers_every_mix() {
+        assert_eq!(classify_contained_targets(&[]), ContainedTargets::Sqlite);
+        assert_eq!(
+            classify_contained_targets(&[true, true]),
+            ContainedTargets::Sqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[false]),
+            ContainedTargets::NonSqlite
+        );
+        assert_eq!(
+            classify_contained_targets(&[true, false]),
+            ContainedTargets::Mixed
+        );
+        assert_eq!(
+            classify_contained_targets(&[false, true]),
+            ContainedTargets::Mixed
+        );
+    }
+
+    #[test]
+    fn contained_op_decision_sqlite_postgres_and_mixed() {
+        // #2369 operator decision: sqlite-only is contained, postgres-only is
+        // delegated unchanged, a domaintypes op mixing both is refused.
+        let _g = lock();
+        let td = temp_root();
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sqliteContained":true,"default":"app","sources":{
+                "app":{"driver":"sqlite","url":"file:./app.db"},
+                "wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        let req = |v: serde_json::Value| v;
+        // sqlite-only (explicit and default source)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables","source":"app"}))),
+            Ok(true)
+        );
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
+            Ok(true)
+        );
+        // postgres-only: delegated (not contained)
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query","source":"wh"}))),
+            Ok(false)
+        );
+        // mixed domaintypes: rejected, naming the op and its sources
+        let err =
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))).unwrap_err();
+        assert!(err.contains("\"domaintypes\""), "{err}");
+        assert!(
+            err.contains("app (sqlite)") && err.contains("wh (postgres)"),
+            "{err}"
+        );
+        // postgres-only domaintypes is delegated, sqlite-only is contained
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(false)
+        );
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"app":{"driver":"${NO_SUCH_DRIVER_VAR_2369:-sqlite}","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"domaintypes"}))),
+            Ok(true)
+        );
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

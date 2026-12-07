@@ -48,7 +48,13 @@ exists.
 
 An Urban project in contained mode always uses the console's embedded data
 gateway, which enforces containment, and never delegates to the toolkit's
-`urban data --serve` (which does not enforce it). See `data_gateway_path` in
+`urban data --serve` (which does not enforce it).
+
+Containment covers sqlite sources only. An op on a non-sqlite source
+(Postgres, etc.) routes exactly as in legacy mode (the toolkit, unchanged). An
+op whose sources mix sqlite and non-sqlite drivers (`domaintypes`, which spans
+every declared source) is refused with an error naming the op and each source
+with its driver (`contained_op_decision`). See `data_gateway_path` in
 `server/crates/nano-server-console/src/projects.rs`.
 
 The implementation is `sqlitePath` / `sqliteContainedRequested` in
