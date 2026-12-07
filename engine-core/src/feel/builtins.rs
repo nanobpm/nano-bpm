@@ -434,7 +434,7 @@ pub fn call(
             Ok(FeelVal::num(total / items.len() as f64))
         }
         "median" => median(list_or_varargs(&args), ctx),
-        "stddev" => stddev(list_or_varargs(&args)),
+        "stddev" => stddev(list_or_varargs(&args), ctx),
         "mode" => mode(list_or_varargs(&args), ctx),
         "all" | "and" => bool_reduce(list_or_varargs(&args), true),
         "any" | "or" => bool_reduce(list_or_varargs(&args), false),
@@ -614,6 +614,11 @@ pub fn call(
             let mut out = BTreeMap::new();
             for a in list_or_varargs(&args) {
                 if let Context(m) = a {
+                    // Every entry (key bytes and deep value) is copied: charge
+                    // it before cloning (#2390).
+                    if super::env::bounded() {
+                        ctx.budget.charge_frame(m)?;
+                    }
                     out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
@@ -782,10 +787,14 @@ fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, Feel
     })
 }
 
-fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn stddev(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let n = items.len();
     if n < 2 {
         return Ok(FeelVal::Null);
+    }
+    if super::env::bounded() {
+        // Charge the numeric buffer before allocating it (#2390).
+        ctx.budget.charge(n)?;
     }
     let nums: Vec<f64> = items
         .iter()
@@ -799,6 +808,11 @@ fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
 fn mode(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::List(Vec::new()));
+    }
+    if super::env::bounded() {
+        // Charge the numeric buffer and the counts table (up to one entry
+        // per item) before allocating either (#2390).
+        ctx.budget.charge(items.len().saturating_mul(2))?;
     }
     let nums: Vec<f64> = items
         .iter()

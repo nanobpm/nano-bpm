@@ -813,3 +813,52 @@ fn median_numeric_buffer_is_charged_before_allocation() {
     };
     assert!(err.0.contains("allocated elements"), "{}", err.0);
 }
+
+#[test]
+fn stddev_numeric_buffer_is_charged_before_allocation() {
+    // #2390: like `median`, `stddev` collects a numeric buffer of n; the
+    // bound variable is charged n, so charging the buffer too trips 2n.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 2 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "x".to_string(),
+        Value::List((0..n as i64).map(Value::Int).collect()),
+    );
+    let (r, _) = timed("stddev(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn mode_buffers_are_charged_before_allocation() {
+    // #2390: `mode` allocates a numeric buffer (n) and a counts table (up to
+    // n). All-equal values keep the quadratic scan cheap, so only the up-front
+    // charge (var n + buffer n + counts n = 3n) can trip the budget.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 3 + 1_000;
+    let mut vars = BTreeMap::new();
+    vars.insert("x".to_string(), Value::List(vec![Value::Int(7); n]));
+    let (r, _) = timed("mode(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
+
+#[test]
+fn context_merge_charges_copied_entries() {
+    // #2390: `context merge` deep-copies every entry of every input context.
+    // One entry holding a string of n bytes: the variable costs ~n, so only
+    // charging the merged copy (another n) can trip the budget.
+    let n = (MAX_EVAL_ELEMENTS as usize) / 2 + 1_000;
+    let mut vars = BTreeMap::new();
+    let mut m = BTreeMap::new();
+    m.insert("k".to_string(), Value::Str("a".repeat(n)));
+    vars.insert("x".to_string(), Value::Map(m));
+    let (r, _) = timed("context merge(x)", vars);
+    let Err(err) = r else {
+        panic!("expected the element budget to trip");
+    };
+    assert!(err.0.contains("allocated elements"), "{}", err.0);
+}
