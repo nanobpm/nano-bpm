@@ -291,9 +291,40 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
     "scripts/**",
     "pyproject.toml",
     "uv.lock",
+    "spec-patches/**",
+    "openapi-generator-config.yaml",
+    ".cargo/config.toml",
   ])
     assert.ok(
       trigger.includes(input),
       `pages.yml push.paths must cover ${input}`,
+    );
+  // Transitive class: every crate engine-wasm path-depends on (and, through
+  // them, their own path deps) is compiled into the wasm the site serves.
+  const crates = new Set();
+  const walkCrate = (dir) => {
+    if (crates.has(dir)) return;
+    const manifest = new URL(`../../${dir}/Cargo.toml`, import.meta.url);
+    // `generated*/` is gitignored codegen output; its inputs (spec/**,
+    // spec-patches/**, openapi-generator-config.yaml, scripts/**) are
+    // asserted above.
+    if (/^generated(-[a-z]+)?$/.test(dir)) return;
+    crates.add(dir);
+    const toml = readFileSync(manifest, "utf8");
+    for (const m of toml.matchAll(/\{[^}]*\bpath\s*=\s*"([^"]+)"/g)) {
+      const parts = `${dir}/${m[1]}`.split("/");
+      const out = [];
+      for (const p of parts) {
+        if (p === "..") out.pop();
+        else if (p !== "." && p !== "") out.push(p);
+      }
+      walkCrate(out.join("/"));
+    }
+  };
+  walkCrate("engine-wasm");
+  for (const dir of crates)
+    assert.ok(
+      trigger.includes(`${dir}/**`),
+      `pages.yml push.paths must cover engine-wasm path dep ${dir}/**`,
     );
 });

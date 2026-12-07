@@ -127,6 +127,9 @@ jobs:
               # merge-gates.test.mjs reads every workflow file, so any
               # workflow change is a guard input.
               - '.github/workflows/**'
+              # It also walks the local composite-action graph (site build
+              # inputs), so an action-only change must run the guard too.
+              - '.github/actions/**'
               # The console SPA imports spec-app's committed `dist/` (the Urban
               # App manifest types), so a spec-app change can alter the console
               # typecheck surface — re-run the console job to validate against it.
@@ -261,6 +264,15 @@ jobs:
               - '.github/actions/openapi-generator-cache/**'
               - '.github/actions/build-tools/**'
               - '.github/actions/wasm-pack-cache/**'
+              - 'spec-patches/**'
+              - 'openapi-generator-config.yaml'
+              - '.cargo/config.toml'
+              - 'server/crates/nano-agent-command/**'
+              - 'server/crates/nano-request-diagnostics/**'
+              - 'server/crates/nano-search/**'
+              - 'server/crates/nano-server-storage/**'
+              - 'server/crates/nano-tls/**'
+              - 'server/crates/nano-server-net/**'
               - 'spec-app/nano-app.schema.json'
               - 'console/src/moddle/nanoShapes.ts'
               - '.github/workflows/pages.yml'
