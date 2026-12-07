@@ -32,12 +32,17 @@ use server_guard::ServerGuard;
 
 const SECRET: &str = "mtls-e2e-cluster-secret";
 
-fn reserve_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Reserves `N` distinct free ports: every listener stays bound until all
+/// `N` are picked, so two calls cannot hand back the same port.
+fn reserve_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (p, l) in ports.iter_mut().zip(&listeners) {
+        *p = l.local_addr().unwrap().port();
+    }
+    ports
 }
 
 struct Ca {
@@ -78,12 +83,8 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
 }
 
 fn boot(dir: &Path, config_toml: Option<String>) -> (ServerGuard, u16) {
-    let port = reserve_port();
-    let internal = reserve_port();
-    let nodes = format!(
-        "http://127.0.0.1:{port},http://127.0.0.1:{}",
-        reserve_port()
-    );
+    let [port, internal, peer] = reserve_ports::<3>();
+    let nodes = format!("http://127.0.0.1:{port},http://127.0.0.1:{peer}");
     let data = dir.join(format!("data-{port}"));
     std::fs::create_dir_all(&data).unwrap();
     let mut cmd = server_command();

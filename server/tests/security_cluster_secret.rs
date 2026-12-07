@@ -30,19 +30,26 @@ use server_guard::ServerGuard;
 const OLD: &str = "rotation-old-cluster-secret";
 const NEW: &str = "rotation-new-cluster-secret";
 
-fn reserve_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Reserves `N` distinct free ports: every listener stays bound until all
+/// `N` are picked, so two calls cannot hand back the same port.
+fn reserve_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (p, l) in ports.iter_mut().zip(&listeners) {
+        *p = l.local_addr().unwrap().port();
+    }
+    ports
 }
 
-fn command(data: &std::path::Path, config: &std::path::Path, port: u16) -> std::process::Command {
-    let nodes = format!(
-        "http://127.0.0.1:{port},http://127.0.0.1:{}",
-        reserve_port()
-    );
+fn command(
+    data: &std::path::Path,
+    config: &std::path::Path,
+    ports: [u16; 2],
+) -> std::process::Command {
+    let [port, peer] = ports;
+    let nodes = format!("http://127.0.0.1:{port},http://127.0.0.1:{peer}");
     let mut cmd = server_command();
     cmd.stdout(Stdio::null())
         .env("NANOBPMN_DATA_DIR", data)
@@ -134,8 +141,11 @@ fn two_secrets_are_valid_during_rotation_and_the_old_one_is_revoked_without_rest
     let config = write_config(dir.path(), &secret_file);
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let port = reserve_port();
-    let child = command(&data, &config, port).spawn().expect("spawn server");
+    let ports = reserve_ports::<2>();
+    let port = ports[0];
+    let child = command(&data, &config, ports)
+        .spawn()
+        .expect("spawn server");
     let _gw = ServerGuard::new(child);
     wait_ready(port);
 
@@ -167,7 +177,7 @@ fn malformed_secret_file_refuses_startup_without_echoing_it() {
     std::fs::create_dir_all(&data).unwrap();
     // Bounded: if the server wrongly starts instead of refusing, `output()`
     // would block forever; poll for exit and kill it at the deadline instead.
-    let child = command(&data, &config, reserve_port())
+    let child = command(&data, &config, reserve_ports::<2>())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

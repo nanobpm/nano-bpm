@@ -30,12 +30,17 @@ use support::mock_idp::MockIdp;
 
 const SECRET: &str = "peer-probe-cluster-secret-0123456789";
 
-fn reserve_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Reserves `N` distinct free ports: every listener stays bound until all
+/// `N` are picked, so two calls cannot hand back the same port.
+fn reserve_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (p, l) in ports.iter_mut().zip(&listeners) {
+        *p = l.local_addr().unwrap().port();
+    }
+    ports
 }
 
 /// Sends a raw request; returns `(status, body)`.
@@ -78,7 +83,7 @@ struct Cluster {
 
 fn boot(idp: &MockIdp) -> Cluster {
     let dir = tempfile::tempdir().unwrap();
-    let ports = [reserve_port(), reserve_port()];
+    let ports = reserve_ports::<2>();
     let nodes = format!(
         "http://127.0.0.1:{},http://127.0.0.1:{}",
         ports[0], ports[1]
