@@ -21,6 +21,8 @@ mod falcon;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
+#[cfg(test)]
+mod rest_json_nesting_advisory_tests;
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;

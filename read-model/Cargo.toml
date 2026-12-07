@@ -16,7 +16,7 @@ nanobpmn-engine-core = { path = "../engine-core", features = ["serde"] }
 # JSON serialisation for the projection: variable payloads, DMN decision
 # inputs/outputs and user-task group/user lists are stored as JSON strings and
 # reserialised on read, byte-for-byte as the server did before extraction.
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 # The SQL driver. It is the shared query surface both backends speak and is used
 # unconditionally by `src/store.rs`, so it is a NON-optional hard dependency of
 # every build (unlike the backend-specific deps); only *how it is backed* differs
@@ -75,7 +75,7 @@ native = ["rusqlite/bundled"]
 wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
 
 [lib]
 name = "nanobpmn_read_model"
