@@ -4312,6 +4312,16 @@ fn contained_op_targets(
             path.display()
         )
     })?;
+    // The SDK's manifest lookup throws on a non-object root (`null`, an array,
+    // a scalar) and falls through to a parent manifest, exactly like a parse
+    // error, so any non-object root is malformed here too (fail closed).
+    if !manifest.is_object() {
+        return Err(format!(
+            "datasource op refused: sqlite path containment is on and {} is malformed: \
+             the manifest root is not a JSON object",
+            path.display()
+        ));
+    }
     let Some(data) = manifest.get("data") else {
         return Ok(Vec::new());
     };
@@ -13602,14 +13612,18 @@ mod tests {
                 "app":{"driver":"sqlite","url":"file:./parent.db"}}}}"#,
         )
         .unwrap();
-        std::fs::write(child.join("nano.app.json"), "{ not json").unwrap();
         let env_on = |k: &str| (k == "NANOBPM_SQLITE_CONTAINED").then(|| "1".to_string());
-        assert!(sqlite_contained_requested(&child, env_on));
-        for op in ["tables", "query", "domaintypes", "sources"] {
-            let req = serde_json::json!({"op": op, "source": "app"});
-            let err = contained_op_decision(&child, &req).unwrap_err();
-            assert!(err.contains("malformed"), "{op}: {err}");
-            assert!(!err.contains("parent.db"), "{op}: {err}");
+        // Unparseable and every parseable non-object root (the SDK throws on
+        // each and falls through to the parent manifest).
+        for body in ["{ not json", "null", "[]", "42", "\"s\"", "true"] {
+            std::fs::write(child.join("nano.app.json"), body).unwrap();
+            assert!(sqlite_contained_requested(&child, env_on));
+            for op in ["tables", "query", "domaintypes", "sources"] {
+                let req = serde_json::json!({"op": op, "source": "app"});
+                let err = contained_op_decision(&child, &req).unwrap_err();
+                assert!(err.contains("malformed"), "{body} {op}: {err}");
+                assert!(!err.contains("parent.db"), "{body} {op}: {err}");
+            }
         }
         // unreadable (absent) manifest: refused too
         let empty = parent.join("empty");
