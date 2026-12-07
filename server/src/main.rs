@@ -6851,7 +6851,7 @@ fn build_server(
     // journal off), so the rail never judges one volume and then another.
     observe_disk_pressure(disk_pressure, protected_disk_free());
     spawn_disk_pressure_sampler();
-    let mut archive_dir: Option<std::path::PathBuf> = None;
+    let mut archive_target: Option<ArchiveTarget> = None;
     let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
         RetentionCfg::Fixed(cap) => ShardRetention::Fixed((cap / shard_count).max(1)),
@@ -6863,16 +6863,16 @@ fn build_server(
         }
         RetentionCfg::Archive {
             total_high_bytes,
-            dir,
+            target,
         } => {
             nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
-            archive_dir = Some(dir);
+            archive_target = Some(target);
             ShardRetention::Adaptive {
                 high_bytes: (total_high_bytes / shard_count as u64).max(1),
             }
         }
     };
-    match (&shard_retention, &archive_dir) {
+    match (&shard_retention, &archive_target) {
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
              once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
@@ -6887,7 +6887,7 @@ fn build_server(
             "read-model retention: archive, {} MiB/shard budget ({shard_count} shard(s)), \
              archiving to {} before eviction",
             mib(*high_bytes),
-            dir.display()
+            dir
         ),
         (ShardRetention::Adaptive { high_bytes }, None) => tracing::warn!(
             "read-model retention: drop, {} MiB/shard budget ({shard_count} shard(s)) — \
@@ -6939,7 +6939,7 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_dir.as_deref());
+            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
         spawn_exporter(
@@ -7359,8 +7359,9 @@ fn unix_now_ms() -> u64 {
 /// connection to the same shard file and evicts on its own timer; its small
 /// delete transactions interleave with the exporter's inserts at SQLite's
 /// write-lock granularity. Exits when the store is dropped. With an
-/// `archive_dir` (archive-then-prune, #1781) every eviction batch is durably
-/// appended to the shard's [`DirArchive`] before it is deleted; an archive
+/// `archive` target (archive-then-prune, #1781) every eviction batch is durably
+/// appended to the shard's [`DirArchive`], or acknowledged by nano-exporter
+/// (#2271), before it is deleted; an archive
 /// failure rolls the batch back, so the store keeps the history (and, if the
 /// disk keeps filling, disk-pressure degradation takes over).
 #[allow(
@@ -7371,9 +7372,11 @@ fn spawn_adaptive_pruner(
     store: Arc<ReadStore>,
     partition: u64,
     high_bytes: u64,
-    archive_dir: Option<&std::path::Path>,
+    archive_target: Option<&ArchiveTarget>,
 ) {
-    use nano_server_storage::history_archive::{BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive};
+    use nano_server_storage::history_archive::{
+        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive,
+    };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -7382,18 +7385,26 @@ fn spawn_adaptive_pruner(
     const BATCH: usize = 4_096;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
-    let mut archive = match archive_dir {
+    let mut archive = match archive_target {
         None => None,
-        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms))
-        {
+        Some(target) => match match target {
+            ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+                .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
+            ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
+                endpoint.clone(),
+                ReadExporterCfg::transport_secret(endpoint),
+                partition,
+                history_archive_timeout(),
+            )
+            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout())),
+        } {
             Ok(a) => Some(a),
             Err(e) => {
                 // Fail closed: no archive, no pruning. Disk-pressure degradation
                 // bounds growth instead.
                 tracing::error!(
                     partition,
-                    dir = %dir.display(),
+                    target = %target,
                     "history archive unavailable ({e}); retention disabled for this shard — \
                      nothing will be deleted"
                 );
@@ -9320,12 +9331,37 @@ enum RetentionCfg {
     /// and counted.
     Drop { total_high_bytes: u64 },
     /// Archive-then-prune (#1781): disk-pressure pruning where every batch is
-    /// durably written to `dir` before it is deleted. The default whenever
-    /// `NANOBPMN_HISTORY_ARCHIVE_DIR` is set.
+    /// durably acknowledged by `target` before it is deleted. The default
+    /// whenever `NANOBPMN_HISTORY_ARCHIVE_DIR` or
+    /// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set.
     Archive {
         total_high_bytes: u64,
-        dir: std::path::PathBuf,
+        target: ArchiveTarget,
     },
+}
+
+/// Where archive-then-prune retention sends evicted history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchiveTarget {
+    /// A local or mounted directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`, #1781).
+    Dir(std::path::PathBuf),
+    /// nano-exporter's `POST /archive` URL
+    /// (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`, #2271): a batch is deleted only
+    /// once nano-exporter acknowledges it.
+    Exporter(String),
+}
+
+impl std::fmt::Display for ArchiveTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArchiveTarget::Dir(d) => write!(f, "{}", d.display()),
+            ArchiveTarget::Exporter(ep) => write!(
+                f,
+                "nano-exporter {}",
+                ReadExporterCfg::endpoint_for_log(Some(ep))
+            ),
+        }
+    }
 }
 
 impl RetentionCfg {
@@ -9367,6 +9403,10 @@ const PRUNE_BATCH_MAX: usize = 16_384;
 /// - `NANOBPMN_HISTORY_ARCHIVE_DIR=<dir>`: a local or mounted directory that
 ///   evicted history is archived to (gzip NDJSON segments + manifest). When set,
 ///   `archive` is the default mode.
+/// - `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT=<url>` (#2271): nano-exporter's
+///   `POST /archive` URL (authenticated with `NANOBPMN_EXPORTER_SECRET`); a
+///   batch is deleted only once nano-exporter acknowledges it. An archive
+///   target like the directory; if both are set the directory wins.
 /// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
 ///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
 ///   an archive directory it resolves to `off` (nothing is deleted).
@@ -9388,6 +9428,10 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
             .ok()
             .as_deref()
             .map(str::trim),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref()
+            .map(str::trim),
         high_bytes,
     )
 }
@@ -9398,15 +9442,18 @@ fn resolve_retention(
     retention: Option<&str>,
     max_instances: usize,
     archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    let archive = archive_dir
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from);
-    let archive_cfg = |dir: std::path::PathBuf| RetentionCfg::Archive {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    let archive = non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
-        dir,
+        target,
     };
     match retention.map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("none") | Some("disabled") | Some("0") => RetentionCfg::Off,
@@ -9418,7 +9465,7 @@ fn resolve_retention(
         // Unset (or unrecognised): archive when a target exists, then the
         // explicit legacy fixed cap, else off — never a silent drop.
         _ => match (archive, max_instances) {
-            (Some(dir), _) => archive_cfg(dir),
+            (Some(target), _) => archive_cfg(target),
             (None, 0) => RetentionCfg::Off,
             (None, cap) => RetentionCfg::Fixed(cap),
         },
@@ -9429,23 +9476,26 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{RetentionCfg, resolve_retention};
+    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
 
     const BUDGET: u64 = 4096;
 
     fn archive(dir: &str) -> RetentionCfg {
         RetentionCfg::Archive {
             total_high_bytes: BUDGET,
-            dir: PathBuf::from(dir),
+            target: ArchiveTarget::Dir(PathBuf::from(dir)),
         }
     }
 
     #[test]
     fn unset_without_archive_target_never_deletes() {
         // #1781: the old default (adaptive) silently deleted history.
-        assert_eq!(resolve_retention(None, 0, None, BUDGET), RetentionCfg::Off);
         assert_eq!(
-            resolve_retention(None, 0, Some("  "), BUDGET),
+            resolve_retention(None, 0, None, None, BUDGET),
+            RetentionCfg::Off
+        );
+        assert_eq!(
+            resolve_retention(None, 0, Some("  "), None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -9453,12 +9503,12 @@ mod retention_policy_tests {
     #[test]
     fn unset_with_archive_target_defaults_to_archive() {
         assert_eq!(
-            resolve_retention(None, 0, Some("/nas/history"), BUDGET),
+            resolve_retention(None, 0, Some("/nas/history"), None, BUDGET),
             archive("/nas/history")
         );
         // The archive target wins over a legacy drop cap when the mode is unset.
         assert_eq!(
-            resolve_retention(None, 500, Some("/nas/history"), BUDGET),
+            resolve_retention(None, 500, Some("/nas/history"), None, BUDGET),
             archive("/nas/history")
         );
     }
@@ -9466,11 +9516,42 @@ mod retention_policy_tests {
     #[test]
     fn archive_without_target_resolves_to_off_not_drop() {
         assert_eq!(
-            resolve_retention(Some("archive"), 0, None, BUDGET),
+            resolve_retention(Some("archive"), 0, None, None, BUDGET),
             RetentionCfg::Off
         );
         assert_eq!(
-            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), BUDGET),
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), None, BUDGET),
+            archive("/a")
+        );
+    }
+
+    fn exporter(ep: &str) -> RetentionCfg {
+        RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            target: ArchiveTarget::Exporter(ep.to_string()),
+        }
+    }
+
+    #[test]
+    fn exporter_endpoint_is_an_archive_target() {
+        // #2271: nano-exporter as the archive target.
+        let ep = "https://exporter:9700/archive";
+        assert_eq!(
+            resolve_retention(None, 0, None, Some(ep), BUDGET),
+            exporter(ep)
+        );
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, Some(ep), BUDGET),
+            exporter(ep)
+        );
+        // Blank endpoint is no target: never a silent drop.
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, Some("  "), BUDGET),
+            RetentionCfg::Off
+        );
+        // Both set: the directory wins.
+        assert_eq!(
+            resolve_retention(None, 0, Some("/a"), Some(ep), BUDGET),
             archive("/a")
         );
     }
@@ -9479,7 +9560,7 @@ mod retention_policy_tests {
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
             assert_eq!(
-                resolve_retention(Some(v), 500, Some("/a"), BUDGET),
+                resolve_retention(Some(v), 500, Some("/a"), None, BUDGET),
                 RetentionCfg::Off
             );
         }
@@ -9489,7 +9570,7 @@ mod retention_policy_tests {
     fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
         for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, Some("/a"), BUDGET),
+                resolve_retention(Some(v), 0, Some("/a"), None, BUDGET),
                 RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
@@ -9500,7 +9581,7 @@ mod retention_policy_tests {
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
         assert_eq!(
-            resolve_retention(None, 500, None, BUDGET),
+            resolve_retention(None, 500, None, None, BUDGET),
             RetentionCfg::Fixed(500)
         );
     }
@@ -9508,7 +9589,7 @@ mod retention_policy_tests {
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, None, BUDGET),
+            resolve_retention(Some("bogus"), 0, None, None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -36319,7 +36400,8 @@ fn observe_disk_pressure(
             reserve_mib = pressure.reserve() / 1024 / 1024,
             "DISK PRESSURE: free disk below the history reserve — rejecting new process \
              instances (in-flight work continues). Add disk, configure \
-             NANOBPMN_HISTORY_ARCHIVE_DIR, or opt in to NANOBPMN_HISTORY_RETENTION=drop"
+             NANOBPMN_HISTORY_ARCHIVE_DIR or NANOBPMN_HISTORY_ARCHIVE_ENDPOINT, or opt in to \
+             NANOBPMN_HISTORY_RETENTION=drop"
         ),
         Some(false) => tracing::info!(
             free_mib = pressure.free() / 1024 / 1024,

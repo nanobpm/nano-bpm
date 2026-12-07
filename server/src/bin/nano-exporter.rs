@@ -24,6 +24,15 @@
 //! requests get 503 so the node retries). The secret travels in clear text on a
 //! plain-http listener: terminate TLS in front of a non-loopback bind.
 //!
+//! History archive (issue #2271): `POST /archive` (same secret, admission and
+//! partition header) receives a node's read-model eviction batch as NDJSON,
+//! one versioned archive record per line. It answers 2xx only once the target
+//! has durably accepted every record, and the node deletes the batch only on
+//! that ack (any other status rolls the eviction back and it is retried), so
+//! nano-exporter can be the node's archive-then-prune target
+//! (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`). Records are written idempotently
+//! (keyed by partition + `instanceKey`) because a retried batch may arrive twice.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries; the default when no ES URL is set,
@@ -37,6 +46,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use nano_server_storage::history_archive::PARTITION_HEADER;
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
 };
@@ -68,6 +78,10 @@ fn app(state: AppState, max_body: usize) -> Router {
         .route(
             "/ingest",
             post(ingest).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive",
+            post(archive).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
@@ -169,13 +183,17 @@ fn build_target() -> Arc<dyn RemoteTarget> {
         Some(url) => {
             let index = std::env::var("NANO_EXPORTER_ES_INDEX")
                 .unwrap_or_else(|_| "nano-events".to_string());
-            Arc::new(ElasticsearchTarget::new(url, index))
+            let archive_index = std::env::var("NANO_EXPORTER_ES_ARCHIVE_INDEX")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{index}-history"));
+            Arc::new(ElasticsearchTarget::new(url, index, archive_index))
         }
         None => Arc::new(StdoutTarget),
     }
 }
 
-/// Admission for `/ingest`, run BEFORE the body is read: rejects a missing or
+/// Admission for `/ingest` and `/archive`, run BEFORE the body is read: rejects a missing or
 /// wrong secret (401) and sheds over the concurrency cap (503), holding the
 /// permit for the whole request. Running ahead of body extraction means an
 /// unauthenticated or over-cap client can never make the service buffer a body,
@@ -193,11 +211,13 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Bound the permit's lifetime: a stalled target must not pin it forever.
+    let path = req.uri().path().to_owned();
     match tokio::time::timeout(state.request_timeout, next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => {
             tracing::warn!(
-                "nano-exporter: /ingest exceeded {:?}; shedding with 503",
+                "nano-exporter: {} exceeded {:?}; shedding with 503",
+                path,
                 state.request_timeout
             );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -214,11 +234,7 @@ async fn ingest(
     body: axum::body::Bytes,
 ) -> StatusCode {
     let target = &state.target;
-    let partition = headers
-        .get("x-nano-partition")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(u64::MAX);
+    let partition = partition_of(&headers);
 
     let events: Vec<Value> = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -242,6 +258,65 @@ async fn ingest(
     }
 }
 
+/// The `x-nano-partition` header (`u64::MAX` when absent or malformed).
+fn partition_of(headers: &HeaderMap) -> u64 {
+    headers
+        .get(PARTITION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// `POST /archive` handler (behind [`admit`]): a node's history eviction batch
+/// as NDJSON archive records. 204 is the archive acknowledgement — the node
+/// deletes the batch only then — so it is returned only once the target has
+/// accepted every record. A malformed body is 400 (no retry can fix it; the
+/// node keeps the history and keeps reporting the failure), a target failure
+/// is 503 (the node rolls back and retries).
+async fn archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let partition = partition_of(&headers);
+    let records = match parse_archive_records(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("nano-exporter: partition {partition} malformed archive batch: {e}");
+            return StatusCode::BAD_REQUEST;
+        }
+    };
+    match state.target.write_archive(partition, &records).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive write failed ({} records): {e}",
+                records.len()
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+/// Parses an NDJSON archive body: every non-blank line must be a JSON object
+/// carrying a numeric `instanceKey` (the dedupe key). One bad line rejects the
+/// whole batch, so an ack always covers every record the node sent.
+fn parse_archive_records(body: &[u8]) -> Result<Vec<Value>, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("not UTF-8: {e}"))?;
+    let mut records = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1))?;
+        if v.get("instanceKey").and_then(Value::as_u64).is_none() {
+            return Err(format!("line {}: no numeric instanceKey", i + 1));
+        }
+        records.push(v);
+    }
+    Ok(records)
+}
+
 /// A downstream sink for projected read-model event batches. Implementations
 /// MUST be idempotent-friendly (batches may be re-delivered under the node's
 /// at-least-once retry) and MUST return `Err` on a transient failure so the node
@@ -249,6 +324,10 @@ async fn ingest(
 #[async_trait::async_trait]
 trait RemoteTarget: Send + Sync {
     async fn write_batch(&self, partition: u64, events: &[Value]) -> anyhow::Result<()>;
+    /// Durably stores a history archive batch (#2271). `Ok` is the archive
+    /// acknowledgement the node deletes on, so it MUST mean every record was
+    /// accepted. Records may be redelivered and should be stored idempotently.
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()>;
     fn name(&self) -> &'static str;
 }
 
@@ -258,33 +337,26 @@ trait RemoteTarget: Send + Sync {
 struct ElasticsearchTarget {
     url: String,
     index: String,
+    /// Index for archived history (`NANO_EXPORTER_ES_ARCHIVE_INDEX`, default
+    /// `<index>-history`).
+    archive_index: String,
     client: reqwest::Client,
 }
 
 impl ElasticsearchTarget {
-    fn new(url: String, index: String) -> Self {
+    fn new(url: String, index: String, archive_index: String) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
             index,
+            archive_index,
             client: nano_tls::reqwest_client(),
         }
     }
-}
 
-#[async_trait::async_trait]
-impl RemoteTarget for ElasticsearchTarget {
-    async fn write_batch(&self, _partition: u64, events: &[Value]) -> anyhow::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        // Build the NDJSON _bulk body: an action line + a source line per event.
-        let mut body = String::with_capacity(events.len() * 128);
-        for event in events {
-            body.push_str("{\"index\":{}}\n");
-            body.push_str(&serde_json::to_string(event)?);
-            body.push('\n');
-        }
-        let bulk_url = format!("{}/{}/_bulk", self.url, self.index);
+    /// POSTs an NDJSON `_bulk` body to `index`, failing on a non-2xx or on any
+    /// item-level error so nothing is acknowledged that ES did not accept.
+    async fn bulk(&self, index: &str, body: String) -> anyhow::Result<()> {
+        let bulk_url = format!("{}/{}/_bulk", self.url, index);
         let resp = self
             .client
             .post(&bulk_url)
@@ -304,6 +376,50 @@ impl RemoteTarget for ElasticsearchTarget {
         }
         Ok(())
     }
+}
+
+/// The ES `_bulk` body for an archive batch: one `index` action per record with
+/// a deterministic `_id` (`p<partition>-<instanceKey>`), so a redelivered batch
+/// overwrites rather than duplicates.
+fn archive_bulk_body(partition: u64, records: &[Value]) -> anyhow::Result<String> {
+    let mut body = String::with_capacity(records.len() * 256);
+    for record in records {
+        let key = record
+            .get("instanceKey")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("archive record without instanceKey"))?;
+        let action = serde_json::json!({ "index": { "_id": format!("p{partition}-{key}") } });
+        body.push_str(&action.to_string());
+        body.push('\n');
+        body.push_str(&serde_json::to_string(record)?);
+        body.push('\n');
+    }
+    Ok(body)
+}
+
+#[async_trait::async_trait]
+impl RemoteTarget for ElasticsearchTarget {
+    async fn write_batch(&self, _partition: u64, events: &[Value]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Build the NDJSON _bulk body: an action line + a source line per event.
+        let mut body = String::with_capacity(events.len() * 128);
+        for event in events {
+            body.push_str("{\"index\":{}}\n");
+            body.push_str(&serde_json::to_string(event)?);
+            body.push('\n');
+        }
+        self.bulk(&self.index, body).await
+    }
+
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.bulk(&self.archive_index, archive_bulk_body(partition, records)?)
+            .await
+    }
 
     fn name(&self) -> &'static str {
         "elasticsearch"
@@ -320,6 +436,14 @@ impl RemoteTarget for StdoutTarget {
         tracing::info!(
             "nano-exporter[stdout]: partition {partition} received {} event(s)",
             events.len()
+        );
+        Ok(())
+    }
+
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+        tracing::info!(
+            "nano-exporter[stdout]: partition {partition} archived {} history record(s)",
+            records.len()
         );
         Ok(())
     }
@@ -401,6 +525,11 @@ mod tests {
     #[async_trait::async_trait]
     impl RemoteTarget for StallTarget {
         async fn write_batch(&self, _partition: u64, _events: &[Value]) -> anyhow::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn write_archive(&self, _partition: u64, _records: &[Value]) -> anyhow::Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }
@@ -506,5 +635,116 @@ mod tests {
             .unwrap();
         let status = app(state(4), 1024).oneshot(req).await.unwrap().status();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// Records archive writes; fails them while `fail` is set.
+    #[derive(Default)]
+    struct RecordingTarget {
+        fail: std::sync::atomic::AtomicBool,
+        archived: std::sync::Mutex<Vec<(u64, Vec<Value>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteTarget for RecordingTarget {
+        async fn write_batch(&self, _partition: u64, _events: &[Value]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected target failure");
+            }
+            self.archived
+                .lock()
+                .unwrap()
+                .push((partition, records.to_vec()));
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+    }
+
+    async fn post_archive(
+        target: Arc<RecordingTarget>,
+        secret: Option<&str>,
+        body: &str,
+    ) -> StatusCode {
+        let st = AppState { target, ..state(4) };
+        let mut req = Request::post("/archive").header("x-nano-partition", "3");
+        if let Some(s) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, s);
+        }
+        app(st, 1 << 20)
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    const ARCHIVE_BODY: &str =
+        "{\"format\":1,\"instanceKey\":11}\n{\"format\":1,\"instanceKey\":12}\n";
+
+    #[tokio::test]
+    async fn archive_acks_only_after_the_target_accepted_every_record() {
+        let target = Arc::new(RecordingTarget::default());
+        assert_eq!(
+            post_archive(target.clone(), Some("s3cret"), ARCHIVE_BODY).await,
+            StatusCode::NO_CONTENT
+        );
+        let archived = target.archived.lock().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].0, 3);
+        assert_eq!(archived[0].1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn archive_target_failure_is_not_an_ack() {
+        let target = Arc::new(RecordingTarget::default());
+        target.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post_archive(target, Some("s3cret"), ARCHIVE_BODY).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_requires_the_secret() {
+        let target = Arc::new(RecordingTarget::default());
+        assert_eq!(
+            post_archive(target.clone(), None, ARCHIVE_BODY).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_archive_batch_is_rejected_whole() {
+        let target = Arc::new(RecordingTarget::default());
+        for body in ["{\"instanceKey\":1}\nnot json\n", "{\"noKey\":1}\n"] {
+            assert_eq!(
+                post_archive(target.clone(), Some("s3cret"), body).await,
+                StatusCode::BAD_REQUEST,
+                "{body:?}"
+            );
+        }
+        assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_bulk_body_uses_deterministic_ids_for_idempotent_redelivery() {
+        let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
+        let body = archive_bulk_body(3, &records).unwrap();
+        let lines: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["index"]["_id"], "p3-11");
+        assert_eq!(lines[1]["instanceKey"], 11);
+        assert_eq!(lines[2]["index"]["_id"], "p3-12");
+        // Same batch again yields the same ids: a retry overwrites, never duplicates.
+        assert_eq!(archive_bulk_body(3, &records).unwrap(), body);
     }
 }

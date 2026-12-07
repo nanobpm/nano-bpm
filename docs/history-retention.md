@@ -17,11 +17,11 @@ Set the mode with `NANOBPMN_HISTORY_RETENTION`.
 | Mode | When it applies | What happens to old terminal instances |
 |---|---|---|
 | `off` | **The default when no archive directory is set** | Kept. Disk use is bounded by disk-pressure degradation (see below). |
-| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR` is set** | Written to the archive and `fsync`ed, then deleted. If the archive fails, nothing is deleted. |
+| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
 | `drop` (`adaptive`, `auto` and `dynamic` are legacy aliases) | Opt-in | Deleted without an archive. Each batch is logged at WARN and counted. |
 | fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive. Each batch is logged and counted. |
 
-`NANOBPMN_HISTORY_RETENTION=archive` without an archive directory resolves to
+`NANOBPMN_HISTORY_RETENTION=archive` without an archive target resolves to
 `off`. The node never falls back to deleting.
 
 ## Budget
@@ -93,6 +93,32 @@ column name.
 The node deletes a batch only after the segment and the manifest line are
 `fsync`ed. A crash between the archive write and the delete can archive a
 batch twice. Deduplicate on `instanceKey`.
+
+## Archive to nano-exporter
+
+Set `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` to nano-exporter's archive URL (for
+example `https://exporter-host:9700/archive`) to make nano-exporter the archive
+target instead of a directory. If both are set, the directory wins.
+
+- Each eviction batch is sent as `POST /archive` with the shard in
+  `x-nano-partition` and the shared secret (`NANOBPMN_EXPORTER_SECRET`, the
+  same one `/ingest` uses) in `x-nano-exporter-secret`. The body is NDJSON:
+  the same versioned records a directory segment holds, one per line.
+- nano-exporter answers `204` only after its downstream target has accepted
+  every record. The node deletes the batch only on that `2xx`. Any other
+  answer, a network error or a timeout rolls the eviction back, and the batch
+  is retried on a later pass.
+- With Elasticsearch (`NANO_EXPORTER_ES_URL`), records go to
+  `NANO_EXPORTER_ES_ARCHIVE_INDEX` (default `<NANO_EXPORTER_ES_INDEX>-history`)
+  with the document id `p<partition>-<instanceKey>`, so a redelivered batch
+  overwrites instead of duplicating. A malformed batch is rejected whole with
+  `400`.
+- The timeout and stall behaviour below applies unchanged.
+
+The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is
+ack-gated in the same way: the journal-compaction watermark advances only once
+nano-exporter has acknowledged a batch, through the contiguous acknowledged
+prefix, so compaction never passes an undelivered batch.
 
 ### A blocked archive target
 
