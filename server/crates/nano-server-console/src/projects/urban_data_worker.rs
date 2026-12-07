@@ -467,6 +467,20 @@ impl Lease {
         self
     }
 
+    /// Register an in-flight op of a gateway outside this module (the embedded
+    /// `data-cli.ts`, issue #2369) with the leased slot, or `None` if the
+    /// lease is revoked. Hold the result from spawn until the child has
+    /// exited: retirement drains the slot's waiters, so a delete/rename waits
+    /// for (or fails closed on) the op instead of moving the directory under
+    /// a live writer. The waiter is registered *before* the revocation check,
+    /// as in [`run_serve_op`]: a concurrent retirement either sees this op in
+    /// its drain or has already marked the slot retired, which is seen here.
+    pub(super) fn hold(&self, limiter: &DataGatewayLimiter) -> Option<LeaseHold> {
+        self.slot.waiters.fetch_add(1, Ordering::AcqRel);
+        let waiting = Waiting(self.slot.clone());
+        (!self.revoked(&limiter.workers)).then_some(LeaseHold(waiting))
+    }
+
     /// Whether retirement (or loss of the name binding) has invalidated this
     /// lease.
     fn revoked(&self, registry: &WorkerRegistry) -> bool {
@@ -475,6 +489,11 @@ impl Lease {
             || self.binding.as_ref().is_some_and(|b| !b())
     }
 }
+
+/// An in-flight op registered on a leased slot by [`Lease::hold`]; dropping it
+/// leaves the slot.
+#[must_use = "the op leaves the slot when this hold drops"]
+pub(super) struct LeaseHold(#[allow(dead_code, reason = "held for its Drop")] Waiting);
 
 /// Take a [`Lease`] on `dir`'s slot, or `None` while the path is being
 /// deleted/renamed.
@@ -937,10 +956,10 @@ async fn reap_until_exit(budget: &Arc<ReapBudget>, child: &mut Child, pid: &Tree
 }
 
 /// Counts one worker teardown against the live-process budget until dropped.
-struct Reaping(Arc<ReapBudget>);
+pub(super) struct Reaping(Arc<ReapBudget>);
 
 impl Reaping {
-    fn new(limiter: &DataGatewayLimiter) -> Self {
+    pub(super) fn new(limiter: &DataGatewayLimiter) -> Self {
         limiter.reaping.count.fetch_add(1, Ordering::AcqRel);
         Self(limiter.reaping.clone())
     }
@@ -1543,6 +1562,78 @@ mod tests {
     ) -> Result<serde_json::Value, DataError> {
         let lease = lease(limiter, dir).ok_or(DataError::NoProject)?;
         super::run_serve_op(limiter, urban, lease, request).await
+    }
+
+    /// #2369: an embedded-gateway op holding its lease is in flight on the
+    /// slot, so retirement waits for it (failing closed if it does not drain)
+    /// instead of deleting the directory under it; a hold taken after
+    /// retirement is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn embedded_lease_hold_blocks_retirement_until_dropped() {
+        let dir = project("embedded-hold");
+        let lim = limiter();
+        lim.reaping.short_waits.store(true, Ordering::Release);
+        let l = lease(&lim, &dir).unwrap();
+        let hold = l.hold(&lim).expect("live lease admits");
+        let r = retire_project_worker_blocking(&lim, &dir);
+        assert!(
+            matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "retirement must not proceed past an in-flight embedded op"
+        );
+        drop(r);
+        assert!(l.hold(&lim).is_none(), "a retired lease admitted an op");
+        drop(hold);
+        drop(retire_project_worker_blocking(&lim, &dir).unwrap());
+    }
+
+    /// #2369 end to end: a running embedded gateway child keeps its project
+    /// busy; retirement fails closed while it runs and succeeds once it exits.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_embedded_gateway_blocks_retirement() {
+        let dir = project("embedded-running");
+        let lim = Arc::new(limiter());
+        lim.reaping.short_waits.store(true, Ordering::Release);
+        let l = Arc::new(lease(&lim, &dir).unwrap());
+        let started = dir.join("started");
+        let mut cmd = tokio::process::Command::new("sh");
+        // The child stays alive behind an explicit release gate until
+        // retirement has returned, so scheduling delays cannot let it exit
+        // early and turn the WouldBlock assertion into a race.
+        let release = dir.join("release");
+        cmd.arg("-c").arg(format!(
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo '{{}}'",
+            started.display(),
+            release.display()
+        ));
+        let (lim2, l2) = (lim.clone(), l.clone());
+        let op = tokio::spawn(async move {
+            super::super::pipe_data_gateway_limited(&lim2, cmd, &serde_json::json!({}), || {
+                l2.hold(&lim2)
+            })
+            .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway child never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (lim3, d3) = (lim.clone(), dir.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            retire_project_worker_blocking(&lim3, &d3).map(drop)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "retirement proceeded under a running embedded gateway"
+        );
+        std::fs::write(&release, b"").unwrap();
+        let _ = op.await.unwrap();
+        drop(retire_project_worker_blocking(&lim, &dir).unwrap());
     }
 
     /// #1881: a lease taken before retirement (i.e. before the op's async
@@ -2787,7 +2878,9 @@ mod tests {
         let _ticket = Reaping::new(&lim);
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat"]);
-        let r = super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({})).await;
+        let r =
+            super::super::pipe_data_gateway_limited(&lim, cmd, &serde_json::json!({}), || Some(()))
+                .await;
         assert!(matches!(r, Err(DataError::Busy(_))), "got {r:?}");
     }
 
