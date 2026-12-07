@@ -401,3 +401,62 @@ fn decision_copies_are_charged_to_one_shared_budget() {
     assert!(result.failure.is_none());
     assert!(result.decision_output == Value::List(vec![big.clone(), big]));
 }
+
+/// #2390: a chain of required decisions built from sibling decisions recurses
+/// once per link; under `Bounded` it is capped instead of exhausting the stack.
+#[test]
+fn long_requirement_chain_is_capped() {
+    let depth = crate::dmn::eval::MAX_REQUIREMENT_DEPTH + 10;
+    let mut decisions = String::new();
+    for i in 0..depth {
+        let req = if i + 1 < depth {
+            format!(
+                r##"<informationRequirement id="ir{i}"><requiredDecision href="#d{}" /></informationRequirement>"##,
+                i + 1
+            )
+        } else {
+            String::new()
+        };
+        decisions.push_str(&format!(
+            r#"<decision id="d{i}" name="d{i}">{req}<literalExpression><text>1</text></literalExpression></decision>"#
+        ));
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="chain" name="chain" namespace="n">{decisions}</definitions>"#
+    );
+    let drg = parse_dmn(&xml).unwrap();
+    let result = evaluate(&drg, "d0", &ctx(&[]));
+    let failure = result.failure.expect("chain must be capped");
+    assert!(
+        failure.message.contains("requirement depth"),
+        "{}",
+        failure.message
+    );
+    // A chain within the cap evaluates.
+    let ok = format!("d{}", depth - crate::dmn::eval::MAX_REQUIREMENT_DEPTH + 1);
+    assert!(evaluate(&drg, &ok, &ctx(&[])).failure.is_none());
+}
+
+/// #2390: per-rule copies of output ids/names and row-map keys are charged,
+/// so a COLLECT COUNT table with a huge output name cannot retain them free.
+#[test]
+fn large_output_metadata_is_charged_under_count() {
+    let name = "n".repeat(100_000);
+    let mut rules = String::new();
+    for i in 0..200 {
+        rules.push_str(&format!(
+            r#"<rule id="r{i}"><inputEntry><text>&gt; 1</text></inputEntry><outputEntry><text>1</text></outputEntry><outputEntry><text>2</text></outputEntry></rule>"#
+        ));
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="m" name="m" namespace="n"><decision id="dec" name="dec"><decisionTable hitPolicy="COLLECT" aggregation="COUNT"><input id="i1"><inputExpression><text>score</text></inputExpression></input><output id="o1" name="{name}a"/><output id="o2" name="{name}b"/>{rules}</decisionTable></decision></definitions>"#
+    );
+    let drg = parse_dmn(&xml).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("metadata copies must be charged");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}

@@ -26,6 +26,9 @@ use crate::model::Value;
 /// unary test (and the target of the DMN input marker `?`).
 const INPUT_VAR: &str = "__dmn_input__";
 
+/// The deepest chain of required decisions evaluated under `Bounded` (#2390).
+pub(crate) const MAX_REQUIREMENT_DEPTH: usize = 64;
+
 /// Evaluates the decision `decision_id` in `drg` against the variable context
 /// `input`, evaluating any required decisions first.
 ///
@@ -78,6 +81,11 @@ struct Retained {
 }
 
 impl Retained {
+    /// Charges `bytes` raw bytes (copied ids, names and map keys).
+    fn charge_bytes(&mut self, bytes: u64, decision: &Decision) -> Result<(), EvaluationFailure> {
+        self.charge_raw(bytes, decision)
+    }
+
     /// Charges `copies` copies of `v` before they are made.
     fn charge(
         &mut self,
@@ -88,9 +96,14 @@ impl Retained {
         if !crate::feel::env::bounded() {
             return Ok(());
         }
-        self.bytes = self
-            .bytes
-            .saturating_add(v.approx_bytes().saturating_mul(copies));
+        self.charge_raw(v.approx_bytes().saturating_mul(copies), decision)
+    }
+
+    fn charge_raw(&mut self, bytes: u64, decision: &Decision) -> Result<(), EvaluationFailure> {
+        if !crate::feel::env::bounded() {
+            return Ok(());
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > crate::feel::MAX_EVAL_ELEMENTS {
             return Err(EvaluationFailure {
                 message: format!(
@@ -128,6 +141,18 @@ fn eval_decision(
             .get(decision.result_name())
             .cloned()
             .unwrap_or(Value::Null));
+    }
+    // A long chain of required decisions recurses once per link; the chain can
+    // be built from sibling decisions in a shallow document, so XML nesting
+    // does not bound it. Cap it under `Bounded` (#2390).
+    if crate::feel::env::bounded() && on_stack.len() >= MAX_REQUIREMENT_DEPTH {
+        evaluated.push(failed_entry(decision));
+        return Err(EvaluationFailure {
+            message: format!(
+                "decision '{decision_id}' exceeds the maximum decision requirement depth of {MAX_REQUIREMENT_DEPTH}"
+            ),
+            failed_decision_id: decision_id.to_string(),
+        });
     }
     if !on_stack.insert(decision_id.to_string()) {
         // Audit the decision that closes the cycle so the trail ends with the
@@ -337,6 +362,16 @@ fn eval_table(
             per_output.push(value);
         }
 
+        // The copied rule id, output ids/names (audit) and row-map keys.
+        let mut meta = rule.id.len() as u64;
+        for output in &table.outputs {
+            let key = output.name.as_ref().map_or(output.id.len(), String::len);
+            meta = meta
+                .saturating_add(output.id.len() as u64)
+                .saturating_add(output.name.as_ref().map_or(0, String::len) as u64)
+                .saturating_add(key as u64);
+        }
+        retained.charge_bytes(meta, decision)?;
         matched.push(RuleMatch {
             rule_id: rule.id.clone(),
             rule_index,
@@ -350,6 +385,19 @@ fn eval_table(
     let (output, selected) = apply_hit_policy(table, &matched, &fail)?;
     // The aggregated output, its audit copy and the context binding.
     retained.charge(&output, 3, decision)?;
+    // The selected rules' audit clones.
+    for &i in &selected {
+        if let Some(m) = matched.get(i) {
+            let mut bytes = m.rule_id.len() as u64;
+            for o in &m.evaluated_outputs {
+                bytes = bytes
+                    .saturating_add(o.output_id.len() as u64)
+                    .saturating_add(o.output_name.as_ref().map_or(0, String::len) as u64)
+                    .saturating_add(o.output_value.approx_bytes());
+            }
+            retained.charge_bytes(bytes, decision)?;
+        }
+    }
 
     evaluated.push(EvaluatedDecision {
         decision_id: decision.id.clone(),
