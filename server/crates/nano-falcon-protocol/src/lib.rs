@@ -1941,14 +1941,25 @@ mod rawvalue_nesting_advisory_tests {
             "{{\"type\":\"createInstance\",\"corr\":1,\"variables\":{{\"v\":{}}}}}",
             nested_raw_value_payload()
         );
-        assert!(on_small_stack(move || serde_json::from_str::<ClientFrame>(&text).is_err()));
+        assert!(on_small_stack(move || serde_json::from_str::<ClientFrame>(
+            &text
+        )
+        .is_err()));
     }
 
     #[test]
     fn server_frame_rejects_nested_private_raw_value() {
-        let text = format!("{{\"type\":\"job\",\"job\":{}}}", nested_raw_value_payload());
-        assert!(on_small_stack(move || serde_json::from_str::<ServerFrame>(&text).is_err()));
+        let text = format!(
+            "{{\"type\":\"job\",\"job\":{}}}",
+            nested_raw_value_payload()
+        );
+        assert!(on_small_stack(move || serde_json::from_str::<ServerFrame>(
+            &text
+        )
+        .is_err()));
         let text = nested_raw_value_payload();
-        assert!(on_small_stack(move || serde_json::from_str::<Value>(&text).is_err()));
+        assert!(on_small_stack(
+            move || serde_json::from_str::<Value>(&text).is_err()
+        ));
     }
 }

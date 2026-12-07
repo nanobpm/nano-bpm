@@ -35,11 +35,16 @@ fn on_small_stack(f: impl FnOnce() -> bool + Send + 'static) -> bool {
 #[test]
 fn json_body_extractor_rejects_nested_private_raw_value() {
     let body = nested_raw_value_payload();
-    assert!(on_small_stack(move || Json::<Value>::from_bytes(&body).is_err()));
+    assert!(on_small_stack(
+        move || Json::<Value>::from_bytes(&body).is_err()
+    ));
 }
 
 #[test]
 fn optional_json_body_extractor_rejects_nested_private_raw_value() {
     let body = nested_raw_value_payload();
-    assert!(on_small_stack(move || Json::<Option<Value>>::from_bytes(&body).is_err()));
+    assert!(on_small_stack(move || Json::<Option<Value>>::from_bytes(
+        &body
+    )
+    .is_err()));
 }
