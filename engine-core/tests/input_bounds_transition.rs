@@ -315,3 +315,47 @@ fn distributed_cluster_variable_copies_keep_payloads_accepted_before_the_upgrade
     });
     assert!(applied.is_ok(), "{applied:?}");
 }
+
+/// A keyed fan-out continuation (#2390 review): a publish or signal broadcast
+/// fans out one command per partition, and the first applied partition mints
+/// the key the host carries onto the rest. If the first copy applied under
+/// `Legacy` and the gate opens before a later partition applies its keyed
+/// copy, refusing that copy would deliver the publication/broadcast to only
+/// part of the cluster. Keyed copies are exempt; the keyless first copy (the
+/// client ingress) keeps the bound.
+#[test]
+fn keyed_fanout_continuations_keep_payloads_accepted_before_the_upgrade() {
+    let deep = || -> BTreeMap<String, Value> {
+        [("v".to_string(), value_of_depth(MAX_STORED_VALUE_DEPTH + 1))].into()
+    };
+    let signal = |signal_key| Command::BroadcastSignal {
+        signal_name: "s".to_string(),
+        variables: deep(),
+        signal_key,
+    };
+    let publish = |message_key| Command::CorrelateMessage {
+        message_name: "m".to_string(),
+        correlation_key: "k".to_string(),
+        variables: deep(),
+        business_id: None,
+        message_key,
+        time_to_live: None,
+        message_id: None,
+        deadline: None,
+    };
+    for (keyed, first) in [
+        (signal(Some(9)), signal(None)),
+        (publish(Some(9)), publish(None)),
+    ] {
+        assert!(keyed.is_routed_continuation(), "{keyed:?}");
+        assert!(!keyed.payload_value_too_deep(), "{keyed:?}");
+        assert!(!first.is_routed_continuation(), "{first:?}");
+        assert!(first.payload_value_too_deep(), "{first:?}");
+        let applied = on_worker_stack(move || {
+            let mut engine = Engine::new();
+            engine.set_input_bounds(InputBounds::Bounded);
+            engine.apply_command(keyed).map(|_| ())
+        });
+        assert!(applied.is_ok(), "{applied:?}");
+    }
+}

@@ -1582,6 +1582,11 @@ impl Command {
     /// payload entering the cluster for the first time (#2390). A
     /// `distributed` cluster-variable create is the fan-out copy of a write
     /// already committed on the authoritative partition, so it is one too.
+    /// So is a KEYED publish or signal broadcast: the host carries the key
+    /// the first applied partition minted onto the rest of the fan-out, so a
+    /// keyed copy continues a publication another partition already accepted
+    /// (#2390 review). Refusing it once the gate opens mid-fan-out would
+    /// deliver the publication to only part of the cluster.
     pub fn is_routed_continuation(&self) -> bool {
         matches!(
             self,
@@ -1589,6 +1594,14 @@ impl Command {
                 | Command::DispatchStartInstance { .. }
                 | Command::CreateClusterVariable {
                     distributed: true,
+                    ..
+                }
+                | Command::CorrelateMessage {
+                    message_key: Some(_),
+                    ..
+                }
+                | Command::BroadcastSignal {
+                    signal_key: Some(_),
                     ..
                 }
         )
