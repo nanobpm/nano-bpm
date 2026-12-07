@@ -143,22 +143,66 @@ pub struct Principal {
     pub kind: PrincipalKind,
     /// Name of the provider that authenticated it.
     pub provider: String,
+    /// The identity namespace that qualifies [`Self::id`] for authorization
+    /// (`static`, `basic`, `oidc:<issuer-name>`, …). `None` only for the
+    /// built-in principals ([`RESERVED_PRINCIPAL_IDS`]), whose id is used
+    /// as-is. See [`Self::qualified_id`].
+    pub namespace: Option<String>,
     pub groups: Vec<String>,
     pub tenants: Vec<String>,
     pub claims: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Ids of the built-in principals (minted by the server itself, never from an
+/// external credential). A grant may name them unqualified; an external
+/// identity carrying one of these ids is rejected at authentication
+/// ([`ProviderChain::authenticate`]), so it can never be confused with them.
+pub const RESERVED_PRINCIPAL_IDS: [&str; 3] = ["loopback", "anonymous", "metrics"];
+
 impl Principal {
-    /// A principal with no groups, tenants or claims.
+    /// An externally authenticated principal with no groups, tenants or
+    /// claims. Its namespace defaults to the provider name (fail closed: it
+    /// is always qualified); use [`Self::with_namespace`] to refine it.
     pub fn new(id: impl Into<String>, kind: PrincipalKind, provider: impl Into<String>) -> Self {
+        let provider = provider.into();
         Self {
             id: id.into(),
             kind,
-            provider: provider.into(),
+            namespace: Some(provider.clone()),
+            provider,
             groups: Vec::new(),
             tenants: Vec::new(),
             claims: serde_json::Map::new(),
         }
+    }
+
+    /// A built-in principal (loopback, anonymous, …): no namespace, so its
+    /// [`Self::qualified_id`] is the bare reserved id.
+    pub fn builtin(id: &'static str, kind: PrincipalKind, provider: impl Into<String>) -> Self {
+        let mut p = Self::new(id, kind, provider);
+        p.namespace = None;
+        p
+    }
+
+    /// Sets the identity namespace (e.g. `oidc:<issuer-name>`).
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+
+    /// The provider-qualified id that `owner-type = "principal"` grants match:
+    /// `<namespace>:<id>` (e.g. `oidc:corp:alice`, `basic:alice`,
+    /// `static:ci`), or the bare id for a built-in principal.
+    pub fn qualified_id(&self) -> String {
+        match &self.namespace {
+            Some(ns) => format!("{ns}:{}", self.id),
+            None => self.id.clone(),
+        }
+    }
+
+    /// An external principal whose id collides with a reserved built-in id.
+    pub fn claims_reserved_id(&self) -> bool {
+        self.namespace.is_some() && RESERVED_PRINCIPAL_IDS.contains(&self.id.as_str())
     }
 }
 

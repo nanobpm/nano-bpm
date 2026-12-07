@@ -14,7 +14,7 @@ multi-tenancy-checks-enabled = false  # true is refused at startup for now
 # The token `default` may read cluster/system resources (topology, status, ...).
 [[security.authorizations.grants]]
 owner-type = "principal"        # principal | group | tenant
-owner-id = "default"
+owner-id = "static:default"     # provider-qualified, see below
 resource-type = "SYSTEM"
 resource-ids = ["*"]            # "*" or empty = every id
 permissions = ["READ"]
@@ -39,12 +39,27 @@ permissions = ["CREATE_PROCESS_INSTANCE", "READ"]
 
 ## Semantics
 
-- A grant applies to a principal when its owner matches: `principal` = the principal id (token name, username, OIDC subject or client id); `group` = one of the principal's groups; `tenant` = one of the principal's tenants.
+- A grant applies to a principal when its owner matches: `principal` = the **provider-qualified** principal id; `group` = one of the principal's groups; `tenant` = one of the principal's tenants.
 - A request is allowed when some applicable grant has the request's resource type, covers its resource id (`*`/empty covers every id; a grant listing specific ids does not cover a request whose id is unknown at the gate), and includes the action.
 - Resource types and permissions use the names of `ResourceType` / `Action` in `server/crates/nano-server-net/src/security/authz.rs` (SCREAMING_SNAKE_CASE). How each REST route and Falcon frame maps onto them is in `server/src/security_mapping.rs`. For example, `GET /v2/topology` and the Falcon upgrade are `READ` on `SYSTEM`.
 - `multi-tenancy-checks-enabled = true` is **refused at startup** (`not yet supported`) for now: the route/frame mapping does not yet resolve a request's target tenant, so the check could only pass every request. The kernel already implements it (a resource carrying a tenant is refused unless the principal is a member of that tenant, whatever the grants say); it is enabled once the mapping carries tenants.
 - The mapping does not yet resolve resource ids either, so a grant listing specific `resource-ids` currently matches nothing (fail closed). Use `*`/empty until id resolution lands.
 - Loopback callers are principals too: once authorizations are enabled, grant to principal `loopback` explicitly if local tools need access.
+
+## Principal ids are namespaced by provider
+
+A `principal` grant names the provider that authenticated the caller, so the same name from two identity sources is two different principals (no cross-issuer privilege leak):
+
+| Caller | `owner-id` |
+|---|---|
+| static token named `ci` | `static:ci` |
+| basic user `alice` | `basic:alice` |
+| OIDC subject/client `alice` from the `[[security.oidc]]` entry named `corp` | `oidc:corp:alice` |
+| built-in loopback / anonymous / metrics-exempt caller | `loopback` / `anonymous` / `metrics` |
+
+- An unqualified `principal` owner (e.g. `owner-id = "alice"`) is a **startup error** naming the expected form. An OIDC issuer `name` may not contain `:`.
+- The built-in ids (`loopback`, `anonymous`, `metrics`) are reserved: an external identity whose id is one of them (e.g. an OIDC token with `sub = "loopback"`) is **rejected at authentication** (`401`), so it can never pick up the built-in principal's grants.
+- `group` and `tenant` owners are not namespaced.
 
 ## Implementation
 

@@ -305,8 +305,49 @@ impl FileConfig {
                     o.name
                 )));
             }
+            if o.name.contains(':') {
+                return Err(ConfigError::Invalid(format!(
+                    "`security.oidc` name `{}` must not contain `:` (it namespaces \
+                     principal ids as `oidc:<name>:<id>`)",
+                    o.name
+                )));
+            }
+        }
+        for g in &self.security.authorizations.grants {
+            if g.owner_type == OwnerType::Principal {
+                validate_principal_owner(&g.owner_id)?;
+            }
         }
         Ok(())
+    }
+}
+
+/// A principal grant owner must name its provider: `oidc:<issuer-name>:<id>`,
+/// `basic:<username>`, `static:<token-name>`, or be a reserved built-in id
+/// (`loopback`, `anonymous`, `metrics`). An unqualified owner would match the
+/// same name from every provider (a cross-issuer privilege leak), so it is a
+/// startup error.
+pub fn validate_principal_owner(owner: &str) -> Result<(), ConfigError> {
+    if super::RESERVED_PRINCIPAL_IDS.contains(&owner) {
+        return Ok(());
+    }
+    let ok = match owner.split_once(':') {
+        Some(("oidc", rest)) => rest
+            .split_once(':')
+            .is_some_and(|(issuer, id)| !issuer.is_empty() && !id.is_empty()),
+        Some((ns, id)) if ns == super::basic::NAME => !id.is_empty(),
+        Some((ns, id)) if ns == super::static_tokens::NAMESPACE => !id.is_empty(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "`security.authorizations.grants` principal owner-id `{owner}` must be \
+             provider-qualified: `oidc:<issuer-name>:<id>`, `basic:<username>` or \
+             `static:<token-name>` (or a built-in id: {})",
+            super::RESERVED_PRINCIPAL_IDS.join(", ")
+        )))
     }
 }
 
@@ -429,6 +470,19 @@ ca = "ca.pem"
             )
             .is_err()
         );
+        let colon =
+            parse("[[security.oidc]]\nname = \"a:b\"\nissuer = \"https://i\"\naudiences = []")
+                .unwrap();
+        assert!(matches!(colon.validate(), Err(ConfigError::Invalid(_))));
+        let unqualified = parse(
+            "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"alice\"\n\
+             resource-type = \"JOB\"\npermissions = []",
+        )
+        .unwrap();
+        assert!(matches!(
+            unqualified.validate(),
+            Err(ConfigError::Invalid(_))
+        ));
         let dup = parse("[security]\nproviders = [\"loopback\", \"loopback\"]").unwrap();
         assert!(matches!(dup.validate(), Err(ConfigError::Invalid(_))));
     }

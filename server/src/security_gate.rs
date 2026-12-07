@@ -144,7 +144,7 @@ impl SecurityGate {
 impl RequestGate for SecurityGate {
     fn check(&self, method: &Method, req: &RequestParts<'_>) -> GateVerdict {
         if self.is_metrics_exempt(req) {
-            return GateVerdict::Allow(Principal::new(
+            return GateVerdict::Allow(Principal::builtin(
                 "metrics",
                 PrincipalKind::Anonymous,
                 "metrics-exempt",
@@ -170,7 +170,7 @@ impl RequestGate for SecurityGate {
         match self.authorizer.authorize(&principal, &action, &resource) {
             Decision::Allow => GateVerdict::Allow(principal),
             Decision::Deny => {
-                tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "request forbidden");
+                tracing::info!(principal = %principal.qualified_id(), provider = %principal.provider, ?action, ?resource, "request forbidden");
                 GateVerdict::Forbidden(principal)
             }
         }
@@ -268,7 +268,7 @@ impl SecurityGate {
         match self.authorizer.authorize(principal, &action, &resource) {
             Decision::Allow => true,
             Decision::Deny => {
-                tracing::info!(principal = %principal.id, provider = %principal.provider, ?action, ?resource, "falcon frame forbidden");
+                tracing::info!(principal = %principal.qualified_id(), provider = %principal.provider, ?action, ?resource, "falcon frame forbidden");
                 false
             }
         }
@@ -305,8 +305,8 @@ mod tests {
         .unwrap()
     }
 
-    const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
-    const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
+    const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
+    const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
 
     #[test]
     fn exempt_health_is_not_authorized_against_grants() {

@@ -108,7 +108,7 @@ impl GrantsAuthorizer {
             .iter()
             .map(|g| KernelGrant {
                 owner_matches: match g.owner_type {
-                    OwnerType::Principal => principal.id == g.owner_id,
+                    OwnerType::Principal => principal.qualified_id() == g.owner_id,
                     OwnerType::Group => principal.groups.contains(&g.owner_id),
                     OwnerType::Tenant => principal.tenants.contains(&g.owner_id),
                 },
@@ -164,6 +164,11 @@ pub fn from_config(
         ));
     }
     if section.enabled {
+        for g in &section.grants {
+            if g.owner_type == OwnerType::Principal {
+                super::config::validate_principal_owner(&g.owner_id)?;
+            }
+        }
         Ok(Some(Arc::new(GrantsAuthorizer::new(section))))
     } else {
         Ok(None)
@@ -252,7 +257,7 @@ mod tests {
             vec![
                 grant(
                     OwnerType::Principal,
-                    "alice",
+                    "test:alice",
                     ResourceType::Job,
                     &[],
                     &[Action::Work],
@@ -308,7 +313,7 @@ mod tests {
             false,
             vec![grant(
                 OwnerType::Principal,
-                "p",
+                "test:p",
                 ResourceType::ProcessDefinition,
                 &["order"],
                 &[Action::Read],
@@ -331,7 +336,7 @@ mod tests {
     fn tenant_checks() {
         let grants = vec![grant(
             OwnerType::Principal,
-            "p",
+            "test:p",
             ResourceType::Job,
             &[],
             &[Action::Work],
@@ -350,6 +355,112 @@ mod tests {
             on.authorize(&p, &Action::Work, &res(ResourceType::Job, None, None)),
             Decision::Allow
         );
+    }
+
+    /// The same name from two OIDC issuers (or another provider) is a
+    /// different principal: a grant to `oidc:corp:alice` does not leak to
+    /// `alice` from issuer `partner`, nor to basic/static `alice`.
+    #[test]
+    fn principal_grants_are_namespaced_by_provider() {
+        let a = GrantsAuthorizer::new(&section(
+            false,
+            vec![grant(
+                OwnerType::Principal,
+                "oidc:corp:alice",
+                ResourceType::Job,
+                &[],
+                &[Action::Work],
+            )],
+        ));
+        let job = res(ResourceType::Job, None, None);
+        let oidc = |issuer: &str| {
+            Principal::new("alice", PrincipalKind::User, "oidc")
+                .with_namespace(format!("oidc:{issuer}"))
+        };
+        assert_eq!(
+            a.authorize(&oidc("corp"), &Action::Work, &job),
+            Decision::Allow
+        );
+        assert_eq!(
+            a.authorize(&oidc("partner"), &Action::Work, &job),
+            Decision::Deny
+        );
+        let basic = Principal::new("alice", PrincipalKind::User, crate::security::basic::NAME);
+        assert_eq!(a.authorize(&basic, &Action::Work, &job), Decision::Deny);
+        let st = Principal::new(
+            "alice",
+            PrincipalKind::Client,
+            crate::security::static_tokens::NAME,
+        )
+        .with_namespace(crate::security::static_tokens::NAMESPACE);
+        assert_eq!(st.qualified_id(), "static:alice");
+        assert_eq!(a.authorize(&st, &Action::Work, &job), Decision::Deny);
+    }
+
+    /// A `loopback` grant reaches only the built-in loopback principal, never
+    /// an external identity whose raw id is `loopback`.
+    #[test]
+    fn loopback_grant_does_not_leak_to_external_identity_named_loopback() {
+        let a = GrantsAuthorizer::new(&section(
+            false,
+            vec![grant(
+                OwnerType::Principal,
+                "loopback",
+                ResourceType::System,
+                &[],
+                &[Action::Admin],
+            )],
+        ));
+        let sys = res(ResourceType::System, None, None);
+        let builtin = Principal::builtin("loopback", PrincipalKind::Loopback, "loopback");
+        assert_eq!(a.authorize(&builtin, &Action::Admin, &sys), Decision::Allow);
+        let ext =
+            Principal::new("loopback", PrincipalKind::User, "oidc").with_namespace("oidc:corp");
+        assert_eq!(a.authorize(&ext, &Action::Admin, &sys), Decision::Deny);
+    }
+
+    /// An unqualified principal owner is a startup error naming the form.
+    #[test]
+    fn unqualified_principal_owner_refuses_startup() {
+        let files = WatchedFileFactory::default();
+        for bad in [
+            "alice",
+            "oidc:alice",
+            "oidc::alice",
+            "basic:",
+            "static:",
+            "test:alice",
+        ] {
+            let s = section(
+                false,
+                vec![grant(
+                    OwnerType::Principal,
+                    bad,
+                    ResourceType::Job,
+                    &[],
+                    &[Action::Work],
+                )],
+            );
+            match from_config(&s, &files) {
+                Err(ConfigError::Invalid(m)) => {
+                    assert!(m.contains("oidc:<issuer-name>:<id>"), "{m}")
+                }
+                other => panic!("{bad}: expected Invalid, got {other:?}"),
+            }
+        }
+        for good in ["oidc:corp:alice", "basic:alice", "static:ci", "loopback"] {
+            let s = section(
+                false,
+                vec![grant(
+                    OwnerType::Principal,
+                    good,
+                    ResourceType::Job,
+                    &[],
+                    &[Action::Work],
+                )],
+            );
+            assert!(from_config(&s, &files).is_ok(), "{good}");
+        }
     }
 
     /// Tenant checks cannot be honoured while the gateway mapping supplies no
@@ -381,7 +492,7 @@ mod tests {
         }
         let ok = s.grants.iter().any(|g| {
             let owner = match g.owner_type {
-                OwnerType::Principal => p.id == g.owner_id,
+                OwnerType::Principal => p.qualified_id() == g.owner_id,
                 OwnerType::Group => p.groups.contains(&g.owner_id),
                 OwnerType::Tenant => p.tenants.contains(&g.owner_id),
             };
@@ -399,6 +510,10 @@ mod tests {
     fn name() -> impl Strategy<Value = String> {
         prop::sample::select(&NAMES[..]).prop_map(str::to_string)
     }
+    /// Owner ids: bare names plus the qualified ids the test principals carry.
+    fn owner() -> impl Strategy<Value = String> {
+        prop::sample::select(vec!["a", "b", "*", "test:a", "test:b"]).prop_map(str::to_string)
+    }
     fn owner_type() -> impl Strategy<Value = OwnerType> {
         prop::sample::select(vec![
             OwnerType::Principal,
@@ -415,7 +530,7 @@ mod tests {
     fn grant_s() -> impl Strategy<Value = GrantSection> {
         (
             owner_type(),
-            name(),
+            owner(),
             rtype(),
             prop::collection::vec(name(), 0..3),
             prop::collection::vec(action(), 0..3),

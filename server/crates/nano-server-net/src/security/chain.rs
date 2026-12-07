@@ -124,7 +124,16 @@ impl ProviderChain {
         let mut verdicts = Vec::with_capacity(self.providers.len());
         let mut decided: Option<Result<Principal, AuthError>> = None;
         for p in &self.providers {
-            match p.authenticate(req) {
+            // An external identity claiming a reserved built-in id (e.g. an
+            // OIDC `sub` of `loopback`) is rejected, never admitted.
+            let answer = match p.authenticate(req) {
+                Some(Ok(pr)) if pr.claims_reserved_id() => Some(Err(AuthError::new(
+                    pr.provider,
+                    AuthFailureReason::InvalidCredential,
+                ))),
+                a => a,
+            };
+            match answer {
                 None => verdicts.push(Verdict::Abstain),
                 Some(r) => {
                     verdicts.push(if r.is_ok() {
@@ -345,5 +354,42 @@ mod kani_harness {
                 kani::cover!(n > 0);
             }
         }
+    }
+
+    struct Named(&'static str);
+
+    impl AuthProvider for Named {
+        fn name(&self) -> &str {
+            "oidc"
+        }
+        fn authenticate(&self, _: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
+            Some(Ok(
+                Principal::new(self.0, PrincipalKind::User, "oidc").with_namespace("oidc:corp")
+            ))
+        }
+    }
+
+    /// An external identity carrying a reserved built-in id is rejected at
+    /// authentication, for every reserved id.
+    #[test]
+    fn external_identity_with_reserved_id_is_rejected() {
+        let h = HeaderMap::new();
+        let req = RequestParts::new(&h, None, "/v2/topology", None);
+        for id in crate::security::RESERVED_PRINCIPAL_IDS {
+            let c = ProviderChain::new(vec![Arc::new(Named(id))]);
+            assert_eq!(
+                c.authenticate(&req),
+                ChainOutcome::Rejected(AuthError::new(
+                    "oidc",
+                    AuthFailureReason::InvalidCredential
+                )),
+                "{id}"
+            );
+        }
+        let c = ProviderChain::new(vec![Arc::new(Named("alice"))]);
+        assert!(matches!(
+            c.authenticate(&req),
+            ChainOutcome::Authenticated(_)
+        ));
     }
 }

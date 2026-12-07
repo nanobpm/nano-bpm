@@ -35,7 +35,13 @@ impl AuthProvider for LoopbackProvider {
             && !proxied
             && origin_permits_loopback(&self.allowed_origins, req.headers)
             && host_permits_loopback(&self.allowed_hosts, req.headers, req.uri_authority))
-        .then(|| Ok(Principal::new("loopback", PrincipalKind::Loopback, NAME)))
+        .then(|| {
+            Ok(Principal::builtin(
+                "loopback",
+                PrincipalKind::Loopback,
+                NAME,
+            ))
+        })
     }
 
     fn serves_remote(&self) -> bool {
@@ -59,7 +65,7 @@ impl AuthProvider for ExemptPaths {
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         (self.exempt)(req.path).then(|| {
-            Ok(Principal::new(
+            Ok(Principal::builtin(
                 "anonymous",
                 PrincipalKind::Anonymous,
                 EXEMPT_NAME,

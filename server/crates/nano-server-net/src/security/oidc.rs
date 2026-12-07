@@ -505,7 +505,7 @@ impl Issuer {
                 return Err(AuthError::new(NAME, AuthFailureReason::InvalidCredential));
             }
         };
-        let mut p = Principal::new(id, kind, NAME);
+        let mut p = Principal::new(id, kind, NAME).with_namespace(format!("oidc:{}", self.name));
         if let Some(g) = &self.groups_claim {
             p.groups = match claims.get(g) {
                 Some(serde_json::Value::String(s)) => vec![s.clone()],

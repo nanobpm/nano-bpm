@@ -39,7 +39,7 @@ fn granted_principal_is_allowed() {
 enabled = true
 [[security.authorizations.grants]]
 owner-type = "principal"
-owner-id = "default"
+owner-id = "static:default"
 resource-type = "SYSTEM"
 resource-ids = ["*"]
 permissions = ["READ"]
@@ -57,7 +57,7 @@ fn ungranted_principal_is_forbidden() {
 enabled = true
 [[security.authorizations.grants]]
 owner-type = "principal"
-owner-id = "default"
+owner-id = "static:default"
 resource-type = "PROCESS_INSTANCE"
 permissions = ["READ"]
 "#),

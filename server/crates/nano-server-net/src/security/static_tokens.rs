@@ -26,6 +26,8 @@ use super::{
 pub use crate::remote_auth::{API_TOKEN_ENV, MIN_API_TOKEN_LEN};
 
 pub const NAME: &str = "static-tokens";
+/// The identity namespace of static-token principals (`static:<name>`).
+pub const NAMESPACE: &str = "static";
 
 /// The name of the token `NANOBPM_API_TOKEN` provides.
 pub const DEFAULT_TOKEN_NAME: &str = "default";
@@ -443,7 +445,8 @@ impl AuthProvider for StaticTokensProvider {
         let set = self.snapshot();
         Some(match find_match(&set, presented.as_bytes()) {
             MatchOutcome::Matched(t) => {
-                let mut p = Principal::new(t.name.clone(), PrincipalKind::Client, NAME);
+                let mut p = Principal::new(t.name.clone(), PrincipalKind::Client, NAME)
+                    .with_namespace(NAMESPACE);
                 p.groups = t.groups.clone();
                 p.tenants = t.tenants.clone();
                 Ok(p)

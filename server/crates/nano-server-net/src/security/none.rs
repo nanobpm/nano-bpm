@@ -35,7 +35,7 @@ impl AuthProvider for NoneProvider {
     }
 
     fn authenticate(&self, _: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
-        Some(Ok(Principal::new(
+        Some(Ok(Principal::builtin(
             "anonymous",
             PrincipalKind::Anonymous,
             NAME,
