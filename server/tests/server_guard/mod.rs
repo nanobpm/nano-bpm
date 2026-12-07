@@ -130,3 +130,55 @@ impl Drop for ServerGuard {
         }
     }
 }
+
+/// Reads an HTTP response's status line from `stream` and returns its code.
+///
+/// Keeps reading until the line's terminating `\r\n` arrives (bounded to
+/// 256 bytes), so a status line split across several TCP/TLS reads still
+/// parses. `None` on EOF, I/O error or a malformed line.
+pub fn read_status(stream: &mut impl std::io::Read) -> Option<u16> {
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    while !buf.windows(2).any(|w| w == b"\r\n") {
+        if buf.len() >= 256 {
+            return None;
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let end = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&buf[..end]).ok()?;
+    let mut parts = line.split(' ');
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+#[test]
+fn read_status_reassembles_a_split_status_line() {
+    struct Chunks(Vec<&'static [u8]>);
+    impl std::io::Read for Chunks {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let c = self.0.remove(0);
+            out[..c.len()].copy_from_slice(c);
+            Ok(c.len())
+        }
+    }
+    assert_eq!(
+        read_status(&mut Chunks(vec![b"HTTP/1.1 1", b"01 Switching\r\n"])),
+        Some(101)
+    );
+    assert_eq!(
+        read_status(&mut Chunks(vec![b"H", b"TTP/1.1 401", b" X\r\n"])),
+        Some(401)
+    );
+    assert_eq!(read_status(&mut Chunks(vec![b"HTTP/1.1 4"])), None);
+    assert_eq!(read_status(&mut Chunks(vec![b"garbage 200\r\n"])), None);
+}

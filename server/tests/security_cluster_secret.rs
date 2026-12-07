@@ -19,7 +19,7 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 mod server_guard;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -66,12 +66,7 @@ fn status_of(port: u16, request: &str) -> Option<u16> {
     stream.set_read_timeout(Some(bound)).unwrap();
     stream.set_write_timeout(Some(bound)).unwrap();
     stream.write_all(request.as_bytes()).ok()?;
-    let mut buf = [0u8; 64];
-    let n = stream.read(&mut buf).ok()?;
-    String::from_utf8_lossy(&buf[..n])
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
+    server_guard::read_status(&mut stream)
 }
 
 fn wait_ready(port: u16) {

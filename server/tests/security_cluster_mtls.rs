@@ -17,7 +17,7 @@ non-#[test] helper fns in tests/*.rs"
 mod common;
 mod server_guard;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -121,13 +121,6 @@ const UPGRADE: &[u8] = b"GET /cluster HTTP/1.1\r\nHost: localhost\r\nConnection:
 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
-fn status_line(buf: &[u8]) -> Option<u16> {
-    String::from_utf8_lossy(buf)
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-}
-
 /// `/cluster` upgrade over TLS as `client`. `None` = the TLS session was
 /// refused (or the listener is not up).
 fn tls_upgrade(port: u16, client: &ClusterTlsPaths) -> Option<u16> {
@@ -136,17 +129,13 @@ fn tls_upgrade(port: u16, client: &ClusterTlsPaths) -> Option<u16> {
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, connect_bounded(port)?);
     tls.write_all(UPGRADE).ok()?;
-    let mut buf = [0u8; 64];
-    let n = tls.read(&mut buf).ok()?;
-    status_line(&buf[..n])
+    server_guard::read_status(&mut tls)
 }
 
 fn plain_upgrade(port: u16) -> Option<u16> {
     let mut tcp = connect_bounded(port)?;
     tcp.write_all(UPGRADE).ok()?;
-    let mut buf = [0u8; 64];
-    let n = tcp.read(&mut buf).ok()?;
-    status_line(&buf[..n])
+    server_guard::read_status(&mut tcp)
 }
 
 fn eventually(mut probe: impl FnMut() -> Option<u16>) -> Option<u16> {
