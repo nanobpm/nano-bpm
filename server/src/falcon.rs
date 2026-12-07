@@ -725,6 +725,22 @@ pub enum ClusterMount {
     Internal,
     /// Merged into the public app, isolated by path and shared secret only.
     Public,
+    /// On the public port, but only for connections that open with a TLS
+    /// handshake (auto-mode cluster mTLS, #2575): plaintext connections reach
+    /// the public app, which does not mount `/cluster`.
+    PublicTls,
+}
+
+/// The cluster transport the planner places (#2575).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterTransport {
+    /// No TLS on peer links (single node, `off`, or no peers).
+    Plaintext,
+    /// Operator-provided files (`files` mode): served on the internal listener.
+    Files,
+    /// The secret-derived CA (`auto` mode): internal listener when configured,
+    /// else TLS-sniffed on the public port.
+    Auto,
 }
 
 /// Why the gateway refuses to start its intra-cluster channel.
@@ -748,7 +764,7 @@ impl std::fmt::Display for ClusterChannelError {
                  /cluster channel would otherwise accept unauthenticated peers (ADR 0039)",
             ),
             Self::TlsRequiresInternalListener => f.write_str(
-                "NANOBPMN_CLUSTER_TLS_* is set but NANOBPMN_INTERNAL_ADDR is not: cluster TLS \
+                "cluster TLS files mode is set but NANOBPMN_INTERNAL_ADDR is not: files-mode TLS \
                  is served only on the dedicated internal listener, so the /cluster channel \
                  would otherwise run in plaintext on the public listener",
             ),
@@ -766,7 +782,7 @@ pub fn plan_cluster_channel(
     single_node: bool,
     has_secret: bool,
     has_internal_addr: bool,
-    has_cluster_tls: bool,
+    transport: ClusterTransport,
 ) -> Result<ClusterMount, ClusterChannelError> {
     if single_node {
         return Ok(ClusterMount::None);
@@ -774,12 +790,11 @@ pub fn plan_cluster_channel(
     if !has_secret {
         return Err(ClusterChannelError::MissingSecret);
     }
-    if has_internal_addr {
-        Ok(ClusterMount::Internal)
-    } else if has_cluster_tls {
-        Err(ClusterChannelError::TlsRequiresInternalListener)
-    } else {
-        Ok(ClusterMount::Public)
+    match (has_internal_addr, transport) {
+        (true, _) => Ok(ClusterMount::Internal),
+        (false, ClusterTransport::Auto) => Ok(ClusterMount::PublicTls),
+        (false, ClusterTransport::Files) => Err(ClusterChannelError::TlsRequiresInternalListener),
+        (false, ClusterTransport::Plaintext) => Ok(ClusterMount::Public),
     }
 }
 
@@ -6068,7 +6083,7 @@ mod cluster_channel_plan_tests {
         for secret in [false, true] {
             for internal in [false, true] {
                 assert_eq!(
-                    plan_cluster_channel(true, secret, internal, false),
+                    plan_cluster_channel(true, secret, internal, ClusterTransport::Plaintext),
                     Ok(ClusterMount::None)
                 );
             }
@@ -6079,7 +6094,7 @@ mod cluster_channel_plan_tests {
     fn multi_node_without_secret_fails_closed() {
         for internal in [false, true] {
             assert_eq!(
-                plan_cluster_channel(false, false, internal, false),
+                plan_cluster_channel(false, false, internal, ClusterTransport::Plaintext),
                 Err(ClusterChannelError::MissingSecret)
             );
         }
@@ -6088,11 +6103,11 @@ mod cluster_channel_plan_tests {
     #[test]
     fn multi_node_with_secret_prefers_internal_listener() {
         assert_eq!(
-            plan_cluster_channel(false, true, true, false),
+            plan_cluster_channel(false, true, true, ClusterTransport::Plaintext),
             Ok(ClusterMount::Internal)
         );
         assert_eq!(
-            plan_cluster_channel(false, true, false, false),
+            plan_cluster_channel(false, true, false, ClusterTransport::Plaintext),
             Ok(ClusterMount::Public)
         );
     }
@@ -6104,7 +6119,7 @@ mod cluster_channel_plan_tests {
         for single in [false, true] {
             for internal in [false, true] {
                 if let Ok(ClusterMount::Internal | ClusterMount::Public) =
-                    plan_cluster_channel(single, false, internal, false)
+                    plan_cluster_channel(single, false, internal, ClusterTransport::Plaintext)
                 {
                     panic!(
                         "unauthenticated /cluster mounted (single={single}, internal={internal})"
@@ -6123,15 +6138,27 @@ mod cluster_tls_plan_tests {
     #[test]
     fn cluster_tls_is_served_on_the_internal_listener() {
         assert_eq!(
-            plan_cluster_channel(false, true, true, true),
+            plan_cluster_channel(false, true, true, ClusterTransport::Files),
             Ok(ClusterMount::Internal)
+        );
+        assert_eq!(
+            plan_cluster_channel(false, true, true, ClusterTransport::Auto),
+            Ok(ClusterMount::Internal)
+        );
+    }
+
+    #[test]
+    fn auto_tls_without_internal_listener_sniffs_tls_on_the_public_port() {
+        assert_eq!(
+            plan_cluster_channel(false, true, false, ClusterTransport::Auto),
+            Ok(ClusterMount::PublicTls)
         );
     }
 
     #[test]
     fn cluster_tls_without_internal_listener_fails_closed() {
         assert_eq!(
-            plan_cluster_channel(false, true, false, true),
+            plan_cluster_channel(false, true, false, ClusterTransport::Files),
             Err(ClusterChannelError::TlsRequiresInternalListener)
         );
     }
@@ -6142,11 +6169,13 @@ mod cluster_tls_plan_tests {
     fn no_plan_with_cluster_tls_mounts_on_the_public_listener() {
         for secret in [false, true] {
             for internal in [false, true] {
-                assert_ne!(
-                    plan_cluster_channel(false, secret, internal, true),
-                    Ok(ClusterMount::Public),
-                    "secret={secret}, internal={internal}"
-                );
+                for tls in [ClusterTransport::Files, ClusterTransport::Auto] {
+                    assert_ne!(
+                        plan_cluster_channel(false, secret, internal, tls),
+                        Ok(ClusterMount::Public),
+                        "secret={secret}, internal={internal}, tls={tls:?}"
+                    );
+                }
             }
         }
     }

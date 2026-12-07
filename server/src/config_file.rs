@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nano_server_net::cluster_tls::{self, ClusterTlsPaths};
+use nano_server_net::cluster_tls::{self, ClusterTls, ClusterTlsContext};
 use nano_server_net::remote_auth::API_TOKEN_ENV;
 use nano_server_net::secret::{CLUSTER_SECRET_ENV, ClusterSecretSet, SharedClusterSecrets};
 use nano_server_net::security::config::FileConfig;
@@ -138,9 +138,8 @@ pub fn effective_env(file: &FileConfig, env: &EnvShorthands) -> (EnvShorthands, 
 pub struct ClusterSetup {
     /// The swappable cluster secret set (`None` = no secret: single-node/dev).
     pub secrets: Option<Arc<SharedClusterSecrets>>,
-    /// The mTLS configuration (`None` = today's transport, configured by the
-    /// `NANOBPMN_CLUSTER_TLS_*` variables).
-    pub tls: Option<Arc<ClusterTlsPaths>>,
+    /// The resolved cluster transport (#2575): plaintext, off, files or auto.
+    pub tls: ClusterTls,
 }
 
 /// Passes `[cluster.secret]` and `[cluster.mtls]` to their modules'
@@ -149,13 +148,18 @@ pub fn build_cluster(
     file: &FileConfig,
     env: &EnvShorthands,
     files: &WatchedFileFactory,
+    tls_ctx: ClusterTlsContext,
 ) -> Result<ClusterSetup, ConfigError> {
     let secrets = ClusterSecretSet::from_config_with_env(
         &file.cluster.secret,
         files,
         env.cluster_secret.as_deref(),
     )?;
-    let tls = cluster_tls::from_config(&file.cluster.mtls, files)?;
+    let tls_ctx = ClusterTlsContext {
+        secrets: secrets.clone(),
+        ..tls_ctx
+    };
+    let tls = cluster_tls::from_config(&file.cluster.mtls, files, &tls_ctx)?;
     Ok(ClusterSetup { secrets, tls })
 }
 
@@ -164,9 +168,7 @@ pub fn build_cluster(
 /// console read the same secret set and TLS paths.
 pub fn install_cluster(setup: &ClusterSetup) {
     nano_server_net::secret::install_cluster_secrets(setup.secrets.clone());
-    if let Some(tls) = &setup.tls {
-        cluster_tls::install_paths((**tls).clone());
-    }
+    cluster_tls::install(setup.tls.clone());
 }
 
 /// The loaded config, after precedence.
@@ -193,7 +195,14 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
         tracing::warn!("{w}");
     }
     let files = WatchedFileFactory::default();
-    let cluster = build_cluster(&file, &env, &files)?;
+    // Cluster TLS (#2575) defaults to auto mode when the topology has peers.
+    let topology = nano_server_runtime::cluster::Topology::from_env(1);
+    let tls_ctx = ClusterTlsContext::from_env(
+        !topology.is_single_node(),
+        None,
+        topology.node_id.to_string(),
+    );
+    let cluster = build_cluster(&file, &env, &files, tls_ctx)?;
     install_cluster(&cluster);
     Ok(Loaded {
         file,
@@ -319,9 +328,9 @@ mod tests {
     fn cluster_defaults_follow_env() {
         let f = FileConfig::default();
         let files = WatchedFileFactory::default();
-        let s = build_cluster(&f, &env(None, None), &files).unwrap();
-        assert!(s.secrets.is_none() && s.tls.is_none());
-        let s = build_cluster(&f, &env(None, Some("abc")), &files).unwrap();
+        let s = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap();
+        assert!(s.secrets.is_none() && matches!(s.tls, ClusterTls::Plaintext));
+        let s = build_cluster(&f, &env(None, Some("abc")), &files, ClusterTlsContext::default()).unwrap();
         assert_eq!(s.secrets.unwrap().load().current(), b"abc");
     }
 
@@ -332,10 +341,10 @@ mod tests {
         // is a startup error from that module.
         let files = WatchedFileFactory::default();
         let f = parse("[cluster.secret]\nfile = \"/nonexistent/s.toml\"\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
+        let err = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::File { .. }), "{err:?}");
         let f = parse("[cluster.mtls]\nenabled = true\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
+        let err = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
     }
 }

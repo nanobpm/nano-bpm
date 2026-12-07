@@ -2332,9 +2332,20 @@ fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-        nano_server_net::cluster_tls::client_config(&paths)
-            .map_err(|e| format!("cluster TLS config: {e}"))
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective();
+        let config = match &tls {
+            // Probes target the peers' public listener (health, metrics), not
+            // the auto-mode cluster identity: trust the public WebPKI roots.
+            nano_server_net::cluster_tls::ClusterTls::Auto(_) => None,
+            _ => tls.client_config().map_err(|e| format!("cluster TLS config: {e}"))?,
+        };
+        match config {
+            Some(c) => Ok(c),
+            None => nano_server_net::cluster_tls::client_config(
+                &nano_server_net::cluster_tls::ClusterTlsPaths::default(),
+            )
+            .map_err(|e| format!("cluster TLS config: {e}")),
+        }
     })
     .clone()
 }
@@ -2411,7 +2422,7 @@ async fn peer_http_get_as(
     // cluster TLS is not configured, so the cluster secret never leaves in the clear.
     nano_server_net::cluster_tls::refuse_plaintext_peer(
         uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
-        nano_server_net::cluster_tls::ClusterTlsPaths::effective().is_configured(),
+        nano_server_net::cluster_tls::ClusterTls::effective().is_enabled(),
     )?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config((*peer_probe_tls()?).clone())

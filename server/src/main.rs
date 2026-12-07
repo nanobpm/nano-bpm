@@ -38019,6 +38019,19 @@ const GATEWAY_NAME: &str = "nanobpm-gateway-rest-server";
 /// environment variables, not positional CLI arguments.
 fn handle_cli_flags() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("cluster-tls") {
+        // Explicit private cluster CA tooling (#2575): P-384 only.
+        match nano_server_net::cluster_ca::run_cli_now(&args[1..]) {
+            Ok(out) => {
+                println!("{}", out.trim_end());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("security") {
         // Validate (and answer --help) before blocking on stdin.
         let kind = match crate::security_gate::parse_hash_args(&args[1..]) {
@@ -38174,7 +38187,8 @@ fn gateway_usage() -> String {
          Nano BPM gateway — a BPMN orchestration engine with a REST API.\n\
          Advanced Research Prototype.\n\n\
          USAGE:\n  \
-         {name} [OPTIONS]\n\n\
+         {name} [OPTIONS]\n  \
+         {name} cluster-tls <init|issue> ...  Private cluster CA tooling (P-384)\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -39124,9 +39138,10 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = nano_falcon_protocol::cluster_secrets();
     let internal_addr = falcon::internal_addr_from_env();
-    // Peer TLS (#2302 item 4): optional (mutual) TLS on the internal listener.
-    let cluster_tls_paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-    let cluster_tls = match nano_server_net::cluster_tls::server_config(&cluster_tls_paths) {
+    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
+    // auto (secret-derived CA, the default with peers), files, off or plaintext.
+    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let cluster_tls = match cluster_transport.server_config() {
         Ok(config) => config,
         Err(e) => {
             tracing::error!("{e}");
@@ -39134,11 +39149,17 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    nano_server_net::cluster_tls::spawn_rotation();
+    let planned_transport = match (&cluster_transport, cluster_tls.is_some()) {
+        (nano_server_net::cluster_tls::ClusterTls::Auto(_), true) => falcon::ClusterTransport::Auto,
+        (_, true) => falcon::ClusterTransport::Files,
+        (_, false) => falcon::ClusterTransport::Plaintext,
+    };
     let cluster_mount = match falcon::plan_cluster_channel(
         server.engine.topology().is_single_node(),
         cluster_secret.is_some(),
         internal_addr.is_some(),
-        cluster_tls.is_some(),
+        planned_transport,
     ) {
         Ok(mount) => mount,
         Err(e) => {
@@ -39160,10 +39181,17 @@ async fn main() {
     // listener, the public app, or nowhere (single node).
     let cluster_router =
         || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+    // `PublicTls` (#2575): the cluster router is served only on TLS-sniffed
+    // connections of the public port, set up where that listener is bound.
+    let mut sniffed_cluster_router = None;
     let (public_cluster_router, internal_cluster_router) = match cluster_mount {
         falcon::ClusterMount::None => (None, None),
         falcon::ClusterMount::Internal => (None, Some(cluster_router())),
         falcon::ClusterMount::Public => (Some(cluster_router()), None),
+        falcon::ClusterMount::PublicTls => {
+            sniffed_cluster_router = Some(cluster_router());
+            (None, None)
+        }
     };
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
@@ -40401,9 +40429,10 @@ async fn main() {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| internal_addr.to_string());
-        if let Some(tls) = cluster_tls {
+        if let Some(tls) = cluster_tls.clone() {
             tracing::info!(
-                mutual = cluster_tls_paths.is_mutual(),
+                mutual = cluster_transport.is_mutual(),
+                mode = cluster_transport.label(),
                 "intra-cluster /cluster channel on dedicated internal TLS listener {bound}"
             );
             #[allow(
@@ -40515,6 +40544,34 @@ async fn main() {
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
     )]
+    if let (Some(cluster_router), Some(tls)) = (sniffed_cluster_router, cluster_tls) {
+        // Auto-mode cluster mTLS without an internal listener (#2575): peers
+        // dial this same port over TLS; plaintext connections reach the app.
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+        )]
+        let (plain, tls_listener) =
+            nano_server_net::cluster_tls::split_public_listener(listener, tls)
+                .expect("public listener TLS split");
+        tracing::info!(
+            "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
+        );
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(tls_listener, cluster_router).await {
+                tracing::error!("cluster TLS listener on {addr} failed: {e}");
+            }
+        });
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+        )]
+        axum::serve(plain, app.into_make_service_with_connect_info::<PeerAddr>())
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .expect("server error");
+        return;
+    }
     axum::serve(
         NoDelayListener(listener),
         app.into_make_service_with_connect_info::<PeerAddr>(),

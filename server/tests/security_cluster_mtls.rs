@@ -4,8 +4,11 @@
 //! * a peer presenting a certificate from the cluster CA completes the TLS
 //!   handshake (the cluster-secret check then still runs inside the tunnel);
 //! * a peer from an unknown CA, or with no certificate, is refused;
-//! * with `[cluster.mtls]` absent (the default) the internal listener stays
-//!   plaintext, unchanged.
+//! * with `[cluster.mtls]` absent, a node with peers runs auto mode (#2575):
+//!   a peer holding a leaf from the secret-derived CA is admitted, plaintext
+//!   and other-secret peers are refused;
+//! * `mode = "off"` keeps the plaintext transport;
+//! * a P-256 cluster CA refuses startup.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,7 +29,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::server_command;
-use nano_server_net::cluster_tls::{ClusterTlsPaths, client_config, rustls};
+use nano_server_net::cluster_tls::{AutoTls, ClusterTls, ClusterTlsPaths, client_config, rustls};
 use ports::reserve_ports;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -47,7 +50,7 @@ fn ca(dir: &Path, name: &str) -> Ca {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, name);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let pem = dir.join(format!("{name}.pem"));
     std::fs::write(&pem, cert.pem()).unwrap();
@@ -61,7 +64,7 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
     let (c, k) = (
         dir.join(format!("{name}.pem")),
@@ -89,7 +92,8 @@ fn boot(dir: &Path, config_toml: Option<String>) -> (ServerGuard, u16) {
         .env_remove("NANOBPM_API_TOKEN")
         .env_remove("NANOBPMN_CLUSTER_TLS_CERT")
         .env_remove("NANOBPMN_CLUSTER_TLS_KEY")
-        .env_remove("NANOBPMN_CLUSTER_TLS_CA");
+        .env_remove("NANOBPMN_CLUSTER_TLS_CA")
+        .env_remove("NANOBPMN_CLUSTER_TLS");
     if let Some(toml) = config_toml {
         let path = dir.join(format!("nanobpm-{port}.toml"));
         std::fs::write(&path, toml).unwrap();
@@ -115,7 +119,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 /// `/cluster` upgrade over TLS as `client`. `None` = the TLS session was
 /// refused (or the listener is not up).
 fn tls_upgrade(port: u16, client: &ClusterTlsPaths) -> Option<u16> {
-    let config = client_config(client).unwrap();
+    tls_upgrade_with(port, client_config(client).unwrap())
+}
+
+fn tls_upgrade_with(port: u16, config: std::sync::Arc<rustls::ClientConfig>) -> Option<u16> {
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut tls = rustls::StreamOwned::new(conn, connect_bounded(port)?);
@@ -183,13 +190,74 @@ fn cluster_mtls_admits_cluster_ca_peers_and_refuses_unknown_ca() {
 }
 
 #[test]
-fn cluster_mtls_off_by_default_keeps_plaintext() {
+fn cluster_mtls_off_keeps_plaintext() {
     let dir = tempfile::tempdir().unwrap();
-    let (_gw, internal) = boot(dir.path(), Some("[cluster.mtls]\nenabled = false\n".into()));
+    let (_gw, internal) = boot(dir.path(), Some("[cluster.mtls]\nmode = \"off\"\n".into()));
     assert_eq!(eventually(|| plain_upgrade(internal)), Some(401));
-    let dir2 = tempfile::tempdir().unwrap();
-    let (_gw2, internal2) = boot(dir2.path(), None);
-    assert_eq!(eventually(|| plain_upgrade(internal2)), Some(401));
+}
+
+/// #2575: with peers and no `[cluster.mtls]`, auto mode is the default.
+#[test]
+fn auto_mode_is_the_default_and_admits_only_same_secret_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_gw, internal) = boot(dir.path(), None);
+    let auto = |secret: &[u8]| {
+        ClusterTls::Auto(std::sync::Arc::new(AutoTls::from_secret(secret, "1").unwrap()))
+            .client_config()
+            .unwrap()
+            .unwrap()
+    };
+    let peer = auto(SECRET.as_bytes());
+    // TLS admitted the peer; the secret check still runs inside the tunnel.
+    assert_eq!(
+        eventually(|| tls_upgrade_with(internal, peer.clone())),
+        Some(401)
+    );
+    assert_eq!(
+        tls_upgrade_with(internal, auto(b"some-other-cluster-secret")),
+        None,
+        "a peer from another secret's CA"
+    );
+    assert_eq!(plain_upgrade(internal), None, "plaintext is refused");
+}
+
+/// #2575: a P-256 cluster CA refuses startup with an error naming the key type.
+#[test]
+fn p256_cluster_ca_refuses_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let weak = Ca {
+        cert: params.self_signed(&key).unwrap(),
+        key,
+        pem: dir.path().join("weak-ca.pem"),
+    };
+    std::fs::write(&weak.pem, weak.cert.pem()).unwrap();
+    let (c, k) = leaf(dir.path(), "node", &weak);
+    let toml = format!(
+        "[cluster.mtls]\nmode = \"files\"\ncert = {:?}\nkey = {:?}\nca = {:?}\n",
+        c.display().to_string(),
+        k.display().to_string(),
+        weak.pem.display().to_string(),
+    );
+    let path = dir.path().join("p256.toml");
+    std::fs::write(&path, toml).unwrap();
+    let out = server_command()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("NANOBPMN_DATA_DIR", dir.path().join("data"))
+        .env("PORT", "0")
+        .env("NANOBPMN_NODES", "http://127.0.0.1:1,http://127.0.0.1:2")
+        .env("NANOBPMN_NODE_ID", "0")
+        .env("NANOBPMN_CLUSTER_SECRET", SECRET)
+        .env("NANOBPM_CONFIG", &path)
+        .env_remove("NANOBPMN_CLUSTER_TLS")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("P-256"), "{stderr}");
 }
 
 /// Defect-class guard (#2567): a real-binary test must never leave its server
@@ -200,7 +268,7 @@ fn cluster_mtls_off_by_default_keeps_plaintext() {
 #[test]
 fn dropping_the_guard_leaves_no_server_process_running() {
     let dir = tempfile::tempdir().unwrap();
-    let (gw, internal) = boot(dir.path(), None);
+    let (gw, internal) = boot(dir.path(), Some("[cluster.mtls]\nmode = \"off\"\n".into()));
     assert_eq!(eventually(|| plain_upgrade(internal)), Some(401));
     let pgid = gw.id();
     assert!(server_guard::group_alive(pgid), "server is running");

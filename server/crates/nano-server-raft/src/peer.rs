@@ -437,6 +437,13 @@ impl PeerLink {
     > {
         use nano_falcon_protocol::cluster_join;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // Auto-mode cluster TLS (#2575) dials TLS whatever the peer URL's
+        // scheme, so existing `http://` peer configs keep working, encrypted.
+        let ws_url = upgrade_ws_url(
+            ws_url,
+            nano_server_net::cluster_tls::ClusterTls::effective().upgrades_plaintext_urls(),
+        );
+        let ws_url = ws_url.as_str();
         let mut request = ws_url
             .into_client_request()
             .map_err(|e| PeerError::Connect(e.to_string()))?;
@@ -2130,9 +2137,17 @@ impl PeerSet {
     }
 }
 
-/// The uplink's TLS client configuration, loaded once from the
-/// `NANOBPMN_CLUSTER_TLS_*` environment (issue #2302). `Ok(None)` when no
-/// cluster TLS variable is set.
+/// `ws://` → `wss://` when `upgrade` (auto-mode cluster TLS, #2575); any
+/// other URL is returned unchanged.
+fn upgrade_ws_url(ws_url: &str, upgrade: bool) -> String {
+    match ws_url.strip_prefix("ws://") {
+        Some(rest) if upgrade => format!("wss://{rest}"),
+        _ => ws_url.to_string(),
+    }
+}
+
+/// The uplink's TLS client configuration, loaded once from the installed
+/// cluster transport (issues #2302, #2575). `Ok(None)` for plaintext.
 fn cluster_tls_client()
 -> Result<Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>, String> {
     static CONFIG: std::sync::OnceLock<
@@ -2140,12 +2155,8 @@ fn cluster_tls_client()
     > = std::sync::OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-            if !paths.is_configured() {
-                return Ok(None);
-            }
-            nano_server_net::cluster_tls::client_config(&paths)
-                .map(Some)
+            nano_server_net::cluster_tls::ClusterTls::effective()
+                .client_config()
                 .map_err(|e| e.to_string())
         })
         .clone()
@@ -2695,6 +2706,15 @@ mod tests {
         );
         assert_eq!(ws_url("https://node:443"), "wss://node:443/cluster");
         assert_eq!(ws_url("host:9000"), "ws://host:9000/cluster");
+        assert_eq!(
+            upgrade_ws_url("ws://10.0.0.2:8080/cluster", true),
+            "wss://10.0.0.2:8080/cluster"
+        );
+        assert_eq!(
+            upgrade_ws_url("ws://10.0.0.2:8080/cluster", false),
+            "ws://10.0.0.2:8080/cluster"
+        );
+        assert_eq!(upgrade_ws_url("wss://n/cluster", true), "wss://n/cluster");
     }
 
     /// A forwarded request to an unreachable peer fails cleanly (connect error),
