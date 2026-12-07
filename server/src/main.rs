@@ -4664,6 +4664,11 @@ pub struct ServerImpl {
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
     fail_reconcile_barrier_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: rejects every deployment install into partition N (`0`
+    /// disables), so a reconcile pass can get past its barrier and still
+    /// defer one partition's install (#2252 review).
+    #[cfg(test)]
+    fail_partition_install_for_test: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
     /// AFTER the replica is registered (its init lock held) and BEFORE its
     /// re-seed, so a test can observe that consumers are gated.
@@ -5376,6 +5381,8 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_partition_install_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             replica_reseed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -28690,6 +28697,15 @@ impl ServerImpl {
         stage: nanobpmn_engine_core::InstallStage,
         fragment: Option<nanobpmn_engine_core::InstallFragment>,
     ) -> Result<(), (u16, String)> {
+        #[cfg(test)]
+        if p != 0
+            && self
+                .fail_partition_install_for_test
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == p
+        {
+            return Err((503, format!("test: install into partition {p} rejected")));
+        }
         let candidates = self.partition_route_candidates(p);
         let mut last = (503, format!("no replica of partition {p} to install into"));
         for target in candidates {
@@ -58726,6 +58742,54 @@ mod clustered_startup_tests {
         n1.apply_definition_suspension_local(selection(), true)
             .await
             .expect("the retry succeeds once the repair can run");
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        assert_deployment_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2252 review: the barrier succeeds but one partition rejects the
+    /// install mid fan-out (partition 1 takes it, partition 2 does not). The
+    /// unchanged retry must fail closed with `pending` still set, and a retry
+    /// after the partition recovers must repair every partition.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_unchanged_retry_fails_closed_on_partial_fanout_failure() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_transfer_leadership(nodes, 0, 0).await;
+        rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        n0.crash_before_fanout_for_test
+            .store(true, Ordering::SeqCst);
+        let selection = || nano_falcon_protocol::DefinitionSelection::Id {
+            process_definition_id: "callee".into(),
+            version: None,
+            tenant_id: None,
+        };
+        assert!(
+            n0.apply_definition_suspension_local(selection(), true)
+                .await
+                .is_err()
+        );
+        parity_barrier(nodes).await;
+        rf3_transfer_leadership(nodes, 0, 1).await;
+        n1.fail_partition_install_for_test
+            .store(2, Ordering::SeqCst);
+        let err = n1
+            .apply_definition_suspension_local(selection(), true)
+            .await
+            .expect_err("a partially repaired unchanged retry fails closed");
+        assert_eq!(err.0, 503, "retryable: {err:?}");
+        assert!(
+            n1.deployment_log_reconcile.pending.load(Ordering::SeqCst),
+            "the deferred partition keeps the reconcile pending"
+        );
+        n1.fail_partition_install_for_test
+            .store(0, Ordering::SeqCst);
+        n1.apply_definition_suspension_local(selection(), true)
+            .await
+            .expect("the retry succeeds once the partition recovers");
+        assert!(!n1.deployment_log_reconcile.pending.load(Ordering::SeqCst));
         rf3_transfer_leadership(nodes, 0, 0).await;
         assert_deployment_parity(nodes).await;
         parity_shutdown(nodes, serve).await;
