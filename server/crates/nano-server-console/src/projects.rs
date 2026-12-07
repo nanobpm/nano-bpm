@@ -4226,6 +4226,30 @@ fn contained_urban_op_rejection(is_urban: bool, contained: bool, op: &str) -> Op
     }
 }
 
+/// Contained Urban `domaintypes` is a dry run (issue #2369): the embedded
+/// gateway reifies from the *live* schema, which on a fresh database with
+/// unapplied Urban migrations lacks the app's tables, so writing would clobber
+/// the Urban-generated artifacts (dropping table accessors). Artifact
+/// generation for an Urban app belongs to [`gen_via_urban`]; the embedded path
+/// only answers with the reified output (`write:false`), matching the toolkit
+/// gateway's default. Returns whether the request was rewritten.
+fn force_contained_urban_dry_run(
+    is_urban: bool,
+    contained: bool,
+    request: &mut serde_json::Value,
+) -> bool {
+    if !(is_urban && contained) {
+        return false;
+    }
+    match request.as_object_mut() {
+        Some(obj) if obj.get("op").and_then(|v| v.as_str()) == Some("domaintypes") => {
+            obj.insert("write".to_string(), serde_json::Value::Bool(false));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Mirror of `sqliteContainedRequested` in `data_sdk.ts` (issue #2369): the
 /// manifest's `data.sqliteContained: true`, or `NANOBPM_SQLITE_CONTAINED` set to
 /// `1`/`true`/`yes`/`on`. An unreadable or malformed manifest is treated as not
@@ -4957,6 +4981,7 @@ async fn run_data_op_inner(
     if let Some(msg) = contained_urban_op_rejection(is_urban, contained, op) {
         return Err(DataError::Gateway(msg.to_string()));
     }
+    force_contained_urban_dry_run(is_urban, contained, &mut request);
 
     // Embedded `data-cli.ts` (legacy-shaped project, or transitional Urban
     // fallback while the pack's toolkit is unresolved).
@@ -13243,6 +13268,31 @@ mod tests {
                 contained_urban_op_rejection(true, true, op).is_none(),
                 "{op}"
             );
+        }
+    }
+
+    #[test]
+    fn contained_urban_domaintypes_is_forced_dry_run() {
+        // #2369: the embedded gateway must never overwrite Urban-generated
+        // artifacts from the live schema (compile/run call `domaintypes`
+        // without `write:false`).
+        for write in [None, Some(true), Some(false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            if let Some(w) = write {
+                req["write"] = serde_json::Value::Bool(w);
+            }
+            assert!(force_contained_urban_dry_run(true, true, &mut req));
+            assert_eq!(req["write"], serde_json::Value::Bool(false), "{write:?}");
+        }
+        for (u, c) in [(true, false), (false, true), (false, false)] {
+            let mut req = serde_json::json!({ "op": "domaintypes" });
+            assert!(!force_contained_urban_dry_run(u, c, &mut req));
+            assert!(req.get("write").is_none());
+        }
+        for op in ["schema", "query", "exec", "migrate", ""] {
+            let mut req = serde_json::json!({ "op": op });
+            assert!(!force_contained_urban_dry_run(true, true, &mut req));
+            assert!(req.get("write").is_none(), "{op}");
         }
     }
 
