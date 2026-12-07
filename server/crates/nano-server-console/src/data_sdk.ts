@@ -288,7 +288,12 @@ async function findManifest(startDir: string): Promise<ManifestLocation> {
       return {
         root: dir,
         data: {
-          default: data.default,
+          // `default` is an env template like `driver`/`url` (and the console's
+          // Rust router resolves it the same way): resolve it once here so no
+          // consumer sees, or feeds back as a source name, the raw template.
+          default: typeof data.default === "string"
+            ? resolveEnvTemplate(data.default, (k) => RT.env(k)) || undefined
+            : undefined,
           sources: data.sources ?? {},
           sqliteContained: data.sqliteContained === true,
         },

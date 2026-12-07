@@ -20,6 +20,7 @@ import {
 import {
   isReadStatement,
   isWithinResolved,
+  listSources,
   openDataSource,
   resolveEnvTemplate,
   resolveSource,
@@ -175,6 +176,41 @@ test("sqliteContainedRequested reads the manifest flag and NANOBPM_SQLITE_CONTAI
 });
 
 // End to end: the manifest flag makes openDataSource refuse an escaping url.
+// Review on https://github.com/nanobpm/nano-bpm/pull/2574: `data.default` is
+// an env template like `driver`/`url`. listSources (which the Data panel feeds
+// back as an explicit `source`) and openDataSource must resolve it, never hand
+// out the raw `${VAR:-app}` string as a source name.
+test("data.default env templates resolve in listSources and openDataSource", async () => {
+  const root = await makeTempDir();
+  try {
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({
+        data: {
+          default: "${NANO_TEST_UNSET_DEFAULT_2574:-app}",
+          sources: { app: { driver: "sqlite", url: "file:./app.db" } },
+        },
+      }),
+    );
+    const listed = await listSources(root);
+    assertEquals(listed.default, "app");
+    const ds = await openDataSource(undefined, { cwd: root });
+    ds.close();
+    await writeTextFile(
+      `${root}/nano.app.json`,
+      JSON.stringify({
+        data: {
+          default: "${NANO_TEST_UNSET_DEFAULT_2574}",
+          sources: { app: { driver: "sqlite", url: "file:./app.db" } },
+        },
+      }),
+    );
+    assertEquals((await listSources(root)).default, undefined);
+  } finally {
+    await remove(root);
+  }
+});
+
 test("openDataSource refuses an escaping sqlite url when the manifest opts in", async () => {
   const root = await makeTempDir();
   try {
