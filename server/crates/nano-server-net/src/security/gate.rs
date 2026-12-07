@@ -56,7 +56,7 @@ pub fn authenticate_and_record(
         ChainOutcome::Authenticated(p) => {
             metrics::record_success(&p);
             tracing::debug!(
-                principal = %p.id,
+                principal = %p.qualified_id(),
                 provider = %p.provider,
                 kind = p.kind.as_str(),
                 method = %method,

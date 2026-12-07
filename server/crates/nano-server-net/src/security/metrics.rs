@@ -38,17 +38,23 @@ fn capped(existing: usize, cap: usize, value: &str) -> String {
 
 /// Counts one successful authentication.
 pub fn record_success(principal: &Principal) {
+    // Key on the qualified id: two issuers' `alice` are distinct principals.
     let mut c = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    count_success(&mut c, principal);
+}
+
+fn count_success(c: &mut Counters, principal: &Principal) {
+    let qid = principal.qualified_id();
     if let Some(e) = c
         .success
         .iter_mut()
-        .find(|(p, id, _)| *p == principal.provider && *id == principal.id)
+        .find(|(p, id, _)| *p == principal.provider && *id == qid)
     {
         e.2 = e.2.saturating_add(1);
         return;
     }
     let provider = provider_label(c.success.iter().map(|e| e.0.as_str()), &principal.provider);
-    let id = capped(c.success.len(), MAX_PRINCIPAL_SERIES, &principal.id);
+    let id = capped(c.success.len(), MAX_PRINCIPAL_SERIES, &qid);
     if let Some(e) = c
         .success
         .iter_mut()
@@ -100,6 +106,10 @@ fn escape(v: &str) -> String {
 /// The counters in the Prometheus text exposition format.
 pub fn render() -> String {
     let c = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    render_counters(&c)
+}
+
+fn render_counters(c: &Counters) -> String {
     let mut out = String::new();
     out.push_str(
         "# HELP nanobpm_auth_success_total Successful authentications by provider and principal (bounded).\n\
@@ -139,6 +149,26 @@ mod tests {
         assert_eq!(provider_label(it(), "p3"), "p3");
         assert_eq!(provider_label(it(), "new"), OTHER);
         assert_eq!(provider_label(std::iter::empty(), "new"), "new");
+    }
+
+    #[test]
+    fn same_id_different_issuer_are_distinct_series() {
+        let corp = Principal::new("alice", PrincipalKind::User, "oidc-dist-test")
+            .with_namespace("oidc:corp");
+        let partner = Principal::new("alice", PrincipalKind::User, "oidc-dist-test")
+            .with_namespace("oidc:partner");
+        // A fresh counter set: the global one is shared with other tests.
+        let mut c = Counters::default();
+        count_success(&mut c, &corp);
+        count_success(&mut c, &partner);
+        count_success(&mut c, &partner);
+        let text = render_counters(&c);
+        assert!(text.contains(
+            "nanobpm_auth_success_total{provider=\"oidc-dist-test\",principal=\"oidc:corp:alice\"} 1"
+        ));
+        assert!(text.contains(
+            "nanobpm_auth_success_total{provider=\"oidc-dist-test\",principal=\"oidc:partner:alice\"} 2"
+        ));
     }
 
     #[test]
