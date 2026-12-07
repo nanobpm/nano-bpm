@@ -37,9 +37,9 @@
 // those call sites land.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{Key, Value};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -58,6 +58,130 @@ pub struct VarStore {
     /// its control-only snapshot, and consumed by the following
     /// [`checkpoint`](VarStore::checkpoint) (#1487).
     captured: Mutex<BTreeMap<u64, i64>>,
+    /// Capture-bound read views of every live [`VarPin`] (#1893). Lock order:
+    /// `views` then `conn`, so a preserve-then-overwrite is atomic with
+    /// respect to pin reads.
+    views: Mutex<VarViews>,
+}
+
+/// The live [`VarPin`] views, by pin id (#1893).
+#[derive(Default)]
+struct VarViews {
+    views: Vec<(u64, Arc<Mutex<VarView>>)>,
+    next_id: u64,
+}
+
+/// A capture's scope plus its copy-on-write side table (#1893): the current
+/// payload (raw JSON, or `None` when absent) each scoped key held **at
+/// capture**, recorded the first time a write changes what
+/// [`VarStore::try_get`] returns for it. A key with no entry is unchanged
+/// since capture. Bounded: at most one row per captured key.
+#[derive(Default)]
+struct VarView {
+    scope: BTreeSet<Key>,
+    rows: BTreeMap<Key, Option<String>>,
+}
+
+impl VarViews {
+    /// Records, in every live view whose scope holds it and that has not yet
+    /// recorded it, the current payload of each of `keys` — before a write
+    /// changes it. Must run with `conn` locked, under the `views` lock.
+    fn preserve_before_write(
+        &self,
+        conn: &Connection,
+        keys: impl IntoIterator<Item = Key>,
+    ) -> rusqlite::Result<()> {
+        if self.views.is_empty() {
+            return Ok(());
+        }
+        for key in keys {
+            let mut current: Option<Option<String>> = None;
+            for (_, view) in &self.views {
+                let mut view = view.lock().unwrap_or_else(|e| e.into_inner());
+                if !view.scope.contains(&key) || view.rows.contains_key(&key) {
+                    continue;
+                }
+                let row = match &current {
+                    Some(row) => row.clone(),
+                    None => {
+                        let row = VarStore::select_current(conn, key)?;
+                        current = Some(row.clone());
+                        row
+                    }
+                };
+                view.rows.insert(key, row);
+            }
+        }
+        Ok(())
+    }
+
+    fn any_live(&self) -> bool {
+        !self.views.is_empty()
+    }
+}
+
+/// A capture-bound stable read view of a [`VarStore`] (#1893), the lean-mode
+/// counterpart of [`crate::varspill::RowPin`].
+///
+/// A streaming snapshot captures the spilled flags on the engine thread, then
+/// resolves the matching payloads off-thread while commands keep applying. A
+/// captured instance that is rehydrated, mutated and re-spilled meanwhile
+/// would make [`VarStore::try_get`] return the NEWER payload, pairing it with
+/// the capture's older applied index. While a pin is alive, every write that
+/// changes a scoped key's current payload (`put_current`, `checkpoint`,
+/// `discard_pending`) first copies the as-of-capture payload into the pin's
+/// side table, so [`VarPin::try_get`] returns the payload as of the capture.
+///
+/// Copies of a pin share its view; the view is freed when the last copy drops.
+#[derive(Clone)]
+#[must_use = "the pin preserves the captured payloads only while it is held"]
+pub struct VarPin {
+    inner: Arc<VarPinInner>,
+}
+
+struct VarPinInner {
+    store: Arc<VarStore>,
+    id: u64,
+    view: Arc<Mutex<VarView>>,
+}
+
+impl Drop for VarPinInner {
+    fn drop(&mut self) {
+        let mut views = self.store.views.lock().unwrap_or_else(|e| e.into_inner());
+        views.views.retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl VarPin {
+    /// Whether this pin was taken on `store`.
+    pub fn pins(&self, store: &VarStore) -> bool {
+        std::ptr::eq(&*self.inner.store, store)
+    }
+
+    /// [`VarStore::try_get`] as of this pin's capture: the preserved payload
+    /// if it changed since, else the live one. Holds the views lock across
+    /// both reads so no write slips in between.
+    pub fn try_get(&self, key: Key) -> rusqlite::Result<Option<BTreeMap<String, Value>>> {
+        let store = &self.inner.store;
+        let views = store.views.lock().unwrap_or_else(|e| e.into_inner());
+        let preserved = self
+            .inner
+            .view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rows
+            .get(&key)
+            .cloned();
+        let json = match preserved {
+            Some(row) => row,
+            None => {
+                let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+                VarStore::select_current(&conn, key)?
+            }
+        };
+        drop(views);
+        json.map(|j| crate::varspill::decode(&j)).transpose()
+    }
 }
 
 /// Whether lean (control-only) snapshots backed by the authoritative
@@ -148,7 +272,67 @@ impl VarStore {
         Ok(Self {
             conn: Mutex::new(conn),
             captured: Mutex::new(BTreeMap::new()),
+            views: Mutex::new(VarViews::default()),
         })
+    }
+
+    /// Takes a capture-bound stable read view (#1893) over `scope` — every
+    /// variable-spilled instance key the capture references. Reads through
+    /// the returned [`VarPin`] see each scoped key's payload as of now; keys
+    /// outside `scope` read live. See [`VarPin`].
+    pub fn pin_view(self: &Arc<Self>, scope: impl IntoIterator<Item = Key>) -> VarPin {
+        let view = Arc::new(Mutex::new(VarView {
+            scope: scope.into_iter().collect(),
+            rows: BTreeMap::new(),
+        }));
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let id = views.next_id;
+        views.next_id += 1;
+        views.views.push((id, Arc::clone(&view)));
+        drop(views);
+        VarPin {
+            inner: Arc::new(VarPinInner {
+                store: Arc::clone(self),
+                id,
+                view,
+            }),
+        }
+    }
+
+    /// [`try_get`](Self::try_get) through `pin` when it was taken on this
+    /// store (the payload as of that capture, #1893), else the live payload.
+    pub fn try_get_as_of(
+        &self,
+        key: Key,
+        pin: Option<&VarPin>,
+    ) -> rusqlite::Result<Option<BTreeMap<String, Value>>> {
+        match pin.filter(|p| p.pins(self)) {
+            Some(pin) => pin.try_get(key),
+            None => self.try_get(key),
+        }
+    }
+
+    /// The raw current payload for `key` — the newest pending spill row, else
+    /// the checkpointed row (#1487). The single definition both
+    /// [`try_get`](Self::try_get) and the [`VarPin`] views read.
+    fn select_current(conn: &Connection, key: Key) -> rusqlite::Result<Option<String>> {
+        let pending: Option<String> = conn
+            .query_row(
+                "SELECT vars FROM pending WHERE key = ?1 ORDER BY seq DESC LIMIT 1",
+                params![key as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match pending {
+            Some(j) => Ok(Some(j)),
+            None => conn
+                .query_row(
+                    "SELECT vars FROM vars WHERE key = ?1",
+                    params![key as i64],
+                    |r| r.get(0),
+                )
+                .optional(),
+        }
     }
 
     /// Applies one checkpoint for `partition` in a single transaction: upsert the
@@ -169,7 +353,24 @@ impl VarStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&partition);
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if views.any_live() {
+            // Copy-on-write (#1893): every key whose current payload this
+            // checkpoint may change — promoted pending rows (a promotion can
+            // only change it when the deleted pending row is not the newest,
+            // but preserving is always safe), upserts and forgets.
+            let mut touched: BTreeSet<Key> = upserts.iter().map(|(k, _)| *k).collect();
+            touched.extend(forgets.iter().copied());
+            if let Some(mark) = watermark {
+                touched.extend(Self::pending_keys(
+                    &conn,
+                    "SELECT DISTINCT key FROM pending WHERE partition = ?1 AND seq <= ?2",
+                    params![partition as i64, mark],
+                )?);
+            }
+            views.preserve_before_write(&conn, touched)?;
+        }
         let tx = conn.transaction()?;
         {
             // Promote this partition's spill rows written BEFORE the snapshot
@@ -206,7 +407,25 @@ impl VarStore {
             tx.prepare_cached("INSERT OR REPLACE INTO position (partition, pos) VALUES (?1, ?2)")?
                 .execute(params![partition as i64, position as i64])?;
         }
-        tx.commit()
+        tx.commit()?;
+        drop(conn);
+        drop(views);
+        Ok(())
+    }
+
+    /// The keys returned by a single-column `key` query.
+    fn pending_keys(
+        conn: &Connection,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, |r| r.get::<_, i64>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row? as Key);
+        }
+        Ok(keys)
     }
 
     /// Writes through a single instance's current variable map outside the
@@ -235,11 +454,16 @@ impl VarStore {
     ) -> rusqlite::Result<()> {
         let json = serde_json::to_string(vars)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Copy-on-write for live snapshot captures (#1893).
+        views.preserve_before_write(&conn, [key])?;
         conn.execute(
             "INSERT INTO pending (partition, key, vars) VALUES (?1, ?2, ?3)",
             params![partition as i64, key as i64, json],
         )?;
+        drop(conn);
+        drop(views);
         Ok(())
     }
 
@@ -270,13 +494,27 @@ impl VarStore {
     /// journal frame was torn, and the rebuilt engine holds every instance's
     /// variables resident anyway, so pending rows are stale by construction.
     pub fn discard_pending(&self, partitions: &[u64]) -> rusqlite::Result<()> {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if views.any_live() {
+            // Copy-on-write (#1893): dropping a pending row changes its key's
+            // current payload.
+            for &p in partitions {
+                let keys = Self::pending_keys(
+                    &conn,
+                    "SELECT DISTINCT key FROM pending WHERE partition = ?1",
+                    params![p as i64],
+                )?;
+                views.preserve_before_write(&conn, keys)?;
+            }
+        }
         let mut del = conn.prepare_cached("DELETE FROM pending WHERE partition = ?1")?;
         for &p in partitions {
             del.execute(params![p as i64])?;
         }
         drop(del);
         drop(conn);
+        drop(views);
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
         for p in partitions {
             captured.remove(p);
@@ -290,25 +528,7 @@ impl VarStore {
     /// unreadable store or row (#1383); there is no infallible form (#1388).
     pub fn try_get(&self, key: Key) -> rusqlite::Result<Option<BTreeMap<String, Value>>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // The newest pending spill row (if any) is the latest state; otherwise
-        // the checkpointed row (#1487).
-        let pending: Option<String> = conn
-            .query_row(
-                "SELECT vars FROM pending WHERE key = ?1 ORDER BY seq DESC LIMIT 1",
-                params![key as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let json = match pending {
-            Some(j) => Some(j),
-            None => conn
-                .query_row(
-                    "SELECT vars FROM vars WHERE key = ?1",
-                    params![key as i64],
-                    |r| r.get(0),
-                )
-                .optional()?,
-        };
+        let json = Self::select_current(&conn, key)?;
         drop(conn);
         json.map(|j| crate::varspill::decode(&j)).transpose()
     }
@@ -606,5 +826,57 @@ mod tests {
             Some(Value::Str("payload-499".into()))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1893: a [`VarPin`] reads every scoped key as of its capture across
+    /// every write path (re-spill, checkpoint promotion/upsert/forget,
+    /// discard), reads unscoped keys live, and stops shadowing once dropped.
+    #[test]
+    fn pin_view_reads_as_of_capture_across_every_write_path() {
+        let store = Arc::new(VarStore::open(None).unwrap());
+        store
+            .checkpoint(0, 1, &[(1, &vars("a1")), (2, &vars("b1"))], &[])
+            .unwrap();
+        store.put_current(0, 3, &vars("c1")).unwrap();
+        store.put_current(0, 4, &vars("d1")).unwrap();
+
+        let pin = store.pin_view([1, 2, 3, 4]);
+        let copy = pin.clone();
+        // Re-spill (1), upsert via checkpoint (2), forget (4), promotion of a
+        // pending row (3) and then its discard, plus an unscoped key (5).
+        store.put_current(0, 1, &vars("a2")).unwrap();
+        store.put_current(0, 3, &vars("c2")).unwrap();
+        store.put_current(0, 5, &vars("e1")).unwrap();
+        store.mark_capture(0).unwrap();
+        store.checkpoint(0, 2, &[(2, &vars("b2"))], &[4]).unwrap();
+        store.put_current(0, 3, &vars("c3")).unwrap();
+        store.discard_pending(&[0]).unwrap();
+
+        for p in [&pin, &copy] {
+            assert_eq!(p.try_get(1).unwrap(), Some(vars("a1")));
+            assert_eq!(p.try_get(2).unwrap(), Some(vars("b1")));
+            assert_eq!(p.try_get(3).unwrap(), Some(vars("c1")));
+            assert_eq!(p.try_get(4).unwrap(), Some(vars("d1")));
+            assert_eq!(
+                p.try_get(5).unwrap(),
+                Some(vars("e1")),
+                "unscoped reads live"
+            );
+        }
+        assert!(pin.pins(&store));
+        assert_eq!(
+            store.try_get_as_of(2, Some(&pin)).unwrap(),
+            Some(vars("b1"))
+        );
+        assert_eq!(store.try_get_as_of(2, None).unwrap(), Some(vars("b2")));
+        // A pin on another store is ignored.
+        let other = Arc::new(VarStore::open(None).unwrap());
+        assert_eq!(other.try_get_as_of(2, Some(&pin)).unwrap(), None);
+
+        drop(pin);
+        drop(copy);
+        assert!(store.views.lock().unwrap().views.is_empty(), "view freed");
+        assert_eq!(store.try_get(4).unwrap(), None);
+        assert_eq!(store.try_get(3).unwrap(), Some(vars("c2")));
     }
 }
