@@ -4300,14 +4300,17 @@ fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String,
     let Some(sources) = data.get("sources").and_then(|s| s.as_object()) else {
         return Vec::new();
     };
+    // `sources` is metadata-only: it opens no database, so there is nothing to
+    // contain or refuse, and the Data panel needs it to list every source.
+    if request.get("op").and_then(|v| v.as_str()) == Some("sources") {
+        return Vec::new();
+    }
     let driver_of = |raw: &serde_json::Value| match raw.get("driver") {
         Some(serde_json::Value::String(d)) => resolve_env_template(d),
         _ => String::new(),
     };
-    let explicit = request
-        .get("source")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("default").and_then(|v| v.as_str()));
+    let explicit = contained_explicit_source(data, request);
+    let explicit = explicit.as_deref();
     // With no explicit target the runtime opens the manifest's FIRST source
     // (insertion order), but `serde_json::Map` here iterates alphabetically, so
     // "first" cannot be recovered faithfully. Fail closed: classify over every
@@ -4326,6 +4329,41 @@ fn contained_op_targets(dir: &Path, request: &serde_json::Value) -> Vec<(String,
                 .map(|raw| vec![(n.to_string(), driver_of(raw))])
         })
         .unwrap_or_default()
+}
+
+/// The op's explicit target: `request.source`, else `data.default` resolved as
+/// the toolkit's loader resolves it (`resolve_env_template`). Empty is none.
+fn contained_explicit_source(
+    data: &serde_json::Value,
+    request: &serde_json::Value,
+) -> Option<String> {
+    let raw = match request.get("source").and_then(|v| v.as_str()) {
+        Some(s) => s.to_string(),
+        None => resolve_env_template(data.get("default").and_then(|v| v.as_str())?),
+    };
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// For an op routed to the embedded gateway: pin the resolved default source
+/// into `request.source`, so the gateway opens exactly the source routing
+/// classified (the embedded SDK keeps the raw, unexpanded `data.default`).
+fn pin_contained_source(dir: &Path, request: &mut serde_json::Value) {
+    let op = request.get("op").and_then(|v| v.as_str());
+    if matches!(op, Some("sources") | Some("domaintypes")) || request.get("source").is_some() {
+        return;
+    }
+    let manifest = std::fs::read_to_string(dir.join("nano.app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(data) = manifest.as_ref().and_then(|m| m.get("data")) else {
+        return;
+    };
+    if let (Some(src), Some(obj)) = (
+        contained_explicit_source(data, request),
+        request.as_object_mut(),
+    ) {
+        obj.insert("source".to_string(), serde_json::Value::String(src));
+    }
 }
 
 /// Decide whether a contained project's op is contained (`Ok(true)`), routes
@@ -5063,6 +5101,9 @@ async fn run_data_op_inner(
     let contained = is_urban
         && sqlite_contained_requested(&dir, |k| std::env::var(k).ok())
         && contained_op_decision(&dir, &request).map_err(DataError::Gateway)?;
+    if contained {
+        pin_contained_source(&dir, &mut request);
+    }
     match data_gateway_path(is_urban, urban.is_some(), contained) {
         DataGatewayPath::UrbanData => {
             let urban = urban.ok_or_else(|| {
@@ -13611,6 +13652,36 @@ mod tests {
             contained_op_decision(&td, &req(serde_json::json!({"op":"tables"}))),
             Ok(true)
         );
+        // `sources` is metadata-only: never refused, even mixed with no default.
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"sources"}))),
+            Ok(true)
+        );
+        // An env-templated default is resolved for routing and pinned into the
+        // request for the embedded gateway (which keeps the raw default).
+        std::fs::write(
+            td.join("nano.app.json"),
+            r#"{"data":{"default":"${NO_SUCH_SOURCE_VAR_2369:-app}","sources":{"wh":{"driver":"postgres","url":"postgres://h/db"},"app":{"driver":"sqlite","url":"file:./a.db"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            contained_op_decision(&td, &req(serde_json::json!({"op":"query"}))),
+            Ok(true)
+        );
+        let mut r = serde_json::json!({"op":"schema"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "app");
+        let mut r = serde_json::json!({"op":"schema","source":"wh"});
+        pin_contained_source(&td, &mut r);
+        assert_eq!(r["source"], "wh");
+        let mut r = serde_json::json!({"op":"sources"});
+        pin_contained_source(&td, &mut r);
+        assert!(r.get("source").is_none());
         let _ = std::fs::remove_dir_all(&td);
     }
 
