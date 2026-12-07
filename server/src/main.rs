@@ -5405,6 +5405,21 @@ impl ServerImpl {
     }
 }
 
+/// The one predicate behind a node's own cluster-feature support (#2471,
+/// #2585): shared by [`ServerImpl::locally_supports_cluster_feature`] and the
+/// Raft transport's capability gates, so the two cannot drift.
+fn local_cluster_feature_supported(
+    advertise: &std::sync::atomic::AtomicBool,
+    withheld: &std::sync::RwLock<Vec<&'static str>>,
+    feature: &str,
+) -> bool {
+    advertise.load(std::sync::atomic::Ordering::Relaxed)
+        && !withheld
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&feature)
+}
+
 /// Synthesises the deployment events needed to replicate the deployment
 /// partition's resource definitions to the other partitions. Reads the
 /// deployment partition's engine state (its definitions survive its own journal
@@ -6145,7 +6160,14 @@ impl ServerImpl {
     /// node's Raft RPCs to peers over the Falcon protocol. Built from the node's
     /// existing peer uplinks, so a target Raft node id maps straight onto a peer.
     pub fn raft_transport(&self) -> Arc<dyn crate::raft_net::RaftTransport> {
-        Arc::new(crate::raft_net::PeerTransport::new(self.peers.clone()))
+        let advertise = self.advertise_cluster_features.clone();
+        let withheld = self.withheld_cluster_features.clone();
+        Arc::new(crate::raft_net::PeerTransport::new(
+            self.peers.clone(),
+            Arc::new(move |feature: &str| {
+                local_cluster_feature_supported(&advertise, &withheld, feature)
+            }),
+        ))
     }
 
     /// [`Self::raft_transport`] for a Raft group about to START replicating
@@ -27645,9 +27667,9 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
-            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_EVENT_GATEWAY_RUNTIME as EGR, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
@@ -27660,7 +27682,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 11] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA];
+        const FEATURES: [&str; 12] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -27693,6 +27715,11 @@ impl ServerImpl {
                         engine.deployment_install_staging_ever_used(),
                         engine.resource_deletion_history_intent_ever_used(),
                         engine.start_dispatch_ack_required(),
+                        // #2423: a (possibly retained) snapshot holding a
+                        // marked unit restores with marker semantics only on
+                        // a marker-capable peer; sticky, so a retained older
+                        // snapshot stays covered after the unit commits.
+                        engine.deployment_install_commit_marker_ever_used(),
                     ]
                 }),
             )
@@ -28409,19 +28436,32 @@ impl ServerImpl {
         false
     }
 
+    /// Whether staged install units publish through the durable commit
+    /// marker (#2423): every member, this one included, advertises
+    /// `deployment-install-commit-marker-v1`. Not latched: below the
+    /// boundary (a member down or not yet upgraded) the reconciler proposes
+    /// the legacy re-emitting family, which every staging replica applies,
+    /// and the two families never mix within one unit (each run picks one;
+    /// the engine accepts only a batch of the staged unit's own family).
+    async fn deployment_install_commit_marker_enabled(&self) -> bool {
+        use nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as F;
+        if self.peers.requires_feature(F) {
+            return self.locally_supports_cluster_feature(F);
+        }
+        self.peers.all_peers_support(F).await && self.locally_supports_cluster_feature(F)
+    }
+
     /// Whether this node's own binary supports cluster `feature`: false when
     /// it models a featureless pre-#1661 member or withholds `feature`
     /// (#2471). Always true in production. The same source of truth as the
     /// `/cluster` handshake response, so local decisions and advertisement
     /// cannot drift.
     fn locally_supports_cluster_feature(&self, feature: &str) -> bool {
-        self.advertise_cluster_features
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && !self
-                .withheld_cluster_features
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&feature)
+        local_cluster_feature_supported(
+            &self.advertise_cluster_features,
+            &self.withheld_cluster_features,
+            feature,
+        )
     }
 
     /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
@@ -28501,10 +28541,14 @@ impl ServerImpl {
                 return;
             }
         };
+        // #2423: publish staged units through the durable commit marker
+        // once every member (this one included) understands it.
+        let marker = staging && self.deployment_install_commit_marker_enabled().await;
         let batches = crate::raft::chunk_install_deployment_for(
             carried,
             crate::raft::replicated_command_limit_bytes(),
             staging,
+            marker,
         );
         let partition_count = self.engine.partition_count() as u64;
         for p in 1..partition_count {
@@ -40736,6 +40780,7 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
 mod clustered_startup_tests {
     use super::*;
 
+    mod legacy_member_gates_rf3;
     mod message_delivery_rf3;
     mod resource_deletion_fence_rf3;
     mod rf3_harness;
@@ -41998,6 +42043,7 @@ mod clustered_startup_tests {
                 records: Vec::new(),
                 unit: 7,
                 seq: 0,
+                marked: false,
             }],
         );
         assert!(
@@ -42062,6 +42108,7 @@ mod clustered_startup_tests {
                     records: Vec::new(),
                     unit: 7,
                     seq: 0,
+                    marked: false,
                 },
                 Event::DeploymentInstallStagingCleared {},
             ],
@@ -79261,11 +79308,18 @@ fn install_commit_outcome(
     stage: nanobpmn_engine_core::InstallStage,
     emitted: &[Event],
 ) -> Result<(), (u16, String)> {
-    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. })
-        && !emitted
+    // The publication proof of each family: the legacy commit's clear
+    // marker, or the marker-published commit's durable marker (#2423).
+    let published = match stage {
+        nanobpmn_engine_core::InstallStage::Commit { .. } => emitted
             .iter()
-            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {}))
-    {
+            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {})),
+        nanobpmn_engine_core::InstallStage::MarkedCommit { unit, .. } => emitted
+            .iter()
+            .any(|e| matches!(e, Event::DeploymentInstallCommitted { unit: u, .. } if *u == unit)),
+        _ => true,
+    };
+    if !published {
         return Err((
             409,
             format!(
@@ -79299,5 +79353,31 @@ mod install_commit_outcome_tests {
         );
         assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
         assert!(install_commit_outcome(InstallStage::Continue { unit: 5, seq: 1 }, &[]).is_ok());
+    }
+
+    /// #2423: a marker-published commit is proven only by ITS unit's
+    /// `DeploymentInstallCommitted`; a refused one (or a legacy clear) is a
+    /// superseded unit (409), so the reconciler retries instead of treating
+    /// the unit as installed.
+    #[test]
+    fn a_marked_commit_is_proven_only_by_its_own_marker() {
+        use nanobpmn_engine_core::Event;
+        let unit = InstallStage::MarkedCommit { unit: 5, seq: 1 };
+        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
+        let cleared = [Event::DeploymentInstallStagingCleared {}];
+        assert_eq!(
+            install_commit_outcome(unit, &cleared).map_err(|e| e.0),
+            Err(409)
+        );
+        let other = [Event::DeploymentInstallCommitted { unit: 6, seq: 1 }];
+        assert_eq!(
+            install_commit_outcome(unit, &other).map_err(|e| e.0),
+            Err(409)
+        );
+        let own = [Event::DeploymentInstallCommitted { unit: 5, seq: 1 }];
+        assert!(install_commit_outcome(unit, &own).is_ok());
+        assert!(
+            install_commit_outcome(InstallStage::MarkedContinue { unit: 5, seq: 1 }, &[]).is_ok()
+        );
     }
 }

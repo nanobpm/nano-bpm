@@ -3861,7 +3861,21 @@ impl Engine {
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 if release {
-                    if !tombstoned && resource_deletion::release_emits(held, released, attempt) {
+                    // Decide: the pure kernel (#2432). The tombstone wins: a
+                    // release ordered after the deciding entry releases
+                    // nothing, whatever its proposer saw locally.
+                    let step = resource_deletion::release_step(
+                        self.partition_id,
+                        tombstoned,
+                        held,
+                        released,
+                        attempt,
+                    );
+                    if matches!(
+                        step,
+                        resource_deletion::ReleaseStep::Release
+                            | resource_deletion::ReleaseStep::ReleaseAndQueue
+                    ) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
@@ -3875,7 +3889,7 @@ impl Engine {
                         // attempt's logged abort: the releases it owes every
                         // other partition are queued in the same command, so
                         // they are durable the moment the abort is (#2447).
-                        if resource_deletion::queues_releases(self.partition_id, attempt) {
+                        if step == resource_deletion::ReleaseStep::ReleaseAndQueue {
                             let mut target = 1;
                             while target < self.num_partitions {
                                 self.emit(
@@ -4111,20 +4125,26 @@ impl Engine {
                 // staging buffer alone, so every replica journals the same
                 // records whatever definitions it already holds.
                 let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
-                // Gather (the staging buffer and its unit), then decide: the
-                // pure kernel. A batch of a unit other than the staged one
-                // stages and publishes nothing (#2387).
+                // Gather (the staging buffer, its unit and publication mode),
+                // then decide: the pure kernel. A batch of a unit other than
+                // the staged one stages and publishes nothing (#2387).
                 let step = install_stage::install_step(
                     stage,
                     !self.state.staged_deployment_install.is_empty()
                         || self.state.staged_deployment_install_unit != 0,
                     self.state.staged_deployment_install_unit,
                     self.state.staged_deployment_install_seq,
+                    self.state.staged_deployment_install_marked,
                 );
-                // The unit's `Commit` re-emits every staged record into ONE
-                // atomic journal frame, so refuse a staged batch that would
-                // grow the unit past what that frame can carry (#2387).
-                if step.stage_carried || step.publish_staged {
+                // A LEGACY unit's `Commit` re-emits every staged record into
+                // ONE atomic journal frame, so refuse a staged batch that
+                // would grow the unit past what that frame can carry (#2387).
+                // A marker-published unit (#2423) commits through a
+                // fixed-size `DeploymentInstallCommitted`, so it is unbounded
+                // here.
+                if install_stage::staged_bound_applies(stage)
+                    && (step.stage_carried || step.publish_staged)
+                {
                     let staged_bytes = if step.publish_staged
                         || matches!(stage, install_stage::InstallStage::Continue { .. })
                     {
@@ -4151,21 +4171,35 @@ impl Engine {
                     // A staged unit publishes only on its commit batch (#2387),
                     // so a create between batches never sees part of it. Every
                     // accepted staged batch emits (even empty) so the buffer
-                    // takes its unit id and advances its position.
+                    // takes its unit id, position and publication mode.
                     self.emit(
                         &mut log,
                         Event::DeploymentInstallStaged {
                             records: carried,
                             unit: stage.unit(),
                             seq: stage.seq(),
+                            marked: stage.is_marked(),
                         },
                     );
                 } else if step.publish_carried {
                     if step.publish_staged {
-                        let staged = self.state.staged_deployment_install.clone();
-                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
-                        for event in staged {
-                            self.emit(&mut log, event);
+                        if stage.is_marked() {
+                            // #2423: one small durable marker publishes the
+                            // staged records wherever they are applied
+                            // (engine, replay, read model).
+                            self.emit(
+                                &mut log,
+                                Event::DeploymentInstallCommitted {
+                                    unit: stage.unit(),
+                                    seq: stage.seq(),
+                                },
+                            );
+                        } else {
+                            let staged = self.state.staged_deployment_install.clone();
+                            self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                            for event in staged {
+                                self.emit(&mut log, event);
+                            }
                         }
                     }
                     for event in carried {

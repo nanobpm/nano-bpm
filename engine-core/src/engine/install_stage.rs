@@ -59,6 +59,17 @@ pub enum InstallStage {
         #[cfg_attr(feature = "serde", serde(default))]
         seq: u64,
     },
+    /// [`InstallStage::Begin`] of a unit published through a durable commit
+    /// marker (#2423): its `Commit` journals one small
+    /// [`crate::Event::DeploymentInstallCommitted`] instead of re-emitting
+    /// every staged record, so the unit is not bounded by one atomic journal
+    /// frame. Proposed only once every member advertises
+    /// `deployment-install-commit-marker-v1`.
+    MarkedBegin { unit: u64 },
+    /// [`InstallStage::Continue`] of a marker-published unit (#2423).
+    MarkedContinue { unit: u64, seq: u64 },
+    /// [`InstallStage::Commit`] of a marker-published unit (#2423).
+    MarkedCommit { unit: u64, seq: u64 },
 }
 
 impl InstallStage {
@@ -74,15 +85,67 @@ impl InstallStage {
             InstallStage::Publish => 0,
             InstallStage::Begin { unit }
             | InstallStage::Continue { unit, .. }
-            | InstallStage::Commit { unit, .. } => unit,
+            | InstallStage::Commit { unit, .. }
+            | InstallStage::MarkedBegin { unit }
+            | InstallStage::MarkedContinue { unit, .. }
+            | InstallStage::MarkedCommit { unit, .. } => unit,
         }
     }
 
     /// This batch's position in its staged unit (`0` for `Publish`/`Begin`).
     pub fn seq(&self) -> u64 {
         match *self {
-            InstallStage::Publish | InstallStage::Begin { .. } => 0,
-            InstallStage::Continue { seq, .. } | InstallStage::Commit { seq, .. } => seq,
+            InstallStage::Publish
+            | InstallStage::Begin { .. }
+            | InstallStage::MarkedBegin { .. } => 0,
+            InstallStage::Continue { seq, .. }
+            | InstallStage::Commit { seq, .. }
+            | InstallStage::MarkedContinue { seq, .. }
+            | InstallStage::MarkedCommit { seq, .. } => seq,
+        }
+    }
+
+    /// `true` iff this batch belongs to a unit published through the durable
+    /// commit marker (#2423) rather than by re-emitting its staged records.
+    pub fn is_marked(&self) -> bool {
+        matches!(
+            *self,
+            InstallStage::MarkedBegin { .. }
+                | InstallStage::MarkedContinue { .. }
+                | InstallStage::MarkedCommit { .. }
+        )
+    }
+
+    /// This stage with the given publication mode: the legacy
+    /// (re-emitting) shape when `marked` is `false`, the marker shape
+    /// (#2423) otherwise. `Publish` is unchanged. The single mapping between
+    /// the two families, so a proposer downgrading below the upgrade
+    /// boundary cannot drift from the engine's reading.
+    pub fn with_marker(self, marked: bool) -> InstallStage {
+        match (self, marked) {
+            (InstallStage::Publish, _) => InstallStage::Publish,
+            (InstallStage::Begin { unit } | InstallStage::MarkedBegin { unit }, false) => {
+                InstallStage::Begin { unit }
+            }
+            (InstallStage::Begin { unit } | InstallStage::MarkedBegin { unit }, true) => {
+                InstallStage::MarkedBegin { unit }
+            }
+            (
+                InstallStage::Continue { unit, seq } | InstallStage::MarkedContinue { unit, seq },
+                false,
+            ) => InstallStage::Continue { unit, seq },
+            (
+                InstallStage::Continue { unit, seq } | InstallStage::MarkedContinue { unit, seq },
+                true,
+            ) => InstallStage::MarkedContinue { unit, seq },
+            (
+                InstallStage::Commit { unit, seq } | InstallStage::MarkedCommit { unit, seq },
+                false,
+            ) => InstallStage::Commit { unit, seq },
+            (
+                InstallStage::Commit { unit, seq } | InstallStage::MarkedCommit { unit, seq },
+                true,
+            ) => InstallStage::MarkedCommit { unit, seq },
         }
     }
 }
@@ -109,17 +172,28 @@ const NOTHING: InstallStep = InstallStep {
 };
 
 /// `true` iff a `Continue`/`Commit` at (`unit`, `seq`) is the next batch of
-/// the staged unit: same unit, and `seq` is exactly one past `staged_seq`.
-fn is_next(has_staged: bool, staged_unit: u64, staged_seq: u64, unit: u64, seq: u64) -> bool {
+/// the staged unit: same unit, same publication mode (#2423), and `seq` is
+/// exactly one past `staged_seq`.
+fn is_next(
+    has_staged: bool,
+    staged_unit: u64,
+    staged_seq: u64,
+    staged_marked: bool,
+    unit: u64,
+    seq: u64,
+    marked: bool,
+) -> bool {
     match staged_seq.checked_add(1) {
-        Some(next) => has_staged && unit == staged_unit && seq == next,
+        Some(next) => has_staged && unit == staged_unit && marked == staged_marked && seq == next,
         None => false,
     }
 }
 
 /// The single canonical derivation of an install batch's step. `has_staged`
 /// is whether the buffer holds any record; `staged_unit` is the unit the
-/// buffer was staged under and `staged_seq` the last position staged.
+/// buffer was staged under, `staged_seq` the last position staged and
+/// `staged_marked` whether the unit publishes through the commit marker
+/// (#2423). A batch of the other publication mode is never the next one.
 /// Discarding or publishing an empty buffer is a no-op, so the engine emits
 /// nothing for it. A `Begin` of the unit already staged (a duplicate or a
 /// delayed retry) does nothing, and so does a `Continue`/`Commit` that is
@@ -129,13 +203,15 @@ pub fn install_step(
     has_staged: bool,
     staged_unit: u64,
     staged_seq: u64,
+    staged_marked: bool,
 ) -> InstallStep {
+    let marked = stage.is_marked();
     match stage {
         InstallStage::Publish => InstallStep {
             publish_carried: true,
             ..NOTHING
         },
-        InstallStage::Begin { unit } => {
+        InstallStage::Begin { unit } | InstallStage::MarkedBegin { unit } => {
             if has_staged && unit == staged_unit {
                 NOTHING
             } else {
@@ -146,8 +222,16 @@ pub fn install_step(
                 }
             }
         }
-        InstallStage::Continue { unit, seq } => {
-            if is_next(has_staged, staged_unit, staged_seq, unit, seq) {
+        InstallStage::Continue { unit, seq } | InstallStage::MarkedContinue { unit, seq } => {
+            if is_next(
+                has_staged,
+                staged_unit,
+                staged_seq,
+                staged_marked,
+                unit,
+                seq,
+                marked,
+            ) {
                 InstallStep {
                     stage_carried: true,
                     ..NOTHING
@@ -156,8 +240,16 @@ pub fn install_step(
                 NOTHING
             }
         }
-        InstallStage::Commit { unit, seq } => {
-            if is_next(has_staged, staged_unit, staged_seq, unit, seq) {
+        InstallStage::Commit { unit, seq } | InstallStage::MarkedCommit { unit, seq } => {
+            if is_next(
+                has_staged,
+                staged_unit,
+                staged_seq,
+                staged_marked,
+                unit,
+                seq,
+                marked,
+            ) {
                 InstallStep {
                     publish_staged: true,
                     publish_carried: true,
@@ -188,10 +280,13 @@ pub const STAGED_INSTALL_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 /// [`crate::Event::install_record_frame_bytes`].
 pub const STAGED_INSTALL_RECORD_OVERHEAD_BYTES: u64 = 256;
 
-/// The most install-record bytes a staged unit may accumulate (#2387): its
-/// `Commit` re-emits every staged record into ONE atomic journal frame, so
-/// a unit over [`MAX_ATOMIC_FRAME_BYTES`] could be committed by Raft but
-/// never persisted or replayed.
+/// The most install-record bytes a LEGACY staged unit may accumulate
+/// (#2387): its `Commit` re-emits every staged record into ONE atomic
+/// journal frame, so a unit over [`MAX_ATOMIC_FRAME_BYTES`] could be
+/// committed by Raft but never persisted or replayed. A marker-published
+/// unit (#2423, [`InstallStage::is_marked`]) journals only a small
+/// [`crate::Event::DeploymentInstallCommitted`] on commit, so this bound
+/// does not apply to it ([`staged_bound_applies`]).
 pub const MAX_STAGED_INSTALL_BYTES: u64 = MAX_ATOMIC_FRAME_BYTES - STAGED_INSTALL_HEADROOM_BYTES;
 
 // Staging memory is bounded strictly BELOW one atomic frame (#2387): the
@@ -211,6 +306,15 @@ pub fn staged_total_fits(staged: u64, carried: u64) -> bool {
         Some(total) => total <= MAX_STAGED_INSTALL_BYTES,
         None => false,
     }
+}
+
+/// `true` iff a staged batch must be checked against
+/// [`MAX_STAGED_INSTALL_BYTES`] (#2387): only a legacy unit, whose `Commit`
+/// re-emits the whole unit into one frame. A marker-published unit (#2423)
+/// commits through a fixed-size marker, so its size is bounded only by each
+/// batch's own replicated-entry admission.
+pub fn staged_bound_applies(stage: InstallStage) -> bool {
+    !stage.is_publish() && !stage.is_marked()
 }
 
 #[cfg(test)]

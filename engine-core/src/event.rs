@@ -1486,6 +1486,17 @@ pub enum Event {
         /// adopts it, so only the unit's next batch is accepted.
         #[cfg_attr(feature = "serde", serde(default))]
         seq: u64,
+        /// Whether the unit publishes through the durable commit marker
+        /// (#2423, [`Event::DeploymentInstallCommitted`]) instead of
+        /// re-emitting its staged records: the buffer adopts it, so only a
+        /// batch of the same publication mode is accepted next. Additive:
+        /// `serde(default)` and omitted when `false`, so a legacy staged
+        /// record keeps its exact pre-#2423 encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        marked: bool,
     },
 
     /// The install staging buffer was emptied (#2387): by a `Begin` batch
@@ -1493,6 +1504,19 @@ pub enum Event {
     /// before it publishes the staged records. Additive, replay-safe new
     /// variant.
     DeploymentInstallStagingCleared {},
+
+    /// The durable commit marker of a marker-published staged install unit
+    /// (#2423, [`crate::InstallStage::MarkedCommit`]): every record staged
+    /// under `unit` (through position `seq - 1`) is published NOW, in staged
+    /// order, as if each had been journaled here as an ordinary deployment
+    /// record, and the staging buffer is emptied. Replay and the read model
+    /// publish the records they buffered from the unit's
+    /// [`Event::DeploymentInstallStaged`] frames, so this frame stays a few
+    /// bytes whatever the unit's size (the legacy `Commit` re-emits the whole
+    /// unit into one atomic frame, bounded by
+    /// [`crate::MAX_STAGED_INSTALL_BYTES`]). Partition-level; names no key.
+    /// Additive, replay-safe new variant.
+    DeploymentInstallCommitted { unit: u64, seq: u64 },
 
     /// The deployment partition recorded that this cluster crossed the
     /// staged-deployment-install upgrade boundary (#2387, proposed by
@@ -3084,6 +3108,7 @@ impl Event {
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}
+            | Event::DeploymentInstallCommitted { .. }
             | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }

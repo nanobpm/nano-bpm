@@ -845,3 +845,59 @@ async fn rf3_staging_waits_for_the_cluster_version_transition() {
     assert_byte_identical(nodes).await;
     shutdown(nodes, handles).await;
 }
+
+/// #2423: a marker-published unit (`MarkedBegin` … `MarkedCommit`) commits
+/// on a real RF=3 cluster through the commit-outcome proof (its own
+/// `DeploymentInstallCommitted` marker; the engine tests pin that the commit
+/// re-emits nothing), the whole unit is published on every replica, and every replica of every
+/// partition ends byte-identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_a_marked_unit_publishes_through_the_commit_marker() {
+    let (n0, n1, n2, handles) = boot(None).await;
+    let nodes = [&n0, &n1, &n2];
+    assert!(n0.deployment_install_commit_marker_enabled().await);
+    let (batch1, batch2) = unit_batches(&n0).await;
+
+    install(&n0, &batch1, InstallStage::MarkedBegin { unit: UNIT })
+        .await
+        .expect("MarkedBegin commits");
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        assert_eq!(
+            unit_view(n).await,
+            (batch1.clone(), UNIT, false, false),
+            "node {}: staged, nothing published",
+            node_id(n)
+        );
+    }
+    install(
+        &n0,
+        &batch2,
+        InstallStage::MarkedCommit { unit: UNIT, seq: 1 },
+    )
+    .await
+    .expect("MarkedCommit commits");
+    assert_byte_identical(nodes).await;
+    for n in nodes {
+        assert_eq!(unit_view(n).await, (Vec::new(), 0, true, true));
+    }
+    shutdown(nodes, handles).await;
+}
+
+/// #2423 mixed versions: while a member does not advertise
+/// `deployment-install-commit-marker-v1`, staged units are proposed in the
+/// legacy (re-emitting) family, which that member applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_the_commit_marker_waits_for_every_member() {
+    use nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as F;
+    let (n0, n1, n2, handles) = boot_with(None, Node2Binary::Withholding(&[F])).await;
+    let nodes = [&n0, &n1, &n2];
+    for n in nodes {
+        assert!(
+            !n.deployment_install_commit_marker_enabled().await,
+            "node {}: the marker is off below the boundary",
+            node_id(n)
+        );
+    }
+    shutdown(nodes, handles).await;
+}

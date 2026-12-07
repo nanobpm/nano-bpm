@@ -277,6 +277,11 @@ pub const ENTRY_VERSION_DEPLOYMENT_INSTALL: u32 = 2;
 /// must reject the entry instead (fail closed on the unknown version) rather
 /// than diverge from its upgraded peers.
 pub const ENTRY_VERSION_STAGED_INSTALL: u32 = 3;
+/// The entry format carrying a MARKER-PUBLISHED staged
+/// [`Command::InstallDeployment`] batch (#2423, a `Marked*` stage). A
+/// replica predating the durable commit marker cannot publish the unit, so
+/// it rejects the entry (unknown version) instead of diverging.
+pub const ENTRY_VERSION_MARKED_INSTALL: u32 = 4;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -291,6 +296,9 @@ fn is_legacy_entry_version(version: &u32) -> bool {
 /// one, so the two cannot drift.
 pub fn entry_version_for(command: &Command) -> u32 {
     match command {
+        Command::InstallDeployment { stage, .. } if stage.is_marked() => {
+            ENTRY_VERSION_MARKED_INSTALL
+        }
         Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
             ENTRY_VERSION_STAGED_INSTALL
         }
@@ -3956,7 +3964,7 @@ pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<InstallBatch> {
-    chunk_install_deployment_for(events, limit, true)
+    chunk_install_deployment_for(events, limit, true, false)
 }
 
 /// [`chunk_install_deployment`] on either side of the staging upgrade
@@ -3968,16 +3976,29 @@ pub fn chunk_install_deployment(
 /// pre-#2387 replica understands — so a mixed-version cluster never sees a
 /// staged entry. A staged batch's envelope is never smaller than a
 /// `Publish` one's, so the downgraded batches still fit `limit`.
+///
+/// `marker` (#2423, only meaningful with `staging`) is `true` once every
+/// member advertises
+/// [`FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER):
+/// the staged run is proposed in the marker-published family
+/// (`MarkedBegin`, `MarkedContinue`…, `MarkedCommit`), whose commit journals
+/// one small `DeploymentInstallCommitted` instead of re-emitting the unit,
+/// so the unit is not bounded by one atomic journal frame. Below it the
+/// legacy (re-emitting) staged family is proposed. The cut is identical;
+/// [`staged_install_envelope_bytes`] measures both families.
 pub fn chunk_install_deployment_for(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
     staging: bool,
+    marker: bool,
 ) -> Vec<InstallBatch> {
     let mut batches = chunk_install_deployment_staged(events, limit);
-    if !staging {
-        for batch in &mut batches {
-            batch.stage = nanobpmn_engine_core::InstallStage::Publish;
-        }
+    for batch in &mut batches {
+        batch.stage = if staging {
+            batch.stage.with_marker(marker)
+        } else {
+            nanobpmn_engine_core::InstallStage::Publish
+        };
     }
     batches
 }
@@ -4257,6 +4278,9 @@ fn staged_install_envelope_bytes() -> (u64, u64) {
         },
     ]
     .into_iter()
+    // Both publication families (#2423): the marker-published one names
+    // longer variants, so its envelope is the wider.
+    .flat_map(|stage| [stage, stage.with_marker(true)])
     .map(install_envelope_bytes)
     .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)))
 }
@@ -4414,9 +4438,9 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
-/// Whether every member of `raft`'s current membership other than itself is
-/// known (via `transport`) to support `feature` (#1664). Unknown counts as
-/// unsupported.
+/// Whether every member of `raft`'s current membership — itself included
+/// (#2585) — is known (via `transport`) to support `feature` (#1664).
+/// Unknown counts as unsupported.
 async fn all_members_support(
     raft: &openraft::Raft<RaftConfig>,
     transport: &dyn RaftTransport,
@@ -4448,6 +4472,11 @@ async fn checked_members_support(
         )
     };
     let checked: BTreeSet<NodeId> = members.iter().copied().collect();
+    // The local member counts too (#2585): a leader on a release without
+    // `feature` must not stamp it, however upgraded its peers are.
+    if !transport.local_supports(feature) {
+        return (false, checked);
+    }
     for id in members.into_iter().filter(|id| *id != me) {
         if !transport.peer_supports(id, feature).await {
             return (false, checked);
@@ -7006,8 +7035,8 @@ mod tests {
         // pre-staging replica would refuse or misread.
         for input in [seed.clone(), legacy.clone()] {
             let limit = one(input[..2].to_vec()) + 200;
-            let staged = chunk_install_deployment_for(input.clone(), limit, true);
-            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false);
+            let staged = chunk_install_deployment_for(input.clone(), limit, true, false);
+            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false, true);
             assert!(staged.iter().any(|b| b.stage != S::Publish), "staged above");
             assert_eq!(staged.len(), legacy_fmt.len());
             for (a, b) in staged.iter().zip(&legacy_fmt) {
@@ -7018,6 +7047,33 @@ mod tests {
                 assert_eq!(item.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
             }
             assert_eq!(flatten_batches(&legacy_fmt), input);
+            // #2423: above the commit-marker boundary the SAME cut is
+            // proposed in the marker-published family, under its own entry
+            // version, and every batch still fits the limit.
+            let marked = chunk_install_deployment_for(input.clone(), limit, true, true);
+            assert_eq!(marked.len(), staged.len());
+            for (m, s) in marked.iter().zip(&staged) {
+                assert_eq!(m.events, s.events, "the same cut in both families");
+                // Same position; the unit id is a fresh per-attempt nonce.
+                assert_eq!(m.stage.seq(), s.stage.seq());
+                assert_eq!(
+                    m.stage.with_marker(false).is_publish(),
+                    s.stage.is_publish()
+                );
+                assert_eq!(
+                    std::mem::discriminant(&m.stage),
+                    std::mem::discriminant(&s.stage.with_marker(true))
+                );
+                assert_eq!(m.stage.is_marked(), !s.stage.is_publish());
+                assert!(batch_bytes(m) <= limit, "a marked batch still fits");
+                let item = ReplicatedCommand::new(m.command(), 1);
+                let want = if m.stage.is_marked() {
+                    ENTRY_VERSION_MARKED_INSTALL
+                } else {
+                    ENTRY_VERSION_DEPLOYMENT_INSTALL
+                };
+                assert_eq!(item.entry_version, want);
+            }
         }
     }
 
@@ -12398,6 +12454,80 @@ mod tests {
 
         for p in parts {
             p.raft.shutdown().await.expect("clean shutdown");
+        }
+    }
+
+    /// An in-process transport whose LOCAL member runs an older binary
+    /// (#2585): every peer advertises every capability, this node none.
+    struct LocalLacks {
+        inner: crate::raft_net::LocalCluster,
+        local: bool,
+    }
+
+    impl RaftTransport for LocalLacks {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn local_supports(&self, _feature: &'static str) -> bool {
+            self.local
+        }
+    }
+
+    /// #2585: a capability gate counts the local member. A leader whose own
+    /// binary lacks the feature never opens it, however upgraded its peers
+    /// are — else it stamps entries its upgraded followers then require of
+    /// it, and they cut it off on every partition.
+    #[tokio::test]
+    async fn capability_gates_count_the_local_member() {
+        use nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK as F;
+        for local in [false, true] {
+            let cluster = crate::raft_net::LocalCluster::default();
+            let transport: Arc<dyn RaftTransport> = Arc::new(LocalLacks {
+                inner: cluster.clone(),
+                local,
+            });
+            let mut parts = Vec::new();
+            for id in 0u64..3 {
+                let p = RaftPartition::bootstrap_member(
+                    id,
+                    0,
+                    DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+                    transport.clone(),
+                    None,
+                    false,
+                )
+                .await
+                .expect("boot member");
+                cluster.register(0, id, p.raft.clone());
+                parts.push(p);
+            }
+            let mut members = BTreeMap::new();
+            for id in 0u64..3 {
+                members.insert(id, BasicNode::new(format!("local-{id}")));
+            }
+            parts[0].initialize(members).await.expect("form group");
+            assert_eq!(
+                all_members_support(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "group gate with local support {local}"
+            );
+            assert_eq!(
+                cluster_capability_gate(&parts[0].raft, transport.as_ref(), F).await,
+                local,
+                "cluster gate with local support {local}"
+            );
+            for p in parts {
+                p.raft.shutdown().await.expect("clean shutdown");
+            }
         }
     }
 

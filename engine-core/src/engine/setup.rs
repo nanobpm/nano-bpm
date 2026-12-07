@@ -439,6 +439,16 @@ impl Engine {
         self.state.staged_deployment_install_ever_used || self.deployment_install_staging_pending()
     }
 
+    /// Whether this partition has EVER staged a marker-published install
+    /// unit (#2423). A snapshot holding such a unit restores with marker
+    /// semantics only on a `deployment-install-commit-marker-v1` peer, and a
+    /// retained Raft snapshot can still hold it mid-stage after the live
+    /// engine committed it, so the host requirement is one-way and
+    /// snapshot-persisted rather than tied to the live buffer.
+    pub fn deployment_install_commit_marker_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_marker_ever_used
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the
