@@ -561,6 +561,12 @@ pub struct Journal {
     /// wall-clock timestamp); it is reported to the Raft LEADER, which proposes a
     /// stamped, replica-independent quarantine (#1447).
     replicated_apply: bool,
+    /// The disk-pressure rail (#1781) a NON-replicated journal consults to
+    /// shed engine-internal starts (#2277): with no Raft log, this journal's
+    /// own apply is the proposal, so it stamps the decision itself. A
+    /// replicated journal never reads it — the leader's entry envelope
+    /// carries the decision ([`set_start_admission_shed`](Self::set_start_admission_shed)).
+    disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
     /// Per-job-type rotation cursor for cold activation candidates (#1388): the
@@ -1488,6 +1494,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1529,6 +1536,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1857,6 +1865,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1907,6 +1916,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1965,6 +1975,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2017,6 +2028,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -4294,6 +4306,7 @@ impl Journal {
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
+        self.arm_local_start_admission(&command);
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -4564,6 +4577,7 @@ impl Journal {
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
+        self.arm_local_start_admission(&command);
         let events = Arc::new(self.engine.apply_command(command)?);
         let commit = self.persist(&events)?;
         self.maybe_spill();
@@ -5170,6 +5184,7 @@ impl Journal {
         {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
+        self.arm_local_start_admission(&Command::TriggerTimers { now });
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events)?;
         Ok((events, commit))
@@ -5388,6 +5403,37 @@ impl Journal {
         self.engine.set_start_dispatch_ack(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated start-admission
+    /// stamp (#2277; see [`Engine::set_start_admission_shed`]): the proposing
+    /// leader's disk-pressure decision, applied as written on every replica.
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other envelope bits.
+    pub fn set_start_admission_shed(&mut self, shed: bool) {
+        let shed = shed && self.capability_envelope_armable();
+        self.engine.set_start_admission_shed(shed);
+    }
+
+    /// Points a non-replicated journal's start admission (#2277) at
+    /// `pressure` instead of the process-wide rail (tests).
+    pub fn set_disk_pressure(&mut self, pressure: &'static crate::disk_pressure::DiskPressure) {
+        self.disk_pressure = pressure;
+    }
+
+    /// The start-admission decision of a NON-replicated journal (#2277),
+    /// armed before each local apply: with no Raft log this apply is the
+    /// proposal, so the node's own disk pressure decides, for the commands
+    /// that can start an instance on the engine's initiative. Its events (not
+    /// the command) are journaled, so replay never re-decides it. A
+    /// replicated journal (or an open Raft entry) keeps the envelope's stamp.
+    fn arm_local_start_admission(&mut self, command: &Command) {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return;
+        }
+        let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
+            && self.disk_pressure.degraded();
+        self.engine.set_start_admission_shed(shed);
+    }
+
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
     /// now: always on a non-replicated journal (its local tick is the only
     /// arbiter), only inside an open Raft entry on a replicated one (#2054).
@@ -5402,6 +5448,7 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_start_dispatch_ack(false);
+            self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
@@ -15340,5 +15387,81 @@ mod tests {
                 &mut known,
             );
         }
+    }
+}
+
+/// #2277: a non-replicated journal stamps its own disk-pressure start
+/// admission on the commands that can start an instance on the engine's
+/// initiative, and a replicated one only ever applies the envelope's stamp.
+#[cfg(test)]
+mod start_admission_tests {
+    use nanobpmn_engine_core::{Command, Event, ProcessBuilder};
+
+    use super::Journal;
+    use crate::disk_pressure::DiskPressure;
+
+    fn deployed() -> Journal {
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("p")
+            .message_start_event("ms", "go")
+            .end_event("end")
+            .connect("ms", "end")
+            .build()
+            .unwrap();
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        journal
+    }
+
+    fn created(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .count()
+    }
+
+    fn degraded() -> &'static DiskPressure {
+        let p: &'static DiskPressure = Box::leak(Box::new(DiskPressure::new()));
+        p.set_reserve(1024);
+        p.observe(Some(1));
+        assert!(p.degraded());
+        p
+    }
+
+    #[test]
+    fn a_local_journal_sheds_message_starts_under_disk_pressure() {
+        let mut journal = deployed();
+        journal.set_disk_pressure(degraded());
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 0, "{events:?}");
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_replicated_journal_ignores_local_pressure_and_applies_the_envelope() {
+        let mut journal = deployed();
+        journal.set_replicated_apply(true);
+        journal.set_disk_pressure(degraded());
+        journal.begin_raft_entry();
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "k"), 1)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "local pressure never decides a replica's apply: {events:?}"
+        );
+        journal.set_start_admission_shed(true);
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "j"), 2)
+            .unwrap();
+        assert_eq!(created(&events), 0, "the envelope stamp sheds: {events:?}");
+        journal.abort_raft_entry();
     }
 }
