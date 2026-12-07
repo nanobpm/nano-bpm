@@ -239,7 +239,7 @@
       "trackedIn": null
     },
     {
-      "file": "server/tests/common/mod.rs",
+      "file": "server/tests/common/inherited_pipes.rs",
       "pred": "target_vendor = \"apple\"",
       "count": 1,
       "reason": "registers the e2e harness's pre-main inherited-pipe closer in the Mach-O __mod_init_func section; only an Apple target compiles it and the clippy matrix runs on the Linux CI runner (the sibling not(apple) .init_array arm is linted there).",

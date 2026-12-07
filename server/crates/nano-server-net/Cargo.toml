@@ -23,7 +23,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 # The `401` JSON body of the remote-auth layer (issue #2299).
-serde_json = "1"
+serde_json = "1.0.157"
 # Security provider layer (epic #2533). Provisioned up front for every phase so
 # sibling slices never edit this manifest: serde for the typed config schema,
 # argon2 for password/token hashes, jsonwebtoken for OIDC JWT validation

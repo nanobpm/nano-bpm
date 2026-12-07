@@ -25,7 +25,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # re-sync, so recovering one partition can never cascade into another's death.
 openraft = { version = "0.9.24", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "fs"] }
 # WebSocket *client* for the intra-cluster peer uplink (`peer.rs`): a node speaks
 # the same Falcon protocol it serves. `wss://` (rustls) when the peer URL is

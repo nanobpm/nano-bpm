@@ -30,6 +30,8 @@ mod publication_gate_retry_after_tests;
 #[cfg(test)]
 mod request_field_guard;
 mod response_contract;
+#[cfg(test)]
+mod rest_json_nesting_advisory_tests;
 mod retry_after;
 mod secrets;
 mod security_gate;
@@ -41096,6 +41098,12 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
         Err(e) => Err(format!("failed to access data dir {}: {e}", dir.display())),
     }
 }
+
+/// Closes pipes this unit-test binary inherited from a sibling test before
+/// `main` (#2618): shares the e2e harnesses' one implementation.
+#[cfg(test)]
+#[path = "../tests/common/inherited_pipes.rs"]
+mod inherited_pipes;
 
 #[cfg(test)]
 mod clustered_startup_tests {
