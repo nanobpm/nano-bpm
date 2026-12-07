@@ -191,6 +191,51 @@ test("openDataSource refuses an escaping sqlite url when the manifest opts in", 
   }
 });
 
+// Review on #2574: the handle cache key carries the project root and the
+// containment mode. Two projects with the same relative url must get distinct
+// handles (dropping `root` from the key would share a.db across projects).
+test("openDataSource: same relative url in two projects never shares a cached handle", async () => {
+  const a = await tempSqliteProject();
+  const b = await tempSqliteProject();
+  const da = await openDataSource("app", { cwd: a });
+  const db = await openDataSource("app", { cwd: b });
+  try {
+    assertEquals(da === db, false, "distinct projects must not share a handle");
+    await da.exec("CREATE TABLE only_in_a (id INTEGER PRIMARY KEY)");
+    const inB = await db.query("SELECT name FROM sqlite_master WHERE name = 'only_in_a'");
+    assertEquals(inB.length, 0, "project b must not see project a's table");
+  } finally {
+    da.close();
+    if (db !== da) db.close();
+    await remove(a);
+    await remove(b);
+  }
+});
+
+// Warm-cache containment bypass: an escaping url opened in legacy mode must
+// not be reused once containment is switched on (dropping `contained` from the
+// key would hand back the cached escaping handle).
+test("openDataSource: enabling containment after a legacy open still refuses the escape", async () => {
+  const root = await makeTempDir();
+  const manifest = (contained: boolean) =>
+    JSON.stringify({
+      data: { default: "app", sqliteContained: contained, sources: { app: { driver: "sqlite", url: "file:../up.db" } } },
+    });
+  try {
+    await mkdir(`${root}/proj`);
+    await writeTextFile(`${root}/proj/nano.app.json`, manifest(false));
+    const legacy = await openDataSource(undefined, { cwd: `${root}/proj` });
+    try {
+      await writeTextFile(`${root}/proj/nano.app.json`, manifest(true));
+      await assertRejects(() => openDataSource(undefined, { cwd: `${root}/proj` }));
+    } finally {
+      legacy.close();
+    }
+  } finally {
+    await remove(root);
+  }
+});
+
 // Issue #2299 review (SQLite compatibility): a database created by the
 // previous release — opened with plain `new DatabaseSync(path)`, at each url
 // form that release accepted — opens through openDataSource with its data
