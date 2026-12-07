@@ -142,7 +142,10 @@ async fn oauth_client_credentials_drive_the_rest_api() {
     // test's own thread (alive until teardown), never a pooled blocking
     // thread that Tokio may retire mid-test.
     let gw = tokio::task::block_in_place(|| Gateway::boot(&cfg(toml)));
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = nano_tls::reqwest_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let base = format!("http://127.0.0.1:{}", gw.port);
 
     assert_eq!(
@@ -223,7 +226,10 @@ async fn oauth_client_credentials_drive_the_rest_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_credentials_form_encode_reserved_characters() {
     let idp = MockIdp::start("aud+x&y=z", &[("id+a&b=c", "s3c+r&e=t %")]);
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = nano_tls::reqwest_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     assert!(
         idp.client_credentials(&http, "id+a&b=c", "s3c+r&e=t %")
             .await

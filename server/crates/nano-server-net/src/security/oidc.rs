@@ -72,7 +72,7 @@ struct HttpJwksSource {
 
 impl HttpJwksSource {
     async fn fetch_async(&self) -> Result<JwkSet, String> {
-        let client = reqwest::Client::builder()
+        let client = nano_tls::reqwest_client_builder()
             .timeout(FETCH_TIMEOUT)
             .no_proxy()
             // A redirect may not downgrade to a non-HTTPS (non-loopback) URL.

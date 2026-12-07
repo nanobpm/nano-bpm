@@ -6,7 +6,8 @@ publish = false
 description = "Low-level serve/listener primitives shared by the nanobpm gateway binary and the extracted console crate (ADR 0064 Phase 3): the `TCP_NODELAY` listener wrapper and the `PeerAddr` connect-info newtype. Extracted so the console crate can name the exact `ConnectInfo<PeerAddr>` type the binary registers, while the `Connected` impl (which references the local listener) satisfies the orphan rule by living beside the type."
 
 [dependencies]
-nano-tls = { path = "../nano-tls" }
+# `reqwest`: OIDC discovery/JWKS clients come from `nano_tls::reqwest_client_builder()`.
+nano-tls = { path = "../nano-tls", features = ["reqwest"] }
 # `axum::serve::Listener` + `axum::extract::connect_info::{Connected, IncomingStream}`.
 axum = { version = "0.8" }
 # The wrapped `TcpListener`/`TcpStream` the listener accepts on.
@@ -32,7 +33,7 @@ serde = { version = "1", features = ["derive"] }
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.22.1"
 jsonwebtoken = "9.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
 tracing = "0.1"
 # Parses the hot-reloaded provider files (tokens, users, cluster secrets).
 toml = "0.8"

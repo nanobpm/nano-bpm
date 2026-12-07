@@ -309,6 +309,7 @@ mod tests {
 #[cfg(kani)]
 mod kani_harness {
     use super::*;
+    use crate::security::PrincipalKind;
 
     fn any_verdict() -> Verdict {
         match kani::any::<u8>() % 3 {
