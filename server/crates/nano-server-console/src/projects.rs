@@ -4350,7 +4350,9 @@ fn gateway_output_parse_error(err: &serde_json::Error, raw_len: usize, trimmed: 
     )
 }
 
-#[cfg(test)]
+// Only the `cfg(unix)` gateway tests call this; gating it the same way keeps the
+// Windows clippy entry free of dead code.
+#[cfg(all(test, unix))]
 async fn pipe_data_gateway(
     cmd: Command,
     request: &serde_json::Value,
