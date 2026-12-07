@@ -11489,9 +11489,6 @@ mod tests {
         }
     }
 
-    /// #2390 wire shape of the input-bounds mark: omitted when unset (so an
-    /// entry is byte-identical to the previous release's), round-trips when
-    /// set, decodes as unset when absent, and is counted by `approx_bytes`.
     fn nested_list_command(depth: usize) -> Command {
         let mut v = nanobpmn_engine_core::Value::Int(1);
         for _ in 0..depth {
@@ -11539,6 +11536,9 @@ mod tests {
         serde_json::from_str::<ReplicatedCommand>(&json).expect("at-bound entry decodes");
     }
 
+    /// #2390 wire shape of the input-bounds mark: omitted when unset (so an
+    /// entry is byte-identical to the previous release's), round-trips when
+    /// set, decodes as unset when absent, and is counted by `approx_bytes`.
     #[test]
     fn stored_value_bounds_mark_wire_shape() {
         let plain = ReplicatedCommand::new(Command::create_instance("p"), 1);
