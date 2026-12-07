@@ -44,8 +44,9 @@
 # not the many fast `*pack_*` logic tests elsewhere in the crate.
 [test-groups]
 serial-heavy = { max-threads = 1 }
-# The real-binary security e2e harnesses (#2567) each boot full server
-# processes (one per test, several per mTLS test). Bound them to one test at a
+# Every real-binary security e2e harness (tests/security_*.rs, #2567) boots
+# full server processes via Gateway::boot (several per mTLS test). The regex
+# covers all of them, including future ones, rather than an enumerated list. Bound them to one test at a
 # time so they can never stack several servers on the runner at once.
 real-binary-security = { max-threads = 1 }
 
@@ -55,7 +56,7 @@ test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 
 [[profile.default.overrides]]
-filter = 'binary(security_cluster_mtls) or binary(security_cluster_secret)'
+filter = 'binary(/^security_/)'
 test-group = 'real-binary-security'
 
 # A test whose process exits while something still holds its stdout/stderr open
