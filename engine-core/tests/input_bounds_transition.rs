@@ -281,3 +281,37 @@ fn routed_continuations_keep_payloads_accepted_before_the_upgrade() {
         "{events:?}"
     );
 }
+
+/// A cluster-variable write committed under `Legacy` fans out as
+/// `distributed` creates; if the gate opens before a copy applies, refusing
+/// it would leave partitions divergent (#2390). Distributed copies are
+/// exempt; the authoritative create and update keep the bound.
+#[test]
+fn distributed_cluster_variable_copies_keep_payloads_accepted_before_the_upgrade() {
+    let create = |distributed| Command::CreateClusterVariable {
+        tenant_id: None,
+        name: "cv".to_string(),
+        value: value_of_depth(MAX_STORED_VALUE_DEPTH + 1),
+        kind: Default::default(),
+        metadata: BTreeMap::new(),
+        distributed,
+    };
+    assert!(create(true).is_routed_continuation());
+    assert!(!create(true).payload_value_too_deep());
+    assert!(!create(false).is_routed_continuation());
+    assert!(create(false).payload_value_too_deep());
+    let update = Command::UpdateClusterVariable {
+        tenant_id: None,
+        name: "cv".to_string(),
+        value: value_of_depth(MAX_STORED_VALUE_DEPTH + 1),
+        metadata: BTreeMap::new(),
+    };
+    assert!(update.payload_value_too_deep());
+    let copy = create(true);
+    let applied = on_worker_stack(move || {
+        let mut engine = Engine::new();
+        engine.set_input_bounds(InputBounds::Bounded);
+        engine.apply_command(copy).map(|_| ())
+    });
+    assert!(applied.is_ok(), "{applied:?}");
+}

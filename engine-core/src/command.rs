@@ -1568,11 +1568,18 @@ impl Command {
 
     /// Whether this command carries a payload routed from another partition's
     /// already-journaled event (a durable continuation), rather than a
-    /// payload entering the cluster for the first time (#2390).
+    /// payload entering the cluster for the first time (#2390). A
+    /// `distributed` cluster-variable create is the fan-out copy of a write
+    /// already committed on the authoritative partition, so it is one too.
     pub fn is_routed_continuation(&self) -> bool {
         matches!(
             self,
-            Command::CorrelateMessageSubscription { .. } | Command::DispatchStartInstance { .. }
+            Command::CorrelateMessageSubscription { .. }
+                | Command::DispatchStartInstance { .. }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
         )
     }
 
