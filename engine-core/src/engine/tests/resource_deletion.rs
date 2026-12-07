@@ -1893,7 +1893,10 @@ fn abort_ordered_after_a_committed_decision_releases_nothing() {
     let begin = Command::BeginResourceDeletion { resource_key: v1 };
     let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
     let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
-    assert_eq!(queued(&decided), vec![(1, attempt, true), (2, attempt, true)]);
+    assert_eq!(
+        queued(&decided),
+        vec![(1, attempt, true), (2, attempt, true)]
+    );
 
     let abort = fence_attempt(&mut engine, v1, true, attempt).unwrap();
     assert!(abort.is_empty(), "the decision won: {abort:?}");

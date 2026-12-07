@@ -371,8 +371,7 @@ fn release_step_matches_the_legacy_decision_and_the_tombstone_wins() {
                 for released in 0..4u64 {
                     for attempt in 0..4u64 {
                         let step = release_step(partition, tombstoned, held, released, attempt);
-                        let legacy_emits =
-                            !tombstoned && release_emits(held, released, attempt);
+                        let legacy_emits = !tombstoned && release_emits(held, released, attempt);
                         let expected = if tombstoned {
                             ReleaseStep::Decided
                         } else if !legacy_emits {
@@ -382,7 +381,10 @@ fn release_step_matches_the_legacy_decision_and_the_tombstone_wins() {
                         } else {
                             ReleaseStep::Release
                         };
-                        assert_eq!(step, expected, "{partition} {tombstoned} {held:?} {released} {attempt}");
+                        assert_eq!(
+                            step, expected,
+                            "{partition} {tombstoned} {held:?} {released} {attempt}"
+                        );
                         let releases =
                             matches!(step, ReleaseStep::Release | ReleaseStep::ReleaseAndQueue);
                         assert_eq!(releases, legacy_emits);
