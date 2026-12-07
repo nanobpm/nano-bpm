@@ -1577,6 +1577,36 @@ impl Command {
         ) || self.routed_delivery_key().is_some()
     }
 
+    /// Whether this command carries a payload routed from another partition's
+    /// already-journaled event (a durable continuation), rather than a
+    /// payload entering the cluster for the first time (#2390). A
+    /// `distributed` cluster-variable create is the fan-out copy of a write
+    /// already committed on the authoritative partition, so it is one too.
+    /// So is a KEYED publish or signal broadcast: the host carries the key
+    /// the first applied partition minted onto the rest of the fan-out, so a
+    /// keyed copy continues a publication another partition already accepted
+    /// (#2390 review). Refusing it once the gate opens mid-fan-out would
+    /// deliver the publication to only part of the cluster.
+    pub fn is_routed_continuation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessageSubscription { .. }
+                | Command::DispatchStartInstance { .. }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                | Command::CorrelateMessage {
+                    message_key: Some(_),
+                    ..
+                }
+                | Command::BroadcastSignal {
+                    signal_key: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies
@@ -2078,6 +2108,149 @@ impl Command {
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
+    }
+
+    /// Visits every runtime [`Value`] this command carries (variables,
+    /// instruction variables, cluster-variable values and metadata). The
+    /// match is exhaustive with no catch-all, so a new variant must decide
+    /// here whether it carries values — the input-bounds check
+    /// ([`Command::payload_value_too_deep`]) cannot silently miss it (#2390).
+    pub fn for_each_value(&self, f: &mut dyn FnMut(&Value)) {
+        let vars = |variables: &BTreeMap<String, Value>, f: &mut dyn FnMut(&Value)| {
+            for v in variables.values() {
+                f(v);
+            }
+        };
+        match self {
+            Command::CreateInstance { variables, .. }
+            | Command::EvaluateDecision { variables, .. }
+            | Command::CompleteUserTask { variables, .. }
+            | Command::ThrowJobError { variables, .. }
+            | Command::SetVariables { variables, .. }
+            | Command::CorrelateMessage { variables, .. }
+            | Command::BroadcastSignal { variables, .. }
+            | Command::EvaluateConditionalStartEvents { variables, .. }
+            | Command::CorrelateMessageSubscription { variables, .. }
+            | Command::DispatchStartInstance { variables, .. } => vars(variables, f),
+            // A job result also seeds ad-hoc tool activations, which are
+            // journaled like any other variables.
+            Command::CompleteJob {
+                variables,
+                adhoc_result,
+                ..
+            } => {
+                vars(variables, f);
+                for a in adhoc_result.iter().flat_map(|r| &r.activate_elements) {
+                    vars(&a.variables, f);
+                }
+            }
+            Command::CreateClusterVariable {
+                value, metadata, ..
+            }
+            | Command::UpdateClusterVariable {
+                value, metadata, ..
+            } => {
+                f(value);
+                vars(metadata, f);
+            }
+            Command::ModifyInstance {
+                activate_instructions,
+                move_instructions,
+                ..
+            } => {
+                for a in activate_instructions {
+                    vars(&a.variables, f);
+                    for vi in &a.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+                for m in move_instructions {
+                    for vi in &m.variable_instructions {
+                        vars(&vi.variables, f);
+                    }
+                }
+            }
+            Command::ActivateAdHocActivities {
+                activate_elements, ..
+            } => {
+                for a in activate_elements {
+                    vars(&a.variables, f);
+                }
+            }
+            // No runtime values: definitions and deployment records (bounded
+            // by the install frame cap), keys, names, flags and job/agent
+            // metadata.
+            Command::DeployProcess { .. }
+            | Command::DeployResources { .. }
+            | Command::DeployDecisionRequirements { .. }
+            | Command::DeployForms { .. }
+            | Command::DeployGenericResources { .. }
+            | Command::DeployBundle { .. }
+            | Command::DeleteDecisionInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
+            | Command::DeleteClusterVariable { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+            | Command::ExpireJobs { .. }
+            | Command::ExpireJobsByDurability { .. }
+            | Command::TriggerTimers { .. }
+            | Command::FailJob { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJob { .. }
+            | Command::ResolveIncident { .. }
+            | Command::OpenMessageSubscription { .. }
+            | Command::AcknowledgeMessageCorrelation { .. }
+            | Command::ResumeMessageSubscription { .. }
+            | Command::ConfirmMessageSubscriptionResume { .. }
+            | Command::SettleMessageCorrelationReceipt { .. }
+            | Command::CloseMessageSubscription { .. }
+            | Command::CancelInstance { .. }
+            | Command::SuspendInstance { .. }
+            | Command::ResumeInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
+            | Command::MigrateInstance { .. }
+            | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
+            | Command::CreateAgentInstance { .. }
+            | Command::UpdateAgentInstance { .. }
+            | Command::CompleteAgentInstance { .. }
+            | Command::QuarantineOffheapOrphan { .. }
+            | Command::QuarantineColdOrphan { .. }
+            | Command::SetLenientCompletion { .. }
+            | Command::ActivateDeploymentInstallStaging { .. }
+            | Command::RecoverStrandedCompletions { .. } => {}
+        }
+    }
+
+    /// Whether any value this command carries nests deeper than
+    /// [`crate::model::MAX_STORED_VALUE_DEPTH`] (#2390).
+    pub fn payload_value_too_deep(&self) -> bool {
+        // A routed continuation re-delivers a payload this cluster already
+        // accepted and journaled (the routing event), possibly under an
+        // earlier `Legacy` entry. Refusing it here would strand its durable
+        // reservation or pending dispatch, which the sender keeps
+        // re-driving. The bound applies at client ingress, where the payload
+        // first enters, never to the continuation of an accepted one
+        // (#2390).
+        if self.is_routed_continuation() {
+            return false;
+        }
+        let mut too_deep = false;
+        self.for_each_value(&mut |v| {
+            too_deep = too_deep || v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH);
+        });
+        too_deep
     }
 
     /// A cheap upper-ish estimate of this command's serialized payload size in

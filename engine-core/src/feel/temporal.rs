@@ -257,6 +257,11 @@ impl Time {
             Some((body, zone)) => (body, Some(zone.to_string())),
             None => (s, None),
         };
+        // The longest valid clock is `HH:MM:SS.fffffffff±HH:MM:SS`; bounding
+        // it keeps offset detection linear-time on adversarial input (#2390).
+        if body.len() > MAX_CLOCK_LEN && super::env::bounded() {
+            return None;
+        }
         let (clock, offset) = split_offset(body);
         let mut it = clock.split(':');
         let hour: u32 = it.next()?.parse().ok()?;
@@ -296,6 +301,10 @@ impl Time {
         out
     }
 }
+
+/// The longest accepted clock text before an `@zone` suffix (#2390): far
+/// above `HH:MM:SS.fffffffff±HH:MM:SS`, so no valid time is refused.
+const MAX_CLOCK_LEN: usize = 64;
 
 // --- DateTime ---------------------------------------------------------------
 

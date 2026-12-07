@@ -128,6 +128,22 @@ impl FeelVal {
     /// Collapses back to an engine [`Value`]. Temporal values render as their
     /// canonical FEEL string; ranges and functions (which never legitimately
     /// escape an expression) become `null`.
+    /// Converts an evaluation result into a value the engine may store,
+    /// refusing one nested past [`crate::model::MAX_STORED_VALUE_DEPTH`]
+    /// (#2390): such a value would be journaled and then fail to decode.
+    pub(crate) fn into_stored_value(self) -> Result<Value, super::FeelError> {
+        let v = self.into_value();
+        // Legacy entries (written before every member had the bound) keep
+        // the previous release's result (#2390).
+        if super::env::bounded() && v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+            return Err(super::FeelError(format!(
+                "result nesting exceeds the maximum stored depth of {}",
+                crate::model::MAX_STORED_VALUE_DEPTH
+            )));
+        }
+        Ok(v)
+    }
+
     pub fn into_value(self) -> Value {
         match self {
             FeelVal::Null => Value::Null,

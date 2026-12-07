@@ -140,6 +140,17 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK_V2: &str = "message-correlation-ack-v2
 /// both ship unreleased together, so no binary advertises this without it.
 pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 
+/// The budget-audit input bounds (#2390): this binary refuses a command value
+/// nested past the stored depth, refuses a FEEL result or dotted IO target
+/// that deep, bounds FEEL source and clock text and charges `sort`/`median`
+/// comparisons. A previous release does none of that, so replicas would reach
+/// different results for the same command. The Raft leader marks an entry
+/// `stored_value_bounds` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry with the
+/// previous release's limits), and a marked entry never ships to a peer that
+/// does not advertise it.
+pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
@@ -256,6 +267,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_START_DISPATCH_ACK,
+    FEATURE_STORED_VALUE_BOUNDS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

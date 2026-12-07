@@ -17942,12 +17942,30 @@ impl ServerImpl {
                 ),
             )));
         }
+        let variables = wire_variables(body.variables.as_ref());
+        // A payload nested past the stored-depth bound is a definite
+        // validation rejection on every partition (#2390): refuse it here with
+        // a 400 before the fan-out, which would otherwise read the first
+        // partition's refusal as an ambiguous apply and answer 500
+        // "outcome unknown" although nothing was applied (#2390 review). The
+        // check is the engine's own (`Command::payload_value_too_deep`), on
+        // the same keyless command the fan-out's first apply carries.
+        let first_apply = nanobpmn_engine_core::Command::BroadcastSignal {
+            signal_name: body.signal_name.clone(),
+            variables: falcon::to_engine_vars(variables.clone()),
+            signal_key: None,
+        };
+        if first_apply.payload_value_too_deep() {
+            let e = EngineError::ValueTooDeep {
+                max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
+            };
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                e.to_string(),
+            )));
+        }
         let outcome = self
-            .broadcast_signal_cluster(
-                body.signal_name.clone(),
-                wire_variables(body.variables.as_ref()),
-                None,
-            )
+            .broadcast_signal_cluster(body.signal_name.clone(), variables, None)
             .await;
         let signal_key = match outcome.reply() {
             SignalBroadcastReply::Delivered(key) => key,
@@ -72013,6 +72031,39 @@ mod expression_conditional_tests {
         }
         match srv.broadcast_signal_impl(&body("<default>")).await.unwrap() {
             Resp::Status200_TheSignalWasBroadcast(r) => assert_eq!(r.tenant_id, "<default>"),
+            other => panic!("expected 200, got {other:?}"),
+        }
+    }
+
+    /// A signal payload nested past the stored-depth bound is a definite
+    /// validation rejection, answered `400` before the fan-out starts (#2390
+    /// review): left to the fan-out, the first partition's refusal reads as an
+    /// ambiguous apply and the gateway answered `500 "Signal outcome unknown"`.
+    #[tokio::test]
+    async fn signal_broadcast_rejects_a_too_deep_payload_with_400() {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        let srv = server();
+        let body = |depth: usize| {
+            let mut v = serde_json::json!(1);
+            for _ in 1..depth {
+                v = serde_json::json!([v]);
+            }
+            models::SignalBroadcastRequest {
+                signal_name: "go".into(),
+                variables: Some(std::collections::HashMap::from([(
+                    "v".to_string(),
+                    types::Object(v),
+                )])),
+                tenant_id: None,
+            }
+        };
+        let max = nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH;
+        match srv.broadcast_signal_impl(&body(max + 1)).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+            other => panic!("expected 400, got {other:?}"),
+        }
+        match srv.broadcast_signal_impl(&body(max)).await.unwrap() {
+            Resp::Status200_TheSignalWasBroadcast(_) => {}
             other => panic!("expected 200, got {other:?}"),
         }
     }

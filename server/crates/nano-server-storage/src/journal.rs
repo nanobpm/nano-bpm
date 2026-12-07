@@ -5358,6 +5358,16 @@ impl Journal {
         self.engine.set_budget_scope(scope);
     }
 
+    /// Sets, for the NEXT applied command, the input bounds marked into its
+    /// replicated entry (#2390; see [`Engine::set_input_bounds`]): applied as
+    /// written on every replica, so an entry written before every member
+    /// supported the bounds keeps the previous release's limits. Reset to
+    /// the current bounds at the entry boundary, so no local command inherits
+    /// a legacy mark.
+    pub fn set_input_bounds(&mut self, bounds: nanobpmn_engine_core::InputBounds) {
+        self.engine.set_input_bounds(bounds);
+    }
+
     /// Sets, for the NEXT applied command, the replicated
     /// `message-correlation-ack-v2` envelope bit (#2037; see
     /// [`Engine::set_message_correlation_ack_v2`]). Refused outside a Raft
@@ -5395,6 +5405,8 @@ impl Journal {
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
+            self.engine
+                .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
         }
     }
 

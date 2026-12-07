@@ -382,6 +382,11 @@ pub struct Engine {
     /// pre-#2370 leader says otherwise. Host-set per command from the Raft
     /// entry, never persisted.
     budget_scope: step_budget::BudgetScope,
+    /// The input bounds the next command is applied under (#2390; see
+    /// [`crate::model::InputBounds`]): `Bounded` unless a replicated entry
+    /// written before every member supported them says otherwise. Host-set
+    /// per command from the Raft entry, never persisted.
+    input_bounds: crate::model::InputBounds,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
@@ -876,6 +881,10 @@ pub enum EngineError {
     /// (1..=[`BUSINESS_ID_MAX_CHARS`] characters) — 400. Enforced in the
     /// engine so every surface (REST, Falcon, wasm) shares one check.
     BusinessIdInvalid { chars: usize },
+    /// A command carried a value nested deeper than
+    /// [`crate::model::MAX_STORED_VALUE_DEPTH`] — 400. Such a value would be
+    /// journaled and then fail to decode on replay (#2390).
+    ValueTooDeep { max: usize },
     /// `CompleteJob` tried to assign a business id differing from the one the
     /// instance already carries; assignment is single and irreversible (409).
     BusinessIdAlreadyAssigned { instance_key: Key },
@@ -1491,6 +1500,10 @@ impl std::fmt::Display for EngineError {
                 f,
                 "invalid business id: must be 1 to {BUSINESS_ID_MAX_CHARS} characters, got {chars}"
             ),
+            EngineError::ValueTooDeep { max } => write!(
+                f,
+                "invalid variables: a value nests deeper than the maximum of {max} levels"
+            ),
             EngineError::BusinessIdAlreadyAssigned { instance_key } => write!(
                 f,
                 "cannot assign a business id to process instance {instance_key}: it already has a different business id assigned"
@@ -1920,6 +1933,7 @@ impl EngineError {
             | EngineError::JobNotActivated { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }
+            | EngineError::ValueTooDeep { .. }
             | EngineError::BusinessIdAlreadyAssigned { .. }
             | EngineError::IncidentNotFound { .. }
             | EngineError::IncidentNotResolvable { .. }

@@ -238,14 +238,16 @@ fn want_list(v: &FeelVal, ctx: &str) -> Result<Vec<FeelVal>, FeelError> {
 }
 
 /// A list argument that also accepts variadic scalar arguments (FEEL allows
-/// `sum(1,2,3)` as well as `sum([1,2,3])`).
-fn list_or_varargs(args: &[FeelVal]) -> Vec<FeelVal> {
+/// `sum(1,2,3)` as well as `sum([1,2,3])`). Borrowed, never copied: the
+/// aggregates only read their items, so an uncharged deep copy of a large
+/// list here would bypass the #2390 scratch budget.
+fn list_or_varargs(args: &[FeelVal]) -> &[FeelVal] {
     if args.len() == 1 {
         if let Some(FeelVal::List(items)) = args.first() {
-            return items.clone();
+            return items;
         }
     }
-    args.to_vec()
+    args
 }
 
 pub fn call(
@@ -399,12 +401,12 @@ pub fn call(
             Ok(Bool(found))
         }
         "count" => Ok(Int(want_list(&arg(&args, 0), "count")?.len() as i64)),
-        "min" => reduce_num(&list_or_varargs(&args), "min", |a, b| a.min(b)),
-        "max" => reduce_num(&list_or_varargs(&args), "max", |a, b| a.max(b)),
+        "min" => reduce_num(list_or_varargs(&args), "min", |a, b| a.min(b)),
+        "max" => reduce_num(list_or_varargs(&args), "max", |a, b| a.max(b)),
         "sum" => {
             let items = list_or_varargs(&args);
             let mut total = 0.0;
-            for it in &items {
+            for it in items {
                 total += want_num(it, "sum")?;
             }
             Ok(FeelVal::num(total))
@@ -415,7 +417,7 @@ pub fn call(
                 return Ok(Null);
             }
             let mut total = 1.0;
-            for it in &items {
+            for it in items {
                 total *= want_num(it, "product")?;
             }
             Ok(FeelVal::num(total))
@@ -426,16 +428,16 @@ pub fn call(
                 return Ok(Null);
             }
             let mut total = 0.0;
-            for it in &items {
+            for it in items {
                 total += want_num(it, "mean")?;
             }
             Ok(FeelVal::num(total / items.len() as f64))
         }
-        "median" => median(&list_or_varargs(&args)),
-        "stddev" => stddev(&list_or_varargs(&args)),
-        "mode" => mode(&list_or_varargs(&args), ctx),
-        "all" | "and" => bool_reduce(&list_or_varargs(&args), true),
-        "any" | "or" => bool_reduce(&list_or_varargs(&args), false),
+        "median" => median(list_or_varargs(&args), ctx),
+        "stddev" => stddev(list_or_varargs(&args), ctx),
+        "mode" => mode(list_or_varargs(&args), ctx),
+        "all" | "and" => bool_reduce(list_or_varargs(&args), true),
+        "any" | "or" => bool_reduce(list_or_varargs(&args), false),
         "sublist" => sublist(&args),
         "append" => {
             let mut list = want_list(&arg(&args, 0), "append")?;
@@ -612,7 +614,12 @@ pub fn call(
             let mut out = BTreeMap::new();
             for a in list_or_varargs(&args) {
                 if let Context(m) = a {
-                    out.extend(m);
+                    // Every entry (key bytes and deep value) is copied: charge
+                    // it before cloning (#2390).
+                    if super::env::bounded() {
+                        ctx.budget.charge_frame(m)?;
+                    }
+                    out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
             Ok(Context(out))
@@ -750,15 +757,25 @@ fn bool_reduce(items: &[FeelVal], all: bool) -> Result<FeelVal, FeelError> {
     Ok(FeelVal::Bool(result))
 }
 
-fn median(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::Null);
     }
-    let mut nums: Vec<f64> = items
+    if super::env::bounded() {
+        // Charge the numeric buffer and the sort scratch before allocating
+        // either, so a near-budget input fails without the allocation (#2390).
+        ctx.budget
+            .charge(items.len().saturating_add(sort_scratch(items.len())))?;
+    }
+    let nums: Vec<f64> = items
         .iter()
         .map(|v| want_num(v, "median"))
         .collect::<Result<_, _>>()?;
-    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let nums = if super::env::bounded() {
+        median_sort_bounded(nums, ctx)?
+    } else {
+        legacy_median_sort(nums)
+    };
     let mid = nums.len() / 2;
     Ok(match (nums.len() % 2 == 1, mid.checked_sub(1)) {
         (true, _) => nums.get(mid).copied().map_or(FeelVal::Null, FeelVal::num),
@@ -770,10 +787,14 @@ fn median(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
     })
 }
 
-fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn stddev(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let n = items.len();
     if n < 2 {
         return Ok(FeelVal::Null);
+    }
+    if super::env::bounded() {
+        // Charge the numeric buffer before allocating it (#2390).
+        ctx.budget.charge(n)?;
     }
     let nums: Vec<f64> = items
         .iter()
@@ -787,6 +808,11 @@ fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
 fn mode(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::List(Vec::new()));
+    }
+    if super::env::bounded() {
+        // Charge the numeric buffer and the counts table (up to one entry
+        // per item) before allocating either (#2390).
+        ctx.budget.charge(items.len().saturating_mul(2))?;
     }
     let nums: Vec<f64> = items
         .iter()
@@ -880,7 +906,29 @@ fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
     Ok(FeelVal::Str(parts.join(&sep)))
 }
 
-fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
+/// `median`'s sort under the #2390 bounds: charged per comparison like
+/// `sort`, and total (`f64::total_cmp`, merge sort).
+/// The buffer and scratch are charged by the caller, [`median`].
+fn median_sort_bounded(nums: Vec<f64>, ctx: &mut super::eval::Ctx) -> Result<Vec<f64>, FeelError> {
+    merge_sort(nums, |a, b| {
+        ctx.budget.work(1)?;
+        Ok(a.total_cmp(b) == std::cmp::Ordering::Less)
+    })
+}
+
+/// `median`'s sort before #2390, kept verbatim for legacy entries so a
+/// mixed-version cluster reaches identical results (see
+/// [`crate::model::InputBounds::Legacy`]).
+fn legacy_median_sort(mut nums: Vec<f64>) -> Vec<f64> {
+    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    nums
+}
+
+/// `sort` before #2390, kept verbatim for legacy entries (see
+/// [`crate::model::InputBounds::Legacy`]): uncharged comparisons and
+/// `slice::sort_by`, whose order on a non-total comparator differs from the
+/// bounded merge sort.
+fn legacy_sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let mut list = want_list(&arg(args, 0), "sort")?;
     match args.get(1) {
         Some(FeelVal::Function(f)) => {
@@ -909,6 +957,136 @@ fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelErr
         }
     }
     Ok(FeelVal::List(list))
+}
+
+fn sort(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
+    if !super::env::bounded() {
+        return legacy_sort(args, ctx);
+    }
+    // The input is deep-copied into the result whether or not any comparison
+    // runs (a singleton or empty sort makes none): borrow the argument, charge
+    // that copy before allocating it, and copy it exactly once (#2390).
+    let list = match args.first() {
+        Some(FeelVal::List(items)) => {
+            ctx.budget.charge_copies(items.iter())?;
+            items.clone()
+        }
+        None | Some(FeelVal::Null) => return want_list(&FeelVal::Null, "sort").map(FeelVal::List),
+        Some(scalar) => {
+            ctx.budget.charge_copy(scalar)?;
+            vec![scalar.clone()]
+        }
+    };
+    ctx.budget.charge(sort_scratch(list.len()))?;
+    let sorted = match args.get(1) {
+        Some(FeelVal::Function(f)) => {
+            let f = f.clone();
+            merge_sort(list, |a, b| {
+                // The comparator receives deep copies of both items: charge
+                // them, whether or not the body reads them (#2390).
+                ctx.budget.charge_copy(a)?;
+                ctx.budget.charge_copy(b)?;
+                let r = super::eval::apply(&f, vec![a.clone(), b.clone()], ctx)?;
+                Ok(matches!(r, FeelVal::Bool(true)))
+            })?
+        }
+        _ => merge_sort(list, |a, b| {
+            // A comparison costs a step plus the bytes a string compare may
+            // scan (#2390).
+            let scan = match (a, b) {
+                (FeelVal::Str(x), FeelVal::Str(y)) => x.len().min(y.len()),
+                _ => 0,
+            };
+            ctx.budget.work(scan.saturating_add(1))?;
+            Ok(super::eval::compare(a, b) == Some(std::cmp::Ordering::Less))
+        })?,
+    };
+    Ok(FeelVal::List(sorted))
+}
+
+/// A stable, bottom-up merge sort driven by a fallible "`a` sorts before `b`"
+/// predicate. Unlike `slice::sort_by` it is total for any predicate (a FEEL
+/// comparator need not be a total order, and `sort_by` may panic on one), and
+/// it stops at the first error, so a budget error aborts the sort at once
+/// (#2390). It merges two contiguous index buffers, so its scratch is two
+/// `usize` vectors whatever the element type; callers charge that scratch
+/// before calling.
+fn merge_sort<T, F>(items: Vec<T>, mut before: F) -> Result<Vec<T>, FeelError>
+where
+    F: FnMut(&T, &T) -> Result<bool, FeelError>,
+{
+    let n = items.len();
+    let mut src: Vec<usize> = (0..n).collect();
+    let mut dst: Vec<usize> = vec![0; n];
+    let mut width: usize = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = start.saturating_add(width).min(n);
+            let end = mid.saturating_add(width).min(n);
+            let (mut i, mut j) = (start, mid);
+            let mut k = start;
+            while k < end {
+                let take_right = match (
+                    src.get(i).filter(|_| i < mid),
+                    src.get(j).filter(|_| j < end),
+                ) {
+                    (Some(&a), Some(&b)) => match (items.get(b), items.get(a)) {
+                        (Some(x), Some(y)) => before(x, y)?,
+                        _ => false,
+                    },
+                    (Some(_), None) => false,
+                    _ => true,
+                };
+                let pick = if take_right {
+                    j = j.saturating_add(1);
+                    src.get(j.saturating_sub(1))
+                } else {
+                    i = i.saturating_add(1);
+                    src.get(i.saturating_sub(1))
+                };
+                if let (Some(&p), Some(slot)) = (pick, dst.get_mut(k)) {
+                    *slot = p;
+                }
+                k = k.saturating_add(1);
+            }
+            start = end;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width = width.saturating_mul(2);
+    }
+    let mut items = items;
+    apply_permutation(&mut items, &mut src);
+    Ok(items)
+}
+
+/// Rearranges `items` so position `k` holds the item that was at `perm[k]`,
+/// in place by following the permutation's cycles with swaps. It reuses the
+/// index scratch as its visited marks (overwriting `perm`), so the final
+/// phase of [`merge_sort`] allocates nothing beyond the charged
+/// [`sort_scratch`] (#2390). An out-of-range or repeated index is skipped,
+/// never a panic.
+pub(super) fn apply_permutation<T>(items: &mut [T], perm: &mut [usize]) {
+    let n = items.len().min(perm.len());
+    let mut k = 0;
+    while k < n {
+        let mut j = k;
+        while let Some(slot) = perm.get_mut(j) {
+            let s = std::mem::replace(slot, usize::MAX);
+            if s == k || s >= n {
+                break;
+            }
+            items.swap(j, s);
+            j = s;
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+/// Index slots of scratch [`merge_sort`] allocates for `n` items, charged to
+/// the element budget before sorting (#2390).
+fn sort_scratch(n: usize) -> usize {
+    n.saturating_mul(2)
 }
 
 fn partition(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
