@@ -186,6 +186,13 @@ pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v
 /// this (else the legacy re-emitting family, bounded by one atomic journal
 /// frame), and an entry carrying one never ships to a peer that does not.
 pub const FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER: &str = "deployment-install-commit-marker-v1";
+/// Record fragmentation of staged deployment installs (#2420): this binary
+/// decodes and applies an `InstallDeployment` batch carrying an
+/// `InstallFragment` (entry version 5, partition-install frame version 4)
+/// and `Event::DeploymentInstallFragmentStaged`. The reconciler fragments a
+/// near-limit record only while every member advertises this, and an entry
+/// carrying a fragment never ships to a peer that does not.
+pub const FEATURE_DEPLOYMENT_INSTALL_FRAGMENT: &str = "deployment-install-fragment-v1";
 /// The cross-partition start fence of resource deletion (#2279): this binary
 /// decodes and applies `Command::FenceResourceDeletion` /
 /// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
@@ -243,6 +250,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RESOURCE_DELETION,
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
     FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
+    FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
     FEATURE_DEFINITION_HISTORY_LISTING,

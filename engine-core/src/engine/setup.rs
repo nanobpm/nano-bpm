@@ -449,6 +449,14 @@ impl Engine {
         self.state.staged_deployment_install_marker_ever_used
     }
 
+    /// Whether this partition has EVER staged a record fragment of an install
+    /// unit (#2420): a snapshot holding a half-staged record restores it only
+    /// on a `deployment-install-fragment-v1` peer, so the host requirement is
+    /// one-way and snapshot-persisted.
+    pub fn deployment_install_fragment_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_fragment_ever_used
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the

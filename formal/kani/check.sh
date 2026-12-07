@@ -48,6 +48,7 @@ ALL_HARNESSES=(
   definition_suspension_seed_never_drops_state
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
+  install_stage_fragment_step_never_publishes_partial
   resource_deletion_step_total_and_exact
   resource_deletion_distributed_step_is_idempotent
   resource_deletion_successor_latest_is_max_of_rest

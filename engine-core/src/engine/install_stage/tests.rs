@@ -228,3 +228,90 @@ fn staged_bound_applies_only_to_legacy_units() {
         );
     }
 }
+
+/// #2420: exhaustive over every input. A record fragment is accepted only
+/// on a marker-published `Begin`/`Continue` that carries no whole record and
+/// (when it completes the record) reassembles validly; with a fragment
+/// pending, only the unit's next fragment is accepted (a whole-record
+/// `Continue` or a `Commit` would publish a partial unit, so it does
+/// nothing); otherwise the step is exactly [`install_step`].
+#[test]
+fn install_step_fragmented_is_exact_over_every_input() {
+    let shapes = [
+        FragmentShape::None,
+        FragmentShape::Partial,
+        FragmentShape::Last,
+    ];
+    for unit in [1u64, 2] {
+        for seq in [0u64, 1, 2] {
+            for stage in stages(unit, seq) {
+                for has_staged in [false, true] {
+                    for staged_unit in [0u64, 1] {
+                        for staged_seq in [0u64, 1] {
+                            for staged_marked in [false, true] {
+                                for fragment in shapes {
+                                    for carries_records in [false, true] {
+                                        for pending in [false, true] {
+                                            for valid in [false, true] {
+                                                let got = install_step_fragmented(
+                                                    stage,
+                                                    has_staged,
+                                                    staged_unit,
+                                                    staged_seq,
+                                                    staged_marked,
+                                                    FragmentInput {
+                                                        shape: fragment,
+                                                        carries_records,
+                                                        pending,
+                                                        valid,
+                                                    },
+                                                );
+                                                let base = install_step(
+                                                    stage,
+                                                    has_staged,
+                                                    staged_unit,
+                                                    staged_seq,
+                                                    staged_marked,
+                                                );
+                                                let fragment_ok = matches!(
+                                                    stage,
+                                                    InstallStage::MarkedBegin { .. }
+                                                        | InstallStage::MarkedContinue { .. }
+                                                ) && !carries_records
+                                                    && valid;
+                                                let resumes_pending = has_staged
+                                                    && pending
+                                                    && !matches!(
+                                                        stage,
+                                                        InstallStage::Publish
+                                                            | InstallStage::Begin { .. }
+                                                            | InstallStage::MarkedBegin { .. }
+                                                    );
+                                                let want = if fragment != FragmentShape::None {
+                                                    if fragment_ok {
+                                                        base
+                                                    } else {
+                                                        NOTHING
+                                                    }
+                                                } else if resumes_pending {
+                                                    NOTHING
+                                                } else {
+                                                    base
+                                                };
+                                                assert_eq!(got, want);
+                                                // Never publish while a record is half-staged.
+                                                if pending && has_staged && !got.discard_staged {
+                                                    assert!(!got.publish_staged);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

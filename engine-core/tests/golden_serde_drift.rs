@@ -1448,6 +1448,13 @@ fn build_event_witnesses() -> Vec<Event> {
             marked: true,
         },
         Event::DeploymentInstallCommitted { unit: 3, seq: 2 },
+        // #2420 leading fragment of a near-limit staged record (additive
+        // variant).
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 1,
+            bytes: "{\"ProcessDeployed\":".to_string(),
+        },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).
         Event::StartDispatchAckActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).

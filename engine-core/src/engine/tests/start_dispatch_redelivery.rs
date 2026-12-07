@@ -68,6 +68,7 @@ fn dispatched_under_each(
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
             stage: Default::default(),
+            fragment: None,
         })
         .unwrap();
     for i in 0..4 {

@@ -7533,6 +7533,10 @@ fn project_event(
         Event::DeploymentInstallCommitted { unit, .. } => {
             delta = publish_staged_install(tx, *unit, position, now_ms)?;
         }
+        // A leading record fragment (#2420) projects nothing: the record it
+        // starts is staged (and later published) by the
+        // `DeploymentInstallStaged` its last fragment emits.
+        Event::DeploymentInstallFragmentStaged { .. } => {}
         Event::ProcessDefinitionSuspensionChanged {
             process_definition_key,
             suspended,
@@ -23166,7 +23170,11 @@ mod staged_install_marker_tests {
 
     fn stage(engine: &mut Engine, events: Vec<Event>, stage: InstallStage) -> Vec<Event> {
         engine
-            .apply_command(Command::InstallDeployment { events, stage })
+            .apply_command(Command::InstallDeployment {
+                events,
+                stage,
+                fragment: None,
+            })
             .unwrap()
     }
 
@@ -23228,6 +23236,56 @@ mod staged_install_marker_tests {
             .export(&journal.iter().collect::<Vec<_>>())
             .unwrap();
         assert_eq!(ids(&baseline), ids(&store));
+    }
+
+    /// #2420: a near-limit record staged as fragments of its serialized
+    /// JSON projects nothing until its unit's marker, then exactly what an
+    /// unfragmented unit projects.
+    #[test]
+    fn a_fragmented_record_projects_with_its_unit() {
+        let recs = records();
+        let (head, rest) = recs.split_at(1);
+        let json = serde_json::to_string(&head[0]).unwrap();
+        let cut = json
+            .char_indices()
+            .nth(json.chars().count() / 2)
+            .map_or(0, |(i, _)| i);
+        let (left, right) = json.split_at(cut);
+        let mut p1 = Engine::with_partition(1);
+        let mut journal = Vec::new();
+        for (seq, bytes, last) in [(0u64, left, false), (1, right, true)] {
+            let stage = if seq == 0 {
+                InstallStage::MarkedBegin { unit: 3 }
+            } else {
+                InstallStage::MarkedContinue { unit: 3, seq }
+            };
+            journal.extend(
+                p1.apply_command(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage,
+                    fragment: Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: bytes.to_string(),
+                        last,
+                    }),
+                })
+                .unwrap(),
+            );
+        }
+        journal.extend(stage(
+            &mut p1,
+            rest.to_vec(),
+            InstallStage::MarkedContinue { unit: 3, seq: 2 },
+        ));
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert!(ids(&store).is_empty(), "invisible while staged");
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 3, seq: 3 },
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
     }
 
     /// A unit carrying pre-revision (revision 0) suspend THEN resume of one
