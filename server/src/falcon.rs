@@ -3049,13 +3049,6 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
     }
 }
 
-/// Grants `n` submission credits to a connection unless intake is hard-blocked,
-/// pacing the grant against the drain-stall guard's completion-fed token bucket
-/// while the servo is metering. Under a hard block (latency backpressure or the
-/// drain-stall hard valve) it grants nothing so the client's window drains; while
-/// metering it grants only as many tokens as the completion drain has returned,
-/// so intake self-limits to the sustainable rate; otherwise it grants the full
-/// request.
 /// Refuses a frame the session principal is not authorized for.
 ///
 /// A refused `CreateInstance` is still metered like every other refusal path:
@@ -3077,6 +3070,13 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
     conn.send(reject_frame(frame, "forbidden"));
 }
 
+/// Grants `n` submission credits to a connection unless intake is hard-blocked,
+/// pacing the grant against the drain-stall guard's completion-fed token bucket
+/// while the servo is metering. Under a hard block (latency backpressure or the
+/// drain-stall hard valve) it grants nothing so the client's window drains; while
+/// metering it grants only as many tokens as the completion drain has returned,
+/// so intake self-limits to the sustainable rate; otherwise it grants the full
+/// request.
 fn grant_submission_credit_if_clear(server: &ServerImpl, conn: &Arc<Connection>, n: i64) {
     if n <= 0 || server.create_admission_blocked() {
         return;
