@@ -3567,9 +3567,17 @@ fn publish_atomic_seq(
             Err(e) => return Err(e),
         }
     };
+    // Carry the replaced file's permissions over to the temp file, so the
+    // rename never widens access to a file the owner had made private.
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let res = {
         use std::io::Write;
-        file.write_all(body).and_then(|()| file.sync_all())
+        file.write_all(body)
+            .and_then(|()| match existing_perms {
+                Some(perms) => file.set_permissions(perms),
+                None => Ok(()),
+            })
+            .and_then(|()| file.sync_all())
     };
     drop(file);
     let res = res.and_then(|()| std::fs::rename(&tmp, path));
@@ -16740,5 +16748,21 @@ mod publish_atomic_tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         publish_atomic(&path, "same").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), ino);
+    }
+
+    /// Replacing a file must keep its permissions: a private (0600) file such
+    /// as a hand-tightened package.json must not become world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
