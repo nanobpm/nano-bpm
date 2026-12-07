@@ -37,8 +37,12 @@ min(60% × capacity − terminal-archive size, current read-model size + (free �
 The terminal-audit archive (`read-model.terminal-archive.sqlite`, next to each
 shard) is the durable record of completed history that snapshot recovery and
 history deletion read. Retention never prunes it, in any mode: it is kept, and
-its footprint is deducted from the 60% history share so the read model and the
-archive together stay within it. Its size is logged in the retention inputs and
+its size at startup is deducted from the 60% history share. This is startup
+accounting, not a combined-size limit: the archive is measured once, and the
+budget is not recomputed as the archive grows afterwards, so the read model and
+the archive together can exceed the 60% share until the next restart. The
+separate safeguard against filling the disk is the reserve and disk-pressure
+degradation described below. Its size is logged in the retention inputs and
 reported as `nanobpm_history_storage_bytes{kind="terminal_archive"}`.
 
 The node measures the budget at startup on the data-dir volume and logs its
