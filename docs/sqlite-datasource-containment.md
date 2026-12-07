@@ -50,6 +50,14 @@ An Urban project in contained mode always uses the console's embedded data
 gateway, which enforces containment, and never delegates to the toolkit's
 `urban data --serve` (which does not enforce it).
 
+**Scope: the console runtime only.** Containment is enforced where the console
+opens a datasource (its embedded data gateway and data SDK). The Urban
+toolkit's own entry points, such as `urban run` and `urban data --serve`,
+resolve datasource urls with their own resolver, which reads neither
+`data.sqliteContained` nor `NANOBPM_SQLITE_CONTAINED`. A project run through
+the toolkit directly is not contained. Do not rely on contained mode as a
+sandbox for code launched outside the console.
+
 Containment covers sqlite sources only. An op on a non-sqlite source
 (Postgres, etc.) routes exactly as in legacy mode (the toolkit, unchanged). An
 op whose sources mix sqlite and non-sqlite drivers (`domaintypes`, which spans
