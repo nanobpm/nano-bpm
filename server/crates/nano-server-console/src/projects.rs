@@ -3521,7 +3521,21 @@ pub fn ensure_project_sdk(name: &str) -> std::io::Result<()> {
 fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let (path, body) = (path.as_ref(), body.as_ref());
+    publish_atomic_seq(path.as_ref(), body.as_ref(), &mut || {
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    })
+}
+
+/// Maximum extra temp names [`publish_atomic`] tries after a collision.
+const PUBLISH_TMP_RETRIES: u32 = 16;
+
+/// [`publish_atomic`] with an injectable temp-name sequence, so tests can
+/// predict the exact temp names deterministically.
+fn publish_atomic_seq(
+    path: &Path,
+    body: &[u8],
+    next_seq: &mut dyn FnMut() -> u64,
+) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|cur| cur == body) {
         return Ok(());
     }
@@ -3537,18 +3551,17 @@ fn publish_atomic(path: impl AsRef<Path>, body: impl AsRef<[u8]>) -> std::io::Re
     // only ever clean up a file this call created.
     let mut attempts = 0u32;
     let (tmp, mut file) = loop {
-        let tmp = parent.join(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), next_seq()));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
         {
             Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempts < PUBLISH_TMP_RETRIES =>
+            {
                 attempts += 1;
             }
             Err(e) => return Err(e),
@@ -16682,18 +16695,40 @@ mod publish_atomic_tests {
         let outside = Scratch::new("symlink-victim");
         let victim = outside.path().join("victim.txt");
         std::fs::write(&victim, "precious").unwrap();
-        for seq in 0..64u64 {
-            let tmp = dir
-                .path()
-                .join(format!(".m.ts.{}.{seq}.tmp", std::process::id()));
-            std::os::unix::fs::symlink(&victim, tmp).unwrap();
-        }
+        let plant = |n: u64| {
+            for seq in 0..n {
+                let tmp = dir
+                    .path()
+                    .join(format!(".m.ts.{}.{seq}.tmp", std::process::id()));
+                let _ = std::fs::remove_file(&tmp);
+                std::os::unix::fs::symlink(&victim, tmp).unwrap();
+            }
+        };
         let path = dir.path().join("m.ts");
-        let _ = publish_atomic(&path, "sdk body");
+        // Fewer planted names than retries: skips them all, then publishes.
+        plant(8);
+        let mut seq = 0u64;
+        publish_atomic_seq(&path, b"sdk body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap();
+        assert_eq!(seq, 9, "every planted name must have been tried");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file(), "published a non-regular file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            assert!(!meta.file_type().is_symlink(), "published a symlink");
-        }
+        // More planted names than retries: fails closed with AlreadyExists.
+        plant(u64::from(PUBLISH_TMP_RETRIES) + 1);
+        let mut seq = 0u64;
+        let err = publish_atomic_seq(&path, b"other body", &mut || {
+            seq += 1;
+            seq - 1
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sdk body");
     }
 
     #[test]
