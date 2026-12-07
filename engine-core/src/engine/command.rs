@@ -1363,6 +1363,7 @@ impl Engine {
                 retries,
                 error_message,
                 retry_back_off,
+                variables,
             } => {
                 // Idempotent replay (#1181): the same fence re-asserting the
                 // outcome it already recorded is a no-op success on any replica.
@@ -1421,6 +1422,20 @@ impl Engine {
                 let retry_backoff_until = (retries > 0 && retry_back_off > 0)
                     .then(|| self.now.saturating_add(retry_back_off));
 
+                // Camunda `JobFailRequest.variables` (#2614): instantiated at
+                // the LOCAL scope of the job's element instance, before the
+                // failure is recorded (Zeebe's JobFailProcessor order).
+                if !variables.is_empty() {
+                    for event in self.propagated_updates(
+                        instance_key,
+                        element_instance_key,
+                        variables,
+                        true,
+                        &[],
+                    ) {
+                        self.emit(&mut log, event);
+                    }
+                }
                 self.record_settlement(
                     &mut log,
                     job_key,

@@ -108,6 +108,8 @@ export interface FailJobFrame {
   errorMessage?: string | null;
   /** Back-off in milliseconds before the job becomes activatable again. */
   retryBackOff?: number | null;
+  /** Variables set at the local scope of the job's element instance (REST `JobFailRequest.variables`). */
+  variables?: Record<string, unknown> | null;
 }
 
 /** Throw a BPMN error from an activated job (unmetered drain). */

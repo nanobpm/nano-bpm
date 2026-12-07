@@ -3984,3 +3984,57 @@ fn variable_spill_never_selects_a_signal_subscriber() {
     assert_eq!(engine.resident_spillable_count(), 0);
     assert!(engine.instance(key).is_some());
 }
+
+/// #2614 — Camunda `JobFailRequest.variables` are instantiated at the LOCAL
+/// scope of the job's element instance, before the failure is recorded, and a
+/// variable-less failure stays byte-unchanged (no variable event).
+#[test]
+fn fail_job_with_variables_sets_them_on_the_jobs_local_scope() {
+    let mut engine = Engine::new();
+    let job_key = activated_payment_job(&mut engine);
+    let eik = engine.job(job_key).unwrap().element_instance_key;
+    let mut vars = BTreeMap::new();
+    vars.insert("attempt".to_string(), Value::Int(3));
+    let log = engine
+        .apply_command(Command::fail_job_with_variables(
+            job_key, 2, "flaky", 0, vars,
+        ))
+        .unwrap();
+    // The write is exactly what a LOCAL `SetVariables` on the job's element
+    // instance produces (a task without its own variable scope collapses to
+    // the enclosing one, as everywhere else in the engine).
+    let mut reference = Engine::new();
+    let ref_job = activated_payment_job(&mut reference);
+    let ref_eik = reference.job(ref_job).unwrap().element_instance_key;
+    assert_eq!(ref_eik, eik);
+    let mut ref_vars = BTreeMap::new();
+    ref_vars.insert("attempt".to_string(), Value::Int(3));
+    let expected = reference
+        .apply_command(Command::SetVariables {
+            scope_key: ref_eik,
+            variables: ref_vars,
+            local: true,
+        })
+        .unwrap();
+    assert!(!expected.is_empty());
+    let set_at = log
+        .iter()
+        .position(|e| *e == expected[0])
+        .unwrap_or_else(|| panic!("local-scope variable write expected: {log:?}"));
+    assert_eq!(&log[set_at..set_at + expected.len()], &expected[..]);
+    let failed_at = log
+        .iter()
+        .position(|e| matches!(e, Event::JobFailed { .. }))
+        .unwrap();
+    assert!(set_at < failed_at, "variables precede JobFailed: {log:?}");
+
+    let mut engine = Engine::new();
+    let job_key = activated_payment_job(&mut engine);
+    let log = engine
+        .apply_command(Command::fail_job(job_key, 2, "flaky"))
+        .unwrap();
+    assert!(!log.iter().any(|e| matches!(
+        e,
+        Event::ScopedVariablesUpdated { .. } | Event::VariablesUpdated { .. }
+    )));
+}

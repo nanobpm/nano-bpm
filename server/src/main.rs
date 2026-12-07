@@ -11632,6 +11632,10 @@ impl ServerImpl {
         // Camunda 8 v2 `retryBackOff` (#933): absent = 0 (retryable now);
         // negatives are clamped to 0 by `Command::fail_job_with_backoff`.
         let retry_back_off = body.as_ref().and_then(|b| b.retry_back_off).unwrap_or(0);
+        // Camunda `JobFailRequest.variables` (#2614): instantiated at the local
+        // scope of the job's element instance. Empty for a bare failure.
+        let body_variables = body.as_ref().and_then(|b| b.variables.as_ref());
+        let variables = body_variables.map(from_object_map).unwrap_or_default();
 
         if let Some(node) = self.route_by_leader(job_key) {
             return Ok(self
@@ -11642,13 +11646,20 @@ impl ServerImpl {
                     retries,
                     error_message,
                     retry_back_off,
+                    wire_variables(body_variables),
                 )
                 .await);
         }
         if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
             let command = job_command_with_lease(
-                Command::fail_job_with_backoff(job_key, retries, error_message, retry_back_off),
+                Command::fail_job_with_variables(
+                    job_key,
+                    retries,
+                    error_message,
+                    retry_back_off,
+                    variables,
+                ),
                 lease_token,
             );
             // REST fail is not the stream CompleteJob path (`record_stream_outcome = false`). #1306.
@@ -11697,7 +11708,13 @@ impl ServerImpl {
             .apply_job_command_direct_with(
                 job_key,
                 job_command_with_lease(
-                    Command::fail_job_with_backoff(job_key, retries, error_message, retry_back_off),
+                    Command::fail_job_with_variables(
+                        job_key,
+                        retries,
+                        error_message,
+                        retry_back_off,
+                        variables,
+                    ),
                     lease_token,
                 ),
                 None,
@@ -16938,6 +16955,7 @@ impl ServerImpl {
         retries: i32,
         error_message: String,
         retry_back_off: i64,
+        variables: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> apis::job::FailJobResponse {
         use apis::job::FailJobResponse as Resp;
         let res = match self.peer_link(node).await {
@@ -16948,6 +16966,7 @@ impl ServerImpl {
                     retries,
                     error_message,
                     retry_back_off,
+                    variables,
                 )
                 .await
             }
@@ -17132,6 +17151,7 @@ impl ServerImpl {
         retries: i32,
         error_message: String,
         retry_back_off: i64,
+        variables: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> (u16, Option<serde_json::Value>) {
         match self.peer_link(node).await {
             Ok(link) => match link
@@ -17141,6 +17161,7 @@ impl ServerImpl {
                     retries,
                     error_message,
                     retry_back_off,
+                    variables,
                 )
                 .await
             {
@@ -29427,6 +29448,7 @@ impl ServerImpl {
                             0,
                             missing.incident_message(),
                             0,
+                            Default::default(),
                         )
                         .await
                     {
@@ -31051,7 +31073,14 @@ impl ServerImpl {
         retries: i32,
         error_message: String,
     ) -> Result<Commit, (u16, String)> {
-        self.fail_job_for_stream_with_lease(job_key, None, retries, error_message, 0)
+        self.fail_job_for_stream_with_lease(
+            job_key,
+            None,
+            retries,
+            error_message,
+            0,
+            Default::default(),
+        )
             .await
             .map(|(_, commit)| commit)
     }
@@ -31063,9 +31092,16 @@ impl ServerImpl {
         retries: i32,
         error_message: String,
         retry_back_off: i64,
+        variables: std::collections::BTreeMap<String, Value>,
     ) -> JobStreamOutcome {
         let command = job_command_with_lease(
-            Command::fail_job_with_backoff(job_key, retries, error_message, retry_back_off),
+            Command::fail_job_with_variables(
+                job_key,
+                retries,
+                error_message,
+                retry_back_off,
+                variables,
+            ),
             lease_token,
         );
         let outcome = if self.raft_replicated() {
@@ -53616,7 +53652,7 @@ mod clustered_startup_tests {
             "complete: transport failure must be a retryable 503"
         );
         let fail = node1
-            .forward_fail_job(owner, job_key, None, 0, String::new(), 0)
+            .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
             .await;
         assert!(
             matches!(&fail, apis::job::FailJobResponse::Status503_TheServiceIsCurrentlyUnavailable(p) if p.status == 503),
@@ -53810,7 +53846,7 @@ mod clustered_startup_tests {
             "complete: {complete:?}"
         );
         let fail = node1
-            .forward_fail_job(owner, job_key, None, 0, String::new(), 0)
+            .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
             .await;
         assert!(
             matches!(&fail, apis::job::FailJobResponse::Status504_TheJobCommandWasForwardedToThePartitionOwnerButNoReplyArrivedInTime(p) if p.status == 504 && relayed(&p.detail)),
@@ -53828,7 +53864,7 @@ mod clustered_startup_tests {
             .await;
         assert_eq!(status, 504, "stream complete");
         let (status, _) = node1
-            .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0)
+            .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
             .await;
         assert_eq!(status, 504, "stream fail");
         let (status, _) = node1
@@ -53941,7 +53977,7 @@ mod clustered_startup_tests {
             "complete: post-connect failure must be a 504 (unknown outcome), not the auto-retried 503, got {complete:?}"
         );
         let fail = node1
-            .forward_fail_job(owner, job_key, None, 0, String::new(), 0)
+            .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
             .await;
         assert!(
             matches!(&fail, apis::job::FailJobResponse::Status504_TheJobCommandWasForwardedToThePartitionOwnerButNoReplyArrivedInTime(p) if p.status == 504 && !p.detail.contains("unreachable")),
@@ -53959,7 +53995,7 @@ mod clustered_startup_tests {
             .await;
         assert_eq!(status, 504, "stream complete: post-connect failure is 504");
         let (status, _) = node1
-            .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0)
+            .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
             .await;
         assert_eq!(status, 504, "stream fail: post-connect failure is 504");
         let (status, _) = node1
@@ -61089,7 +61125,7 @@ mod clustered_startup_tests {
                 }
                 "fail" => {
                     node0
-                        .fail_job_for_stream_with_lease(job_key, None, 0, "boom".into(), 0)
+                        .fail_job_for_stream_with_lease(job_key, None, 0, "boom".into(), 0, Default::default())
                         .await
                 }
                 _ => {
@@ -61193,7 +61229,7 @@ mod clustered_startup_tests {
         new_leader.run_lease_digest(recover_now).await;
 
         let (leader_events, _) = new_leader
-            .fail_job_for_stream_with_lease(job_key, None, 0, "boom".into(), 0)
+            .fail_job_for_stream_with_lease(job_key, None, 0, "boom".into(), 0, Default::default())
             .await
             .expect("the fail commits on the new leader");
         let on_leader =

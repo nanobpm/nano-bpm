@@ -1241,6 +1241,7 @@ impl PeerLink {
         retries: i32,
         error_message: String,
         retry_back_off: i64,
+        variables: Option<serde_json::Map<String, Value>>,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| ClientFrame::FailJob {
             corr,
@@ -1251,6 +1252,7 @@ impl PeerLink {
             error_message: Some(error_message),
             // Off the wire when zero: keeps backoff-less forwards byte-identical.
             retry_back_off: (retry_back_off != 0).then_some(retry_back_off),
+            variables,
         })
         .await
     }

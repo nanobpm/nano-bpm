@@ -451,6 +451,15 @@ pub enum Command {
         /// Skipped when `0`, so commands without a backoff stay byte-identical.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
         retry_back_off: u64,
+        /// Variables to instantiate at the LOCAL scope of the job's element
+        /// instance (Camunda `JobFailRequest.variables`, #2614). Empty for a
+        /// failure without variables; skipped when empty, so those commands
+        /// stay byte-identical on the wire and in the journal.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        variables: BTreeMap<String, Value>,
         /// Authoritative terminal attribution resolved by the PROPOSING leader
         /// (#963). `None` = unstamped (a legacy/locally-applied command: the
         /// engine falls back to the live job). `Some(..)` is authoritative on
@@ -2126,6 +2135,7 @@ impl Command {
             | Command::EvaluateDecision { variables, .. }
             | Command::CompleteUserTask { variables, .. }
             | Command::ThrowJobError { variables, .. }
+            | Command::FailJob { variables, .. }
             | Command::SetVariables { variables, .. }
             | Command::CorrelateMessage { variables, .. }
             | Command::BroadcastSignal { variables, .. }
@@ -2202,7 +2212,6 @@ impl Command {
             | Command::ExpireJobs { .. }
             | Command::ExpireJobsByDurability { .. }
             | Command::TriggerTimers { .. }
-            | Command::FailJob { .. }
             | Command::UpdateJobRetries { .. }
             | Command::UpdateJobTimeout { .. }
             | Command::UpdateJob { .. }
@@ -2590,7 +2599,25 @@ impl Command {
             retries,
             error_message: error_message.into(),
             retry_back_off: u64::try_from(retry_back_off).unwrap_or(0),
+            variables: BTreeMap::new(),
         }
+    }
+
+    /// Like [`Command::fail_job_with_backoff`], also instantiating `variables`
+    /// at the local scope of the job's element instance (Camunda
+    /// `JobFailRequest.variables`, #2614).
+    pub fn fail_job_with_variables(
+        job_key: Key,
+        retries: i32,
+        error_message: impl Into<String>,
+        retry_back_off: i64,
+        variables: BTreeMap<String, Value>,
+    ) -> Self {
+        let mut command = Self::fail_job_with_backoff(job_key, retries, error_message, retry_back_off);
+        if let Command::FailJob { variables: v, .. } = &mut command {
+            *v = variables;
+        }
+        command
     }
 
     /// Convenience constructor for a `ThrowJobError`.
