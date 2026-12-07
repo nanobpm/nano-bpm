@@ -175,7 +175,6 @@ test("sqliteContainedRequested reads the manifest flag and NANOBPM_SQLITE_CONTAI
   assertEquals(sqliteContainedRequested({ sources: {} }, env("")), false);
 });
 
-// End to end: the manifest flag makes openDataSource refuse an escaping url.
 // Review on https://github.com/nanobpm/nano-bpm/pull/2574: `data.default` is
 // an env template like `driver`/`url`. listSources (which the Data panel feeds
 // back as an explicit `source`) and openDataSource must resolve it, never hand
@@ -211,6 +210,7 @@ test("data.default env templates resolve in listSources and openDataSource", asy
   }
 });
 
+// End to end: the manifest flag makes openDataSource refuse an escaping url.
 test("openDataSource refuses an escaping sqlite url when the manifest opts in", async () => {
   const root = await makeTempDir();
   try {
