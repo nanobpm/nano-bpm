@@ -914,3 +914,18 @@ fn median_and_sort_reach_the_permutation_phase() {
         run("[0, 1, 3, 3, 5, 7, 9]".to_string()).unwrap()
     );
 }
+
+#[test]
+fn whitespace_padding_is_charged_with_the_source() {
+    // #2390: the source bound applies to the raw expression, before the
+    // marker/whitespace strip, so padding cannot smuggle an oversized input.
+    let pad = " ".repeat(MAX_EVAL_ELEMENTS as usize + 1);
+    for expr in [
+        format!("{pad}1"),
+        format!("=1{pad}"),
+        format!("{pad}=1{pad}"),
+    ] {
+        let err = err_of(expr);
+        assert!(err.contains("allocated elements"), "{err}");
+    }
+}
