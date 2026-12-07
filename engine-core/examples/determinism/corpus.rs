@@ -884,15 +884,61 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::InstallDeployment {
         events: late_install.clone(),
         stage: nanobpmn_engine_core::InstallStage::Publish,
+        fragment: None,
     });
     // #2387: an over-limit unit stages its batches and publishes on commit.
     g.push(Command::InstallDeployment {
-        events: late_install,
+        events: late_install.clone(),
         stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+        fragment: None,
     });
     g.push(Command::InstallDeployment {
         events: Vec::new(),
         stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
+        fragment: None,
+    });
+    // #2423: a marker-published unit commits through one small
+    // `DeploymentInstallCommitted` instead of re-emitting its records.
+    g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedBegin { unit: 2 },
+        fragment: None,
+    });
+    g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 1 },
+        fragment: None,
+    });
+    // #2420: a near-limit record staged as fragments of its serialized JSON.
+    let near_limit = late_install
+        .first()
+        .and_then(|record| serde_json::to_string(record).ok())
+        .unwrap_or_default();
+    let cut = near_limit
+        .char_indices()
+        .nth(near_limit.chars().count() / 2)
+        .map_or(0, |(i, _)| i);
+    let (head, tail) = near_limit.split_at(cut);
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 2 },
+        fragment: Some(nanobpmn_engine_core::InstallFragment {
+            bytes: head.to_string(),
+            last: false,
+        }),
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 2, seq: 3 },
+        fragment: Some(nanobpmn_engine_core::InstallFragment {
+            bytes: tail.to_string(),
+            last: true,
+        }),
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::MarkedCommit { unit: 2, seq: 4 },
+        fragment: None,
     });
     let to_cancel = g.push(create(
         "messaging",

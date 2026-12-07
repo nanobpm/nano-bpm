@@ -1121,13 +1121,14 @@ fn should_spawn_fire_and_forget(awaiting: bool, raft_active: bool, has_permit: b
 fn install_into_partition_version_error(
     version: u32,
     stage: nanobpmn_engine_core::InstallStage,
+    fragment: Option<&nanobpmn_engine_core::InstallFragment>,
 ) -> String {
     format!(
         "unsupported installDeploymentIntoPartition version {version} for a {stage:?} batch \
          (this build speaks {} for it; versions {}..={})",
-        nano_falcon_protocol::install_into_partition_version_for(stage),
+        nano_falcon_protocol::install_into_partition_version_for(stage, fragment),
         nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
-        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED
+        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_FRAGMENT
     )
 }
 
@@ -1936,18 +1937,23 @@ async fn handle_client_frame(
             partition: p,
             events,
             stage,
+            fragment,
         } => {
             // Under Raft (#2284): into partition `p`'s own log, never out of
             // it. A frame version that is unknown or disagrees with its stage
-            // (#2387) fails closed (the upgrade boundary).
-            let outcome =
-                if version == nano_falcon_protocol::install_into_partition_version_for(stage) {
-                    server
-                        .propose_deployment_install_local(p, events, stage)
-                        .await
-                } else {
-                    Err((400, install_into_partition_version_error(version, stage)))
-                };
+            // (#2387) or fragment (#2420) fails closed (the upgrade boundary).
+            let expected =
+                nano_falcon_protocol::install_into_partition_version_for(stage, fragment.as_ref());
+            let outcome = if version == expected {
+                server
+                    .propose_deployment_install_local(p, events, stage, fragment)
+                    .await
+            } else {
+                Err((
+                    400,
+                    install_into_partition_version_error(version, stage, fragment.as_ref()),
+                ))
+            };
             let (status, body) = match outcome {
                 Ok(()) => (200, None),
                 Err((status, detail)) => (status, Some(Value::from(detail))),
@@ -5897,6 +5903,7 @@ mod asyncapi_spec_guard {
         let got = super::install_into_partition_version_error(
             7,
             nanobpmn_engine_core::InstallStage::Publish,
+            None,
         );
         assert!(got.contains("version 7"), "{got}");
         assert!(
@@ -5907,11 +5914,35 @@ mod asyncapi_spec_guard {
         let staged = super::install_into_partition_version_error(
             nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
             nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+            None,
         );
         assert!(
             staged
                 .contains(&nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED.to_string()),
             "{staged}"
+        );
+        // #2420: a fragment under the marked version is refused, naming the
+        // fragment version it needs.
+        let fragment = nanobpmn_engine_core::InstallFragment {
+            bytes: "{".to_string(),
+            last: false,
+        };
+        let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
+        assert_eq!(
+            nano_falcon_protocol::install_into_partition_version_for(stage, Some(&fragment)),
+            nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_FRAGMENT
+        );
+        let fragmented = super::install_into_partition_version_error(
+            nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_MARKED,
+            stage,
+            Some(&fragment),
+        );
+        assert!(
+            fragmented.contains(&format!(
+                "speaks {}",
+                nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_FRAGMENT
+            )),
+            "{fragmented}"
         );
     }
 
@@ -5957,6 +5988,7 @@ mod asyncapi_spec_guard {
                 partition: 1,
                 events: vec![],
                 stage: Default::default(),
+                fragment: None,
             },
         ];
         for frame in &peer_frames {

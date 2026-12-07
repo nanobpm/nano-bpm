@@ -4220,6 +4220,7 @@ fn a_gate_opening_staged_install_commit_defers_the_backlog_to_the_next_command()
         Command::InstallDeployment {
             events: unit.clone(),
             stage: crate::InstallStage::Begin { unit: 7 },
+            fragment: None,
         },
         2_500,
     );
@@ -4229,6 +4230,7 @@ fn a_gate_opening_staged_install_commit_defers_the_backlog_to_the_next_command()
         Command::InstallDeployment {
             events: Vec::new(),
             stage: crate::InstallStage::Commit { unit: 7, seq: 1 },
+            fragment: None,
         },
         3_000,
     );
@@ -4272,6 +4274,7 @@ fn a_gate_opening_publish_install_still_delivers_the_backlog_in_its_own_frame() 
         Command::InstallDeployment {
             events: unit,
             stage: crate::InstallStage::Publish,
+            fragment: None,
         },
         3_000,
     );

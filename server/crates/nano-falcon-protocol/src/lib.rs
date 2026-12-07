@@ -556,6 +556,7 @@ mod lease_contract_tests {
             partition: 2,
             events: Vec::new(),
             stage: InstallStage::Publish,
+            fragment: None,
         };
         let wire = serde_json::to_value(&frame).unwrap();
         assert_eq!(wire["type"], "installDeploymentIntoPartition");
@@ -694,14 +695,30 @@ pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
 /// (unknown version) instead of ignoring the stage and publishing the batch
 /// at once.
 pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a
+/// MARKER-PUBLISHED staged batch (#2423): a peer predating the commit marker
+/// refuses it (unknown version).
+pub const INSTALL_INTO_PARTITION_VERSION_MARKED: u32 = 3;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a batch
+/// carrying a record FRAGMENT (#2420): a peer predating fragmentation would
+/// drop the fragment and stage an empty batch, so it refuses the frame
+/// (unknown version) instead.
+pub const INSTALL_INTO_PARTITION_VERSION_FRAGMENT: u32 = 4;
 
 /// The frame version an install batch at `stage` is sent under (#2387): the
 /// single derivation used both by the sender and by the receiver's check,
 /// so the two cannot drift. A receiver refuses a frame whose version
 /// disagrees with its stage.
-pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallStage) -> u32 {
-    if stage.is_publish() {
+pub fn install_into_partition_version_for(
+    stage: nanobpmn_engine_core::InstallStage,
+    fragment: Option<&nanobpmn_engine_core::InstallFragment>,
+) -> u32 {
+    if fragment.is_some() {
+        INSTALL_INTO_PARTITION_VERSION_FRAGMENT
+    } else if stage.is_publish() {
         INSTALL_INTO_PARTITION_VERSION
+    } else if stage.is_marked() {
+        INSTALL_INTO_PARTITION_VERSION_MARKED
     } else {
         INSTALL_INTO_PARTITION_VERSION_STAGED
     }
@@ -909,6 +926,12 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "InstallStage::is_publish")]
         #[schemars(with = "serde_json::Value")]
         stage: InstallStage,
+        /// A slice of one near-limit record's JSON (#2420). Additive:
+        /// absent decodes as `None`; a batch carrying one is sent under
+        /// [`INSTALL_INTO_PARTITION_VERSION_FRAGMENT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<serde_json::Value>")]
+        fragment: Option<nanobpmn_engine_core::InstallFragment>,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned

@@ -4131,26 +4131,63 @@ impl Engine {
                 }
             }
 
-            Command::InstallDeployment { events, stage } => {
+            Command::InstallDeployment {
+                events,
+                stage,
+                fragment,
+            } => {
                 // Every carried deployment record, unconditionally (#2284): the
                 // emitted events depend on the command and the log-derived
                 // staging buffer alone, so every replica journals the same
                 // records whatever definitions it already holds.
                 let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
-                // Gather (the staging buffer and its unit), then decide: the
-                // pure kernel. A batch of a unit other than the staged one
-                // stages and publishes nothing (#2387).
-                let step = install_stage::install_step(
+                // Gather (the staging buffer, its unit and publication mode),
+                // then decide: the pure kernel. A batch of a unit other than
+                // the staged one stages and publishes nothing (#2387).
+                // A record fragment (#2420): its last slice reassembles,
+                // with the pending ones, into ONE deployment record. The
+                // pending slices are dropped when this batch discards the
+                // buffer (a `Begin` of another unit).
+                let shape = install_stage::InstallFragment::shape(fragment.as_ref());
+                let pending = !self.state.staged_deployment_install_fragment.is_empty();
+                let has_staged = !self.state.staged_deployment_install.is_empty()
+                    || self.state.staged_deployment_install_unit != 0;
+                let completed: Option<Event> = match &fragment {
+                    Some(f) if f.last => {
+                        let mut whole = if has_staged
+                            && self.state.staged_deployment_install_unit == stage.unit()
+                        {
+                            self.state.staged_deployment_install_fragment.clone()
+                        } else {
+                            String::new()
+                        };
+                        whole.push_str(&f.bytes);
+                        crate::event::decode_install_fragment_record(&whole)
+                    }
+                    _ => None,
+                };
+                let step = install_stage::install_step_fragmented(
                     stage,
-                    !self.state.staged_deployment_install.is_empty()
-                        || self.state.staged_deployment_install_unit != 0,
+                    has_staged,
                     self.state.staged_deployment_install_unit,
                     self.state.staged_deployment_install_seq,
+                    self.state.staged_deployment_install_marked,
+                    install_stage::FragmentInput {
+                        shape,
+                        carries_records: !carried.is_empty(),
+                        pending,
+                        valid: shape != install_stage::FragmentShape::Last || completed.is_some(),
+                    },
                 );
-                // The unit's `Commit` re-emits every staged record into ONE
-                // atomic journal frame, so refuse a staged batch that would
-                // grow the unit past what that frame can carry (#2387).
-                if step.stage_carried || step.publish_staged {
+                // A LEGACY unit's `Commit` re-emits every staged record into
+                // ONE atomic journal frame, so refuse a staged batch that
+                // would grow the unit past what that frame can carry (#2387).
+                // A marker-published unit (#2423) commits through a
+                // fixed-size `DeploymentInstallCommitted`, so it is unbounded
+                // here.
+                if install_stage::staged_bound_applies(stage)
+                    && (step.stage_carried || step.publish_staged)
+                {
                     let staged_bytes = if step.publish_staged
                         || matches!(stage, install_stage::InstallStage::Continue { .. })
                     {
@@ -4173,25 +4210,56 @@ impl Engine {
                 if step.discard_staged {
                     self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
                 }
-                if step.stage_carried {
+                if step.stage_carried && shape == install_stage::FragmentShape::Partial {
+                    if let Some(f) = fragment {
+                        self.emit(
+                            &mut log,
+                            Event::DeploymentInstallFragmentStaged {
+                                unit: stage.unit(),
+                                seq: stage.seq(),
+                                bytes: f.bytes,
+                            },
+                        );
+                    }
+                } else if step.stage_carried {
+                    // A record completed from fragments (#2420) is staged
+                    // like a carried one.
+                    let carried = match completed {
+                        Some(record) => vec![record],
+                        None => carried,
+                    };
                     // A staged unit publishes only on its commit batch (#2387),
                     // so a create between batches never sees part of it. Every
                     // accepted staged batch emits (even empty) so the buffer
-                    // takes its unit id and advances its position.
+                    // takes its unit id, position and publication mode.
                     self.emit(
                         &mut log,
                         Event::DeploymentInstallStaged {
                             records: carried,
                             unit: stage.unit(),
                             seq: stage.seq(),
+                            marked: stage.is_marked(),
                         },
                     );
                 } else if step.publish_carried {
                     if step.publish_staged {
-                        let staged = self.state.staged_deployment_install.clone();
-                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
-                        for event in staged {
-                            self.emit(&mut log, event);
+                        if stage.is_marked() {
+                            // #2423: one small durable marker publishes the
+                            // staged records wherever they are applied
+                            // (engine, replay, read model).
+                            self.emit(
+                                &mut log,
+                                Event::DeploymentInstallCommitted {
+                                    unit: stage.unit(),
+                                    seq: stage.seq(),
+                                },
+                            );
+                        } else {
+                            let staged = self.state.staged_deployment_install.clone();
+                            self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                            for event in staged {
+                                self.emit(&mut log, event);
+                            }
                         }
                     }
                     for event in carried {

@@ -3096,13 +3096,52 @@ pub struct State {
     /// [`crate::Event::install_record_frame_bytes`]; `0` when empty): a
     /// staged batch that would push it past
     /// [`crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES`] is
-    /// refused, since the `Commit` re-emits the whole unit into one frame.
+    /// refused for a legacy unit, since its `Commit` re-emits the whole unit
+    /// into one frame (a #2423 marker-published unit is not bounded by it).
     /// Omitted when `0`.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
     )]
     pub staged_deployment_install_bytes: u64,
+    /// Whether the staged unit publishes through the durable commit marker
+    /// (#2423) rather than by re-emitting its records: only a batch of the
+    /// same publication mode is accepted next, and the byte bound above
+    /// applies only to a legacy (unmarked) unit. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_marked: bool,
+    /// Whether this partition has EVER staged a marker-published unit
+    /// (#2423). One-way and snapshot-persisted, so the
+    /// `deployment-install-commit-marker-v1` peer requirement survives the
+    /// unit's commit and a restart while an older retained snapshot may still
+    /// hold the unit mid-stage. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_marker_ever_used: bool,
+    /// The leading fragments of one deployment record staged so far (#2420,
+    /// [`crate::InstallFragment`]; empty when none is pending): the record's
+    /// last fragment completes it and stages it, and while it is non-empty
+    /// the unit cannot commit. Omitted when empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "String::is_empty")
+    )]
+    pub staged_deployment_install_fragment: String,
+    /// Whether this partition has EVER staged a record fragment (#2420).
+    /// One-way and snapshot-persisted, like
+    /// `staged_deployment_install_marker_ever_used`, so the
+    /// `deployment-install-fragment-v1` peer requirement covers a retained
+    /// snapshot holding a half-staged record. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_fragment_ever_used: bool,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never

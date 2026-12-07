@@ -917,6 +917,17 @@ pub enum Command {
             serde(default, skip_serializing_if = "crate::InstallStage::is_publish")
         )]
         stage: crate::InstallStage,
+        /// A fragment of one deployment record (#2420): a marker-published
+        /// staged batch whose record fits a `Publish` batch but not the
+        /// staged envelope carries it in consecutive fragments, staged only
+        /// once the last one reassembles it. Additive: absent decodes as
+        /// `None` and is omitted when `None`, so every other batch keeps its
+        /// exact encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        fragment: Option<crate::InstallFragment>,
     },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
@@ -1861,7 +1872,11 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
-            Command::InstallDeployment { events, stage } => {
+            Command::InstallDeployment {
+                events,
+                stage,
+                fragment,
+            } => {
                 // #2387: only hashed when staged, so a pre-#2387 command
                 // keeps its identity.
                 match stage {
@@ -1880,6 +1895,32 @@ impl Command {
                         h.key(*unit);
                         h.key(*seq);
                     }
+                    // #2423: the marker-published family hashes apart from
+                    // the legacy one, so the two never share an identity.
+                    crate::InstallStage::MarkedBegin { unit } => {
+                        h.str("stage:marked-begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::MarkedContinue { unit, seq } => {
+                        h.str("stage:marked-continue");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                    crate::InstallStage::MarkedCommit { unit, seq } => {
+                        h.str("stage:marked-commit");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                }
+                // #2420: a fragment batch hashes its slice, so two fragments
+                // of one record never share an identity.
+                if let Some(fragment) = fragment {
+                    h.str(if fragment.last {
+                        "fragment:last"
+                    } else {
+                        "fragment"
+                    });
+                    h.str(&fragment.bytes);
                 }
                 for event in events {
                     h.key(event.max_key());
@@ -2294,10 +2335,14 @@ impl Command {
             }
             // A deployment install carries whole definitions (#2284): count
             // their verbatim sources so the batcher's byte budget sees them.
-            Command::InstallDeployment { events, .. } => events
+            // A record fragment (#2420) carries a slice of a record's JSON.
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => events
                 .iter()
                 .map(crate::event::Event::install_record_approx_bytes)
-                .sum(),
+                .sum::<u64>()
+                .saturating_add(fragment.as_ref().map_or(0, |f| f.bytes.len() as u64)),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees
             // the real proposal size instead of the fixed base.
