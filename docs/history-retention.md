@@ -124,6 +124,13 @@ replay or a reseed in progress never qualifies). Rows whose owning partition
 is not hosted on this node, and rows the live store still holds, are kept.
 Each pass examines at most 512 archived instances per shard.
 
+"Not in its archive" only proves the instance is gone because eviction is
+gated on the terminal archive: the export-time capture is best-effort, so
+before evicting, the pruner re-captures each candidate and keeps live any
+terminal instance the archive still does not hold (or every candidate, if the
+archive cannot be read). A persistently failing archive therefore stops
+eviction rather than letting the GC delete an instance's last history.
+
 ## Observability (Prometheus)
 
 | Metric | Meaning |
