@@ -6823,7 +6823,13 @@ fn build_server(
         .iter()
         .map(|(_, shard, _, _)| shard.db_page_stats().0)
         .sum();
-    let disk_inputs = history_disk_inputs(read_model_bytes);
+    // #2274: the terminal-audit archive is never pruned, so it is accounted
+    // separately — in the budget (deducted from the share) and the gauges.
+    let terminal_archive_bytes: u64 = pending
+        .iter()
+        .map(|(_, shard, _, _)| shard.terminal_archive_bytes())
+        .sum();
+    let disk_inputs = history_disk_inputs(read_model_bytes, terminal_archive_bytes);
     let history_reserve = history_reserve_bytes(&disk_inputs);
     let retention = retention_from_env(adaptive_history_high_bytes_from_env(
         &disk_inputs,
@@ -6835,11 +6841,16 @@ fn build_server(
         capacity_mib = disk_inputs.capacity.map(mib),
         free_mib = disk_inputs.free.map(mib),
         read_model_mib = mib(read_model_bytes),
+        terminal_archive_mib = mib(terminal_archive_bytes),
         reserve_mib = mib(history_reserve),
         "read-model retention inputs"
     );
     nano_server_storage::metrics::set_history_retention_mode(retention.mode_label());
     nano_server_storage::metrics::set_history_storage_bytes("read_model", read_model_bytes);
+    nano_server_storage::metrics::set_history_storage_bytes(
+        "terminal_archive",
+        terminal_archive_bytes,
+    );
     let disk_pressure = nano_server_storage::disk_pressure::global();
     disk_pressure.set_reserve(if disk_pressure_shed_enabled() {
         history_reserve
@@ -9099,8 +9110,18 @@ fn default_history_reserve_bytes(capacity: u64) -> u64 {
 /// free, so ENOSPC came before retention. Counting only the free space above
 /// the reserve (plus what the read model already occupies, which eviction can
 /// reuse) keeps the budget reachable. Pure, saturating.
-fn history_budget_bytes(capacity: u64, free: u64, read_model_bytes: u64, reserve: u64) -> u64 {
-    let share = capacity / 100 * HISTORY_DISK_FRACTION_PCT;
+fn history_budget_bytes(
+    capacity: u64,
+    free: u64,
+    read_model_bytes: u64,
+    terminal_archive_bytes: u64,
+    reserve: u64,
+) -> u64 {
+    // The co-located terminal-audit archive (#831) is durable history that
+    // eviction never shrinks (#2274): it occupies the history share without
+    // being reclaimable, so it is deducted from the share the evictable read
+    // model may fill. It is not added to `reachable` (pruning frees none of it).
+    let share = (capacity / 100 * HISTORY_DISK_FRACTION_PCT).saturating_sub(terminal_archive_bytes);
     let reachable = read_model_bytes.saturating_add(free.saturating_sub(reserve));
     share.min(reachable)
 }
@@ -9178,7 +9199,7 @@ mod history_budget_tests {
         let cap = 25 * GB;
         let reserve = default_history_reserve_bytes(cap);
         assert_eq!(reserve, cap / 100 * 10);
-        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, reserve);
+        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, 0, reserve);
         assert!(budget < 10 * GB, "budget {budget} must fit in free space");
         assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
     }
@@ -9186,19 +9207,35 @@ mod history_budget_tests {
     #[test]
     fn capacity_share_caps_a_mostly_empty_disk() {
         let cap = 1000 * GB;
-        let budget = history_budget_bytes(cap, 990 * GB, 0, 100 * GB);
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 0, 100 * GB);
         assert_eq!(budget, cap / 100 * 60);
     }
 
     #[test]
     fn free_below_reserve_leaves_only_the_current_store() {
-        assert_eq!(history_budget_bytes(100 * GB, GB, 3 * GB, 10 * GB), 3 * GB);
+        assert_eq!(
+            history_budget_bytes(100 * GB, GB, 3 * GB, 0, 10 * GB),
+            3 * GB
+        );
+    }
+
+    #[test]
+    fn terminal_archive_footprint_is_deducted_from_the_share() {
+        // #2274: the never-pruned terminal archive counts against the history
+        // share, so a mostly empty disk caps the evictable read model at
+        // share - archive rather than letting both grow to the full share.
+        let cap = 1000 * GB;
+        let share = cap / 100 * 60;
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 50 * GB, 100 * GB);
+        assert_eq!(budget, share - 50 * GB);
+        // An archive larger than the share leaves no evictable budget.
+        assert_eq!(history_budget_bytes(cap, 990 * GB, 0, cap, 100 * GB), 0);
     }
 
     #[test]
     fn saturates_instead_of_overflowing() {
         assert_eq!(
-            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0),
+            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0, 0),
             u64::MAX / 100 * 60
         );
     }
@@ -9258,10 +9295,13 @@ struct HistoryDiskInputs {
     free: Option<u64>,
     /// On-disk size of the read model already (reusable by eviction).
     read_model_bytes: u64,
+    /// On-disk size of the co-located terminal-audit archives (#831/#2274):
+    /// history that eviction never reclaims.
+    terminal_archive_bytes: u64,
 }
 
 /// Measures [`HistoryDiskInputs`] for the read-model data dir.
-fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
+fn history_disk_inputs(read_model_bytes: u64, terminal_archive_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
     let space = db
         .as_deref()
@@ -9271,6 +9311,7 @@ fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
         capacity: space.map(|(_, total)| total),
         free: space.map(|(free, _)| free),
         read_model_bytes,
+        terminal_archive_bytes,
     }
 }
 
@@ -9297,9 +9338,14 @@ fn history_reserve_bytes(inputs: &HistoryDiskInputs) -> u64 {
 /// can't be measured.
 fn default_history_high_bytes(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
     match (inputs.capacity, inputs.free) {
-        (Some(cap), Some(free)) => {
-            history_budget_bytes(cap, free, inputs.read_model_bytes, reserve).max(1)
-        }
+        (Some(cap), Some(free)) => history_budget_bytes(
+            cap,
+            free,
+            inputs.read_model_bytes,
+            inputs.terminal_archive_bytes,
+            reserve,
+        )
+        .max(1),
         _ => DEFAULT_HISTORY_MB * 1024 * 1024,
     }
 }

@@ -31,8 +31,15 @@ then evicts the oldest terminal instances until the read model is back under
 7/8 of the budget. By default the budget is:
 
 ```
-min(60% × capacity, current read-model size + (free − reserve))
+min(60% × capacity − terminal-archive size, current read-model size + (free − reserve))
 ```
+
+The terminal-audit archive (`read-model.terminal-archive.sqlite`, next to each
+shard) is the durable record of completed history that snapshot recovery and
+history deletion read. Retention never prunes it, in any mode: it is kept, and
+its footprint is deducted from the 60% history share so the read model and the
+archive together stay within it. Its size is logged in the retention inputs and
+reported as `nanobpm_history_storage_bytes{kind="terminal_archive"}`.
 
 The node measures the budget at startup on the data-dir volume and logs its
 inputs as `read-model retention inputs`. The 8 GiB fallback applies only when
@@ -116,7 +123,7 @@ does. Each append therefore runs on its own thread and is bounded by
 | Metric | Meaning |
 |---|---|
 | `nanobpm_history_retention_mode{mode}` | `1` on the active mode (`off`, `archive`, `drop` or `fixed`) |
-| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `budget`, `disk_free`, `reserve` |
+| `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `terminal_archive` (at startup; the never-pruned #831 terminal-audit archive, #2274), `budget`, `disk_free`, `reserve` |
 | `nanobpm_history_evicted_instances_total{mode}` | Evicted instances: `archive` (archived first) or `drop` (deleted without an archive) |
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
