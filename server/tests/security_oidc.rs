@@ -137,9 +137,11 @@ async fn oauth_client_credentials_drive_the_rest_api() {
         "[security]\nproviders = [\"oidc\"]\n{}",
         idp.oidc_toml("idp", "")
     );
-    let gw = tokio::task::spawn_blocking(move || Gateway::boot(&cfg(toml)))
-        .await
-        .unwrap();
+    // `block_in_place`, not `spawn_blocking`: on Linux the gateway's
+    // `PR_SET_PDEATHSIG` tracks the spawning *thread*, so it must be this
+    // test's own thread (alive until teardown), never a pooled blocking
+    // thread that Tokio may retire mid-test.
+    let gw = tokio::task::block_in_place(|| Gateway::boot(&cfg(toml)));
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", gw.port);
 
@@ -213,7 +215,7 @@ async fn oauth_client_credentials_drive_the_rest_api() {
         .unwrap();
     assert_eq!(r.status(), 401, "unconfigured issuer");
 
-    tokio::task::spawn_blocking(move || drop(gw)).await.unwrap();
+    tokio::task::block_in_place(move || drop(gw));
 }
 
 /// Client ids, secrets and audiences with form-reserved characters must

@@ -58,9 +58,11 @@ The gateway refuses to start, and names the offending key, if the file:
 
 ### Schema
 
+Order matters: the chain stops at the first provider that decides. `static-tokens` rejects every unmatched Bearer token, so list `oidc` before it; `oidc` abstains on tokens that are not JWTs from a configured issuer, letting opaque tokens fall through to `static-tokens`.
+
 ```toml
 [security]
-providers = ["loopback", "static-tokens", "oidc", "basic"]  # order = chain order
+providers = ["loopback", "oidc", "static-tokens", "basic"]  # order = chain order
 
 [security.static-tokens]
 file = "/etc/nanobpm/tokens.toml"          # hashed tokens, hot reloaded

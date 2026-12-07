@@ -158,15 +158,17 @@ impl Gateway {
                 }
             }
         });
-        let port = rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("gateway reported its port");
-        let gw = Self {
+        // Own the child (and its kill-on-drop) before any wait that can
+        // panic, so a gateway that never reports its port is still killed.
+        let mut gw = Self {
             child,
-            port,
+            port: 0,
             stdout: Some(thread),
             dir,
         };
+        gw.port = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("gateway reported its port");
         gw.wait_ready();
         gw
     }
