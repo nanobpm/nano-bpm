@@ -105,22 +105,19 @@ Give the token to every client (`Authorization: Bearer <token>`). If you use
 On every node:
 
 1. Set the same `NANOBPMN_CLUSTER_SECRET`.
-2. If the nodes talk over a network that is not private, configure peer TLS:
-   `NANOBPMN_CLUSTER_TLS_CERT` and `NANOBPMN_CLUSTER_TLS_KEY` (TLS, with
-   `https://` URLs in `NANOBPMN_NODES` and `NANOBPMN_INTERNAL_ADDR` set), plus
-   `NANOBPMN_CLUSTER_TLS_CA` for mutual TLS. The secret alone is sent in the
-   clear on plain `ws://`. With `NANOBPMN_INTERNAL_ADDR` set, `/cluster` is
-   served only by that separate TLS listener, while peers still dial the
-   advertised `NANOBPMN_NODES` URL plus `/cluster`. So each node's advertised
-   `https://` URL must route `<url>/cluster` to its internal listener. The
-   console's health and metrics probes use the same advertised URL for
-   `/v2/topology` and `/metrics`, which the internal listener does not serve.
-   So put an HTTPS proxy or load balancer in front of each node that routes
-   `/cluster` to the `NANOBPMN_INTERNAL_ADDR` listener and every other path to
-   the public gateway. Advertising the internal listener directly connects
-   peers, but the console then reports healthy peers as unreachable; pointing
-   the URL at the public gateway port alone does not work either (that port
-   speaks plain HTTP and does not serve `/cluster`).
+2. Peer links now use **mutual TLS by default** (`auto` mode,
+   https://github.com/nanobpm/nano-bpm/issues/2575): every node derives the same
+   ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, with no files and no
+   change to your `http://` `NANOBPMN_NODES` URLs. **This is an upgrade
+   boundary:** a node on the new release refuses plaintext from an older node.
+   Upgrade all nodes at once, or set `NANOBPMN_CLUSTER_TLS=off` on every node
+   for the rolling upgrade (older releases ignore it) and remove it in a second
+   roll. To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
+   `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA` (`files` mode; make
+   them with `nanobpm-gateway-rest-server cluster-tls init/issue`, P-384 only;
+   a P-256 CA refuses to start). Files mode serves `/cluster` only on the
+   `NANOBPMN_INTERNAL_ADDR` listener and needs `https://` peer URLs; see
+   [docs/security/cluster.md](security/cluster.md) for the routing this needs.
 3. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.

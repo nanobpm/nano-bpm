@@ -1,0 +1,87 @@
+# ADR 0068 — Cluster mTLS by default: a CA derived from the cluster secret
+
+Status: **Accepted**, 2026-12-07.
+Relates to: ADR 0039 (the `/cluster` channel), issues https://github.com/nanobpm/nano-bpm/issues/2302
+(optional peer TLS), https://github.com/nanobpm/nano-bpm/issues/2575 (this decision),
+https://github.com/nanobpm/nano-bpm/issues/2454 (ML-DSA signatures), PR https://github.com/nanobpm/nano-bpm/pull/2567
+(`[cluster.mtls]` and the rotatable secret file).
+
+## Context
+
+Peers authenticate on `/cluster` with the shared cluster secret, a bearer value in a header.
+Mutual TLS existed (#2302, `[cluster.mtls]` from PR 2567) but was opt-in and needed
+hand-made PEM files, so most clusters ran plaintext `ws://`, where anyone who can watch the
+link can read and replay the secret.
+
+## Decision
+
+Cluster transport has three modes, chosen by `[cluster.mtls] mode` or `NANOBPMN_CLUSTER_TLS`:
+
+- **`auto`** (the default for a node with peers). Every node derives the **same** ECDSA P-384
+  CA key pair from the cluster secret: HKDF-SHA384 with salt `nanobpm/cluster-ca/v1` and info
+  `ca-key‖counter`, retried until the output is a valid P-384 scalar. The CA certificate is
+  built deterministically from that key. Each node issues itself a 7-day leaf in memory, signed
+  by that CA, and serves and dials mutual TLS with it. No file is written. Peers dial TLS
+  whatever the scheme of their `NANOBPMN_NODES` URL, so `http://` configs keep working. The
+  leaf is re-issued at half its lifetime, or when the secret set changes; only new handshakes
+  see the new leaf, so established links are never dropped. Every accepted secret (`current`
+  and `next` of the secret file) yields a trusted CA, so a secret rotation does not split the
+  cluster.
+- **`files`**: an operator-held CA (`cert`, `key`, `ca`), with the `cluster-tls init/issue`
+  subcommand to generate P-384 material. Selected automatically when certificate files are set.
+- **`off`**: plaintext, with a loud startup warning. For rolling upgrades from releases without
+  auto mode, and for networks the operator fully trusts.
+
+A single node with no peers is unchanged (no `/cluster` channel at all).
+
+### Trust model
+
+In auto mode, **possession of the cluster secret is equivalent to CA authority**: whoever holds
+the secret can mint a certificate every node accepts. That is the same trust as before, because
+the secret already authenticates peers. What changes is that the secret never crosses the wire
+in the clear any more, and a passive observer learns nothing. Auto mode verifies cluster
+membership (a chain to a derived CA), not host names: node addresses are often IPs or change
+over time, and the leaf name carries no authority beyond the secret.
+
+### Why auto is the default, and why `files` exists
+
+Auto mode needs no extra configuration, so every multi-node cluster gets an encrypted,
+mutually authenticated channel by default. Operators who want CA authority held separately
+from the runtime secret, for example a CA key kept offline or issued by their PKI, use `files`.
+
+### No P-256
+
+Chrome will distrust ECDSA P-256 CA keys from 2027-03-15 and recommends CNSA 1.0 chains. This
+feature does not use P-256 anywhere:
+
+- Generated material (auto mode and `cluster-tls`) is P-384 only. There is no P-256 option.
+- In files mode a P-256 CA refuses startup with an error naming the key type; a P-256 leaf logs
+  a warning (no peer will accept its signatures).
+- The cluster channel's verifiers, on both sides, use a restricted signature-algorithm list
+  without `ECDSA_NISTP256_SHA256`. Outbound HTTPS to third parties is not affected.
+
+### Placement
+
+When `NANOBPMN_INTERNAL_ADDR` is set, `/cluster` is served there with TLS, as before. Without
+it, auto mode serves `/cluster` on the public port, but only to connections whose first byte
+is a TLS handshake record; plaintext connections reach the public app, which does not mount
+`/cluster`. The TLS side requires a cluster client certificate. Files mode still requires the internal listener (#2302).
+
+### Moving to post-quantum signatures
+
+The derivation label is versioned (`v1`). When ML-DSA lands (#2454), a `v2` label derives an
+ML-DSA CA. A transition release trusts both the `v1` and `v2` CAs and keeps presenting `v1`
+leaves; the next release presents `v2` leaves. Key exchange already prefers X25519MLKEM768.
+
+## Consequences
+
+- **Upgrade boundary.** A node on the new default refuses plaintext from an older node. A
+  rolling upgrade of a multi-node cluster needs `NANOBPMN_CLUSTER_TLS=off` during the roll
+  (older binaries ignore it), then a second roll without it; or an all-at-once upgrade.
+- The console's peer health and metrics probes of `http://` peers are upgraded to the same
+  mutual TLS in auto mode, so the secret they carry never crosses the wire in the clear. The
+  TLS side of the public port therefore serves the public app (behind its auth gate) to
+  certificate-holding peers, as well as `/cluster`.
+- Code: the decisions are pure kernels in `server/crates/nano-server-net/src/cluster_tls_kernel.rs`
+  (mode selection, P-384 scalar validity, expiry class, curve policy, rotation), with Kani
+  harnesses; derivation and issuance in `cluster_ca.rs`; wiring in `cluster_tls.rs`.

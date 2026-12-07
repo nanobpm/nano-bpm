@@ -6076,7 +6076,7 @@ mod asyncapi_spec_guard {
 
 #[cfg(test)]
 mod cluster_channel_plan_tests {
-    use super::{ClusterChannelError, ClusterMount, plan_cluster_channel};
+    use super::{ClusterChannelError, ClusterMount, ClusterTransport, plan_cluster_channel};
 
     #[test]
     fn single_node_never_mounts_cluster_channel() {

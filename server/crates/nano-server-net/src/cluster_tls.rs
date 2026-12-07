@@ -382,8 +382,12 @@ pub fn from_config(
                     kernel::ModeError::AutoWithoutSecret,
                 )));
             };
-            let auto = AutoTls::new(secrets, ctx.node_label.clone(), time::OffsetDateTime::now_utc())
-                .map_err(to_config_error)?;
+            let auto = AutoTls::new(
+                secrets,
+                ctx.node_label.clone(),
+                time::OffsetDateTime::now_utc(),
+            )
+            .map_err(to_config_error)?;
             Ok(ClusterTls::Auto(Arc::new(auto)))
         }
     }
@@ -477,7 +481,11 @@ impl AutoTls {
         let shared = Arc::new(crate::secret::SharedClusterSecrets::new(
             crate::secret::ClusterSecretSet::single(secret.to_vec()),
         ));
-        Self::new(shared, node_label.to_string(), time::OffsetDateTime::now_utc())
+        Self::new(
+            shared,
+            node_label.to_string(),
+            time::OffsetDateTime::now_utc(),
+        )
     }
 
     /// Derives the CA(s) and issues the first leaf at `now`.
@@ -574,7 +582,10 @@ impl AutoTls {
     /// The current leaf certificate (DER), for tests and diagnostics.
     pub fn current_leaf(&self) -> CertificateDer<'static> {
         let key = self.identity.current();
-        key.cert.first().cloned().unwrap_or_else(|| CertificateDer::from(Vec::new()))
+        key.cert
+            .first()
+            .cloned()
+            .unwrap_or_else(|| CertificateDer::from(Vec::new()))
     }
 
     /// The internal listener's configuration: mutual TLS against the derived CAs.
@@ -590,7 +601,9 @@ impl AutoTls {
             .with_safe_default_protocol_versions()
             .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
             .with_client_cert_verifier(verifier)
-            .with_cert_resolver(Arc::clone(&self.identity) as Arc<dyn rustls::server::ResolvesServerCert>);
+            .with_cert_resolver(
+                Arc::clone(&self.identity) as Arc<dyn rustls::server::ResolvesServerCert>
+            );
         Ok(Arc::new(config))
     }
 
@@ -609,7 +622,9 @@ impl AutoTls {
             .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
-            .with_client_cert_resolver(Arc::clone(&self.identity) as Arc<dyn rustls::client::ResolvesClientCert>);
+            .with_client_cert_resolver(
+                Arc::clone(&self.identity) as Arc<dyn rustls::client::ResolvesClientCert>
+            );
         Ok(Arc::new(config))
     }
 }
@@ -1110,7 +1125,8 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Snif
 /// Splits the public listener by its first byte (auto-mode cluster TLS,
 /// #2575): connections that open with a TLS handshake are terminated with
 /// the cluster's mutual-TLS `config` and yielded by the returned
-/// [`TlsListener`] (serve only `/cluster` on it); every other connection is
+/// [`TlsListener`] (`/cluster` plus the public app, for authenticated peers'
+/// console probes); every other connection is
 /// yielded untouched by the [`SniffedPlainListener`] (the public HTTP app).
 /// Peers keep dialling the same `NANOBPMN_NODES` address, now over TLS.
 pub fn split_public_listener(
@@ -1140,8 +1156,7 @@ pub fn split_public_listener(
             let conn_tls = tls_tx.clone();
             tokio::spawn(async move {
                 let mut first = [0u8; 1];
-                let peeked =
-                    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
+                let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
                 if !matches!(peeked, Ok(Ok(1))) {
                     return;
                 }
@@ -1176,6 +1191,14 @@ pub fn split_public_listener(
         },
         tls,
     ))
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
+    for crate::PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        crate::PeerAddr(*stream.remote_addr())
+    }
 }
 
 impl Drop for TlsListener {
@@ -1516,9 +1539,11 @@ mod tests {
         #[test]
         fn mode_selection_from_section_and_env() {
             let files = WatchedFileFactory::default();
-            let secrets = Some(std::sync::Arc::new(crate::secret::SharedClusterSecrets::new(
-                crate::secret::ClusterSecretSet::single(b"s".to_vec()),
-            )));
+            let secrets = Some(std::sync::Arc::new(
+                crate::secret::SharedClusterSecrets::new(crate::secret::ClusterSecretSet::single(
+                    b"s".to_vec(),
+                )),
+            ));
             let peers = ClusterTlsContext {
                 has_peers: true,
                 secrets: secrets.clone(),
@@ -1527,7 +1552,10 @@ mod tests {
             };
             let none = ClusterMtlsSection::default();
             let got = super::super::from_config(&none, &files, &peers).unwrap();
-            assert!(matches!(got, ClusterTls::Auto(_)), "auto is the default with peers");
+            assert!(
+                matches!(got, ClusterTls::Auto(_)),
+                "auto is the default with peers"
+            );
             assert!(got.is_mutual() && got.upgrades_plaintext_urls());
             let env_off = ClusterTlsContext {
                 env_mode: Some("off".into()),
@@ -1605,7 +1633,10 @@ mod tests {
             let files = WatchedFileFactory::default();
             let err = from_config(&section(&c, &k, &weak_path), &files).unwrap_err();
             assert!(err.to_string().contains("P-256"), "{err}");
-            assert!(err.to_string().contains("docs/security/cluster.md"), "{err}");
+            assert!(
+                err.to_string().contains("docs/security/cluster.md"),
+                "{err}"
+            );
 
             // A P-256 leaf under a P-384 CA starts (with a warning) but no
             // peer accepts its handshake signature.
@@ -1620,15 +1651,28 @@ mod tests {
             let p256 = from_config(&section(&p256_c, &p256_k, &ca_path), &files)
                 .unwrap()
                 .unwrap();
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async {
                 assert!(handshake(&good, &good).await, "P-384 peers connect");
-                assert!(!handshake(&good, &p256).await, "P-256 client rejected on /cluster");
-                assert!(!handshake(&p256, &good).await, "P-256 server rejected by the uplink");
+                assert!(
+                    !handshake(&good, &p256).await,
+                    "P-256 client rejected on /cluster"
+                );
+                assert!(
+                    !handshake(&p256, &good).await,
+                    "P-256 server rejected by the uplink"
+                );
             });
         }
 
-        fn auto(secret: &[u8], current_and_more: &[&[u8]], label: &str) -> std::sync::Arc<super::super::AutoTls> {
+        fn auto(
+            secret: &[u8],
+            current_and_more: &[&[u8]],
+            label: &str,
+        ) -> std::sync::Arc<super::super::AutoTls> {
             let set = crate::secret::ClusterSecretSet::with_accepted(
                 secret.to_vec(),
                 current_and_more.iter().map(|s| s.to_vec()).collect(),
@@ -1682,22 +1726,34 @@ mod tests {
             let b = auto(b"shared-secret", &[], "1");
             let other = auto(b"another-secret", &[], "2");
             assert!(
-                auto_handshake(a.server_config(pq()).unwrap(), b.client_config(pq()).unwrap())
-                    .await,
+                auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    b.client_config(pq()).unwrap()
+                )
+                .await,
                 "nodes with the same secret connect"
             );
             assert!(
-                auto_handshake(b.server_config(pq()).unwrap(), a.client_config(pq()).unwrap())
-                    .await
+                auto_handshake(
+                    b.server_config(pq()).unwrap(),
+                    a.client_config(pq()).unwrap()
+                )
+                .await
             );
             assert!(
-                !auto_handshake(a.server_config(pq()).unwrap(), other.client_config(pq()).unwrap())
-                    .await,
+                !auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    other.client_config(pq()).unwrap()
+                )
+                .await,
                 "a peer with another secret is refused by the listener"
             );
             assert!(
-                !auto_handshake(other.server_config(pq()).unwrap(), a.client_config(pq()).unwrap())
-                    .await,
+                !auto_handshake(
+                    other.server_config(pq()).unwrap(),
+                    a.client_config(pq()).unwrap()
+                )
+                .await,
                 "a server with another secret is refused by the uplink"
             );
             let leaf = a.current_leaf();
@@ -1726,18 +1782,24 @@ mod tests {
             .unwrap();
             assert!(!auto_handshake(node.server_config(pq()).unwrap(), intruder).await);
             // No client certificate at all.
-            let anonymous = rustls::ClientConfig::builder_with_provider(super::super::provider(pq()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .dangerous()
-                .with_custom_certificate_verifier(std::sync::Arc::new(super::super::AutoServerVerifier {
-                    trust: std::sync::Arc::clone(&node.trust),
-                    provider: super::super::provider(pq()),
-                }))
-                .with_no_client_auth();
+            let anonymous =
+                rustls::ClientConfig::builder_with_provider(super::super::provider(pq()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(
+                        super::super::AutoServerVerifier {
+                            trust: std::sync::Arc::clone(&node.trust),
+                            provider: super::super::provider(pq()),
+                        },
+                    ))
+                    .with_no_client_auth();
             assert!(
-                !auto_handshake(node.server_config(pq()).unwrap(), std::sync::Arc::new(anonymous))
-                    .await
+                !auto_handshake(
+                    node.server_config(pq()).unwrap(),
+                    std::sync::Arc::new(anonymous)
+                )
+                .await
             );
         }
 
@@ -1764,7 +1826,10 @@ mod tests {
             let later = time::OffsetDateTime::now_utc() + time::Duration::days(4);
             assert!(a.maybe_rotate(later).unwrap(), "half-life reached");
             assert_ne!(before, a.current_leaf(), "a new leaf was issued");
-            assert!(!a.maybe_rotate(later).unwrap(), "no rotation right after one");
+            assert!(
+                !a.maybe_rotate(later).unwrap(),
+                "no rotation right after one"
+            );
             // Reissue at the real clock so the new leaves are valid now.
             let now = time::OffsetDateTime::now_utc();
             a.rotate_now(now).unwrap();
@@ -1776,8 +1841,11 @@ mod tests {
             assert_eq!(&buf, b"hi", "the established link survived rotation");
             srv.await.unwrap();
             assert!(
-                auto_handshake(a.server_config(pq()).unwrap(), b.client_config(pq()).unwrap())
-                    .await,
+                auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    b.client_config(pq()).unwrap()
+                )
+                .await,
                 "new handshakes work with the rotated leaves"
             );
         }
@@ -1786,7 +1854,10 @@ mod tests {
         async fn secret_rotation_does_not_split_the_cluster() {
             let link = |x: &std::sync::Arc<super::super::AutoTls>,
                         y: &std::sync::Arc<super::super::AutoTls>| {
-                (x.server_config(pq()).unwrap(), y.client_config(pq()).unwrap())
+                (
+                    x.server_config(pq()).unwrap(),
+                    y.client_config(pq()).unwrap(),
+                )
             };
             // Phase 1 of the runbook: every node accepts `next` while still
             // presenting `current`. A half-rolled cluster stays connected.
@@ -1805,7 +1876,10 @@ mod tests {
             // Skipping phase 1 splits the cluster: mutual TLS needs trust both ways.
             let stale = auto(b"old-secret", &[], "2");
             let (s, c) = link(&a, &stale);
-            assert!(!auto_handshake(s, c).await, "a peer that never accepted `next`");
+            assert!(
+                !auto_handshake(s, c).await,
+                "a peer that never accepted `next`"
+            );
         }
 
         #[test]

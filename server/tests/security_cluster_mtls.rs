@@ -202,10 +202,12 @@ fn auto_mode_is_the_default_and_admits_only_same_secret_peers() {
     let dir = tempfile::tempdir().unwrap();
     let (_gw, internal) = boot(dir.path(), None);
     let auto = |secret: &[u8]| {
-        ClusterTls::Auto(std::sync::Arc::new(AutoTls::from_secret(secret, "1").unwrap()))
-            .client_config()
-            .unwrap()
-            .unwrap()
+        ClusterTls::Auto(std::sync::Arc::new(
+            AutoTls::from_secret(secret, "1").unwrap(),
+        ))
+        .client_config()
+        .unwrap()
+        .unwrap()
     };
     let peer = auto(SECRET.as_bytes());
     // TLS admitted the peer; the secret check still runs inside the tunnel.

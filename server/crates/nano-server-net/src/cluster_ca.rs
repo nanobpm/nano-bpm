@@ -105,10 +105,7 @@ impl Issuer {
         not_after: OffsetDateTime,
     ) -> Result<(Certificate, KeyPair), CaError> {
         let mut params = CertificateParams::default();
-        params.subject_alt_names = sans
-            .iter()
-            .map(|s| san(s))
-            .collect::<Result<Vec<_>, _>>()?;
+        params.subject_alt_names = sans.iter().map(|s| san(s)).collect::<Result<Vec<_>, _>>()?;
         params
             .distinguished_name
             .push(DnType::CommonName, common_name);
@@ -142,12 +139,18 @@ fn san(s: &str) -> Result<SanType, CaError> {
 }
 
 /// The CA certificate parameters shared by derivation and `cluster-tls init`.
-fn ca_params(common_name: &str, not_before: OffsetDateTime, not_after: OffsetDateTime) -> CertificateParams {
+fn ca_params(
+    common_name: &str,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> CertificateParams {
     let mut params = CertificateParams::default();
     params
         .distinguished_name
         .push(DnType::CommonName, common_name);
-    params.distinguished_name.push(DnType::OrganizationName, "nanobpm");
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "nanobpm");
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
@@ -197,8 +200,9 @@ fn sec1_der(scalar: &[u8; P384_SCALAR_LEN]) -> Vec<u8> {
 pub fn derive_ca(secret: &[u8]) -> Result<Issuer, CaError> {
     use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
     let scalar = derive_ca_scalar(secret)?;
-    let pair = EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_ASN1_SIGNING, &sec1_der(&scalar))
-        .map_err(|e| err("load derived CA key", e))?;
+    let pair =
+        EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_ASN1_SIGNING, &sec1_der(&scalar))
+            .map_err(|e| err("load derived CA key", e))?;
     let pkcs8 = pair
         .to_pkcs8v1()
         .map_err(|e| err("encode derived CA key", e))?;
@@ -232,8 +236,8 @@ pub fn auto_leaf(
     node_label: &str,
     now: OffsetDateTime,
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), CaError> {
-    let lifetime = time::Duration::try_from(AUTO_LEAF_LIFETIME)
-        .map_err(|e| err("leaf lifetime", e))?;
+    let lifetime =
+        time::Duration::try_from(AUTO_LEAF_LIFETIME).map_err(|e| err("leaf lifetime", e))?;
     ca.issue_leaf(
         &format!("nanobpm node {node_label}"),
         &[AUTO_SERVER_NAME.to_string()],
@@ -255,10 +259,7 @@ pub fn cert_curve(der: &[u8]) -> Result<KeyCurve, CaError> {
     if alg.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY {
         return Ok(KeyCurve::Other);
     }
-    let curve = alg
-        .parameters
-        .as_ref()
-        .and_then(|p| p.as_oid().ok());
+    let curve = alg.parameters.as_ref().and_then(|p| p.as_oid().ok());
     Ok(match curve {
         Some(oid) if oid == OID_EC_P256 => KeyCurve::P256,
         Some(oid) if oid == OID_NIST_EC_P384 => KeyCurve::P384,
@@ -383,7 +384,9 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
             cli_issue(Path::new(ca), node, sans, days, Path::new(out), now)
         }
         Some("-h" | "--help" | "help") | None => Ok(CLI_USAGE.to_string()),
-        Some(other) => Err(format!("unknown cluster-tls command {other:?}\n{CLI_USAGE}")),
+        Some(other) => Err(format!(
+            "unknown cluster-tls command {other:?}\n{CLI_USAGE}"
+        )),
     }
 }
 
@@ -392,7 +395,10 @@ fn cli_init(out: &Path, now: OffsetDateTime) -> Result<String, String> {
     let (ca_pem, key_pem) = (out.join("ca.pem"), out.join("ca-key.pem"));
     for p in [&ca_pem, &key_pem] {
         if p.exists() {
-            return Err(format!("{} already exists; refusing to overwrite", p.display()));
+            return Err(format!(
+                "{} already exists; refusing to overwrite",
+                p.display()
+            ));
         }
     }
     let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|e| e.to_string())?;
@@ -420,7 +426,11 @@ fn cli_issue(
     out: &Path,
     now: OffsetDateTime,
 ) -> Result<String, String> {
-    if node.is_empty() || !node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+    if node.is_empty()
+        || !node
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
         return Err("--node must be letters, digits, '-', '_' or '.'".into());
     }
     let sans: Vec<String> = sans
@@ -441,12 +451,14 @@ fn cli_issue(
     let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())
         .map_err(|e| format!("cannot parse ca.pem: {e}"))?;
     if cert_curve(&ca_der).map_err(|e| e.to_string())? != KeyCurve::P384 {
-        return Err("the CA in ca.pem is not ECDSA P-384; create one with `cluster-tls init`".into());
+        return Err(
+            "the CA in ca.pem is not ECDSA P-384; create one with `cluster-tls init`".into(),
+        );
     }
     // Re-signing the CA's own parameters yields an issuer with the same
     // subject and key, so issued leaves chain to the on-disk ca.pem.
-    let params =
-        CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| format!("cannot load ca.pem: {e}"))?;
+    let params = CertificateParams::from_ca_cert_pem(&ca_pem)
+        .map_err(|e| format!("cannot load ca.pem: {e}"))?;
     let ca_cert = params
         .self_signed(&ca_key)
         .map_err(|e| format!("ca-key.pem does not match ca.pem: {e}"))?;
@@ -463,9 +475,15 @@ fn cli_issue(
         .issue_leaf_pem(node, &sans, now - CLOCK_SKEW, not_after)
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
-    let (cert_path, key_path) = (out.join(format!("{node}.pem")), out.join(format!("{node}-key.pem")));
+    let (cert_path, key_path) = (
+        out.join(format!("{node}.pem")),
+        out.join(format!("{node}-key.pem")),
+    );
     if key_path.exists() {
-        return Err(format!("{} already exists; refusing to overwrite", key_path.display()));
+        return Err(format!(
+            "{} already exists; refusing to overwrite",
+            key_path.display()
+        ));
     }
     write_new(&cert_path, &cert.pem(), 0o644)?;
     write_new(&key_path, &key.serialize_pem(), 0o600)?;
@@ -488,8 +506,16 @@ mod tests {
         let a = derive_ca(b"cluster-secret-one").unwrap();
         let b = derive_ca(b"cluster-secret-one").unwrap();
         let c = derive_ca(b"cluster-secret-two").unwrap();
-        assert_eq!(a.key.public_key_der(), b.key.public_key_der(), "same secret, same CA key");
-        assert_ne!(a.key.public_key_der(), c.key.public_key_der(), "other secret, other CA");
+        assert_eq!(
+            a.key.public_key_der(),
+            b.key.public_key_der(),
+            "same secret, same CA key"
+        );
+        assert_ne!(
+            a.key.public_key_der(),
+            c.key.public_key_der(),
+            "other secret, other CA"
+        );
         assert_eq!(cert_curve(&a.cert_der()).unwrap(), KeyCurve::P384);
         assert_eq!(
             derive_ca_scalar(b"cluster-secret-one").unwrap(),
@@ -530,7 +556,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(ca_dir.join("ca-key.pem")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(ca_dir.join("ca-key.pem"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         let again = run_cli(&s(&["init", "--out", ca_dir.to_str().unwrap()]), now).unwrap_err();
@@ -569,6 +598,9 @@ mod tests {
         crate::cluster_tls::server_config(&paths).unwrap().unwrap();
         assert!(run_cli(&s(&["issue", "--ca", "x"]), now).is_err());
         assert!(run_cli(&s(&["bogus"]), now).is_err());
-        assert!(run_cli(&s(&["init", "--p256"]), now).is_err(), "no P-256 option");
+        assert!(
+            run_cli(&s(&["init", "--p256"]), now).is_err(),
+            "no P-256 option"
+        );
     }
 }

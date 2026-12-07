@@ -330,7 +330,13 @@ mod tests {
         let files = WatchedFileFactory::default();
         let s = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap();
         assert!(s.secrets.is_none() && matches!(s.tls, ClusterTls::Plaintext));
-        let s = build_cluster(&f, &env(None, Some("abc")), &files, ClusterTlsContext::default()).unwrap();
+        let s = build_cluster(
+            &f,
+            &env(None, Some("abc")),
+            &files,
+            ClusterTlsContext::default(),
+        )
+        .unwrap();
         assert_eq!(s.secrets.unwrap().load().current(), b"abc");
     }
 
@@ -341,10 +347,12 @@ mod tests {
         // is a startup error from that module.
         let files = WatchedFileFactory::default();
         let f = parse("[cluster.secret]\nfile = \"/nonexistent/s.toml\"\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
+        let err =
+            build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::File { .. }), "{err:?}");
         let f = parse("[cluster.mtls]\nenabled = true\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
+        let err =
+            build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
     }
 }

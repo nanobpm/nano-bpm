@@ -40540,13 +40540,12 @@ async fn main() {
         }
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
-    )]
     if let (Some(cluster_router), Some(tls)) = (sniffed_cluster_router, cluster_tls) {
         // Auto-mode cluster mTLS without an internal listener (#2575): peers
         // dial this same port over TLS; plaintext connections reach the app.
+        // The TLS side also serves the public app, so peers' console health
+        // and metrics probes travel over the same mutual TLS (never the secret
+        // in the clear); its auth gate applies as on the plain side.
         #[allow(
             clippy::expect_used,
             reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
@@ -40557,8 +40556,12 @@ async fn main() {
         tracing::info!(
             "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
         );
+        let peer_app = app.clone();
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(tls_listener, cluster_router).await {
+            let peer_app = cluster_router
+                .merge(peer_app)
+                .into_make_service_with_connect_info::<PeerAddr>();
+            if let Err(e) = axum::serve(tls_listener, peer_app).await {
                 tracing::error!("cluster TLS listener on {addr} failed: {e}");
             }
         });
@@ -40572,6 +40575,10 @@ async fn main() {
             .expect("server error");
         return;
     }
+    #[allow(
+        clippy::expect_used,
+        reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+    )]
     axum::serve(
         NoDelayListener(listener),
         app.into_make_service_with_connect_info::<PeerAddr>(),

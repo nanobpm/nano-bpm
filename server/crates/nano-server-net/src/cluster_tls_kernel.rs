@@ -301,7 +301,10 @@ mod tests {
             ModeDecision::Refuse(ModeError::AutoWithFiles)
         );
         assert_eq!(
-            select_mode(ModeInputs { key: false, ..files }),
+            select_mode(ModeInputs {
+                key: false,
+                ..files
+            }),
             ModeDecision::Refuse(ModeError::IncompleteIdentity)
         );
         assert_eq!(
@@ -351,13 +354,22 @@ mod tests {
     #[test]
     fn expiry_classes() {
         let day = 86_400;
-        assert_eq!(classify_expiry(0, -day, 100 * day, EXPIRY_WARN_SECS), ExpiryClass::Valid);
+        assert_eq!(
+            classify_expiry(0, -day, 100 * day, EXPIRY_WARN_SECS),
+            ExpiryClass::Valid
+        );
         assert_eq!(
             classify_expiry(0, -day, 30 * day, EXPIRY_WARN_SECS),
             ExpiryClass::ExpiresSoon
         );
-        assert_eq!(classify_expiry(day, 0, day - 1, EXPIRY_WARN_SECS), ExpiryClass::Expired);
-        assert_eq!(classify_expiry(0, day, 2 * day, EXPIRY_WARN_SECS), ExpiryClass::Expired);
+        assert_eq!(
+            classify_expiry(day, 0, day - 1, EXPIRY_WARN_SECS),
+            ExpiryClass::Expired
+        );
+        assert_eq!(
+            classify_expiry(0, day, 2 * day, EXPIRY_WARN_SECS),
+            ExpiryClass::Expired
+        );
         assert_eq!(
             classify_expiry(i64::MIN, i64::MIN, i64::MAX, EXPIRY_WARN_SECS),
             ExpiryClass::Valid
@@ -400,7 +412,7 @@ mod kani_proofs {
     /// a multi-node cluster unless `off` was asked for, and only runs auto
     /// with a secret.
     #[kani::proof]
-    fn select_mode_is_fail_closed() {
+    fn cluster_tls_select_mode_is_fail_closed() {
         let i = ModeInputs {
             requested: any_mode(),
             cert: kani::any(),
@@ -426,7 +438,7 @@ mod kani_proofs {
     /// A scalar the check accepts is non-zero and below the group order.
     #[kani::proof]
     #[kani::unwind(50)]
-    fn scalar_check_is_sound() {
+    fn cluster_tls_scalar_check_is_sound() {
         let c: [u8; P384_SCALAR_LEN] = kani::any();
         if is_valid_p384_scalar(&c) {
             assert!(c != [0u8; P384_SCALAR_LEN]);
@@ -439,7 +451,7 @@ mod kani_proofs {
     /// The expiry classifier is total (no overflow) and never calls an
     /// out-of-window certificate valid.
     #[kani::proof]
-    fn expiry_is_total() {
+    fn cluster_tls_expiry_is_total() {
         let (now, nb, na, w): (i64, i64, i64, i64) = kani::any();
         let c = classify_expiry(now, nb, na, w);
         if now > na || now < nb {
