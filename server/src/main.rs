@@ -65595,6 +65595,383 @@ mod subscription_placement_tests {
         assert_eq!(err.0, 404);
     }
 
+    /// #150 (adhoc-e2e): an agentic ad-hoc process with an `outputCollection`,
+    /// a downstream service task `after` (so the instance parks after the
+    /// container completes and the collected output is observable through the
+    /// ordinary job-worker REST surface), and `cancelRemainingInstances`
+    /// and an optional `<completionCondition>` spliced in by the caller
+    /// (`{CANCEL}` / `{COND}`).
+    const ADHOC_E2E_BPMN: &str = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="agent-e2e" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent"{CANCEL}>
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="e2e-agent" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="toolA">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="e2e-toolA" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="toolB">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="e2e-toolB" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            {COND}
+          </bpmn:adHocSubProcess>
+          <bpmn:serviceTask id="after">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="e2e-after" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="after" />
+          <bpmn:sequenceFlow id="f3" sourceRef="after" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+
+    /// Activate up to 10 jobs of `job_type` through the REST job-worker path.
+    async fn e2e_activate(server: &ServerImpl, job_type: &str) -> Vec<models::ActivatedJobResult> {
+        use apis::job::ActivateJobsResponse as JobResp;
+        let mut req = models::JobActivationRequest::new(job_type.into(), 60_000, 10);
+        req.request_timeout = Some(-1);
+        match server
+            .activate_jobs_impl(&req)
+            .await
+            .expect("activate jobs")
+        {
+            JobResp::Status200_TheListOfActivatedJobs(r) => r.jobs,
+            other => panic!("expected a job list for {job_type}, got {other:?}"),
+        }
+    }
+
+    /// Complete a job through the REST `completeJob` path, asserting 204.
+    async fn e2e_complete(
+        server: &ServerImpl,
+        job: &models::ActivatedJobResult,
+        variables: serde_json::Value,
+        result: Option<models::JobResultAdHocSubProcess>,
+    ) {
+        let body = models::JobCompletionRequest {
+            business_id: None,
+            job_lease_token: None,
+            lease_token: None,
+            variables: Some(types::Nullable::Present(
+                serde_json::from_value(variables).expect("variables object"),
+            )),
+            result: result.map(models::JobResult::JobResultAdHocSubProcess),
+        };
+        let path = models::CompleteJobPathParams {
+            job_key: job.job_key.0.clone(),
+        };
+        let resp = server
+            .complete_job_impl(&path, &Some(body))
+            .await
+            .expect("complete_job_impl returns Ok");
+        assert!(
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
+            ),
+            "completing {} is 204, got {resp:?}",
+            job.element_id
+        );
+    }
+
+    /// An `adHocSubProcess` job result activating `ids`, with the given flags.
+    fn e2e_adhoc_result(
+        ids: &[&str],
+        completion_condition_fulfilled: bool,
+        cancel_remaining_instances: bool,
+    ) -> models::JobResultAdHocSubProcess {
+        models::JobResultAdHocSubProcess {
+            activate_elements: Some(
+                ids.iter()
+                    .map(|id| models::JobResultActivateElement {
+                        element_id: Some((*id).to_string()),
+                        variables: None,
+                    })
+                    .collect(),
+            ),
+            is_completion_condition_fulfilled: Some(completion_condition_fulfilled),
+            is_cancel_remaining_instances: Some(cancel_remaining_instances),
+            r_type: Some("adHocSubProcess".to_string()),
+        }
+    }
+
+    fn e2e_var(job: &models::ActivatedJobResult, name: &str) -> Option<serde_json::Value> {
+        job.variables
+            .get(name)
+            .map(|v| serde_json::to_value(v).expect("variable serializes"))
+    }
+
+    async fn e2e_deploy_and_start(server: &ServerImpl, cancel_attr: &str, cond: &str) {
+        let xml = ADHOC_E2E_BPMN
+            .replace("{CANCEL}", cancel_attr)
+            .replace("{COND}", cond);
+        server
+            .deploy_centralized(vec![("agent-e2e.bpmn".into(), xml)], "<default>".into())
+            .await
+            .expect("the ad-hoc e2e process deploys");
+        server
+            .create_for_stream(Some("agent-e2e".into()), None, Default::default())
+            .await
+            .expect("the instance is created and parks on the agent container");
+    }
+
+    /// #150: the full agentic loop through the REST job-worker surface — the
+    /// agent's `activateElements` result activates tools, the tools drain, the
+    /// agent job is re-emitted per turn carrying the collected output, and the
+    /// final turn completes the container, writing `outputCollection` to the
+    /// parent scope where the downstream task sees it.
+    #[tokio::test]
+    async fn adhoc_e2e_agent_loop_activates_drains_reemits_and_completes_with_output() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", "").await;
+
+        // Turn 1: the agent asks for both tools.
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "one agent job for the container");
+        assert_eq!(
+            e2e_var(&agents[0], "results"),
+            Some(serde_json::json!([])),
+            "the outputCollection is seeded empty"
+        );
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "no agent job while tools are in flight"
+        );
+
+        // Both tools activated as real jobs; drain them.
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1), "both tools minted a job");
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A"}), None).await;
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "the agent waits until every activated tool has drained"
+        );
+        e2e_complete(&server, &b[0], serde_json::json!({"result": "B"}), None).await;
+
+        // Turn 2: the agent job is re-emitted with both tool outputs collected.
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(
+            agents.len(),
+            1,
+            "the agent job re-emits after the tools drain"
+        );
+        let mut collected: Vec<String> = e2e_var(&agents[0], "results")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .expect("results is a list of strings");
+        collected.sort();
+        assert_eq!(collected, vec!["A".to_string(), "B".to_string()]);
+
+        // Turn 2 activates toolA once more, turn 3 then finishes the loop.
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        assert_eq!(a.len(), 1);
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A2"}), None).await;
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "a third agent turn is emitted");
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&[], true, false)),
+        )
+        .await;
+
+        // The container completed: the flow moved on to `after`, which sees the
+        // outputCollection written to the process scope.
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the container completed and the flow continued"
+        );
+        let mut collected: Vec<String> = e2e_var(&after[0], "results")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .expect("the outputCollection is visible downstream");
+        collected.sort();
+        assert_eq!(collected, vec!["A", "A2", "B"]);
+    }
+
+    /// Complete a job through REST and return whether it was accepted (204).
+    async fn e2e_try_complete(server: &ServerImpl, job: &models::ActivatedJobResult) -> bool {
+        let path = models::CompleteJobPathParams {
+            job_key: job.job_key.0.clone(),
+        };
+        matches!(
+            server
+                .complete_job_impl(&path, &None)
+                .await
+                .expect("complete_job_impl returns Ok"),
+            apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
+        )
+    }
+
+    /// #150: an agent result with `isCancelRemainingInstances` completes the
+    /// container at the turn boundary through the REST path, and the flow moves
+    /// on downstream carrying the (already collected) outputCollection.
+    #[tokio::test]
+    async fn adhoc_e2e_agent_cancel_remaining_instances_completes_the_container() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", "").await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A"}), None).await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "the agent turn re-emits");
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&[], false, true)),
+        )
+        .await;
+
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "cancelRemainingInstances completed the container"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A"]))
+        );
+    }
+
+    const E2E_DONE_CONDITION: &str =
+        "<bpmn:completionCondition>=done = true</bpmn:completionCondition>";
+
+    /// #150: a declared `<completionCondition>` with the default
+    /// `cancelRemainingInstances` (true) cancels the still-running tool at the
+    /// integration boundary: its job can no longer be completed, and the
+    /// container completes without another agent turn.
+    #[tokio::test]
+    async fn adhoc_e2e_completion_condition_cancels_remaining_in_flight_tools() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", E2E_DONE_CONDITION).await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1));
+        e2e_complete(
+            &server,
+            &a[0],
+            serde_json::json!({"result": "A", "done": true}),
+            None,
+        )
+        .await;
+
+        assert!(
+            !e2e_try_complete(&server, &b[0]).await,
+            "the in-flight toolB job was cancelled with the container"
+        );
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "no further agent turn after the condition is fulfilled"
+        );
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the container completed and the flow continued"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A"]))
+        );
+    }
+
+    /// #150: with `cancelRemainingInstances="false"` the fulfilled condition is
+    /// latched and the container defers: the in-flight tool still completes,
+    /// and both outputs are collected once it drains.
+    #[tokio::test]
+    async fn adhoc_e2e_completion_condition_defers_when_cancel_remaining_is_false() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(
+            &server,
+            r#" cancelRemainingInstances="false""#,
+            E2E_DONE_CONDITION,
+        )
+        .await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1));
+        e2e_complete(
+            &server,
+            &a[0],
+            serde_json::json!({"result": "A", "done": true}),
+            None,
+        )
+        .await;
+        assert!(
+            e2e_activate(&server, "e2e-after").await.is_empty(),
+            "the container defers while toolB is still running"
+        );
+        e2e_complete(&server, &b[0], serde_json::json!({"result": "B"}), None).await;
+
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the deferred container completed once toolB drained"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A", "B"]))
+        );
+    }
+
     /// Minimal agentic ad-hoc process for the gap-#3 server tests: an `agent`
     /// container (JOB_WORKER variant, job type `agent-worker`) holding two
     /// service-task tools `toolA`/`toolB`. Mirrors engine-core's
