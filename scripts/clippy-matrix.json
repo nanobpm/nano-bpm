@@ -253,10 +253,24 @@
       "trackedIn": 2387
     },
     {
+      "file": "server/crates/nano-server-net/src/security/chain.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the provider-chain decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2533
+    },
+    {
       "file": "engine-core/src/state/mod.rs",
       "pred": "kani",
       "count": 1,
       "reason": "gates the Kani proof harnesses (kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
+      "file": "server/crates/nano-server-net/src/security/authorizer_kernel.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the authorizer decision kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
     },
     {

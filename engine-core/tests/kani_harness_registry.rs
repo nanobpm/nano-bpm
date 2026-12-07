@@ -1,5 +1,7 @@
 //! Guard: every `#[kani::proof]` harness in `src/` must be registered in
-//! `formal/kani/check.sh`'s `ALL_HARNESSES`, or CI never runs it.
+//! `formal/kani/check.sh`'s `ALL_HARNESSES`, or CI never runs it. Scans
+//! `engine-core/src` and every `server/crates/*/src` (epic #2533 added the
+//! first harness outside engine-core).
 
 use std::{fs, path::Path};
 
@@ -35,6 +37,13 @@ fn every_kani_harness_is_registered_in_check_sh() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut harnesses = Vec::new();
     collect(&root.join("src"), &mut harnesses);
+    let crates = root.join("../server/crates");
+    for entry in fs::read_dir(&crates).unwrap_or_else(|e| panic!("{crates:?}: {e}")) {
+        let src = entry.unwrap_or_else(|e| panic!("{e}")).path().join("src");
+        if src.is_dir() {
+            collect(&src, &mut harnesses);
+        }
+    }
     assert!(
         !harnesses.is_empty(),
         "found no kani harnesses; scanner broken"

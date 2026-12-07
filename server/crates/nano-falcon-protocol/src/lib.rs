@@ -1674,6 +1674,65 @@ fn is_zero_attempt(v: &u64) -> bool {
 }
 
 impl ClientFrame {
+    /// The frame's correlation id, echoed on its `CommandResult`; `0` for an
+    /// uncorrelated frame. Exhaustive, so a new frame must declare whether it
+    /// is correlated (a rejection must keep the id or the caller times out).
+    pub fn corr(&self) -> u64 {
+        match self {
+            Self::CreateInstance { corr, .. } => *corr,
+            Self::CompleteJob { corr, .. } => *corr,
+            Self::FailJob { corr, .. } => *corr,
+            Self::ThrowError { corr, .. } => *corr,
+            Self::AwaitInstance { corr, .. } => *corr,
+            Self::Deploy { corr, .. } => *corr,
+            Self::InstallDeployment { corr, .. } => *corr,
+            Self::InstallDeploymentIntoPartition { corr, .. } => *corr,
+            Self::PublishMessage { corr, .. } => *corr,
+            Self::BroadcastSignal { corr, .. } => *corr,
+            Self::CancelInstance { corr, .. } => *corr,
+            Self::SuspendInstance { corr, .. } => *corr,
+            Self::DeleteInstanceHistory { corr, .. } => *corr,
+            Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
+            Self::ListDefinitionInstances { corr, .. } => *corr,
+            Self::DeleteResource { corr, .. } => *corr,
+            Self::ResumeInstance { corr, .. } => *corr,
+            Self::MigrateInstance { corr, .. } => *corr,
+            Self::ModifyInstance { corr, .. } => *corr,
+            Self::RouteSubscription { corr, .. } => *corr,
+            Self::AwaitPendingOpens { corr, .. } => *corr,
+            Self::UpdateJobRetries { corr, .. } => *corr,
+            Self::UpdateJobTimeout { corr, .. } => *corr,
+            Self::UpdateJob { corr, .. } => *corr,
+            Self::ForwardAgentInstance { corr, .. } => *corr,
+            Self::ResolveIncident { corr, .. } => *corr,
+            Self::SetVariables { corr, .. } => *corr,
+            Self::ActivateJobs { corr, .. } => *corr,
+            Self::ForwardCreate { corr, .. } => *corr,
+            Self::GetByKey { corr, .. } => *corr,
+            Self::ForwardUserTask { corr, .. } => *corr,
+            Self::ForwardAdHocActivation { corr, .. } => *corr,
+            Self::Raft { corr, .. } => *corr,
+            Self::PromoteSync { corr, .. } => *corr,
+            Self::ApplyClusterVariable { corr, .. } => *corr,
+            Self::ApplyResourceDeletion { corr, .. } => *corr,
+            Self::ApplyResourceDeletionFence { corr, .. } => *corr,
+            Self::Subscribe { .. }
+            | Self::JobCredits { .. }
+            | Self::Heartbeat
+            | Self::LeaseDigest { .. }
+            | Self::RetirementDigest { .. }
+            | Self::RetirementWatermark { .. }
+            | Self::Promote { .. }
+            | Self::SetSlaMode { .. }
+            | Self::PressureReport { .. }
+            | Self::SolicitPromotions { .. }
+            | Self::RequestHandoff { .. }
+            | Self::HandoffAck { .. }
+            | Self::HandoffComplete { .. }
+            | Self::HandoffFailed { .. } => 0,
+        }
+    }
+
     /// Whether this frame belongs to the **public client protocol** (the surface
     /// documented in `docs/falcon.asyncapi.yaml`) and is therefore permitted on
     /// the client-facing `/falcon` channel.
@@ -1888,16 +1947,39 @@ pub fn server_frame_schema() -> Value {
     schemars::schema_for!(ServerFrame).to_value()
 }
 
-/// HTTP header a peer presents on the `/cluster` handshake to authenticate.
-pub const CLUSTER_SECRET_HEADER: &str = "x-nano-cluster-secret";
+/// HTTP header a peer presents on the `/cluster` handshake to authenticate
+/// (defined once in `nano_server_net::secret`).
+pub use nano_server_net::secret::CLUSTER_SECRET_HEADER;
 
-/// Reads the expected intra-cluster shared secret from the environment
-/// (`NANOBPMN_CLUSTER_SECRET`). An empty/absent value is `None`; a multi-node
-/// gateway then refuses to start (#2302), and a single node mounts no `/cluster`.
+/// The intra-cluster shared secrets (epic #2533 seam): the set installed by the
+/// gateway's config loader, else one secret from `NANOBPMN_CLUSTER_SECRET`.
+/// `None` when unconfigured; a multi-node gateway then refuses to start
+/// (#2302), and a single node mounts no `/cluster`.
+pub fn cluster_secrets() -> Option<std::sync::Arc<nano_server_net::secret::SharedClusterSecrets>> {
+    nano_server_net::secret::cluster_secrets()
+}
+
+/// The secret this node presents on the `/cluster` handshake (the current
+/// secret of [`cluster_secrets`]). An empty/absent value is `None`.
 pub fn cluster_secret_from_env() -> Option<String> {
-    std::env::var("NANOBPMN_CLUSTER_SECRET")
-        .ok()
+    cluster_secrets()
+        .map(|s| s.current_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod corr_tests {
+    use super::*;
+
+    #[test]
+    fn corr_reports_the_correlation_id_of_correlated_frames() {
+        let f: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "getByKey", "corr": 42, "kind": "incident", "key": 1
+        }))
+        .unwrap();
+        assert_eq!(f.corr(), 42);
+        assert_eq!(ClientFrame::Heartbeat.corr(), 0);
+    }
 }
 
 /// RUSTSEC-2026-0650 / RUSTSEC-2026-0649 (#2617): nesting a value under the

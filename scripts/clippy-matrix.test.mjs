@@ -322,6 +322,13 @@ test('unlintedCfg is an explicit, count-ratcheted allowlist (new sites and stale
   assert.match(gaps(fixture({ cargo: '', lib: '', entries: [{}], extra: allow(1) })).join('\n'), /no longer exists/);
 });
 
+test('RED: a duplicate unlintedCfg record (same file + pred) fails instead of silently overriding', () => {
+  const lib = '#[cfg(windows)]\nfn a() {}\n';
+  const rec = { file: 'demo/src/lib.rs', pred: 'windows', count: 1, reason: 'r' };
+  const extra = { unlintedCfg: [rec, { ...rec, reason: 'r2' }] };
+  assert.match(gaps(fixture({ cargo: '', lib, entries: [{}], extra })).join('\n'), /duplicate unlintedCfg demo\/src\/lib\.rs/);
+});
+
 test('RED: a crate whose [lints.clippy] does not deny unwrap_used/expect_used', () => {
   const root = fixture({ cargo: '', lib: '', entries: [{}] });
   writeFileSync(join(root, 'demo/Cargo.toml'), '[package]\nname = "demo"\n');
