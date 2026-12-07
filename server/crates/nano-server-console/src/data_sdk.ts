@@ -737,11 +737,14 @@ class SqliteDataSource implements DataSource {
 
   schema(): Promise<TableMeta[]> {
     // Exclude SQLite internals (`sqlite_%`) and Nano's own bookkeeping tables
-    // (`_nano_%`, e.g. the `_nano_migrations` ledger): neither is a user/domain
-    // table, so they must never surface in the domain model, DB Manager, or forms.
+    // (`_nano_%`, e.g. the `_nano_migrations` ledger) and the Urban runtime's
+    // (`_urban_%`, e.g. `_urban_migrations`, matching the toolkit gateway's
+    // exclusion — issue #2369): none is a user/domain table, so they must never
+    // surface in the domain model, DB Manager, or forms (editing a ledger could
+    // re-run migrations).
     const tables = this.#db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_nano\\_%' ESCAPE '\\' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_nano\\_%' ESCAPE '\\' AND name NOT LIKE '\\_urban\\_%' ESCAPE '\\' ORDER BY name",
       )
       .all() as Array<{ name: string }>;
     const out: TableMeta[] = [];

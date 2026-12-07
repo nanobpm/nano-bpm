@@ -526,6 +526,29 @@ test("openDataSource: SQLite roundtrip, tx, and schema", async () => {
   await remove(root);
 });
 
+test("schema() hides bookkeeping ledgers (_nano_, _urban_) but keeps lookalikes", async () => {
+  const root = await makeTempDir();
+  await writeTextFile(
+    `${root}/nano.app.json`,
+    JSON.stringify({
+      data: { default: "app", sources: { app: { driver: "sqlite", url: "file:./app.db" } } },
+    }),
+  );
+  const db = await openDataSource("app", { cwd: root });
+  // An existing Urban runtime migration ledger (issue #2369) and the console's
+  // own ledger must never surface as editable domain tables.
+  await db.exec("CREATE TABLE _urban_migrations(name TEXT PRIMARY KEY, applied_at TEXT)");
+  await db.exec("INSERT INTO _urban_migrations VALUES ('001_init.sql', 'x')");
+  await db.exec("CREATE TABLE _nano_migrations(name TEXT PRIMARY KEY, applied_at TEXT)");
+  await db.exec("CREATE TABLE orders(id INTEGER PRIMARY KEY)");
+  // `_` is a LIKE wildcard: a lookalike without the literal underscores stays.
+  await db.exec("CREATE TABLE xurbanxthing(id INTEGER PRIMARY KEY)");
+  const names = (await db.schema()).map((t) => t.name);
+  assertEquals(names, ["orders", "xurbanxthing"]);
+  db.close();
+  await remove(root);
+});
+
 test("schema() introspects foreign keys", async () => {
   const root = await makeTempDir();
   await writeTextFile(

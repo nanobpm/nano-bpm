@@ -3549,14 +3549,24 @@ fn publish_atomic_seq(
     // Exclusively create the temp file (`create_new` = O_CREAT|O_EXCL, which
     // never follows a pre-existing symlink), retrying on a name collision, and
     // only ever clean up a file this call created.
+    // Read the replaced file's permissions first: when one exists, the temp
+    // file is created owner-only (0600 on Unix) and narrowed/widened to those
+    // permissions *before* any content is written, so a private file's new
+    // contents are never readable by others, even transiently (a reader that
+    // opened a wider temp file could not be revoked). A brand-new file keeps
+    // the process's default create mode.
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let mut attempts = 0u32;
     let (tmp, mut file) = loop {
         let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), next_seq()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if existing_perms.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
@@ -3567,17 +3577,16 @@ fn publish_atomic_seq(
             Err(e) => return Err(e),
         }
     };
-    // Carry the replaced file's permissions over to the temp file, so the
-    // rename never widens access to a file the owner had made private.
-    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    // Carry the replaced file's permissions over before writing, so the rename
+    // never widens access to a file the owner had made private.
     let res = {
         use std::io::Write;
-        file.write_all(body)
-            .and_then(|()| match existing_perms {
-                Some(perms) => file.set_permissions(perms),
-                None => Ok(()),
-            })
-            .and_then(|()| file.sync_all())
+        match existing_perms {
+            Some(perms) => file.set_permissions(perms),
+            None => Ok(()),
+        }
+        .and_then(|()| file.write_all(body))
+        .and_then(|()| file.sync_all())
     };
     drop(file);
     let res = res.and_then(|()| std::fs::rename(&tmp, path));
@@ -16764,5 +16773,23 @@ mod publish_atomic_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// Permissions are applied to the temp file *before* its contents are
+    /// written (so private contents are never exposed through a wider temp
+    /// file); writing through the already-open handle must still succeed
+    /// when the replaced file is read-only.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_of_read_only_file_keeps_mode_and_writes_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("perms-ro");
+        let path = dir.path().join("package.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        publish_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
     }
 }
