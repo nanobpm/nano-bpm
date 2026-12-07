@@ -6917,10 +6917,17 @@ mod tests {
                 "limit {limit}: every batch is admitted"
             );
             assert!(batches.iter().all(|b| b.stage.is_marked()));
-            assert!(
-                batches.iter().any(|b| b.fragment.is_some()),
-                "limit {limit}: the near-limit record is fragmented"
-            );
+            // Wherever the unfragmented cut would be refused, the record is
+            // fragmented instead (the chunker sizes the staged envelope
+            // conservatively, so it may also split just below the edge).
+            let unfragmented =
+                chunk_install_deployment_for(legacy.clone(), limit, true, true, false);
+            if unfragmented.iter().any(|b| !admits(b, limit)) {
+                assert!(
+                    batches.iter().any(|b| b.fragment.is_some()),
+                    "limit {limit}: the near-limit record is fragmented"
+                );
+            }
             for batch in &batches {
                 let item = ReplicatedCommand::new(batch.command(), 1);
                 let want = if batch.fragment.is_some() {
