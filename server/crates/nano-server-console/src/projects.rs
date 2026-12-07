@@ -15547,10 +15547,6 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         }
     }
 
-    /// The chokepoint heals an already-scaffolded broken project on its next
-    /// build: a project with an SDK `node.json` but a depless `package.json`
-    /// (the exact #437 state on disk) gains the missing dep via
-    /// `ensure_project_sdk`, without clobbering the maker's other fields.
     /// #2369: materialising the SDK into a pinned directory deleted after it
     /// was resolved must fail `NotFound`, never recreate the project.
     #[test]
@@ -15563,6 +15559,10 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert!(!dir.exists(), "deleted project was recreated");
     }
 
+    /// The chokepoint heals an already-scaffolded broken project on its next
+    /// build: a project with an SDK `node.json` but a depless `package.json`
+    /// (the exact #437 state on disk) gains the missing dep via
+    /// `ensure_project_sdk`, without clobbering the maker's other fields.
     #[test]
     fn ensure_project_sdk_heals_a_depless_package_json() {
         let _g = lock();
