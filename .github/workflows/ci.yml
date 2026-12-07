@@ -130,6 +130,10 @@ jobs:
               # It also walks the local composite-action graph (site build
               # inputs), so an action-only change must run the guard too.
               - '.github/actions/**'
+              # ...and the engine-wasm Cargo path-dep graph: any crate manifest
+              # can add a path dep the site build compiles, so a manifest-only
+              # change must re-run the guard (it would otherwise skip it).
+              - '**/Cargo.toml'
               # The console SPA imports spec-app's committed `dist/` (the Urban
               # App manifest types), so a spec-app change can alter the console
               # typecheck surface — re-run the console job to validate against it.
