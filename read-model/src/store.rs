@@ -980,7 +980,10 @@ const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
 /// when this binary first opens the archive is protected from the GC.
 fn establish_correlation_gc_floor(archive: &Path) -> rusqlite::Result<()> {
     let mut conn = Connection::open(archive)?;
-    let tx = conn.transaction()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // IMMEDIATE: take the write lock up front so the read-then-write cannot
+    // fail a lock upgrade against a concurrent archive writer.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let set = tx
         .query_row(
             "SELECT 1 FROM meta WHERE k = ?1",
@@ -3319,8 +3322,12 @@ impl ReadStore {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(());
         };
+        // Hold `write_lock` through BOTH reconciliation and floor
+        // establishment: the adaptive pruners are already running, and an
+        // archive capture racing the floor transaction would fail it with
+        // `database is locked`, leaving GC disabled until the next boot.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             copy_correlations_to_archive(&conn, archive, false)?;
         }
@@ -17955,6 +17962,30 @@ mod element_instance_tests {
             .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
             .unwrap();
         assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_floor_survives_a_concurrent_archive_writer() {
+        // #2291 review: the floor transaction must wait out a concurrent
+        // archive writer instead of failing with `database is locked`.
+        let base = temp_base("2291-floor-concurrent-writer");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let mut other = rusqlite::Connection::open(&archive).unwrap();
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        holder.join().unwrap();
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
