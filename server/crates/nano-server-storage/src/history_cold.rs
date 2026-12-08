@@ -65,6 +65,11 @@ pub struct ColdBudget {
     pub max_retained_bytes: u64,
     /// Manifest batch entries indexed at most (and manifest lines read).
     pub max_manifest_entries: usize,
+    /// Longest single archived record line accepted (bytes, excluding the
+    /// newline). A longer line is rejected as a corrupt record and skipped
+    /// without ever being buffered, so one oversized line cannot exhaust
+    /// memory; it still counts against `max_records`.
+    pub max_record_bytes: usize,
     /// Wall-time limit for the whole read, manifest indexing included; checked
     /// before each manifest line, each decompressed chunk and each record.
     pub timeout: Duration,
@@ -78,6 +83,7 @@ impl Default for ColdBudget {
             max_records: 10_000,
             max_retained_bytes: 64 * 1024 * 1024,
             max_manifest_entries: 262_144,
+            max_record_bytes: MAX_RECORD_BYTES,
             timeout: Duration::from_secs(5),
         }
     }
@@ -547,7 +553,7 @@ fn read_segments(
         let mut over_retained = false;
         let report = read_segment_until(
             &path,
-            MAX_RECORD_BYTES,
+            budget.max_record_bytes.min(MAX_RECORD_BYTES),
             |lines| {
                 scanned = base.saturating_add(lines);
                 if started.elapsed() >= budget.timeout {
@@ -1185,6 +1191,32 @@ mod tests {
         assert_eq!(n, 0);
         assert_eq!(cov.truncated, Some(Truncation::Records));
         assert!(cov.corrupt_records <= 5, "{cov:?}");
+    }
+
+    #[test]
+    fn an_oversized_record_line_is_rejected_not_decoded() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let big = format!(
+            r#"{{"format":1,"instanceKey":7,"tables":{{"pad":[["{}"]]}}}}"#,
+            "x".repeat(4096)
+        );
+        a.append(&[record(5), big], 1_700_000_000_000).unwrap();
+        drop(a);
+        let mut keys = Vec::new();
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_record_bytes: 1024,
+                ..ColdBudget::default()
+            },
+            |rec, _| {
+                keys.push(rec.instance_key);
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(keys, vec![5], "the oversized record must not decode");
+        assert_eq!(cov.corrupt_records, 1, "{cov:?}");
     }
 
     #[test]

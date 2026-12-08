@@ -46,8 +46,9 @@ its archived copy decode identically (pinned by
 > returns hot rows with an `available: false` notice), so deleted history can
 > never come back from the archive. Turning it on by default is gated on
 > https://github.com/nanobpm/nano-bpm/issues/2715,
-> https://github.com/nanobpm/nano-bpm/issues/2716 and
-> https://github.com/nanobpm/nano-bpm/issues/2717.
+> https://github.com/nanobpm/nano-bpm/issues/2716,
+> https://github.com/nanobpm/nano-bpm/issues/2717 and
+> https://github.com/nanobpm/nano-bpm/issues/2734.
 
 - **Get by key**, `GET /console/api/instances/{key}`: when the hot read model
   misses, the manifests' key ranges pick the candidate segments, which are read
@@ -87,3 +88,4 @@ nothing. The archive format is unchanged.
 - Backfill deletion tombstones on the v31->v32 upgrade: https://github.com/nanobpm/nano-bpm/issues/2715
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
 - Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717
+- Hot/cold merge-order tests and a cold-read concurrency limit: https://github.com/nanobpm/nano-bpm/issues/2734
