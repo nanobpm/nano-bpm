@@ -66,10 +66,15 @@ test("an installed node_modules/.bin/tsc reports TypeScript 7", () => {
   // package is installed (CI runs this guard after `npm ci` in console and
   // engine-wasm/readmodel-types, the @typescript/typescript6 users), ask the
   // linked binary itself. Uninstalled packages are covered by the lockfile test.
+  // An installed compiler (node_modules/typescript) MUST have a working shim:
+  // a missing or broken one lets npm scripts fall back to a `tsc` on PATH.
+  const win = process.platform === "win32";
   for (const { dir } of tsPackages) {
-    const bin = join(root, dir, "node_modules", ".bin", "tsc");
-    if (!existsSync(bin)) continue;
-    const r = spawnSync(bin, ["--version"], { cwd: join(root, dir), encoding: "utf8" });
+    if (!existsSync(join(root, dir, "node_modules", "typescript"))) continue;
+    const bin = join(root, dir, "node_modules", ".bin", win ? "tsc.cmd" : "tsc");
+    assert.ok(existsSync(bin), `${dir}: typescript installed but ${bin} is missing`);
+    // Windows shims are batch files: run them through the shell.
+    const r = spawnSync(win ? `"${bin}"` : bin, ["--version"], { cwd: join(root, dir), encoding: "utf8", shell: win });
     assert.equal(r.status, 0, `${dir}: tsc --version failed: ${r.stderr}`);
     const v = /Version (\d+)/.exec(r.stdout)?.[1];
     assert.equal(Number(v), TS_MAJOR, `${dir}: linked tsc is ${r.stdout.trim()}`);
@@ -91,13 +96,32 @@ test("packages using @typescript/typescript6 keep `tsc` on TypeScript 7", () => 
   }
 });
 
-test("@types/node tracks engines.node", () => {
+// Node major bundled (via Electron) with a VS Code minor version. VS Code
+// extensions declare their runtime as `engines.vscode`, so their oldest Node is
+// the one shipped by the minimum supported VS Code. Extend when bumping it.
+const VSCODE_NODE_MAJOR = { "1.85": 18 };
+const nodeFloor = (path, pkg) => {
+  if (pkg.engines?.node) return major(pkg.engines.node);
+  const vscode = pkg.engines?.vscode;
+  if (!vscode) return null;
+  const minor = /(\d+\.\d+)/.exec(vscode)?.[1];
+  const node = VSCODE_NODE_MAJOR[minor];
+  assert.ok(node, `${path}: no Node major mapped for engines.vscode ${vscode}; add it to VSCODE_NODE_MAJOR`);
+  return node;
+};
+
+test("@types/node tracks the oldest supported Node runtime", () => {
+  let vscodeChecked = 0;
   for (const { path, pkg } of packages) {
     const types = deps(pkg)["@types/node"];
-    const engine = pkg.engines?.node;
-    if (!types || !engine) continue;
-    assert.equal(major(types), major(engine), `${path}: @types/node ${types} vs engines.node ${engine}`);
+    if (!types) continue;
+    const floor = nodeFloor(path, pkg);
+    if (floor === null) continue;
+    if (!pkg.engines?.node) vscodeChecked++;
+    assert.equal(major(types), floor, `${path}: @types/node ${types} vs oldest supported Node ${floor}`);
   }
+  // vscode-bpmn-debug declares engines.vscode: it must not drop out of the guard.
+  assert.ok(vscodeChecked >= 1, "no engines.vscode package checked");
 });
 
 test("ts6-api-hook resolves `typescript` to @typescript/typescript6", () => {
