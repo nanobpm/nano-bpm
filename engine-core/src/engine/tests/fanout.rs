@@ -636,3 +636,70 @@ fn continuation_chunks_inherit_the_operation_reference() {
     }
     assert!(chunks > 0, "the broadcast must actually chunk");
 }
+
+/// #2578 review: a snapshot taken MID-chain round-trips the pending
+/// continuation (cursor, watermark, operation reference) through serde, and
+/// the restored engine finishes the chain exactly as the original does.
+#[cfg(feature = "serde")]
+#[test]
+fn mid_chain_snapshot_round_trips_and_resumes() {
+    const OP: i64 = 99;
+    let signal = |engine: &mut Engine| {
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        for _ in 0..7 {
+            engine
+                .apply_command(Command::create_instance("await-signal"))
+                .unwrap();
+        }
+        engine
+            .apply_command_records_at(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                0,
+                Some(OP),
+            )
+            .unwrap();
+    };
+    let cancel = |engine: &mut Engine| {
+        let (inst, _) = mi_instance(engine, 8);
+        engine
+            .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+            .unwrap();
+    };
+    for start in [signal as fn(&mut Engine), cancel] {
+        let mut original = Engine::new();
+        original.set_fanout_cap(CAP);
+        start(&mut original);
+        // Advance one continuation chunk so the cursor has moved.
+        let key = original.pending_fanout_keys()[0];
+        original
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(!original.state().pending_fanouts.is_empty(), "mid-chain");
+        let json = serde_json::to_string(&original.snapshot()).unwrap();
+        let mut restored = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        restored.set_fanout_cap(CAP);
+        assert_eq!(
+            restored.state().pending_fanouts,
+            original.state().pending_fanouts
+        );
+        while let Some(key) = original.pending_fanout_keys().first().copied() {
+            assert_eq!(restored.pending_fanout_keys().first().copied(), Some(key));
+            let a = original
+                .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+                .unwrap();
+            let b = restored
+                .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+                .unwrap();
+            assert_eq!(a, b);
+            assert!(b.iter().all(|r| r.operation_reference == Some(OP)));
+        }
+        assert!(restored.pending_fanout_keys().is_empty());
+        assert_eq!(restored.state().instances, original.state().instances);
+    }
+}

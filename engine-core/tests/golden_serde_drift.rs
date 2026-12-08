@@ -1177,6 +1177,11 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
 /// cannot yet produce (#1374): the modify / migrate behaviour that populates
 /// them lands in later slices, but the persisted shape is pinned here, once,
 /// with every new field non-default.
+/// Decodes a #2578 fan-out continuation witness from its wire form.
+fn fanout_witness(json: &str) -> Event {
+    serde_json::from_str(json).expect("fan-out continuation witness decodes")
+}
+
 fn build_event_witnesses() -> Vec<Event> {
     let mut vars = BTreeMap::new();
     vars.insert("x".to_string(), Value::Int(1));
@@ -1497,6 +1502,20 @@ fn build_event_witnesses() -> Vec<Event> {
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in
         // the same command that selects them, so the frame is pinned here.
+        // #2578 chunked fan-out continuation frames: the executed corpus
+        // never exceeds the fan-out cap, so both kinds are pinned here. The
+        // continuation payload type is not re-exported, so the witnesses are
+        // decoded from their wire form (which the golden then pins).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":40,"continuation":{"SignalBroadcast":{"signal_key":40,"signal_name":"go","variables":{},"watermark":48,"cursor":44,"operation_reference":7}}}}"#,
+        ),
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":41,"continuation":{"CancelInstance":{"instance_key":41,"operation_reference":null}}}}"#,
+        ),
+        Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 40,
+        },
         Event::GatewayRouteSelected {
             instance_key: 1,
             element_instance_key: 2,

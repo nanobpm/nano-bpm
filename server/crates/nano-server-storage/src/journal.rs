@@ -4358,14 +4358,22 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
+        let records = self.engine.apply_command_records_stamped_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+        )?;
+        // #2578 review: persist the EFFECTIVE reference the engine stamped,
+        // not the caller's argument — a tick-proposed `ContinueFanout` chunk
+        // passes `None` but runs under its originating command's reference.
+        // `stamp_all` stamps one value on every record, so the first record's
+        // is the batch's; an eventless batch persists nothing.
+        let operation_reference = records
+            .first()
+            .map_or(operation_reference, |record| record.operation_reference);
         let events = Arc::new(
-            self.engine
-                .apply_command_records_stamped_at(
-                    command,
-                    now,
-                    operation_reference,
-                    terminal_deadlines,
-                )?
+            records
                 .into_iter()
                 .map(|record| record.event)
                 .collect::<Vec<_>>(),
@@ -14309,6 +14317,87 @@ mod tests {
         assert_eq!(j.engine().cluster_variables(), &before);
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2578 review: a tick-proposed `ContinueFanout` chunk carries no caller
+    /// reference, yet its persisted records must carry the originating
+    /// command's — in both the standalone and the Raft-buffered path.
+    #[test]
+    fn continuation_chunks_persist_the_originating_operation_reference() {
+        for raft in [false, true] {
+            let dir = temp_dir_1556(if raft {
+                "fanout-ref-raft"
+            } else {
+                "fanout-ref"
+            });
+            {
+                let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+                j.set_fanout_cap(1);
+                let model = ProcessBuilder::new("sigwait")
+                    .start_event("s")
+                    .signal_intermediate_catch_event("sig", "go")
+                    .end_event("e")
+                    .connect("s", "sig")
+                    .connect("sig", "e")
+                    .build()
+                    .unwrap();
+                let (_, c) = j
+                    .apply_command_ref_at(Command::DeployProcess(model), 1, None)
+                    .unwrap();
+                c.blocking_wait();
+                for t in 0..3 {
+                    let (_, c) = j
+                        .apply_command_ref_at(Command::create_instance("sigwait"), 2 + t, None)
+                        .unwrap();
+                    c.blocking_wait();
+                }
+                let (_, c) = j
+                    .apply_command_ref_at(
+                        Command::BroadcastSignal {
+                            signal_name: "go".into(),
+                            variables: BTreeMap::new(),
+                            signal_key: None,
+                        },
+                        10,
+                        Some(77),
+                    )
+                    .unwrap();
+                c.blocking_wait();
+                let mut chunk_events = 0;
+                let mut index = 100;
+                while let Some(key) = j.engine.pending_fanout_keys().first().copied() {
+                    if raft {
+                        j.begin_raft_entry();
+                    }
+                    let (events, c) = j
+                        .apply_command_ref_at(Command::ContinueFanout { key }, 11, None)
+                        .unwrap();
+                    chunk_events += events.len();
+                    let c = if raft {
+                        index += 1;
+                        j.commit_raft_entry(index, format!("s{index}")).unwrap().1
+                    } else {
+                        c
+                    };
+                    c.blocking_wait();
+                }
+                assert!(chunk_events > 0, "the broadcast must have been chunked");
+            }
+            let records = segment_records_1556(&dir);
+            let signal_at = records
+                .iter()
+                .position(|r| r.operation_reference == Some(77))
+                .expect("the broadcast is stamped");
+            let tail: Vec<_> = records[signal_at..]
+                .iter()
+                .filter(|r| !matches!(r.event, Event::RaftEntryApplied { .. }))
+                .collect();
+            assert!(
+                tail.iter().all(|r| r.operation_reference == Some(77)),
+                "every continuation record carries the originating reference: {tail:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2447 review: a non-Raft multi-event command batch is ONE atomic frame on
