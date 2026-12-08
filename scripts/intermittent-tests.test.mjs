@@ -25,6 +25,7 @@ import {
   planUpsert,
   trackedName,
   gatePrNumbers,
+  isMergifyBatch,
   planGate,
   runGate,
 } from "./intermittent-tests.mjs";
@@ -459,10 +460,18 @@ test("parseJunit: Maven Surefire failures map to their Java source; CI uploads t
 
 const NOW = Date.parse("2026-12-10T12:00:00Z");
 const daysAgo = (d) => new Date(NOW - d * 86400000).toISOString();
-const gateIo = (issues, closing = {}, bodies = {}) => ({
+const gateIo = (issues, closing = {}, metas = {}) => ({
   openIssues: () => issues,
-  prBody: (_r, n) => bodies[n] ?? "",
+  prMeta: (_r, n) => metas[n] ?? null,
   closingIssues: (_r, n) => closing[n] ?? [],
+});
+const mergifyMeta = (over = {}) => ({
+  body: MERGIFY_BODY,
+  authorLogin: "mergify[bot]",
+  authorType: "Bot",
+  headRepo: "o/r",
+  headRef: "mergify/merge-queue/abc",
+  ...over,
 });
 
 test("gate: no overdue intermittent-test issue passes", () => {
@@ -519,23 +528,45 @@ const MERGIFY_BODY = [
 
 test("gate: the exemption follows a fix PR into the merge queue (native and Mergify batch)", () => {
   const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
-  const native = runGate({ repo: "o/r", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
+  const native = runGate({ repo: "o/r", event: "merge_group", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
   assert.equal(native.plan.ok, true);
   const mergify = runGate({
     repo: "o/r",
     pr: 99,
+    event: "pull_request",
     headRef: "mergify/merge-queue/abc",
     now: NOW,
-    io: gateIo(issues, { 42: [7] }, { 99: MERGIFY_BODY }),
+    io: gateIo(issues, { 42: [7] }, { 99: mergifyMeta() }),
   });
   assert.equal(mergify.plan.ok, true);
   // Only the structured metadata names members: a `#N` in a queued PR's title is not one.
-  assert.deepEqual(gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: MERGIFY_BODY }).sort(), [42, 43, 99]);
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta() }).sort(), [42, 43, 99]);
   // Missing or empty metadata fails closed.
-  assert.throws(() => gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: "batch #42" }), /failing closed/);
-  assert.throws(() => gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: "pull_requests: []\n" }), /failing closed/);
+  assert.throws(() => gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta({ body: "batch #42" }) }), /failing closed/);
+  assert.throws(() => gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta({ body: "pull_requests: []\n" }) }), /failing closed/);
   // An ordinary PR merely mentioning #42 in its body gets no exemption.
-  assert.deepEqual(gatePrNumbers({ pr: 5, headRef: "feat/x", body: "see #42" }), [5]);
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", pr: 5, headRef: "feat/x", meta: null }), [5]);
+});
+
+test("gate: an ordinary PR cannot spoof a merge-queue exemption via its branch name or body", () => {
+  const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
+  // Native prefix on an ordinary pull_request event: the ref is user-controlled.
+  const spoofNative = runGate({ repo: "o/r", pr: 5, event: "pull_request", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(spoofNative.plan.ok, false);
+  // Native ref without the merge_group event (e.g. no PR number, other event) is not trusted either.
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", event: "push", headRef: "gh-readonly-queue/main/pr-42-0123abcd" }), []);
+  // Mergify prefix + forged metadata body, but authored by a human.
+  for (const over of [
+    { authorLogin: "mallory", authorType: "User" },
+    { authorLogin: "mergify[bot]", authorType: "User" },
+    { headRepo: "mallory/r" },
+    { headRef: "feat/x" },
+  ]) {
+    const r = runGate({ repo: "o/r", pr: 5, event: "pull_request", headRef: "mergify/merge-queue/x", now: NOW, io: gateIo(issues, { 42: [7] }, { 5: mergifyMeta(over) }) });
+    assert.equal(r.plan.ok, false, JSON.stringify(over));
+    assert.equal(isMergifyBatch("o/r", mergifyMeta(over)), false);
+  }
+  assert.equal(isMergifyBatch("o/r", null), false);
 });
 
 test("gate: an unreadable issue list fails closed, never a silent pass", () => {

@@ -33,7 +33,7 @@
 //   node scripts/intermittent-tests.mjs run --repo OWNER/NAME --run-id ID [--drain-days N] [--dry-run]
 //   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since YYYY-MM-DD [--workflow NAME] [--dry-run]
 //   node scripts/intermittent-tests.mjs list --repo OWNER/NAME
-//   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--head-ref REF] [--max-age-days 3]
+//   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -707,16 +707,41 @@ export function mergifyBatchMembers(body) {
   return nums;
 }
 
-export function gatePrNumbers({ pr, headRef, body }) {
+const MERGIFY_REF = /^(?:refs\/heads\/)?mergify\/merge-queue\//;
+const MERGIFY_BOT = "mergify[bot]";
+
+/**
+ * Exempting PR numbers. Branch names are user-controlled, so a ref alone is
+ * never trusted:
+ * - native queue: only on a genuine `merge_group` event (no PR number);
+ * - Mergify batch: only when `meta` (the PR as read from the GitHub API, not
+ *   from CI inputs) is authored by the Mergify bot, from a branch in `repo`
+ *   itself, on a `mergify/merge-queue/*` ref. An ordinary PR spoofing either
+ *   prefix gets only its own exemptions.
+ */
+export function gatePrNumbers({ repo, pr, event, headRef, meta }) {
   const out = new Set();
   if (pr) out.add(Number(pr));
-  const native = String(headRef ?? "").match(/^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]+$/);
-  if (native) out.add(Number(native[1]));
-  if (/^(?:refs\/heads\/)?mergify\/merge-queue\//.test(String(headRef ?? ""))) {
-    for (const n of mergifyBatchMembers(body)) out.add(n);
+  if (event === "merge_group" && !pr) {
+    const native = String(headRef ?? "").match(/^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]+$/);
+    if (native) out.add(Number(native[1]));
+  }
+  if (pr && isMergifyBatch(repo, meta)) {
+    for (const n of mergifyBatchMembers(meta.body)) out.add(n);
   }
   out.delete(0);
   return [...out].filter(Number.isInteger);
+}
+
+/** True only for a PR the API reports as Mergify's own same-repo batch draft. */
+export function isMergifyBatch(repo, meta) {
+  if (!meta) return false;
+  return (
+    meta.authorLogin === MERGIFY_BOT &&
+    meta.authorType === "Bot" &&
+    String(meta.headRepo ?? "").toLowerCase() === String(repo ?? "").toLowerCase() &&
+    MERGIFY_REF.test(String(meta.headRef ?? ""))
+  );
 }
 
 const CLOSING_QUERY =
@@ -731,12 +756,15 @@ function closingIssues(repo, pr) {
 
 /**
  * Run the gate. Every read is fatal on error (fail closed). `io` is injectable
- * for tests: { openIssues(repo), prBody(repo, pr), closingIssues(repo, pr) }.
+ * for tests: { openIssues(repo), prMeta(repo, pr), closingIssues(repo, pr) }.
  */
-export function runGate({ repo, pr, headRef, maxAgeDays = GATE_MAX_AGE_DAYS, now = Date.now(), io = null }) {
+export function runGate({ repo, pr, event, headRef, maxAgeDays = GATE_MAX_AGE_DAYS, now = Date.now(), io = null }) {
   const x = io ?? {
     openIssues: (r) => ghJson(["issue", "list", "-R", r, "--label", LABEL, "--state", "open", "--limit", "1000", "--json", "number,title,createdAt"]),
-    prBody: (r, n) => ghJson(["pr", "view", String(n), "-R", r, "--json", "body"]).body,
+    prMeta: (r, n) => {
+      const p = ghJson(["api", `repos/${r}/pulls/${n}`]);
+      return { body: p.body ?? "", authorLogin: p.user?.login, authorType: p.user?.type, headRepo: p.head?.repo?.full_name, headRef: p.head?.ref };
+    },
     closingIssues,
   };
   let issues;
@@ -745,8 +773,10 @@ export function runGate({ repo, pr, headRef, maxAgeDays = GATE_MAX_AGE_DAYS, now
   } catch (e) {
     throw new Error(`gate: cannot read the open ${LABEL} issues of ${repo}; failing closed: ${String(e?.stderr || e?.message || e)}`);
   }
-  const body = pr && /^(?:refs\/heads\/)?mergify\/merge-queue\//.test(String(headRef ?? "")) ? x.prBody(repo, pr) : "";
-  const exempt = gatePrNumbers({ pr, headRef, body }).flatMap((n) => x.closingIssues(repo, n));
+  // Only a PR whose CI-supplied ref claims a Mergify batch needs the API read;
+  // the claim itself is then authenticated from the API response.
+  const meta = pr && MERGIFY_REF.test(String(headRef ?? "")) ? x.prMeta(repo, pr) : null;
+  const exempt = gatePrNumbers({ repo, pr, event, headRef, meta }).flatMap((n) => x.closingIssues(repo, n));
   const plan = planGate({ issues, now, maxAgeDays, exempt });
   return { plan, report: gateReport(repo, plan, maxAgeDays) };
 }
@@ -801,7 +831,7 @@ function main(argv) {
   } else if (o.cmd === "gate") {
     const maxAgeDays = o.maxAgeDays === undefined ? GATE_MAX_AGE_DAYS : Number(o.maxAgeDays);
     const pr = o.pr ? Number(o.pr) : null;
-    const { plan, report } = runGate({ repo: o.repo, pr, headRef: o.headRef, maxAgeDays });
+    const { plan, report } = runGate({ repo: o.repo, pr, event: o.event, headRef: o.headRef, maxAgeDays });
     console.log(report);
     if (!plan.ok) {
       for (const d of plan.overdue) console.error(`::error::intermittent-test issue https://github.com/${o.repo}/issues/${d.number} is older than ${maxAgeDays} days: fix the test or the code, do not retry`);

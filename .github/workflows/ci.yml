@@ -346,8 +346,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref || github.event.merge_group.head_ref }}
-        run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --head-ref "$HEAD_REF" --max-age-days 3
+        run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3
 
   fmt:
     name: rustfmt (pinned nightly)
