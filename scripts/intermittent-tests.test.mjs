@@ -933,3 +933,38 @@ test("an independent cargo compile/test failure alongside nextest failures is re
   for (let i = 0; i < lines.length; i++) if (/error|tests::u/.test(lines[i])) assert.equal(mask[i], false, lines[i]);
   assert.doesNotMatch(failureExcerpt(log, found[0], found), /E0308|tests::u/);
 });
+
+test("a cargo failure's excerpt never reads a same-named nextest block of another job (#2680)", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin round_trip",
+    "nextest\tTest\tthread 'round_trip' panicked at crate-a/src/changed.rs:1:1",
+    "cargo\tTest\ttest round_trip ... FAILED",
+    "cargo\tTest\tthread 'round_trip' panicked at crate-b/src/b.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  const cargo = found.find((t) => t.framework === "cargo");
+  assert.ok(cargo);
+  const excerpt = failureExcerpt(log, cargo, found);
+  assert.doesNotMatch(excerpt, /changed\.rs/);
+  assert.equal(classify(cargo, ["crate-a/src/changed.rs"], { excerpt }).intermittent, true);
+});
+
+test("a node:test excerpt matches the whole reported name, not a prefix of another (#2680)", () => {
+  const log = ["\u2716 guard (1.2ms)", "  boom in a.mjs", "\u2716 guard extra (1.0ms)", "  see scripts/changed.mjs"].join("\n");
+  const g = { name: "guard", framework: "node" };
+  const gx = { name: "guard extra", framework: "node" };
+  assert.doesNotMatch(failureExcerpt(log, g, [g, gx]), /changed\.mjs/);
+  assert.match(failureExcerpt(log, gx, [g, gx]), /changed\.mjs/);
+});
+
+test("classify: an inferred cargo integration-test file ties to its crate manifest (#2680)", () => {
+  const log = [
+    "thread 'upgrades' (1) panicked at tests/upgrade_e2e.rs:10:9:",
+    "test upgrades ... FAILED",
+  ].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  const repoFiles = ["server/Cargo.toml", "server/tests/upgrade_e2e.rs"];
+  assert.equal(classify(t, ["server/Cargo.toml"], { excerpt, repoFiles }).intermittent, false);
+  assert.equal(classify(t, ["other/Cargo.toml"], { excerpt, repoFiles }).intermittent, true);
+});

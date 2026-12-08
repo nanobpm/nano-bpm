@@ -456,7 +456,9 @@ export function failureExcerpt(log, t, others = []) {
     if (others.some((o) => o !== t && o.name !== t.name && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
   }
   const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
-  const mask = t.framework === "nextest" ? nextestBlockMask(log) : null;
+  // nextest's own diagnostic blocks belong to nextest failures: a cargo
+  // failure of the same name in another job must never read them.
+  const mask = t.framework === "nextest" || t.framework === "cargo" ? nextestBlockMask(log) : null;
   const out = [];
   const leaf = String(t.name).split(" > ").pop();
   const isStart =
@@ -464,7 +466,12 @@ export function failureExcerpt(log, t, others = []) {
       ? (l) => NEXTEST_START.test(l) && l.trimEnd().endsWith(` ${t.binary} ${t.test}`)
       : t.framework === "cargo"
         ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. FAILED)\s*$/.test(l) && l.includes(` ${t.test} `)
-        : (l) => /^\s*(?:\u2716|not ok \d+ -) /.test(l) && l.includes(leaf);
+        : (l) => {
+            // The whole reported name, as the reporter prints it: `guard` must
+            // not own the block of `guard extra`.
+            const m = l.match(/^\s*(?:\u2716|not ok \d+ -) (.*?)(?: \([\d.]+m?s\))?(?:\s+#\s+(?:SKIP|TODO).*)?\s*$/);
+            return m !== null && m[1] === leaf;
+          };
   const isEnd =
     t.framework === "nextest"
       ? NEXTEST_END
@@ -476,6 +483,7 @@ export function failureExcerpt(log, t, others = []) {
   // match would cross-attribute same-named tests of different binaries.
   const fn = t.framework === "cargo" && t.test ? t.test.split("::").pop() : null;
   for (let i = 0; i < lines.length; i++) {
+    if (t.framework === "cargo" && mask[i]) continue;
     if (fn && lines[i].includes(`thread '${fn}'`) && lines[i].includes("panicked at")) {
       out.push(...lines.slice(i, i + 4));
       continue;
@@ -487,7 +495,7 @@ export function failureExcerpt(log, t, others = []) {
       for (let j = i + 1; j < lines.length && mask[j]; j++) out.push(lines[j]);
       continue;
     }
-    for (let j = i + 1; j < lines.length && !isEnd(lines[j]); j++) out.push(lines[j]);
+    for (let j = i + 1; j < lines.length && !isEnd(lines[j]) && !(mask && mask[j]); j++) out.push(lines[j]);
   }
   return out.join("\n");
 }
@@ -537,14 +545,16 @@ export function testSourcePath(t, repoFiles) {
  */
 export function classify(t, changedFiles, ctx = {}) {
   if (!Array.isArray(changedFiles)) throw new Error("classify: the change's changed files are unknown; refusing to classify without evidence");
-  const tied = classifyByContext(t, changedFiles, ctx);
-  if (tied) return { intermittent: false, reason: tied };
   // Plain `cargo test` output names no target. A panic inside `tests/<x>.rs`
   // shows an integration test, which no crate root holds: without this, a
   // PR-scoped harness (upgrade_e2e runs only on PRs touching main.rs) could
   // never surface a real intermittent failure once the whole PR diff is used.
   const panic = t.framework === "cargo" && !t.binary && !t.file ? (ctx.excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
-  return classifyByName(panic ? { ...t, file: panic[1], integration: true } : t, changedFiles);
+  // Inferred before both classifiers, so the manifest tie sees the file too.
+  const u = panic ? { ...t, file: panic[1], integration: true } : t;
+  const tied = classifyByContext(u, changedFiles, ctx);
+  if (tied) return { intermittent: false, reason: tied };
+  return classifyByName(u, changedFiles);
 }
 
 /**
