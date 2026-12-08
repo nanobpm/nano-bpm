@@ -4811,16 +4811,19 @@ impl ReadStore {
         let mut deleted = 0usize;
         // Bounded lock holds (#2291 review): `limit` bounds instance KEYS, not
         // rows, and one instance can own arbitrarily many correlation rows. So
-        // each critical section deletes at most
-        // `CORRELATION_GC_ROWS_PER_LOCK` rows and then releases write_lock +
+        // each critical section examines at most
+        // `CORRELATION_GC_ROWS_PER_LOCK` rows (vetoed or not, via a rowid
+        // cursor) and then releases write_lock +
         // conn, letting projection and queries interleave between chunks.
         for k in &orphans {
+            let mut cursor: i64 = i64::MIN;
             loop {
-                let n = self.gc_correlation_chunk(archive, *k)?;
+                let (n, examined, last) = self.gc_correlation_chunk(archive, *k, cursor)?;
                 deleted = deleted.saturating_add(n);
-                if n < CORRELATION_GC_ROWS_PER_LOCK {
+                if examined < CORRELATION_GC_ROWS_PER_LOCK {
                     break;
                 }
+                cursor = last;
             }
         }
         Ok(CorrelationGcPage {
@@ -4830,26 +4833,50 @@ impl ReadStore {
         })
     }
 
-    /// Deletes at most [`CORRELATION_GC_ROWS_PER_LOCK`] orphaned archived
-    /// correlation rows of instance `key` in one short write-locked
-    /// transaction; returns how many it deleted (#2291).
-    fn gc_correlation_chunk(&self, archive: &Path, key: i64) -> rusqlite::Result<usize> {
+    /// Examines at most [`CORRELATION_GC_ROWS_PER_LOCK`] archived correlation
+    /// rows of instance `key` with `rowid > after`, and deletes those with no
+    /// live copy, in one short write-locked transaction (#2291). The bound is
+    /// on rows *examined*, not deleted, so rows vetoed by a live copy cannot
+    /// make one lock hold rescan an unbounded retained prefix: the caller
+    /// advances a rowid cursor past every examined row. Returns
+    /// `(deleted, examined, last_examined_rowid)`.
+    fn gc_correlation_chunk(
+        &self,
+        archive: &Path,
+        key: i64,
+        after: i64,
+    ) -> rusqlite::Result<(usize, usize, i64)> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         attach_archive(&conn, archive)?;
-        let result = (|| -> rusqlite::Result<usize> {
+        let result = (|| -> rusqlite::Result<(usize, usize, i64)> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            let r = conn.execute(
-                "DELETE FROM terminal_archive.correlated_message_subscriptions \
-                 WHERE rowid IN ( \
-                   SELECT a.rowid FROM terminal_archive.correlated_message_subscriptions AS a \
-                   WHERE a.instance_key = ?1 AND NOT EXISTS ( \
-                     SELECT 1 FROM main.correlated_message_subscriptions m \
-                     WHERE m.message_key = a.message_key \
-                       AND m.subscription_key = a.subscription_key) \
-                   LIMIT ?2)",
-                params![key, CORRELATION_GC_ROWS_PER_LOCK as i64],
-            );
+            let r = (|| -> rusqlite::Result<(usize, usize, i64)> {
+                let page: Vec<i64> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid FROM terminal_archive.correlated_message_subscriptions \
+                         WHERE instance_key = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![key, after, CORRELATION_GC_ROWS_PER_LOCK as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    rows.collect::<rusqlite::Result<Vec<i64>>>()?
+                };
+                let Some(&last) = page.last() else {
+                    return Ok((0, 0, after));
+                };
+                let n = conn.execute(
+                    "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
+                     WHERE a.instance_key = ?1 AND a.rowid > ?2 AND a.rowid <= ?3 \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM main.correlated_message_subscriptions m \
+                         WHERE m.message_key = a.message_key \
+                           AND m.subscription_key = a.subscription_key)",
+                    params![key, after, last],
+                )?;
+                Ok((n, page.len(), last))
+            })();
             commit_or_rollback(&conn, r)
         })();
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
@@ -17986,6 +18013,70 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!((page.scanned, page.deleted as i64), (1, extra + 1));
         assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_chunk_bounds_rows_examined_not_rows_deleted() {
+        // #2291 review: rows vetoed by a live copy must still count against
+        // the per-lock bound and be skipped by the rowid cursor, so a large
+        // retained prefix is never rescanned under one lock hold and the
+        // orphans after it are still collected.
+        let base = temp_base("2291-veto-prefix");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_007, 67);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let chunk = super::CORRELATION_GC_ROWS_PER_LOCK as i64;
+        let archive = shard.archive_path.clone().unwrap();
+        let ac = rusqlite::Connection::open(&archive).unwrap();
+        // A vetoed prefix: 2*chunk archived rows the live store also holds.
+        ac.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO correlated_message_subscriptions \
+             SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
+               c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+               c.correlation_key, c.correlation_time_ms, c.partition_id \
+             FROM correlated_message_subscriptions c, n",
+            rusqlite::params![2 * chunk],
+        )
+        .unwrap();
+        {
+            let conn = shard.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO main.correlated_message_subscriptions \
+                 SELECT * FROM terminal_archive.correlated_message_subscriptions",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+        }
+        // Then 5 orphans (no live copy) after the prefix.
+        ac.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) \
+             INSERT INTO correlated_message_subscriptions \
+             SELECT c.business_id, c.message_key + 1000000 + n.i, c.subscription_key + 1000000 + n.i, \
+               c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+               c.correlation_key, c.correlation_time_ms, c.partition_id \
+             FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
+            [],
+        )
+        .unwrap();
+        drop(ac);
+        let total = 2 * chunk + 1 + 5;
+        assert_eq!(archived_sub_keys(&shard).len() as i64, total);
+        let (n, examined, _) = shard
+            .gc_correlation_chunk(&archive, INST as i64, i64::MIN)
+            .unwrap();
+        assert_eq!((n, examined as i64), (0, chunk));
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 5));
+        assert_eq!(archived_sub_keys(&shard).len() as i64, 2 * chunk + 1);
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
