@@ -4929,11 +4929,9 @@ impl ReadStore {
     pub fn instance_variables(&self, instance_key: Key) -> Vec<VariableRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                &format!(
-                    "SELECT {VARIABLE_COLS} FROM variables WHERE instance_key = ?1 ORDER BY name"
-                ),
-            )
+            .prepare(&format!(
+                "SELECT {VARIABLE_COLS} FROM variables WHERE instance_key = ?1 ORDER BY name"
+            ))
             .or_corrupt("prepare instance variables");
         let rows = stmt
             .query_map(params![instance_key as i64], map_variable)

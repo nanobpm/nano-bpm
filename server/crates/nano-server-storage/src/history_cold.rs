@@ -19,7 +19,7 @@
 //! notice: partial results are never presented as complete. Cold rows are
 //! never written back into the hot read model.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -28,6 +28,19 @@ use std::time::{Duration, Instant};
 use nanobpmn_read_model::ArchivedInstance;
 
 use crate::history_archive::{MAX_RECORD_BYTES, read_segment_until};
+
+/// Whether this node can read the history archive itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ColdSource {
+    /// No archive is configured (retention off, or drop without archive).
+    #[default]
+    Off,
+    /// A local or mounted archive directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`).
+    Dir(std::path::PathBuf),
+    /// An archive exists but this node cannot read it (e.g. it is held by
+    /// nano-exporter); the string says where it is, for the notice.
+    Unreadable(String),
+}
 
 /// Per-request limits on a cold read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +157,9 @@ struct Segment {
 
 impl Segment {
     fn covers(&self, key: u64) -> bool {
-        self.batches.iter().any(|&(lo, hi, _)| lo <= key && key <= hi)
+        self.batches
+            .iter()
+            .any(|&(lo, hi, _)| lo <= key && key <= hi)
     }
     fn first_ms(&self) -> u64 {
         self.batches.iter().map(|b| b.2).min().unwrap_or(0)
@@ -419,7 +434,7 @@ pub fn scan(
 ) -> Coverage {
     let mut coverage = Coverage::default();
     let segments = load_segments(dir, &mut coverage);
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
     read_segments(dir, &segments, budget, &mut coverage, |rec, seg| {
         if !seen.insert(rec.instance_key) {
             return ControlFlow::Continue(());
@@ -477,11 +492,13 @@ mod tests {
     /// Two partitions, three batches on three days (three segments).
     fn seeded(dir: &Path) {
         let mut a = DirArchive::open(dir, 1, 1 << 20).unwrap();
-        a.append(&[record(10), record(11)], 1_700_000_000_000).unwrap();
+        a.append(&[record(10), record(11)], 1_700_000_000_000)
+            .unwrap();
         a.append(&[record(20), record(21)], 1_700_000_000_000 + DAY)
             .unwrap();
         let mut b = DirArchive::open(dir, 2, 1 << 20).unwrap();
-        b.append(&[record(30)], 1_700_000_000_000 + 2 * DAY).unwrap();
+        b.append(&[record(30)], 1_700_000_000_000 + 2 * DAY)
+            .unwrap();
     }
 
     #[test]
@@ -523,7 +540,9 @@ mod tests {
     fn a_deleted_segment_is_reported_unavailable() {
         let d = tmp();
         seeded(d.path());
-        let (_, at) = find_instance(d.path(), 30, &ColdBudget::default()).0.unwrap();
+        let (_, at) = find_instance(d.path(), 30, &ColdBudget::default())
+            .0
+            .unwrap();
         std::fs::remove_file(d.path().join(&at.segment)).unwrap();
         let (found, cov) = find_instance(d.path(), 30, &ColdBudget::default());
         assert!(found.is_none());
@@ -594,10 +613,12 @@ mod tests {
 
     #[test]
     fn a_manifest_cannot_point_outside_the_archive() {
-        assert!(parse_manifest_line(
-            r#"{"file":"../etc/passwd","minKey":1,"maxKey":2,"archivedAtMs":3}"#
-        )
-        .is_none());
+        assert!(
+            parse_manifest_line(
+                r#"{"file":"../etc/passwd","minKey":1,"maxKey":2,"archivedAtMs":3}"#
+            )
+            .is_none()
+        );
         assert!(parse_manifest_line(
             r#"{"file":"history-p1-20260101-0000.ndjson.gz","minKey":1,"maxKey":2,"archivedAtMs":3}"#
         )

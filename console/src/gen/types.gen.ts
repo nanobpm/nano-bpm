@@ -70,6 +70,10 @@ export type Instance = {
      *
      */
     parent_element_instance_key: string | null;
+    /**
+     * Present only when the instance was read from the history archive (#1783) because it has been evicted from the hot read model.
+     */
+    archived?: ArchiveLocation;
 };
 
 export type Variable = {
@@ -131,6 +135,81 @@ export type InstancePage = {
     total: number;
     page: number;
     pageSize: number;
+    /**
+     * Present only for `include=archive`: what the archive part of the query covered.
+     */
+    archive?: ArchiveCompleteness;
+};
+
+/**
+ * Where an archived (evicted) instance was read from (#1783).
+ */
+export type ArchiveLocation = {
+    /**
+     * Archive segment file name.
+     */
+    segment: string;
+    /**
+     * When the instance was archived.
+     */
+    archivedAt: string;
+};
+
+export type ArchivePartitionCoverage = {
+    partition: number;
+    /**
+     * Archive segments the query needed in this partition.
+     */
+    segmentsTotal: number;
+    /**
+     * Of those, the segments read in full.
+     */
+    segmentsScanned: number;
+    /**
+     * Earliest archive time covered by the scanned segments.
+     */
+    from: string | null;
+    /**
+     * Latest archive time covered by the scanned segments.
+     */
+    to: string | null;
+};
+
+export type ArchiveUnavailable = {
+    file: string;
+    reason: string;
+};
+
+/**
+ * Completeness notice for a query that included the history archive (#1783). `complete` is true only when the archive was readable, every needed segment was read in full and nothing was skipped.
+ */
+export type ArchiveCompleteness = {
+    complete: boolean;
+    /**
+     * False when no archive is configured or this node cannot read it.
+     */
+    available: boolean;
+    /**
+     * Why the archive is not available, when it is not.
+     */
+    reason: string | null;
+    /**
+     * A per-request budget stopped the archive read early.
+     */
+    truncated: boolean;
+    /**
+     * Which budget stopped it: `segments`, `bytes`, `records` or `timeout`.
+     */
+    truncatedBy: string | null;
+    partitions: Array<ArchivePartitionCoverage>;
+    /**
+     * Segments, manifests or the directory that could not be read.
+     */
+    unavailable: Array<ArchiveUnavailable>;
+    /**
+     * Archived records skipped as corrupt or of an unknown format.
+     */
+    corruptRecords: number;
 };
 
 export type InstanceDetail = {
@@ -1674,6 +1753,10 @@ export type ListInstancesData = {
          * Restrict the list by incident status. When `true`, only instances currently carrying an open incident; when `false`, only instances without one. Both values are real constraints. Omit the parameter entirely for no incident constraint (instances with and without incidents).
          */
         hasIncident?: boolean;
+        /**
+         * `archive` extends the list to archived (evicted) history (#1783): hot and cold rows are merged newest first, de-duplicated by key with the hot row winning, and the page carries an `archive` completeness notice. Cold reads are bounded (segments, bytes, records and time per request); a bounded or degraded read is reported, never presented as complete. Omit for hot-only (never touches the archive).
+         */
+        include?: 'archive';
     };
     url: '/instances';
 };

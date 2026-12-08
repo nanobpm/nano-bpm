@@ -4564,6 +4564,9 @@ pub struct ServerImpl {
     /// never-reaped `Active` shells (the RF>1 leader-local-completion hot-state
     /// leak). Empty (and never populated) at RF=1 / single-node.
     pending_retirements: Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<Key>>>>,
+    /// Where this node reads archived (evicted) history for the fused history
+    /// view (#1783): the local archive directory, or why it cannot.
+    pub(crate) history_cold: nano_server_storage::history_cold::ColdSource,
     /// Replication durability tier for the partition Raft log (`NANOBPMN_REPLICATION`,
     /// ADR 0003). [`ReplicationMode::Quorum`] (default) acks after majority commit;
     /// [`ReplicationMode::LeaderDurable`] forms each led group with the leader as the
@@ -5355,6 +5358,7 @@ impl ServerImpl {
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
@@ -6925,7 +6929,18 @@ fn build_server(
             high / 1024 / 1024
         ),
     }
-    let server = ServerImpl::new(journals, store, topology);
+    let mut server = ServerImpl::new(journals, store, topology);
+    server.history_cold = match &archive_target {
+        None => nano_server_storage::history_cold::ColdSource::Off,
+        Some(ArchiveTarget::Dir(dir)) => {
+            nano_server_storage::history_cold::ColdSource::Dir(dir.clone())
+        }
+        Some(target @ ArchiveTarget::Exporter(_)) => {
+            nano_server_storage::history_cold::ColdSource::Unreadable(format!(
+                "the history archive is held by nano-exporter ({target}); this node cannot read it"
+            ))
+        }
+    };
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
