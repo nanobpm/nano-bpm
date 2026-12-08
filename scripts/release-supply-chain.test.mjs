@@ -940,8 +940,8 @@ export function maskQuoted(line) {
         else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
         else if (line[i] === '`') {
           const close = line.indexOf('`', i + 1);
-          const e = close < 0 ? n : close + 1;
-          out += line.slice(i, e); i = e;
+          if (close < 0) { out += line.slice(i); i = n; }
+          else { out += '`' + maskQuoted(line.slice(i + 1, close)) + '`'; i = close + 1; }
         } else { out += '_'; i++; }
       }
       if (i < n) { out += '"'; i++; }
@@ -950,9 +950,12 @@ export function maskQuoted(line) {
   }
   return out;
 }
+// Quoted text is masked BEFORE comments are stripped, so a ` #` inside a quoted
+// argument (`grep -e ' #' -P f`) is not mistaken for a comment that hides the rest.
 export function gnuOnlyViolations(text) {
-  return stripComments(text).split('\n')
-    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(maskQuoted(l))).map(([, what]) => `${what}: ${l.trim()}`));
+  const masked = text.split('\n').map((l) => maskQuoted(l).replace(/(^|\s)#.*$/, '')).join('\n');
+  return joinContinuations(masked).split('\n')
+    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
 test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
@@ -974,7 +977,10 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     // separators inside quoted arguments are not command boundaries
     "sed -e 's|a|b|' -i file", "grep -e 'a|b' -P file", 'sed -e "s;a;b;" -i f', "grep -e 'a&b' -P f",
     // command substitutions inside double quotes execute and must be inspected
-    'local_files="$(find . -mindepth 1 -printf \'%f\\n\')"', 'x="a $(sed -i s/a/b/ f) b"', 'x="`readlink -f y`"']) {
+    'local_files="$(find . -mindepth 1 -printf \'%f\\n\')"', 'x="a $(sed -i s/a/b/ f) b"', 'x="`readlink -f y`"',
+    "x=\"`sed -e 's|a|b|' -i f`\"",
+    // a ` #` inside a quoted argument is not a comment
+    "grep -e ' #.*' -P file", "sed -e 's/a/ #/' -i file", 'grep -e " #" \\\n  -P f']) {
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
