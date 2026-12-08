@@ -197,13 +197,6 @@ impl Segment {
     fn last_ms(&self) -> u64 {
         self.batches.iter().map(|b| b.at_ms).max().unwrap_or(0)
     }
-    /// Archive time of the record at 0-based position `index` in the segment:
-    /// records are appended batch by batch, so the manifest's per-batch
-    /// `instances` counts locate the record's own batch. A key range is only a
-    /// candidate index (a later batch can hold a key inside an earlier batch's
-    /// range), so it is never used to date a record when counts exist. Without
-    /// counts (an old manifest) or past them, the record's batch is unknown and
-    /// the segment's last archive time is the best bound.
     /// Records the manifest acknowledges for this segment; `None` when an old
     /// manifest omits a batch's count.
     fn expected_records(&self) -> Option<u64> {
@@ -213,6 +206,13 @@ impl Segment {
         }
         Some(n)
     }
+    /// Archive time of the record at 0-based position `index` in the segment:
+    /// records are appended batch by batch, so the manifest's per-batch
+    /// `instances` counts locate the record's own batch. A key range is only a
+    /// candidate index (a later batch can hold a key inside an earlier batch's
+    /// range), so it is never used to date a record when counts exist. Without
+    /// counts (an old manifest) or past them, the record's batch is unknown and
+    /// the segment's last archive time is the best bound.
     fn archived_at(&self, index: u64) -> u64 {
         let mut end = 0u64;
         for b in &self.batches {
