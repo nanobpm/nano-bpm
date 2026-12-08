@@ -109,7 +109,9 @@ On every node:
    https://github.com/nanobpm/nano-bpm/issues/2575): every node derives the same
    post-quantum ML-DSA-65 cluster CA from `NANOBPMN_CLUSTER_SECRET`
    (https://github.com/nanobpm/nano-bpm/issues/2454; `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`
-   selects ECDSA P-384 instead), with no files and no
+   selects ECDSA P-384 instead; to roll from P-384 to ML-DSA use
+   `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` as described in
+   [docs/security/cluster.md](security/cluster.md#rolling-to-ml-dsa)), with no files and no
    change to your `http://` `NANOBPMN_NODES` URLs. **This is an upgrade
    boundary:** a node on the new release refuses plaintext from an older node.
    Upgrade all nodes at once, or set `NANOBPMN_CLUSTER_TLS=off` on every node

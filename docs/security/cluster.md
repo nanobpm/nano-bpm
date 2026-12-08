@@ -99,7 +99,7 @@ In every TLS mode the cluster secret is still checked inside the tunnel: mTLS ad
 
 ### Auto mode (default)
 
-Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384 into a 32-byte ML-DSA-65 key-generation seed, label `nanobpm/cluster-ca/mldsa65/v1`; for `ecdsa-p384`, a P-384 scalar under label `nanobpm/cluster-ca/v1`), then issues itself a 7-day node certificate signed by that CA, in memory, and serves and dials mutual TLS with it. A node trusts the CA of **both** algorithms for every accepted secret, so nodes on different `NANOBPMN_CLUSTER_TLS_SIG` settings still link.
+Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384 into a 32-byte ML-DSA-65 key-generation seed, label `nanobpm/cluster-ca/mldsa65/v1`; for `ecdsa-p384`, a P-384 scalar under label `nanobpm/cluster-ca/v1`), then issues itself a 7-day node certificate signed by that CA, in memory, and serves and dials mutual TLS with it. An `ecdsa-p384` node trusts the CA of both algorithms for every accepted secret. An `mldsa65` node trusts **only** the ML-DSA-65 CA, unless `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` also adds the P-384 CA for a rolling upgrade ([Rolling to ML-DSA](#rolling-to-ml-dsa)).
 
 - Peers dial TLS **whatever the scheme** of their `NANOBPMN_NODES` URL, so existing `http://` peer lists keep working, now encrypted. A plaintext connection to `/cluster` is refused.
 - Without `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served on the public port, but only to connections that open with a TLS handshake and present a cluster certificate. Ordinary HTTP clients on the same port are unaffected, and a plaintext request for `/cluster` gets `404`. With `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served with TLS on that listener.
@@ -154,9 +154,17 @@ nanobpm-gateway-rest-server cluster-tls issue --ca ./cluster-ca --node node-0 \
 
 ### Signature algorithm: ML-DSA-65
 
-`NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` selects the signature algorithm of auto mode's derived CA and node certificate. The default is `mldsa65`: **ML-DSA-65** (FIPS 204, NIST category 3), which pairs with the `X25519MLKEM768` key exchange, so the peer channel is post-quantum for both confidentiality and authentication. `ecdsa-p384` (CNSA 1.0) is the escape hatch for a peer that cannot verify ML-DSA. An unknown value refuses to start. Every link logs the peer's signature scheme and the key-exchange group when it is established, and `/metrics` exposes `nanobpm_cluster_tls_links_total{direction,peer_signature,key_exchange}` plus the hardening counters below.
+`NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` selects the signature algorithm of auto mode's derived CA and node certificate. The default is `mldsa65`: **ML-DSA-65** (FIPS 204, NIST category 3), which pairs with the `X25519MLKEM768` key exchange, so the peer channel is post-quantum for both confidentiality and authentication. **The authentication claim holds only while `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is unset (or `false`) on every node**: with it set, a node also trusts the classical P-384 CA, so an attacker who can break P-384 could forge a trusted peer. `ecdsa-p384` (CNSA 1.0) is the escape hatch for a peer that cannot verify ML-DSA. An unknown value refuses to start. Every link logs the peer's signature scheme and the key-exchange group when it is established, and `/metrics` exposes `nanobpm_cluster_tls_links_total{direction,peer_signature,key_exchange}` plus the hardening counters below.
 
-A node from a release with ECDSA-only auto mode trusts only the P-384 CA and cannot verify ML-DSA. When rolling from such a release, set `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` on the upgraded nodes for the roll, then remove it (nodes on this release accept either algorithm, so that second change needs no coordination).
+#### Rolling to ML-DSA
+
+An `mldsa65` node refuses a peer whose certificate is signed by the P-384 CA, and logs an error that names `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`. `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true|false` (default `false`; any other value refuses to start) lets an `mldsa65` node also trust the P-384 CA during a roll. While it is `true` the node logs a startup warning that cluster authentication is not post-quantum. It has no effect on an `ecdsa-p384` node.
+
+To move a cluster from P-384 to ML-DSA (including from a release with ECDSA-only auto mode, which trusts only the P-384 CA and cannot verify ML-DSA):
+
+1. If any node runs a release with ECDSA-only auto mode, first upgrade every node to this release with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`.
+2. Roll each node to `NANOBPMN_CLUSTER_TLS_SIG=mldsa65` (or unset) **with** `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`. The P-384 nodes trust both CAs and the ML-DSA nodes trust the P-384 CA, so every pair still links.
+3. Once every node runs `mldsa65`, roll each node again to remove `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`. Only then is cluster authentication post-quantum.
 
 The public client API listener is **out of scope** and stays classical: browsers and SDK TLS stacks cannot verify ML-DSA certificates yet.
 

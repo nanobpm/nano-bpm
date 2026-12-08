@@ -244,6 +244,19 @@ pub fn parse_sig_alg(v: &[u8]) -> Option<SigAlg> {
     None
 }
 
+/// Whether a node signing with `node` trusts the auto-mode CA of algorithm
+/// `ca` (issue #2454). An `mldsa65` node trusts only ML-DSA-65 CAs unless the
+/// operator sets `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` for a rolling upgrade:
+/// trusting a P-384 CA alongside would leave a classical authentication path
+/// and cancel the post-quantum claim. An `ecdsa-p384` node (the classical
+/// escape hatch) trusts both, unchanged.
+pub fn trusts_ca_alg(node: SigAlg, ca: SigAlg, trust_legacy: bool) -> bool {
+    match (node, ca) {
+        (SigAlg::MlDsa65, SigAlg::EcdsaP384) => trust_legacy,
+        _ => true,
+    }
+}
+
 /// Default cap on handshake signatures per auto-mode leaf key (issue #2454,
 /// ePrint 2026/472): a leaf key is retired after this many signatures.
 pub const DEFAULT_LEAF_MAX_SIGNATURES: u64 = 1_000;
@@ -463,6 +476,18 @@ mod tests {
     }
 
     #[test]
+    fn ca_trust_by_node_algorithm() {
+        use SigAlg::{EcdsaP384 as E, MlDsa65 as M};
+        for legacy in [false, true] {
+            assert!(trusts_ca_alg(M, M, legacy));
+            assert!(trusts_ca_alg(E, M, legacy));
+            assert!(trusts_ca_alg(E, E, legacy));
+        }
+        assert!(!trusts_ca_alg(M, E, false));
+        assert!(trusts_ca_alg(M, E, true));
+    }
+
+    #[test]
     fn sig_alg_parsing() {
         assert_eq!(parse_sig_alg(b"mldsa65"), Some(SigAlg::MlDsa65));
         assert_eq!(parse_sig_alg(b" ML-DSA-65 "), Some(SigAlg::MlDsa65));
@@ -586,6 +611,27 @@ mod kani_proofs {
             assert!(ok);
         }
         kani::cover!(ok && used > 0);
+    }
+
+    /// An ML-DSA node never trusts a P-384 CA without the legacy flag.
+    #[kani::proof]
+    fn cluster_tls_pq_node_trusts_no_classical_ca_by_default() {
+        let alg = |b: bool| {
+            if b {
+                SigAlg::MlDsa65
+            } else {
+                SigAlg::EcdsaP384
+            }
+        };
+        let (n, c, legacy): (bool, bool, bool) = kani::any();
+        let t = trusts_ca_alg(alg(n), alg(c), legacy);
+        if n && !c && !legacy {
+            assert!(!t);
+        }
+        if c {
+            assert!(t);
+        }
+        kani::cover!(!t);
     }
 
     /// The token bucket is total, never exceeds its burst, and never admits

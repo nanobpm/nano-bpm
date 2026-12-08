@@ -514,6 +514,7 @@ pub struct AutoTls {
     secrets: Arc<crate::secret::SharedClusterSecrets>,
     identity: Arc<RotatingIdentity>,
     trust: Arc<AutoTrust>,
+    trust_legacy: bool,
     state: std::sync::Mutex<AutoState>,
 }
 
@@ -540,6 +541,10 @@ pub struct AutoOptions {
     /// Handshake signatures a leaf key makes before it is retired
     /// (`NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES`).
     pub max_signatures: u64,
+    /// Whether an `mldsa65` node also trusts the classical P-384 auto CA
+    /// (`NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`), for a rolling upgrade only.
+    /// While set, cluster authentication is not post-quantum.
+    pub trust_legacy: bool,
 }
 
 impl Default for AutoOptions {
@@ -547,6 +552,7 @@ impl Default for AutoOptions {
         Self {
             alg: kernel::DEFAULT_SIG_ALG,
             max_signatures: kernel::DEFAULT_LEAF_MAX_SIGNATURES,
+            trust_legacy: false,
         }
     }
 }
@@ -556,6 +562,9 @@ impl Default for AutoOptions {
 pub const CLUSTER_TLS_SIG_ENV: &str = "NANOBPMN_CLUSTER_TLS_SIG";
 /// Caps the handshake signatures of one auto-mode leaf key (default 1000).
 pub const CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV: &str = "NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES";
+/// Lets an `mldsa65` node also trust the classical P-384 auto CA during a
+/// rolling upgrade (default `false`). Remove it once every node has rotated.
+pub const CLUSTER_TLS_TRUST_LEGACY_ENV: &str = "NANOBPMN_CLUSTER_TLS_TRUST_LEGACY";
 
 impl AutoOptions {
     /// Reads [`CLUSTER_TLS_SIG_ENV`] and [`CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV`]
@@ -580,9 +589,22 @@ impl AutoOptions {
                     format!("{CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV} must be a whole number >= 1")
                 })?,
         };
+        let trust_legacy = match get(CLUSTER_TLS_TRUST_LEGACY_ENV) {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(format!(
+                        "{CLUSTER_TLS_TRUST_LEGACY_ENV} must be `true` or `false`"
+                    ));
+                }
+            },
+        };
         Ok(Self {
             alg,
             max_signatures,
+            trust_legacy,
         })
     }
 }
@@ -592,6 +614,11 @@ struct AutoMaterial {
     leaf: Arc<LeafSlot>,
     roots: Arc<rustls::RootCertStore>,
     ca_spkis: Vec<Vec<u8>>,
+}
+
+/// Whether a node with `alg` and `trust_legacy` refuses the P-384 auto CA.
+fn rejects_legacy(alg: cluster_ca::SigAlg, trust_legacy: bool) -> bool {
+    !kernel::trusts_ca_alg(alg, cluster_ca::SigAlg::EcdsaP384, trust_legacy)
 }
 
 impl AutoTls {
@@ -652,7 +679,14 @@ impl AutoTls {
         options: AutoOptions,
     ) -> Result<Self, ClusterTlsError> {
         let set = secrets.load();
-        let m = Self::material(&set, &node_label, options.alg, now)?;
+        let m = Self::material(&set, &node_label, options.alg, options.trust_legacy, now)?;
+        if options.alg == cluster_ca::SigAlg::MlDsa65 && options.trust_legacy {
+            tracing::warn!(
+                "cluster TLS: {CLUSTER_TLS_TRUST_LEGACY_ENV}=true: this mldsa65 node also \
+                 trusts the classical ECDSA P-384 cluster CA, so cluster authentication is \
+                 NOT post-quantum. Remove it once every node runs mldsa65."
+            );
+        }
         Ok(Self {
             identity: Arc::new(RotatingIdentity {
                 current: std::sync::RwLock::new(m.leaf),
@@ -663,7 +697,11 @@ impl AutoTls {
                 max_signatures: options.max_signatures,
                 cap_rotations: std::sync::atomic::AtomicU64::new(0),
             }),
-            trust: Arc::new(AutoTrust(std::sync::RwLock::new(m.roots))),
+            trust: Arc::new(AutoTrust {
+                roots: std::sync::RwLock::new(m.roots),
+                rejects_legacy: rejects_legacy(options.alg, options.trust_legacy),
+            }),
+            trust_legacy: options.trust_legacy,
             state: std::sync::Mutex::new(AutoState {
                 fingerprint: secrets_fingerprint(&set),
                 issued_at: now.unix_timestamp(),
@@ -676,6 +714,7 @@ impl AutoTls {
         set: &crate::secret::ClusterSecretSet,
         node_label: &str,
         alg: cluster_ca::SigAlg,
+        trust_legacy: bool,
         now: time::OffsetDateTime,
     ) -> Result<AutoMaterial, ClusterTlsError> {
         let ca_err = |e: cluster_ca::CaError| ClusterTlsError::Rustls(e.to_string());
@@ -684,6 +723,9 @@ impl AutoTls {
         let mut ca_spkis = Vec::new();
         for secret in set.accepted() {
             for a in cluster_ca::ALL_SIG_ALGS {
+                if !kernel::trusts_ca_alg(alg, a, trust_legacy) {
+                    continue;
+                }
                 let ca = cluster_ca::derive_ca(secret, a).map_err(ca_err)?;
                 ca_spkis.push(ca.spki_der().to_vec());
                 roots
@@ -734,7 +776,13 @@ impl AutoTls {
         fingerprint: Vec<u8>,
         now: time::OffsetDateTime,
     ) -> Result<(), ClusterTlsError> {
-        let m = Self::material(set, &self.identity.node_label, self.alg(), now)?;
+        let m = Self::material(
+            set,
+            &self.identity.node_label,
+            self.alg(),
+            self.trust_legacy,
+            now,
+        )?;
         {
             let _reissue = self
                 .identity
@@ -757,7 +805,7 @@ impl AutoTls {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = m.leaf;
         }
-        *self.trust.0.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
+        *self.trust.roots.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
         state.fingerprint = fingerprint;
         state.issued_at = now.unix_timestamp();
         tracing::info!(
@@ -1022,11 +1070,38 @@ impl rustls::client::ResolvesClientCert for RotatingIdentity {
 
 /// The swappable set of trusted auto-mode CAs.
 #[derive(Debug)]
-struct AutoTrust(std::sync::RwLock<Arc<rustls::RootCertStore>>);
+struct AutoTrust {
+    roots: std::sync::RwLock<Arc<rustls::RootCertStore>>,
+    /// This node is `mldsa65` without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`,
+    /// so a P-384 peer is refused (and the refusal names the flag).
+    rejects_legacy: bool,
+}
 
 impl AutoTrust {
     fn roots(&self) -> Arc<rustls::RootCertStore> {
-        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.roots.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Passes `result` through, logging an operator-actionable error when it
+    /// refused a peer only because its certificate is classical P-384.
+    fn explain<T>(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        result: Result<T, rustls::Error>,
+    ) -> Result<T, rustls::Error> {
+        if result.is_err()
+            && self.rejects_legacy
+            && cluster_ca::cert_sig_alg(end_entity).ok().flatten()
+                == Some(cluster_ca::SigAlg::EcdsaP384)
+        {
+            tracing::error!(
+                "cluster TLS: refused a peer with a classical ECDSA P-384 cluster certificate: \
+                 this node runs mldsa65 and trusts only ML-DSA-65 CAs. During a rolling \
+                 upgrade set {CLUSTER_TLS_TRUST_LEGACY_ENV}=true on the mldsa65 nodes until \
+                 every node has rotated."
+            );
+        }
+        result
     }
 }
 
@@ -1060,8 +1135,10 @@ impl rustls::client::danger::ServerCertVerifier for AutoServerVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let name = rustls::pki_types::ServerName::try_from(cluster_ca::AUTO_SERVER_NAME)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
-        self.inner()?
-            .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+        let result = self.inner().and_then(|v| {
+            v.verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+        });
+        self.trust.explain(end_entity, result)
     }
 
     fn verify_tls12_signature(
@@ -1117,13 +1194,14 @@ impl rustls::server::danger::ClientCertVerifier for AutoClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        rustls::server::WebPkiClientVerifier::builder_with_provider(
+        let result = rustls::server::WebPkiClientVerifier::builder_with_provider(
             self.trust.roots(),
             Arc::clone(&self.provider),
         )
         .build()
-        .map_err(|e| rustls::Error::General(e.to_string()))?
-        .verify_client_cert(end_entity, intermediates, now)
+        .map_err(|e| rustls::Error::General(e.to_string()))
+        .and_then(|v| v.verify_client_cert(end_entity, intermediates, now));
+        self.trust.explain(end_entity, result)
     }
 
     fn verify_tls12_signature(
@@ -2533,6 +2611,27 @@ mod pq_signing_tests {
         assert!(pk.verify(m, &x).is_ok() && pk.verify(m, &y).is_ok());
     }
 
+    /// `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` defaults off, parses only
+    /// `true`/`false`/`1`/`0`, and an unknown value is an error.
+    #[test]
+    fn trust_legacy_env_parsing() {
+        let parse = |v: Option<&str>| {
+            AutoOptions::from_lookup(|n| {
+                (n == CLUSTER_TLS_TRUST_LEGACY_ENV)
+                    .then_some(v)
+                    .flatten()
+                    .map(String::from)
+            })
+        };
+        assert!(!parse(None).unwrap().trust_legacy);
+        assert!(!parse(Some("  ")).unwrap().trust_legacy);
+        assert!(parse(Some("TRUE")).unwrap().trust_legacy);
+        assert!(parse(Some("1")).unwrap().trust_legacy);
+        assert!(!parse(Some("false")).unwrap().trust_legacy);
+        let e = parse(Some("yes")).unwrap_err();
+        assert!(e.contains(CLUSTER_TLS_TRUST_LEGACY_ENV), "{e}");
+    }
+
     /// Reserving past the cap re-issues before signing: no slot is ever
     /// handed out more than `max_signatures` times.
     #[test]
@@ -2543,6 +2642,7 @@ mod pq_signing_tests {
             AutoOptions {
                 alg: cluster_ca::SigAlg::MlDsa65,
                 max_signatures: 2,
+                trust_legacy: false,
             },
         )
         .unwrap();

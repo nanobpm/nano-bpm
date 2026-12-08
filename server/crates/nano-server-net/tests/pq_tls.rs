@@ -119,12 +119,17 @@ use nano_server_net::cluster_tls::{AutoOptions, AutoTls, TlsListener};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn node(secret: &[u8], label: &str, alg: SigAlg, cap: u64) -> AutoTls {
+    node_with(secret, label, alg, cap, false)
+}
+
+fn node_with(secret: &[u8], label: &str, alg: SigAlg, cap: u64, trust_legacy: bool) -> AutoTls {
     AutoTls::from_secret_with(
         secret,
         label,
         AutoOptions {
             alg,
             max_signatures: cap,
+            trust_legacy,
         },
     )
     .unwrap()
@@ -257,12 +262,12 @@ async fn derivation_is_shared_across_nodes_and_other_secret_is_refused() {
     );
 }
 
-/// The classical escape hatch: an `ecdsa-p384` node links with an ML-DSA
-/// node (auto mode trusts both derived CAs), each side verifying the other's
-/// own algorithm.
+/// Rolling upgrade: an `mldsa65` node with
+/// `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` links with an `ecdsa-p384` node,
+/// each side verifying the other's own algorithm.
 #[tokio::test]
-async fn ecdsa_p384_fallback_links_with_an_ml_dsa_node() {
-    let pq = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
+async fn ecdsa_p384_fallback_links_with_a_trust_legacy_ml_dsa_node() {
+    let pq = node_with(b"pq-secret", "0", SigAlg::MlDsa65, 1000, true);
     let classic = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
     assert_eq!(
         cluster_ca::cert_sig_alg(&classic.current_leaf()).unwrap(),
@@ -281,6 +286,52 @@ async fn ecdsa_p384_fallback_links_with_an_ml_dsa_node() {
     assert!(echo(&mut tls).await);
     assert_eq!(client_saw.peer_signature, "ECDSA_NISTP384_SHA384");
     assert_eq!(accepted.peer_signature, "ML_DSA_65");
+}
+
+/// Without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`, an `mldsa65` node trusts
+/// only ML-DSA-65 CAs: a P-384 peer is refused in both directions, while an
+/// `ecdsa-p384` node (default behaviour, unchanged) still trusts both.
+#[tokio::test]
+async fn ml_dsa_node_refuses_a_p384_peer_without_trust_legacy() {
+    let pq = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
+    let classic = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    // mldsa65 client dialling a P-384 server.
+    let (addr, mut listener) = cluster_listener(
+        classic.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let dialled = tokio::select! {
+        d = dial(addr, pq.client_config(PqMode::Prefer).unwrap()) => d,
+        _ = accept_echo(&mut listener) => panic!("server accepted an untrusted link"),
+    };
+    assert!(dialled.is_none(), "a P-384 server must be refused");
+    // P-384 client dialling an mldsa65 server.
+    let (addr, mut listener) = cluster_listener(
+        pq.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let client = classic.client_config(PqMode::Prefer).unwrap();
+    let linked = tokio::select! {
+        linked = async {
+            match dial(addr, client).await {
+                Some((mut tls, _)) => echo(&mut tls).await,
+                None => false,
+            }
+        } => linked,
+        _ = accept_echo(&mut listener) => panic!("server accepted an untrusted link"),
+    };
+    assert!(!linked, "a P-384 client must be refused");
+    // The P-384 node's trust is unchanged: it still trusts the ML-DSA CA.
+    assert_eq!(classic.trusted_ca_spkis().len(), 2);
+    assert_eq!(pq.trusted_ca_spkis().len(), 1);
+    assert_eq!(
+        node_with(b"pq-secret", "2", SigAlg::MlDsa65, 1000, true)
+            .trusted_ca_spkis()
+            .len(),
+        2
+    );
 }
 
 /// Files mode with rcgen-issued ML-DSA-65 material: a CA and two leaves
@@ -458,7 +509,7 @@ async fn handshakes_beyond_the_source_rate_are_refused_unsigned() {
 async fn the_ca_key_never_signs_handshakes() {
     for alg in cluster_ca::ALL_SIG_ALGS {
         let n = node(b"pq-secret", "0", alg, 1);
-        let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+        let client = node(b"pq-secret", "1", alg, 1000);
         let (addr, mut listener) = cluster_listener(
             n.server_config(PqMode::Prefer).unwrap(),
             Admission::default(),

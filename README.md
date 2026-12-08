@@ -733,10 +733,15 @@ recorded traffic against "harvest now, decrypt later".
 - **Post-quantum signatures on the cluster channel.** Cluster peers (auto
   mode, the default) authenticate each other with **ML-DSA-65** (FIPS 204)
   certificates derived from the cluster secret, so the peer channel is
-  post-quantum for both key exchange and authentication.
+  post-quantum for both key exchange and authentication. The authentication
+  claim holds only while `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is off (the
+  default): an `mldsa65` node then trusts only the ML-DSA CA.
   `NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` (default `mldsa65`) selects
   the algorithm; `ecdsa-p384` is the classical fallback for a peer that cannot
-  verify ML-DSA. See [`docs/security/cluster.md`](docs/security/cluster.md).
+  verify ML-DSA. To roll a cluster from P-384 to ML-DSA, run each node with
+  `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then remove the flag
+  once every node has rotated. See
+  [`docs/security/cluster.md`](docs/security/cluster.md#rolling-to-ml-dsa).
 - **The public API listener stays classical.** Browsers and SDK TLS stacks
   cannot verify ML-DSA certificates yet, so client-facing certificates (at
   your reverse proxy) remain classical.
