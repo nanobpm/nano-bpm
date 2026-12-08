@@ -14,7 +14,7 @@
     "@nanobpm/bojtos-kit": "^0.15.0",
     "@nanobpm/bojtos-react": "^0.15.0",
     "@nanobpm/engine-wasm": "^0.16.0",
-    "bpmn-js": "^17.11.1",
+    "bpmn-js": "^18.33.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
