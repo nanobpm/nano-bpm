@@ -39,6 +39,7 @@ mod lifecycle;
 mod listeners;
 mod message_buffering;
 mod message_cardinality;
+mod fanout;
 mod message_expiry_index;
 mod message_start_lock;
 mod mi_child_lifecycle;
