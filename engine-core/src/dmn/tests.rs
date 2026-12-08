@@ -613,6 +613,24 @@ fn priority_comparisons_are_charged_to_the_step_budget() {
     assert!(failure.message.contains("steps"), "{}", failure.message);
 }
 
+/// #2608: a priority lookup stops at the first equal value, so only the
+/// comparisons actually made are charged: rules whose value is the
+/// highest-priority entry of a huge list stay cheap.
+#[test]
+fn priority_lookup_charges_only_comparisons_made() {
+    let values: Vec<String> = (0..50_000).map(|i| format!("\"v{i}\"")).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", "\"v0\"")).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        assert!(result.failure.is_none(), "{policy}: {:?}", result.failure);
+    }
+}
+
 /// #2608: every expression is lexed separately, so the raw source of all the
 /// entries one evaluation lexes is charged cumulatively: many rules whose
 /// entries each pass the per-expression source check still exceed it together.

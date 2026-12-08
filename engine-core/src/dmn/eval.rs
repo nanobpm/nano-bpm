@@ -618,9 +618,10 @@ fn output_priorities(
 /// column, the index of the rule's value within that column's priority list
 /// (lower = higher priority; unknown = last).
 ///
-/// Each comparison is structural, so before making it the work it can do —
-/// the smaller operand's node count, which bounds `values_equal`'s scan — is
-/// charged to the decision's shared step budget (#2608).
+/// Each comparison is structural, so just before making it the work it can
+/// do — the smaller operand's node count, which bounds `values_equal`'s scan —
+/// is charged to the decision's shared step budget (#2608). The scan stops at
+/// the first match, so only comparisons actually made are charged.
 fn priority_keys(
     decision: &Decision,
     matched: &[RuleMatch],
@@ -644,15 +645,17 @@ fn priority_keys(
                 continue;
             };
             let own = value_nodes(value);
-            let work = list_sizes
-                .iter()
-                .fold(0u64, |acc, &s| acc.saturating_add(s.min(own)));
-            charge(work)?;
-            key.push(
-                list.iter()
-                    .position(|v| values_equal(v, value))
-                    .unwrap_or(usize::MAX),
-            );
+            // Charge each comparison just before making it, so a lookup that
+            // stops at an early match pays only for the comparisons it made.
+            let mut found = usize::MAX;
+            for (i, (v, &s)) in list.iter().zip(list_sizes.iter()).enumerate() {
+                charge(s.min(own))?;
+                if values_equal(v, value) {
+                    found = i;
+                    break;
+                }
+            }
+            key.push(found);
         }
         keys.push(key);
     }
