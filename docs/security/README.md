@@ -2,6 +2,8 @@
 
 This page is part of the pluggable security provider epic (https://github.com/nanobpm/nano-bpm/issues/2533).
 
+The planned move of identity and authorization into the engine, with Camunda 8.8/8.9 parity, is recorded in [ADR 0071](../adr/0071-engine-identity-authorization-parity.md) (Proposed).
+
 ## Overview
 
 All inbound traffic passes through one choke point, `server/src/security_gate.rs`. That covers:

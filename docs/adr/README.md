@@ -78,6 +78,7 @@ New ADRs take the next free number and follow the house shape: a `# ADR NNNN —
 | [0066](0066-replication-model.md) | Replication model: event replication vs. command replication with enforced determinism | Accepted (option C) | 2026-11-18 |
 | [0067](0067-event-gateway-runtime-latch.md) | Event-based gateway runtime latch and replay contract | Accepted | 2026-11-27 |
 | [0068](0068-cluster-mtls-auto-ca.md) | Cluster mTLS by default: a CA derived from the cluster secret | Accepted | 2026-12-07 |
+| [0071](0071-engine-identity-authorization-parity.md) | Engine-level identity and authorization with Camunda 8.8/8.9 parity | Proposed | 2026-12-08 |
 
 ## Reading paths
 

@@ -1,0 +1,246 @@
+# ADR 0071 — Engine-level identity and authorization with Camunda 8.8/8.9 parity
+
+Status: **Proposed**
+Date: 2026-12-08
+Relates to: issue https://github.com/nanobpm/nano-bpm/issues/2699 (this decision); the gateway
+security provider chain, https://github.com/nanobpm/nano-bpm/issues/2533 (merged in
+https://github.com/nanobpm/nano-bpm/pull/2612); full multi-tenancy,
+https://github.com/nanobpm/nano-bpm/issues/2613; ADR 0028 (Urban app-user identity); ADR 0051
+(Nano Workforce); ADR 0066 (replication model); [`docs/security/`](../security/README.md).
+
+## Context
+
+Today Nano authenticates and authorizes at the gateway only (`server/src/security_gate.rs`). The
+provider chain admits a `Principal` (loopback, static token, OIDC, basic). The gateway then maps each
+REST route or Falcon frame to one of 13 coarse `Action`s on a `ResourceType`
+(`server/src/security_mapping.rs`) and asks a grants authorizer built from TOML
+(`[security.authorizations]`, see [authorizations.md](../security/authorizations.md)). This has three
+limits:
+
+- **The engine never sees the caller.** Commands reach `engine-core` with no identity, so a decision
+  that depends on the target (a process definition id, a user-task property, a tenant) can only be
+  made at the gateway, where the target is often unknown. Specific `resource-ids` therefore match
+  nothing today, and `multi-tenancy-checks-enabled = true` is refused at startup.
+- **Identity is static config, not data.** Users, groups and grants live in files on each node. There
+  is no `/v2/users`, `/v2/groups`, `/v2/roles`, `/v2/tenants`, `/v2/mapping-rules` or
+  `/v2/authorizations` surface, so Camunda clients, Identity/Admin UIs and Nano Workforce cannot
+  manage them, and nodes can drift.
+- **The model is not Camunda's.** Camunda 8.8 moved identity and authorization into the engine
+  (`CslAuthorizationCheck`, `CslTenantCheck`, `AuthorizationResourceType`), and 8.9 added user-task
+  property grants and the audit log. A client written for Camunda gets different status codes and
+  semantics from Nano.
+
+The goal of the parity plan is user identities in the engine and multi-player Nano Workforce, with
+behaviour matching Camunda (status codes, error bodies, semantics). With authorizations disabled,
+behaviour must stay exactly as today: that is Nano's zero-config default.
+
+## Decision
+
+### 1. Authentication stays at the gateway; the caller travels with the command
+
+Authentication does not move. The provider chain from
+https://github.com/nanobpm/nano-bpm/issues/2533 still decides *who* is calling, and nothing in the
+engine verifies credentials.
+
+What changes is that the admitted `Principal` is converted into a **claims map equivalent to
+Camunda's** (`zeebe/auth/.../Authorization.java`, built by `BrokerRequestAuthorizationConverter`) and
+attached to every engine command:
+
+| Camunda claim | Nano source |
+|---|---|
+| `authorized_username` | basic user, or the OIDC `username-claim` when `prefer-username-claim` |
+| `authorized_client_id` | OIDC `client-id-claim`, or the static token name |
+| `authorized_anonymous_user` | the `none` provider, and the built-in `anonymous` principal |
+| `authorized_tenants` | the principal's tenants |
+| `user_groups_claims` | the OIDC `groups-claim`, or groups from the basic users file |
+| `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
+
+Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
+key, so the no-cross-issuer-leak property of today's grants survives. `loopback` and `metrics` map to
+an internal caller kind, not to a Camunda claim.
+
+The claims map is **stored on the command record** in the partition's log. Replaying a journal (crash
+recovery, migration-by-replay, a new Raft follower) re-runs the same check on the same input and
+reaches the same decision, so a rejection is as deterministic as any other engine decision. It is an
+additive `#[serde(default)]` field: older records decode with no caller and are treated as internal
+(they were admitted before checks existed), which keeps the event-frame rules of `AGENTS.md`.
+
+### 2. Identity is replicated engine state, written on partition 0 and distributed to every partition
+
+Users, groups, roles, tenants, mapping rules, authorizations and memberships become engine state,
+changed only by commands (`CreateUser`, `AddEntityToGroup`, `CreateAuthorization`, …) and recorded as
+events like any other state.
+
+**Distribution: partition-0 routing with distribution to every partition, as for deployments.** An
+identity command is routed to partition 0, which validates it, assigns the key and journals it. The
+resulting record is then installed in every other partition's own log, the same path deployments use
+today (`Command::InstallDeployment`, `log_deployed_partitions` in `server/src/main.rs`).
+
+Why this choice:
+
+- **Every partition must check locally.** The check runs in the engine for each command (section 4),
+  so every partition needs the full identity state in memory. A partition-0-only store would turn
+  every command into a cross-partition read on the hot path.
+- **One writer gives one order.** Identity mutations must serialize: a duplicate username, a role
+  deleted while a membership is added. Routing writes to one partition gives a single total order and
+  a single key space, as Camunda does with its deployment partition and `CommandDistribution`.
+- **Each partition folds identity from its own log.** A replica never sees identity state its log has
+  not delivered, so replicas cannot diverge from their leader. This is the property that the
+  deployment path already earned (#2224, #2229, #2241, #2284), and identity reuses it rather than
+  inventing a second distributor.
+- **Why not per-partition fan-out, as for resource deletion and cluster variables?** Those fan-outs
+  are driven by the gateway, are not yet a durable, restart-resuming distributor, and an interrupted
+  fan-out surfaces as a request error. For authorization data that would leave partitions with
+  different grants after a crash, which is a security defect, not just a stale read.
+
+The cost is that an identity change is visible on partition N only once its copy is installed there.
+That window is the same as for deployments and is documented as eventual across partitions; a
+command racing a revocation on another partition may still pass once, as in Camunda.
+
+### 3. The authorization model is Camunda's
+
+The engine adopts Camunda's model as-is:
+
+- **Resource type × permission table** from `AuthorizationResourceType.java` (for example
+  `PROCESS_DEFINITION` × `CREATE_PROCESS_INSTANCE`, `READ_PROCESS_INSTANCE`, `UPDATE_USER_TASK`, …;
+  `USER`, `GROUP`, `ROLE`, `TENANT`, `MAPPING_RULE`, `AUTHORIZATION`, `RESOURCE`, `SYSTEM`,
+  `MESSAGE`, `DECISION_DEFINITION`, `DECISION_REQUIREMENTS_DEFINITION`, `BATCH`, `DOCUMENT`,
+  `CLUSTER_VARIABLE`, `AUDIT_LOG`, …). The table is one generated source of truth, not hand-copied
+  into both gateway and engine.
+- **Owners** `USER`, `CLIENT`, `GROUP`, `ROLE`, `MAPPING_RULE` and `TENANT`. A caller's effective
+  owners are its user or client id, its groups (from claims and from engine memberships), the roles
+  of all of those, the mapping rules its token claims match (`MembershipStateAdapter`), and its
+  tenants.
+- **`*` wildcard** on the resource id, plus resource-property grants: **user-task grants by property**
+  (8.9: `assignee`, `candidateUsers`, `candidateGroups`, evaluated as `UserTaskAuthorizationCheck`
+  does).
+
+This **replaces** the gateway's simplified 13-action model. The gateway mapping stays only for the
+checks that are not commands (section 4).
+
+**Migration of today's config.** The current TOML is reinterpreted as **initialization config**, the
+equivalent of Camunda's `camunda.security.initialization`: on first start of an empty cluster,
+partition 0 turns `[[security.authorizations.grants]]` and the basic users file into identity commands
+(users, groups, authorizations). After that, the engine state is authoritative and edits go through
+the API. Owner-type `principal` maps to `USER` (basic, OIDC username) or `CLIENT` (static token, OIDC
+client id); the 13 actions map to their Camunda permissions with a published table, and an action with
+no Camunda equivalent (`CLUSTER_PEER`, `ADMIN` on the clock or backups) stays a gateway check. The
+basic users file keeps working as a credential store for authentication; password hashes are not
+copied into the log (see Risks). A startup warning names grants that are ignored because the cluster
+is already initialized.
+
+### 4. Checks run in the engine, per command, as `CslAuthorizationCheck` does
+
+Each command processor asks a single check before it changes state:
+
+1. **Internal commands pass.** Commands the engine or cluster issues itself (timers, job timeouts,
+   distribution copies, `InstallDeployment`, replay of pre-identity records) carry an internal caller
+   and are never checked.
+2. **No caller.** A command with no caller is rejected only when authorizations are enabled; with
+   them disabled it passes, which keeps today's behaviour.
+3. **Permission before tenant.** The permission check runs first, then the tenant check
+   (`CslTenantCheck`), so the status code tells the caller what Camunda would tell it.
+4. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`; a resource the caller's
+   tenants cannot see is `404 NOT_FOUND` (so its existence does not leak). Error bodies use Camunda's
+   problem-detail shape and messages.
+
+The decision follows the kernel rule of `AGENTS.md`: an impure collector resolves the claims and
+identity state into dense indices, and a pure, total kernel decides (as
+`authorizer_kernel.rs` does today), with an equivalence test and a Kani harness.
+
+**What stays in the gateway:** checks on things that are not engine commands. These are the console,
+`/cluster` peer traffic (the cluster secret and mTLS, ADR 0068), the Falcon upgrade itself, `/metrics`
+and operator endpoints such as the clock and backups. Reads served by the read model apply the same
+permission table through the same kernel, filtering results rather than returning 403, as Camunda's
+search endpoints do.
+
+### 5. Default roles at bootstrap
+
+On initialization, partition 0 creates Camunda's default roles with Camunda's grants
+(`PlatformDefaultEntities.java`): **admin**, **readonly-admin**, **connectors**,
+**app-integrations**, **rpa** and **task-worker**. Initialization config may assign users, clients,
+groups and mapping rules to them. They are ordinary roles afterwards (editable, deletable), as in
+Camunda.
+
+### 6. Audit log (8.9) is a read-model projection
+
+The 8.9 audit log is **not** a new engine state. It is a projection in `read-model` built from the
+exported records, which now carry the caller claims (section 1), matching Camunda's
+`camunda-exporter` audit-log handlers and the `audit-logs.yaml` v2 API. It is queryable under the
+`AUDIT_LOG` resource type. Because it derives from the log, it is rebuilt by replay and has no second
+source of truth.
+
+### 7. Out of scope
+
+- **Full multi-tenancy** (https://github.com/nanobpm/nano-bpm/issues/2613): tenant-scoped resources,
+  `tenantId` on every entity and per-tenant deployment. This ADR only defines tenants as identity
+  entities and the order of the tenant check, so #2613 can plug in.
+- **App-user identity** (ADR 0028): the end users of an Urban app are the app's concern, not engine
+  principals.
+
+**ADR 0051's open question — who is a Nano Workforce user ("captain")?** A captain is an engine
+**user** (a human principal: basic or OIDC username), not a tenant and not a project role. Crew
+workers are **clients** (static tokens or OIDC client credentials) holding the `task-worker` and
+`connectors` roles. Per-project access is a **group** (one per project) with grants on that project's
+process definitions and user tasks; captain approvals are user tasks granted by property
+(`candidateGroups` = the project group). Tenants are reserved for hard isolation and arrive with
+#2613.
+
+### Deviations
+
+Any behaviour that cannot match Camunda is listed in
+[`docs/camunda-compatibility.md`](../camunda-compatibility.md) by the slice that introduces it. Known
+ahead of time: provider-qualified principal ids, and the eventual (not synchronous) visibility of
+identity changes across partitions noted in section 2.
+
+## Follow-up issues and their dependencies
+
+The slices are filed as follow-up issues of https://github.com/nanobpm/nano-bpm/issues/2699 and land
+in this order:
+
+```text
+A. Caller claims on commands (+ record field, replay)      ──┐
+B. Identity state + commands on partition 0, distributed   ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
+C. Permission table as one generated source of truth       ──┘        │
+                                                                       ├─> E. Per-command checks wired, gateway mapping reduced
+B ─> F. Initialization config + migration of TOML grants              │
+B ─> G. Default roles at bootstrap                                     ├─> H. User-task property grants (8.9)
+B ─> I. /v2 identity APIs (users, groups, roles, tenants,              ├─> J. Read-model filtering by permission
+        mapping rules, authorizations)                                 │
+A ─> K. Audit-log projection + /v2/audit-logs (8.9)                    └─> L. Tenant check hook (handed to #2613)
+```
+
+A, B and C are independent and can run in parallel. D needs all three. E is the switch that moves
+enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants).
+
+## Consequences
+
+- Camunda clients and UIs can manage identity through the v2 API, and get Camunda's status codes.
+- Fine-grained grants (specific process ids, user-task properties) become possible because the check
+  runs where the target is known.
+- Identity is consistent across nodes because it is replicated state, not per-node files.
+- With authorizations disabled, nothing changes: no caller is required and no check rejects.
+
+## Risks
+
+- **Cost on the command hot path.** Every command now resolves the caller's effective owners and asks
+  the kernel. Mitigation: resolve owners once per command into dense indices, cache the per-principal
+  owner set keyed by the identity state's version, and skip the whole path when authorizations are
+  disabled. A benchmark slice measures the overhead before E is switched on by default.
+- **Raft and peer envelope compatibility across versions.** Commands and records gain a caller field,
+  and new identity commands travel in peer and Raft frames. In a rolling upgrade an old node may
+  receive them. Mitigation: additive `#[serde(default)]` fields, new variants only, the golden
+  serde-drift guard, and the rule that a node rejects an unknown variant explicitly
+  (`decode_event_json`'s `UnknownVariant`), never drops it. Identity commands are refused until every
+  node reports a version that knows them.
+- **Secrets in the replicated log and exports.** Password hashes and raw token claims would be copied
+  to every replica, snapshot, cold archive and exporter. Mitigation: password hashes stay in the
+  credential store used for authentication and never enter the log; only the claims needed for a
+  decision are stored (`user_token_claims` filtered to the claims mapping rules reference), and
+  exporters redact them unless explicitly configured. Records keep ids, not credentials.
+
+## Open questions
+
+- Whether the read-model filtering (J) can share the engine kernel unchanged, or needs a batched
+  variant for search results.
+- The exact version handshake that gates identity commands during a rolling upgrade.
