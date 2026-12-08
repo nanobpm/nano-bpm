@@ -110,9 +110,13 @@ target instead of a directory. If both are set, the directory wins.
   is retried on a later pass.
 - With Elasticsearch (`NANO_EXPORTER_ES_URL`), records go to
   `NANO_EXPORTER_ES_ARCHIVE_INDEX` (default `<NANO_EXPORTER_ES_INDEX>-history`)
-  with the document id `p<partition>-<instanceKey>`, so a redelivered batch
-  overwrites instead of duplicating. A malformed batch is rejected whole with
-  `400`.
+  with the document id `p<partition>-<instanceKey>-<digest>` (an FNV-1a 64
+  digest of the record). A redelivered identical record overwrites itself, but
+  differing snapshots of one instance become separate documents, so readers
+  must pick the latest per `instanceKey`. nano-exporter creates the archive
+  index on first use with `instanceKey` mapped as `unsigned_long` (keys exceed
+  the signed `long` range); a pre-existing index keeps its own mapping. A
+  malformed batch is rejected whole with `400`.
 - The timeout and stall behaviour below applies unchanged.
 
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is

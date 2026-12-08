@@ -345,7 +345,18 @@ struct ElasticsearchTarget {
     /// Index for archived history (`NANO_EXPORTER_ES_ARCHIVE_INDEX`, default
     /// `<index>-history`).
     archive_index: String,
+    /// Set once the archive index exists with its explicit mapping.
+    archive_mapped: std::sync::atomic::AtomicBool,
     client: reqwest::Client,
+}
+
+/// Explicit archive-index mapping. `instanceKey` is a full `u64` (partition ids
+/// of 4096 and up put it above `i64::MAX`), so it must be `unsigned_long`: ES's dynamic
+/// mapping would pick signed `long` and reject those records forever.
+fn archive_index_mapping() -> Value {
+    serde_json::json!({
+        "mappings": { "properties": { "instanceKey": { "type": "unsigned_long" } } }
+    })
 }
 
 impl ElasticsearchTarget {
@@ -354,8 +365,37 @@ impl ElasticsearchTarget {
             url: url.trim_end_matches('/').to_string(),
             index,
             archive_index,
+            archive_mapped: std::sync::atomic::AtomicBool::new(false),
             client: nano_tls::reqwest_client(),
         }
+    }
+
+    /// Creates the archive index with [`archive_index_mapping`] before the first
+    /// archive write. An index that already exists is accepted as-is (an
+    /// operator-managed template or index owns its mapping then).
+    async fn ensure_archive_index(&self) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.archive_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let resp = self
+            .client
+            .put(format!("{}/{}", self.url, self.archive_index))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(archive_index_mapping().to_string())
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if !(status == reqwest::StatusCode::BAD_REQUEST
+                && text.contains("resource_already_exists_exception"))
+            {
+                anyhow::bail!("elasticsearch archive index create returned {status}");
+            }
+        }
+        self.archive_mapped.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// POSTs an NDJSON `_bulk` body to `index`, failing on a non-2xx or on any
@@ -441,6 +481,7 @@ impl RemoteTarget for ElasticsearchTarget {
         if records.is_empty() {
             return Ok(());
         }
+        self.ensure_archive_index().await?;
         self.bulk(&self.archive_index, archive_bulk_body(partition, records)?)
             .await
     }
@@ -757,6 +798,22 @@ mod tests {
             );
         }
         assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_index_maps_instance_key_as_unsigned_long() {
+        let m = archive_index_mapping();
+        assert_eq!(
+            m["mappings"]["properties"]["instanceKey"]["type"],
+            "unsigned_long"
+        );
+        // A high-partition key (> i64::MAX) parses and gets an id.
+        let big = (4096u64 << 51) | 7;
+        assert!(big > i64::MAX as u64);
+        let recs =
+            parse_archive_records(format!("{{\"instanceKey\":{big}}}\n").as_bytes()).unwrap();
+        let body = archive_bulk_body(4096, &recs).unwrap();
+        assert!(body.contains(&format!("p4096-{big}-")));
     }
 
     #[test]
