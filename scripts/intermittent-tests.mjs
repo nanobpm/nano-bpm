@@ -20,9 +20,12 @@
 //    closed automatically: a fix PR with a red/green reproduction closes them.
 // 4. List: `list` prints the open `intermittent-test` issues, for the nwf
 //    operator and the stalled-PR check.
-// 5. Gate (#2531): `gate` fails a PR (a required check) while any open
-//    `intermittent-test` issue is older than --max-age-days (default 3),
-//    except the issues the PR itself closes, so the fix can always merge.
+// 5. Gate (#2531): `gate` reports every open `intermittent-test` issue older
+//    than --max-age-days (default 3), except the issues the PR itself closes,
+//    so the fix can always merge. It is REPORT-ONLY (warning annotation + job
+//    summary, exit 0) unless `--enforce true` (CI: the repo variable
+//    INTERMITTENT_GATE_ENFORCE=true); only then does an overdue issue, or an
+//    unreadable issue list, fail the check.
 //
 // This file is the ONE implementation. Other repositories adopt it by
 // reference through the reusable workflow
@@ -33,10 +36,10 @@
 //   node scripts/intermittent-tests.mjs run --repo OWNER/NAME --run-id ID [--drain-days N] [--dry-run]
 //   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since YYYY-MM-DD [--workflow NAME] [--dry-run]
 //   node scripts/intermittent-tests.mjs list --repo OWNER/NAME
-//   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3]
+//   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3] [--enforce true|false]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -781,6 +784,36 @@ export function runGate({ repo, pr, event, headRef, maxAgeDays = GATE_MAX_AGE_DA
   return { plan, report: gateReport(repo, plan, maxAgeDays) };
 }
 
+/**
+ * Parse the --enforce switch. Only the exact string "true" enforces; unset or
+ * empty (an unset repo variable) is report-only; anything else is rejected so a
+ * typo never silently disables an intended enforcement.
+ */
+export function parseEnforce(v) {
+  if (v === undefined || v === null || v === "" || v === "false") return false;
+  if (v === "true") return true;
+  throw new Error(`gate: --enforce must be "true" or "false", got ${JSON.stringify(v)}`);
+}
+
+/**
+ * Pure outcome of a gate run. `error` is a failure to evaluate (e.g. the issue
+ * list is unreadable). Enforced: an error or an overdue issue fails (exit 1,
+ * ::error::). Report-only: the same findings become ::warning:: annotations and
+ * the summary, and the exit code is 0.
+ * Returns { exitCode, annotations: [string], summary: string }.
+ */
+export function gateOutcome({ repo, plan = null, report = "", error = null, enforce = false, maxAgeDays = GATE_MAX_AGE_DAYS }) {
+  const level = enforce ? "error" : "warning";
+  const mode = enforce ? "enforced" : "report-only (set the repo variable INTERMITTENT_GATE_ENFORCE=true to enforce)";
+  const annotations = [];
+  if (error) annotations.push(`::${level}::${String(error?.message ?? error)}`);
+  else for (const d of plan.overdue) annotations.push(`::${level}::intermittent-test issue https://github.com/${repo}/issues/${d.number} is older than ${maxAgeDays} days: fix the test or the code, do not retry`);
+  const failing = Boolean(error) || !plan.ok;
+  const body = error ? `ERROR: ${String(error?.message ?? error)}` : report;
+  const summary = `## intermittent-tests (age gate): ${mode}\n\n\`\`\`\n${body}\n\`\`\`\n`;
+  return { exitCode: enforce && failing ? 1 : 0, annotations, summary };
+}
+
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   const opts = { cmd };
@@ -831,12 +864,18 @@ function main(argv) {
   } else if (o.cmd === "gate") {
     const maxAgeDays = o.maxAgeDays === undefined ? GATE_MAX_AGE_DAYS : Number(o.maxAgeDays);
     const pr = o.pr ? Number(o.pr) : null;
-    const { plan, report } = runGate({ repo: o.repo, pr, event: o.event, headRef: o.headRef, maxAgeDays });
-    console.log(report);
-    if (!plan.ok) {
-      for (const d of plan.overdue) console.error(`::error::intermittent-test issue https://github.com/${o.repo}/issues/${d.number} is older than ${maxAgeDays} days: fix the test or the code, do not retry`);
-      process.exitCode = 1;
+    const enforce = parseEnforce(o.enforce);
+    let result;
+    try {
+      result = runGate({ repo: o.repo, pr, event: o.event, headRef: o.headRef, maxAgeDays });
+    } catch (e) {
+      result = { error: e };
     }
+    const out = gateOutcome({ repo: o.repo, ...result, enforce, maxAgeDays });
+    if (result.report) console.log(result.report);
+    for (const a of out.annotations) console.error(a);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.summary);
+    process.exitCode = out.exitCode;
   } else {
     throw new Error(`unknown command ${o.cmd} (run | backfill | list | gate)`);
   }

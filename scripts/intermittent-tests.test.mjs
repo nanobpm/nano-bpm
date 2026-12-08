@@ -24,7 +24,9 @@ import {
   parseNodeTapLog,
   planUpsert,
   trackedName,
+  gateOutcome,
   gatePrNumbers,
+  parseEnforce,
   isMergifyBatch,
   planGate,
   runGate,
@@ -587,6 +589,38 @@ test("gate: CI runs it as a required, never change-gated check (#2531)", () => {
   assert.match(job[1], /name: intermittent-tests \(age gate\)/);
   assert.match(job[1], /scripts\/intermittent-tests\.mjs gate/);
   assert.doesNotMatch(job[1], /needs: changes/);
+  // Report-only unless the repo variable opts in (enforcement is a separate decision).
+  assert.match(job[1], /ENFORCE: \$\{\{ vars\.INTERMITTENT_GATE_ENFORCE \}\}/);
+  assert.match(job[1], /--enforce "\$ENFORCE"/);
   const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
   assert.match(agents, /"name": "intermittent-tests \(age gate\)"/);
+});
+
+test("gate: report-only by default — overdue issues warn and exit 0; enforced they fail", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "t", createdAt: daysAgo(4) }]) });
+  const ro = gateOutcome({ repo: "o/r", plan, report, enforce: false });
+  assert.equal(ro.exitCode, 0);
+  assert.match(ro.annotations[0], /^::warning::.*issues\/7/);
+  assert.match(ro.summary, /report-only.*INTERMITTENT_GATE_ENFORCE=true/);
+  assert.match(ro.summary, /issues\/7/);
+  const en = gateOutcome({ repo: "o/r", plan, report, enforce: true });
+  assert.equal(en.exitCode, 1);
+  assert.match(en.annotations[0], /^::error::.*issues\/7/);
+  const okPlan = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([]) });
+  assert.equal(gateOutcome({ repo: "o/r", ...okPlan, enforce: true }).exitCode, 0);
+});
+
+test("gate: an unreadable issue list warns report-only and fails closed when enforced", () => {
+  const error = new Error("gate: cannot read the open intermittent-test issues of o/r; failing closed: HTTP 502");
+  assert.equal(gateOutcome({ repo: "o/r", error, enforce: false }).exitCode, 0);
+  assert.match(gateOutcome({ repo: "o/r", error, enforce: false }).annotations[0], /^::warning::.*HTTP 502/);
+  assert.equal(gateOutcome({ repo: "o/r", error, enforce: true }).exitCode, 1);
+});
+
+test("gate: --enforce accepts only true/false; unset is report-only; a typo is rejected", () => {
+  assert.equal(parseEnforce(undefined), false);
+  assert.equal(parseEnforce(""), false);
+  assert.equal(parseEnforce("false"), false);
+  assert.equal(parseEnforce("true"), true);
+  for (const bad of ["TRUE", "yes", "1", "ture"]) assert.throws(() => parseEnforce(bad), /--enforce/);
 });
