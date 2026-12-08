@@ -124,6 +124,7 @@ impl AppLogSink {
             .name("app-log-sink".to_string())
             .spawn(move || {
                 let mut w = Writer::new(writer_path, rotation);
+                let mut close_ack = None;
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         Msg::Line(bytes) => {
@@ -141,10 +142,18 @@ impl AppLogSink {
                             if let Some(f) = w.file.as_mut() {
                                 let _ = f.flush();
                             }
-                            let _ = ack.try_send(());
+                            close_ack = Some(ack);
                             break;
                         }
                     }
+                }
+                // Close the file and the receiver BEFORE acknowledging, so once
+                // `close()` returns every later `write_line` sees a
+                // disconnected channel and is counted as dropped.
+                drop(w);
+                drop(rx);
+                if let Some(ack) = close_ack {
+                    let _ = ack.try_send(());
                 }
             });
         if spawned.is_err() {

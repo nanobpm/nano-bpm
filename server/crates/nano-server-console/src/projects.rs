@@ -8413,7 +8413,15 @@ impl ProjectSupervisor {
         let removed = {
             let mut map = self.projects.lock().await;
             match map.get(name) {
-                Some(inner) if inner.phase.lock().await.is_terminal() => map.remove(name),
+                // A compile leaves the phase terminal but holds `compiling`;
+                // evicting then would let a second build start in the same
+                // directory and strip the running build's log sink.
+                Some(inner)
+                    if !inner.compiling.load(Ordering::Relaxed)
+                        && inner.phase.lock().await.is_terminal() =>
+                {
+                    map.remove(name)
+                }
                 _ => None,
             }
         };
@@ -17239,6 +17247,13 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert!(sup.projects.lock().await.contains_key("p"));
 
         *inner.phase.lock().await = Phase::Stopped;
+        inner.compiling.store(true, Ordering::Relaxed);
+        assert!(
+            !sup.forget("p").await,
+            "an actively compiling project is never evicted"
+        );
+        assert!(sup.projects.lock().await.contains_key("p"));
+        inner.compiling.store(false, Ordering::Relaxed);
         assert!(sup.forget("p").await);
         assert!(sup.projects.lock().await.is_empty());
         assert!(!sup.forget("p").await, "idempotent");
