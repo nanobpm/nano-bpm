@@ -12,7 +12,10 @@
 // package's own `tsc` resolves.
 //
 // Usage (from a package that installs `@typescript/typescript6`):
-//   node --import <repo>/scripts/ts6-api-hook.mjs node_modules/@hey-api/openapi-ts/bin/run.js
+//   node --import <repo>/scripts/ts6-api-hook.mjs node_modules/@hey-api/openapi-ts/dist/run.mjs
+// Use dist/run.mjs, not bin/run.js: bin/run.js re-launches dist/run.mjs in a
+// child process (spawnSync), which does not inherit this `--import` hook, so
+// the child would load TypeScript 7's `typescript` and crash.
 // (see the `gen` script of engine-wasm/readmodel-types and `gen:api` of console).
 //
 // Resolution stays relative to the importing module, so the importing package's
