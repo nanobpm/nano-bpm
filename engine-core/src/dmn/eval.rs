@@ -686,11 +686,15 @@ fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
             break;
         }
         count = count.saturating_add(1);
+        // Every queued child costs at least one node, so queue no more than
+        // the remaining budget: expansion work stays bounded by `cap`, not
+        // by the container's width (#2608).
+        let room = usize::try_from(cap.saturating_sub(count)).unwrap_or(usize::MAX);
         match cur {
             Value::Str(s) => count = count.saturating_add(bytes(s.len())),
-            Value::List(items) => stack.extend(items.iter()),
+            Value::List(items) => stack.extend(items.iter().take(room)),
             Value::Map(m) => {
-                for (k, item) in m {
+                for (k, item) in m.iter().take(room) {
                     count = count.saturating_add(bytes(k.len()));
                     stack.push(item);
                 }
@@ -931,5 +935,11 @@ mod value_nodes_capped_tests {
         assert_eq!(value_nodes_capped(&big, 10), 10);
         assert_eq!(value_nodes_capped(&big, u64::MAX), value_nodes(&big));
         assert_eq!(value_nodes(&big), 100_001);
+        let wide = Value::List(
+            (0..100_000)
+                .map(|_| Value::List(vec![Value::Int(0)]))
+                .collect(),
+        );
+        assert_eq!(value_nodes_capped(&wide, 5), 5);
     }
 }
