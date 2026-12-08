@@ -6949,6 +6949,7 @@ fn build_server(
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
              once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
+             or NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET \
              to archive-then-prune, or NANOBPMN_HISTORY_RETENTION=drop to opt in to deleting)",
             mib(history_reserve)
         ),
@@ -7554,6 +7555,12 @@ fn spawn_adaptive_pruner(
         Some(target) => match match target {
             ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
                 .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
+            ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
+                cfg.clone(),
+                partition,
+                history_archive_timeout(),
+            )
+            .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
             ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
                 endpoint.clone(),
                 ReadExporterCfg::transport_secret(
@@ -7595,6 +7602,10 @@ fn spawn_adaptive_pruner(
         .name("nanobpmn-pruner".into())
         .spawn(move || {
             let mut archive_failing = false;
+            // Last time this shard's archive acknowledged a batch (or the
+            // pruner started): the base of the archive-lag gauge (#2270).
+            let mut last_ack_ms = unix_now_ms();
+            let lag_secs = |last_ack_ms: u64| unix_now_ms().saturating_sub(last_ack_ms) / 1000;
             loop {
                 std::thread::sleep(interval);
                 // The store is dropped on shutdown; nothing else holds a strong ref
@@ -7610,6 +7621,10 @@ fn spawn_adaptive_pruner(
                     // (`Err`) falls through so the append surfaces and logs it.
                     if matches!(a.stalled(), Ok(true)) {
                         nano_server_storage::metrics::set_history_archive_stalled(partition, true);
+                        nano_server_storage::metrics::set_history_archive_lag_seconds(
+                            partition,
+                            lag_secs(last_ack_ms),
+                        );
                         store.maybe_checkpoint_wal(&conn);
                         continue;
                     }
@@ -7649,6 +7664,7 @@ fn spawn_adaptive_pruner(
                         nano_server_storage::metrics::record_history_archive_success(
                             unix_now_ms() / 1000,
                         );
+                        last_ack_ms = unix_now_ms();
                     }
                     if archive_failing && error.is_none() {
                         archive_failing = false;
@@ -7664,9 +7680,20 @@ fn spawn_adaptive_pruner(
                     );
                 }
                 match error {
-                    None => {}
+                    None => {
+                        if archived {
+                            // Keeping up: nothing due is waiting on the archive.
+                            nano_server_storage::metrics::set_history_archive_lag_seconds(
+                                partition, 0,
+                            );
+                        }
+                    }
                     Some(nanobpmn_read_model::PruneError::Archive(e)) => {
                         nano_server_storage::metrics::record_history_archive_failure();
+                        nano_server_storage::metrics::set_history_archive_lag_seconds(
+                            partition,
+                            lag_secs(last_ack_ms),
+                        );
                         if !archive_failing {
                             archive_failing = true;
                             tracing::error!(
@@ -9586,12 +9613,17 @@ enum ArchiveTarget {
     /// (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`, #2271): a batch is deleted only
     /// once nano-exporter acknowledges it.
     Exporter(String),
+    /// An S3-compatible bucket (S3, R2, B2, MinIO;
+    /// `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` and friends, #2270): a batch is
+    /// deleted only once every object of it is acknowledged by a PUT.
+    S3(nano_server_storage::history_archive_s3::S3Config),
 }
 
 impl std::fmt::Display for ArchiveTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ArchiveTarget::Dir(d) => write!(f, "{}", d.display()),
+            ArchiveTarget::S3(c) => write!(f, "{c}"),
             ArchiveTarget::Exporter(ep) => write!(
                 f,
                 "nano-exporter {}",
@@ -9644,6 +9676,12 @@ const PRUNE_BATCH_MAX: usize = 16_384;
 ///   `POST /archive` URL (authenticated with `NANOBPMN_EXPORTER_SECRET`); a
 ///   batch is deleted only once nano-exporter acknowledges it. An archive
 ///   target like the directory; if both are set the directory wins.
+/// - `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET=<bucket>` (#2270): an S3-compatible
+///   bucket (with `NANOBPMN_HISTORY_ARCHIVE_S3_ENDPOINT`, `_REGION`, `_PREFIX`,
+///   `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`, `_PATH_STYLE`,
+///   `_MAX_ATTEMPTS`; see `nano_server_storage::history_archive_s3`). Precedence:
+///   directory, then bucket, then nano-exporter. An incomplete bucket config is
+///   logged as an error and is not a target (nothing is deleted on its account).
 /// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
 ///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
 ///   an archive directory it resolves to `off` (nothing is deleted).
@@ -9669,6 +9707,16 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
             .ok()
             .as_deref()
             .map(str::trim),
+        match nano_server_storage::history_archive_s3::S3Config::from_env() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(
+                    "history archive object-storage target misconfigured ({e}); it is \
+                     ignored, so it will not cause any history to be deleted"
+                );
+                None
+            }
+        },
         high_bytes,
     )
 }
@@ -9768,9 +9816,13 @@ fn resolve_retention(
     max_instances: usize,
     archive_dir: Option<&str>,
     archive_endpoint: Option<&str>,
+    archive_s3: Option<nano_server_storage::history_archive_s3::S3Config>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    let archive = resolve_archive_target(archive_dir, archive_endpoint);
+    // Precedence: directory, then S3 object storage, then exporter endpoint.
+    let archive = resolve_archive_target(archive_dir, None)
+        .or_else(|| archive_s3.map(ArchiveTarget::S3))
+        .or_else(|| resolve_archive_target(None, archive_endpoint));
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
         target,
@@ -9806,7 +9858,7 @@ mod retention_policy_tests {
         use nano_server_storage::history_cold::ColdSource;
         // Retention off with an archive dir: nothing is pruned…
         assert_eq!(
-            resolve_retention(Some("off"), 0, Some("/arch"), None, BUDGET),
+            resolve_retention(Some("off"), 0, Some("/arch"), None, None, BUDGET),
             RetentionCfg::Off
         );
         // …but what was archived before stays readable.
@@ -9869,11 +9921,11 @@ mod retention_policy_tests {
     fn unset_without_archive_target_never_deletes() {
         // #1781: the old default (adaptive) silently deleted history.
         assert_eq!(
-            resolve_retention(None, 0, None, None, BUDGET),
+            resolve_retention(None, 0, None, None, None, BUDGET),
             RetentionCfg::Off
         );
         assert_eq!(
-            resolve_retention(None, 0, Some("  "), None, BUDGET),
+            resolve_retention(None, 0, Some("  "), None, None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -9881,12 +9933,12 @@ mod retention_policy_tests {
     #[test]
     fn unset_with_archive_target_defaults_to_archive() {
         assert_eq!(
-            resolve_retention(None, 0, Some("/nas/history"), None, BUDGET),
+            resolve_retention(None, 0, Some("/nas/history"), None, None, BUDGET),
             archive("/nas/history")
         );
         // The archive target wins over a legacy drop cap when the mode is unset.
         assert_eq!(
-            resolve_retention(None, 500, Some("/nas/history"), None, BUDGET),
+            resolve_retention(None, 500, Some("/nas/history"), None, None, BUDGET),
             archive("/nas/history")
         );
     }
@@ -9894,11 +9946,11 @@ mod retention_policy_tests {
     #[test]
     fn archive_without_target_resolves_to_off_not_drop() {
         assert_eq!(
-            resolve_retention(Some("archive"), 0, None, None, BUDGET),
+            resolve_retention(Some("archive"), 0, None, None, None, BUDGET),
             RetentionCfg::Off
         );
         assert_eq!(
-            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), None, BUDGET),
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), None, None, BUDGET),
             archive("/a")
         );
     }
@@ -9915,22 +9967,63 @@ mod retention_policy_tests {
         // #2271: nano-exporter as the archive target.
         let ep = "https://exporter:9700/archive";
         assert_eq!(
-            resolve_retention(None, 0, None, Some(ep), BUDGET),
+            resolve_retention(None, 0, None, Some(ep), None, BUDGET),
             exporter(ep)
         );
         assert_eq!(
-            resolve_retention(Some("archive"), 0, None, Some(ep), BUDGET),
+            resolve_retention(Some("archive"), 0, None, Some(ep), None, BUDGET),
             exporter(ep)
         );
         // Blank endpoint is no target: never a silent drop.
         assert_eq!(
-            resolve_retention(Some("archive"), 0, None, Some("  "), BUDGET),
+            resolve_retention(Some("archive"), 0, None, Some("  "), None, BUDGET),
             RetentionCfg::Off
         );
         // Both set: the directory wins.
         assert_eq!(
-            resolve_retention(None, 0, Some("/a"), Some(ep), BUDGET),
+            resolve_retention(None, 0, Some("/a"), Some(ep), None, BUDGET),
             archive("/a")
+        );
+    }
+
+    #[test]
+    fn s3_bucket_is_an_archive_target_between_dir_and_exporter() {
+        // #2270: S3-compatible object storage as the archive target.
+        let cfg = nano_server_storage::history_archive_s3::S3Config::from_lookup(|k| match k {
+            "NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET" => Some("b".into()),
+            "NANOBPMN_HISTORY_ARCHIVE_S3_ACCESS_KEY_ID" => Some("k".into()),
+            "NANOBPMN_HISTORY_ARCHIVE_S3_SECRET_ACCESS_KEY" => Some("s".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let s3 = RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            target: ArchiveTarget::S3(cfg.clone()),
+        };
+        let ep = "https://exporter:9700/archive";
+        assert_eq!(
+            resolve_retention(None, 0, None, None, Some(cfg.clone()), BUDGET),
+            s3
+        );
+        assert_eq!(
+            resolve_retention(
+                Some("archive"),
+                0,
+                None,
+                Some(ep),
+                Some(cfg.clone()),
+                BUDGET
+            ),
+            s3
+        );
+        assert_eq!(
+            resolve_retention(None, 0, Some("/a"), None, Some(cfg.clone()), BUDGET),
+            archive("/a")
+        );
+        assert_eq!(
+            resolve_retention(Some("off"), 0, None, None, Some(cfg), BUDGET),
+            RetentionCfg::Off
         );
     }
 
@@ -9938,7 +10031,7 @@ mod retention_policy_tests {
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
             assert_eq!(
-                resolve_retention(Some(v), 500, Some("/a"), None, BUDGET),
+                resolve_retention(Some(v), 500, Some("/a"), None, None, BUDGET),
                 RetentionCfg::Off
             );
         }
@@ -9948,7 +10041,7 @@ mod retention_policy_tests {
     fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
         for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, Some("/a"), None, BUDGET),
+                resolve_retention(Some(v), 0, Some("/a"), None, None, BUDGET),
                 RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
@@ -9959,7 +10052,7 @@ mod retention_policy_tests {
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
         assert_eq!(
-            resolve_retention(None, 500, None, None, BUDGET),
+            resolve_retention(None, 500, None, None, None, BUDGET),
             RetentionCfg::Fixed(500)
         );
     }
@@ -9967,7 +10060,7 @@ mod retention_policy_tests {
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, None, None, BUDGET),
+            resolve_retention(Some("bogus"), 0, None, None, None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -36849,7 +36942,8 @@ fn observe_disk_pressure(
             reserve_mib = pressure.reserve() / 1024 / 1024,
             "DISK PRESSURE: free disk below the history reserve — rejecting new process \
              instances (in-flight work continues). Add disk, configure \
-             NANOBPMN_HISTORY_ARCHIVE_DIR or NANOBPMN_HISTORY_ARCHIVE_ENDPOINT, or opt in to \
+             NANOBPMN_HISTORY_ARCHIVE_DIR, NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET or \
+             NANOBPMN_HISTORY_ARCHIVE_ENDPOINT, or opt in to \
              NANOBPMN_HISTORY_RETENTION=drop"
         ),
         Some(false) => tracing::info!(
