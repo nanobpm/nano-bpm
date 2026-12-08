@@ -9299,25 +9299,37 @@ impl ProjectSupervisor {
         }
         let result = match cmd.spawn() {
             Ok(mut child) => {
+                let mut readers = Vec::new();
                 if let Some(o) = child.stdout.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(o).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("out", line).await;
                         }
-                    });
+                    }));
                 }
                 if let Some(e) = child.stderr.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(e).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("err", line).await;
                         }
-                    });
+                    }));
                 }
-                match child.wait().await {
+                let status = child.wait().await;
+                // Finish logging the compiler's last lines before releasing
+                // the compile guard, so `forget` cannot close the sink first.
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+                for mut h in readers {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if tokio::time::timeout(left, &mut h).await.is_err() {
+                        h.abort();
+                    }
+                }
+                match status {
                     Ok(st) if st.success() => Ok(vec!["target/release/".to_string()]),
                     Ok(st) => Err(format!("compile failed (code {:?})", st.code())),
                     Err(e) => Err(format!("compile error: {e}")),

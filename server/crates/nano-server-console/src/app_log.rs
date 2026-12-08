@@ -16,12 +16,13 @@
 //! use is bounded by `(keep + 1) * max_bytes`. [`AppLogSink::flush`] lets
 //! shutdown drain queued records with a bounded wait.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default size at which the active file rotates.
@@ -30,6 +31,23 @@ pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_KEEP: usize = 5;
 /// Lines buffered for the writer thread before new lines are dropped.
 const CHANNEL_CAP: usize = 4096;
+/// Bytes queued for the writer thread before new lines are dropped, so a
+/// stalled disk bounds memory by bytes, not only by record count.
+const QUEUED_BYTES_CAP: u64 = 16 * 1024 * 1024;
+
+/// One lock per log path, held by a writer thread for its whole life, so two
+/// sinks for the same path (a project re-created while the old writer still
+/// drains) never write or rotate the file concurrently.
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Drop locks no writer holds any more, so the map stays bounded.
+    map.retain(|_, l| Arc::strong_count(l) > 1);
+    map.entry(path.to_path_buf()).or_default().clone()
+}
 
 /// Directory for app log files. `NANOBPMN_APP_LOG_DIR` overrides the default
 /// `<workspace>/logs`.
@@ -109,6 +127,8 @@ enum Msg {
 pub struct AppLogSink {
     tx: SyncSender<Msg>,
     dropped: Arc<AtomicU64>,
+    queued: Arc<AtomicU64>,
+    max_bytes: u64,
     path: PathBuf,
 }
 
@@ -119,15 +139,20 @@ impl AppLogSink {
         let (tx, rx) = sync_channel::<Msg>(CHANNEL_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = dropped.clone();
+        let queued = Arc::new(AtomicU64::new(0));
+        let writer_queued = queued.clone();
         let writer_path = path.clone();
+        let lock = path_lock(&path);
         let spawned = std::thread::Builder::new()
             .name("app-log-sink".to_string())
             .spawn(move || {
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut w = Writer::new(writer_path, rotation);
                 let mut close_ack = None;
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         Msg::Line(bytes) => {
+                            writer_queued.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
                             if w.write(&bytes).is_err() {
                                 writer_dropped.fetch_add(1, Ordering::Relaxed);
                             }
@@ -159,18 +184,50 @@ impl AppLogSink {
         if spawned.is_err() {
             tracing::warn!(path = %path.display(), "app log sink: failed to spawn writer thread");
         }
-        Self { tx, dropped, path }
+        Self {
+            tx,
+            dropped,
+            queued,
+            max_bytes: rotation.max_bytes,
+            path,
+        }
     }
 
     /// Queues one NDJSON record (a trailing newline is added). Never blocks.
+    /// An oversized record, or one that would push the queue past its byte
+    /// budget, is dropped and counted before anything is copied.
     pub fn write_line(&self, json: &str) {
+        let len = json.len() as u64 + 1;
+        if len > self.max_bytes || !self.reserve(len) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let mut bytes = Vec::with_capacity(json.len() + 1);
         bytes.extend_from_slice(json.as_bytes());
         bytes.push(b'\n');
         match self.tx.try_send(Msg::Line(bytes)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(len, Ordering::Relaxed);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reserves `len` bytes of the queue budget; false when it would overflow.
+    fn reserve(&self, len: u64) -> bool {
+        let mut cur = self.queued.load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(len) {
+                Some(n) if n <= QUEUED_BYTES_CAP => n,
+                _ => return false,
+            };
+            match self
+                .queued
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
             }
         }
     }
@@ -243,11 +300,14 @@ impl Writer {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let f = OpenOptions::new()
+            let mut f = OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(&self.path)?;
-            self.size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            // A crash mid-append can leave a partial last record; cut it so
+            // the next record starts on a line of its own.
+            self.size = truncate_partial_tail(&mut f)?;
             self.file = Some(f);
         }
         match self.file.as_mut() {
@@ -334,6 +394,33 @@ fn append_record<F: RecordFile>(f: &mut F, bytes: &[u8], before: u64) -> std::io
             Err(e)
         }
     }
+}
+
+/// Cuts `f` back to just after its last `\n` (or to empty) and returns the
+/// resulting length.
+fn truncate_partial_tail(f: &mut File) -> std::io::Result<u64> {
+    let len = f.metadata()?.len();
+    let mut end = len;
+    let mut buf = [0u8; 4096];
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
+        let chunk = buf.get_mut(..n).unwrap_or_default();
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|b| *b == b'\n') {
+            let keep = start + i as u64 + 1;
+            if keep < len {
+                f.set_len(keep)?;
+            }
+            return Ok(keep);
+        }
+        end = start;
+    }
+    if len > 0 {
+        f.set_len(0)?;
+    }
+    Ok(0)
 }
 
 fn ignore_missing(r: std::io::Result<()>) -> std::io::Result<()> {
@@ -471,6 +558,67 @@ mod tests {
         assert_eq!(lines(&path), vec![r#"{"a":1}"#, r#"{"a":2}"#]);
         assert!(!dir.join("app-p.log.1").exists());
         assert_eq!(s.dropped(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_truncates_a_partial_trailing_record() {
+        // A crash mid-append leaves an unterminated fragment.
+        for (existing, want) in [
+            ("{\"a\":1}\n{\"a\":", vec![r#"{"a":1}"#, r#"{"b":2}"#]),
+            ("{\"frag", vec![r#"{"b":2}"#]),
+        ] {
+            let dir = temp_dir("tail");
+            let path = dir.join("app-p.log");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(&path, existing).unwrap();
+            let s = AppLogSink::open(path.clone(), Rotation::default());
+            s.write_line(r#"{"b":2}"#);
+            assert!(s.flush(Duration::from_secs(10)));
+            assert_eq!(lines(&path), want);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn oversized_and_over_budget_records_are_rejected_before_queueing() {
+        let dir = temp_dir("budget");
+        let path = dir.join("app-p.log");
+        let rot = Rotation {
+            max_bytes: 50,
+            keep: 1,
+        };
+        // Stall the writer so nothing drains while we queue.
+        let lock = path_lock(&path);
+        let held = lock.lock().unwrap();
+        let s = AppLogSink::open(path.clone(), rot);
+        s.write_line(&"x".repeat(200));
+        assert_eq!(s.dropped(), 1, "oversized record is dropped up front");
+        assert_eq!(s.queued.load(Ordering::Relaxed), 0);
+        s.queued.store(QUEUED_BYTES_CAP - 4, Ordering::Relaxed);
+        s.write_line(r#"{"a":1}"#);
+        assert_eq!(s.dropped(), 2, "byte budget exceeded");
+        assert_eq!(s.queued.load(Ordering::Relaxed), QUEUED_BYTES_CAP - 4);
+        s.queued.store(0, Ordering::Relaxed);
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_path_writers_are_serialized() {
+        let dir = temp_dir("samepath");
+        let path = dir.join("app-p.log");
+        let old = AppLogSink::open(path.clone(), Rotation::default());
+        old.write_line(r#"{"a":1}"#);
+        assert!(old.flush(Duration::from_secs(10)));
+        // While the old writer lives, a new sink for the path must not write.
+        let new = AppLogSink::open(path.clone(), Rotation::default());
+        new.write_line(r#"{"a":2}"#);
+        assert!(!new.flush(Duration::from_millis(200)));
+        assert_eq!(lines(&path).len(), 1);
+        assert!(old.close(Duration::from_secs(10)));
+        assert!(new.flush(Duration::from_secs(10)));
+        assert_eq!(lines(&path), vec![r#"{"a":1}"#, r#"{"a":2}"#]);
         let _ = fs::remove_dir_all(&dir);
     }
 

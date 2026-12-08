@@ -4714,7 +4714,11 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             // missing `trigger_inbox` table.
             triggers::forget_inbox(name);
             // The old name's supervisor entry and log sink are dead (#962).
-            projects::supervisor().forget(name).await;
+            // A display-only rename keeps the same identity, so its ring,
+            // subscribers and sink stay.
+            if cfg.name != name {
+                projects::supervisor().forget(name).await;
+            }
             json_response(cfg)
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
