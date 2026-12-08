@@ -198,3 +198,17 @@ merge_protections:
 # (`pull_request_rules`) is sunset and such a rule never fired (#2457). Do not
 # add `pull_request_rules` back; console/scripts/merge-gates.test.mjs fails if
 # the key appears.
+
+# The queue command is restricted to senders with write permission (Mergify's
+# default), plus the GitHub App that .github/workflows/dependabot-auto-queue.yml
+# comments as. An App is not a repository collaborator, so without its explicit
+# `sender` entry Mergify answered every auto-queue comment with "Command
+# disallowed due to command restrictions" and green Dependabot PRs were never
+# queued (#2686). scripts/dependabot-auto-queue.test.mjs pins this block to
+# QUEUE_APP_LOGIN in scripts/dependabot-auto-queue.mjs.
+commands_restrictions:
+  queue:
+    conditions:
+      - or:
+          - sender-permission>=write
+          - sender=nanobpm-release[bot]
