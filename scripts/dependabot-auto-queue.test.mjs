@@ -179,3 +179,24 @@ test("the queue App login names the App that mints the workflow token", () => {
   const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
   assert.match(wf, /app-id: \$\{\{ vars\.RELEASE_APP_ID \}\}/);
 });
+
+// #2686: `gh pr view --json comments` reports an App's comments under the bare
+// slug ("nanobpm-release"), which decide() rightly refuses to trust, so the
+// per-SHA marker never matched and every green completion posted another queue
+// comment. The workflow must read comments from the REST API, which reports the
+// App as `<slug>[bot]`.
+test("the queue job reads comment authors from the REST API, not gh pr view", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
+  const view = job.match(/gh pr view[^\n]*\n[^\n]*--json ([\w,]+)/);
+  assert.ok(view, "queue job must call gh pr view --json");
+  assert.ok(!view[1].split(",").includes("comments"), "comments must not come from gh pr view");
+  assert.match(job, /gh api --paginate "repos\/\$REPO\/issues\/\$pr\/comments"/);
+  assert.match(job, /author: \{login: \.user\.login\}/);
+});
+
+test("a REST-sourced App marker suppresses a second queue comment", () => {
+  const pr = green();
+  pr.comments = [{ author: { login: "nanobpm-release[bot]" }, body: queueComment(SHA) }];
+  assert.equal(decide(pr, required, "nanobpm-release").queue, false);
+});
