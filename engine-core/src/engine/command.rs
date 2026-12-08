@@ -5164,10 +5164,13 @@ impl Engine {
                 // admitted this start, so it is refused retryably (nothing
                 // recorded) and re-driven until this partition has room. A
                 // duplicate above is still answered, so shedding never
-                // re-opens an exactly-once delivery. A legacy unkeyed
-                // dispatch (`delivery_key == 0`) has no durable re-drive, so
-                // the kernel admits it rather than lose it.
-                let trigger = if delivery_key == 0 {
+                // re-opens an exactly-once delivery. Only a dispatch the
+                // sender retains as pending (keyed AND ack-protocol, the same
+                // `retains_pending` predicate the sender's apply uses) has a
+                // durable re-drive; any other (unkeyed, or keyed but legacy
+                // non-ack) dispatch would be lost on a sender restart, so the
+                // kernel admits it rather than lose it (r4835722751).
+                let trigger = if !start_dispatch::retains_pending(delivery_key != 0, ack_protocol) {
                     start_admission::StartTrigger::DispatchedUnkeyed
                 } else {
                     start_admission::StartTrigger::Dispatched

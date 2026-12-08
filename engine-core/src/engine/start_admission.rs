@@ -41,8 +41,9 @@ pub enum StartTrigger {
     Timer,
     /// A start routed from another partition (`DispatchStartInstance`).
     Dispatched,
-    /// A legacy routed start with no `delivery_key`: not re-driven, so it
-    /// cannot be refused without losing it.
+    /// A routed start the sender does not durably re-drive (no
+    /// `delivery_key`, or a keyed dispatch without the ack protocol): it
+    /// cannot be refused without losing it on a sender restart.
     DispatchedUnkeyed,
 }
 

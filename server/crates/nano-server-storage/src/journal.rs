@@ -5292,7 +5292,22 @@ impl Journal {
         }
     }
 
+    /// Whether the Raft tick should propose `TriggerTimers` (#2277): any due
+    /// timer, except that due process-level start timers alone do not count
+    /// while `start_timers_held` (the leader's start-admission shed is active)
+    /// — the shed tick would only re-hold them, so proposing would write an
+    /// empty entry every tick on a partition already under disk pressure.
+    /// They count again once the shed clears, so held starts resume.
+    pub fn timer_tick_due(&self, now: u64, start_timers_held: bool) -> bool {
+        self.has_due_timers_except_start_timers(now)
+            || (!start_timers_held && self.engine.state().has_due_start_timer(now))
+    }
+
     pub fn has_due_timers(&self, now: u64) -> bool {
+        self.timer_tick_due(now, false)
+    }
+
+    fn has_due_timers_except_start_timers(&self, now: u64) -> bool {
         // Mirror the engine's own due filter (`TriggerTimers` fires only
         // `Created` timers — fired ones are retained so they never re-fire).
         let hot_due = self
@@ -5306,10 +5321,6 @@ impl Journal {
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.
             || self.engine.state().has_expired_deferred_start(now)
-            // A due process-level start timer (#2277): one held by a shed
-            // tick must still get a tick once pressure clears, even when no
-            // other timer is armed on this partition.
-            || self.engine.state().has_due_start_timer(now)
             || self
                 .cold
                 .as_ref()
@@ -15508,6 +15519,14 @@ mod start_admission_tests {
         assert!(
             journal.has_due_timers(10),
             "a held start timer stays visible to the tick pre-check"
+        );
+        assert!(
+            !journal.timer_tick_due(10, true),
+            "while starts are shed, held start timers alone propose no empty tick"
+        );
+        assert!(
+            journal.timer_tick_due(10, false),
+            "once the shed clears, held start timers drive the tick again"
         );
 
         journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));

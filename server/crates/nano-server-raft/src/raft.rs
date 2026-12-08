@@ -4718,6 +4718,22 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
+/// The disk-pressure start-admission shed decision (#2277): this leader's own
+/// disk is degraded and every member honours the stamp. The single predicate
+/// for both the batcher stamp and the tick's held-start-timer gate.
+async fn start_admission_shed_gate(
+    raft: &openraft::Raft<RaftConfig>,
+    transport: &dyn RaftTransport,
+) -> bool {
+    nano_server_storage::disk_pressure::global().degraded()
+        && cluster_capability_gate(
+            raft,
+            transport,
+            nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED,
+        )
+        .await
+}
+
 /// Whether every member of `raft`'s current membership — itself included
 /// (#2585) — is known (via `transport`) to support `feature` (#1664).
 /// Unknown counts as unsupported.
@@ -5023,13 +5039,7 @@ impl Batcher {
                 // member honours the stamp; an older peer would ignore it.
                 if items.iter().any(|item| {
                     nanobpmn_engine_core::Engine::command_may_start_instances(&item.command)
-                }) && nano_server_storage::disk_pressure::global().degraded()
-                    && cluster_capability_gate(
-                        &raft,
-                        transport.as_ref(),
-                        nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED,
-                    )
-                    .await
+                }) && start_admission_shed_gate(&raft, transport.as_ref()).await
                 {
                     items
                         .iter_mut()
@@ -6387,6 +6397,18 @@ impl RaftPartition {
     /// entry proposed now — the exact predicate it uses (#1986), so a caller
     /// proposing an entry only to activate a capability never proposes one the
     /// batcher then leaves unstamped (a perpetual no-op proposal loop).
+    /// Whether the batcher would stamp the disk-pressure start-admission
+    /// shed (#2277) on an engine-start entry proposed now — the exact
+    /// predicate it uses ([`start_admission_shed_gate`]), so the tick can skip
+    /// proposing `TriggerTimers` whose only due work is held start timers.
+    pub async fn start_admission_shed_active(&self) -> bool {
+        start_admission_shed_gate(
+            &self.batcher.gate_raft,
+            self.batcher.gate_transport.as_ref(),
+        )
+        .await
+    }
+
     pub async fn capability_gate_open(&self, feature: &'static str) -> bool {
         cluster_capability_gate(
             &self.batcher.gate_raft,

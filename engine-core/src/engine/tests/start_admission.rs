@@ -134,8 +134,11 @@ fn shed_dispatch_is_refused_retryably_and_starts_once_redelivered() {
         message_start: None,
         delivery_key: crate::state::types::compose_key(1, 7),
         source_definition_key: 0,
-        ack_protocol: false,
+        ack_protocol: true,
     };
+    // Only an ack-protocol dispatch is durably re-driven by its sender, so
+    // only it may be shed (r4835722751).
+    target.set_start_dispatch_ack(true);
     target.set_start_admission_shed(true);
     let err = target.apply_command(dispatch.clone()).unwrap_err();
     assert!(
@@ -196,4 +199,32 @@ fn only_start_triggering_commands_are_stamped() {
     assert!(!Engine::command_may_start_instances(
         &Command::complete_job(1)
     ));
+}
+
+/// #2277 (r4835722751): a keyed dispatch WITHOUT the ack protocol is not
+/// retained as pending by its sender (`start_dispatch::retains_pending`), so
+/// a sender restart loses its in-memory retry. Shedding must admit it, like
+/// an unkeyed dispatch, rather than lose an already-consumed start.
+#[test]
+fn shed_keyed_non_ack_dispatch_is_still_started() {
+    let mut target = Engine::with_partition(2);
+    target.set_num_partitions(4);
+    target
+        .apply_command(Command::DeployProcess(process_with_message_start()))
+        .unwrap();
+    target.set_start_admission_shed(true);
+    let fired = target
+        .apply_command(Command::DispatchStartInstance {
+            process_id: "order-flow".into(),
+            start_element_id: "start".into(),
+            variables: BTreeMap::new(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: crate::state::types::compose_key(1, 9),
+            source_definition_key: 0,
+            ack_protocol: false,
+        })
+        .unwrap();
+    assert_eq!(created(&fired), 1, "{fired:?}");
 }
