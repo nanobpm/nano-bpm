@@ -649,7 +649,7 @@ ${flowExamples()}
     the plugin, so start here when one laptop isn't enough.</p>
     <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
     TLS connections the Nano server makes or serves itself (cluster peers, the Raft uplink,
-    outbound HTTPS) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
+    outbound HTTPS, and worker traffic once you turn on native TLS for the public port) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
     with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
     classical-only peer still connects with a classical key exchange; set
     <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback.

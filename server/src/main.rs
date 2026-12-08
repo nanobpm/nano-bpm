@@ -38533,6 +38533,16 @@ async fn main() {
     nano_server_net::cluster_tls::spawn_rotation();
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
+        // The standalone console serves plaintext only; refuse native TLS
+        // rather than silently leave the public console on http (#2627).
+        if security_config.public_tls.is_some() {
+            eprintln!(
+                "native TLS (NANOBPMN_TLS_CERT/KEY or [server.tls]) is not supported in \
+                 standalone-console mode (NANOBPMN_CONSOLE_STANDALONE); terminate TLS at a \
+                 reverse proxy or unset the TLS settings"
+            );
+            std::process::exit(2);
+        }
         // A security config file applies here too: build (and validate) the
         // configured gate before branching, or its providers would be
         // silently bypassed. Env-only keeps the console's own remote auth.
@@ -39445,6 +39455,16 @@ async fn main() {
             (None, None)
         }
     };
+    // Native public TLS and auto-mode cluster mTLS on the same public port
+    // would both take over TLS with different certs/auth: refuse (#2627).
+    if nano_server_net::public_tls::listener_plan(
+        security_config.public_tls.is_some(),
+        sniffed_cluster_router.is_some(),
+    ) == nano_server_net::public_tls::ListenerPlan::Conflict
+    {
+        eprintln!("{}", nano_server_net::public_tls::CONFLICT_MESSAGE);
+        std::process::exit(2);
+    }
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
@@ -40722,8 +40742,15 @@ async fn main() {
     #[cfg(feature = "console")]
     nano_server_console::workers::set_gateway_port(local_port);
 
+    let public_tls = security_config.public_tls.clone();
+    let scheme = if public_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     tracing::info!(
-        "NanoBPM gateway REST stub server listening on http://{addr}{}",
+        tls = public_tls.is_some(),
+        "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
         nanobpm_gateway_rest::BASE_PATH
     );
 
@@ -40733,6 +40760,8 @@ async fn main() {
     // self-contained distribution.
     #[cfg(feature = "console")]
     {
+        // Always http: loopback plaintext is served on the TLS listener and
+        // the loopback companion is plaintext, so this link works either way.
         let base = format!("http://127.0.0.1:{local_port}");
         println!("\nNano BPM is up:");
         println!("  Landing page   {base}/");
@@ -40878,6 +40907,38 @@ async fn main() {
         if let Err(e) = tls_side.await {
             tracing::error!("cluster TLS listener task on {addr} failed: {e}");
         }
+        await_companion(companion_task).await;
+        return;
+    }
+    if let Some(tls) = public_tls {
+        // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
+        // on this one port. Loopback clients that dial plaintext (in-process
+        // workers, trigger drivers, console proxies) are still served. The
+        // sniffed cluster-mTLS case was refused at startup.
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+        )]
+        let tls_listener =
+            nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
+                .expect("public TLS listener");
+        // Marker so served documents advertise https to remote clients.
+        // Added after the companion cloned `app`: it stays plaintext-only.
+        let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+        )]
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await
+        .expect("server error");
         await_companion(companion_task).await;
         return;
     }
