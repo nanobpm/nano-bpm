@@ -741,6 +741,10 @@ impl ProjectionSink for TeeSink {
         // manages its own history.
         self.local.prune_terminal(max_keep, max_delete)
     }
+
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        self.local.disable_correlation_gc()
+    }
 }
 
 #[cfg(test)]

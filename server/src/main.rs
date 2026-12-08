@@ -4742,6 +4742,12 @@ pub struct ServerImpl {
     /// `NANOBPMN_SECRET_RESOLUTION_ENABLED` (#2303): references then stay
     /// unresolved in activated jobs.
     secret_store: Option<Arc<dyn secrets::SecretStore>>,
+    /// Wall-clock bound on one local resource-deletion copy proposal
+    /// (#2279 review), including its durability wait. Production derives it
+    /// from [`write_forward_timeout`]; it is a field so tests that run on a
+    /// real fsync-backed log can widen it instead of racing host fsync
+    /// latency under load (#2657).
+    resource_deletion_proposal_limit: std::time::Duration,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -5409,6 +5415,7 @@ impl ServerImpl {
             batch_operations: BatchOperationStore::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
+            resource_deletion_proposal_limit: write_forward_timeout(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -6988,7 +6995,67 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
+    spawn_correlation_orphan_gc(Arc::downgrade(&server.store));
     server
+}
+
+/// Archived instances examined per shard per GC page (#2291).
+const CORRELATION_GC_BATCH: usize = 512;
+
+/// Pages read per shard per GC pass (#2291 review): a pass stops early once
+/// the shard's sweep wraps, and otherwise keeps pace with archive growth of up
+/// to `CORRELATION_GC_BATCH * CORRELATION_GC_MAX_PAGES` instances per interval.
+const CORRELATION_GC_MAX_PAGES: usize = 64;
+
+/// How often the archived-correlation orphan GC runs (#2291):
+/// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
+fn correlation_gc_interval() -> Option<std::time::Duration> {
+    let secs = std::env::var("NANOBPMN_CORRELATION_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
+/// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
+/// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
+/// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
+/// weak reference and exits once the read model is dropped.
+fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
+    let Some(interval) = correlation_gc_interval() else {
+        tracing::info!("archived-correlation orphan GC: disabled");
+        return;
+    };
+    // #2291: every boot path catches the read model up with the journal
+    // before `build_server`, so the GC floor fixed here covers any pre-upgrade
+    // correlation that catch-up archived.
+    if let Some(s) = store.upgrade() {
+        s.establish_correlation_gc_floors();
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nanobpmn-corr-gc".into())
+        .spawn(move || {
+            let mut cursors = Vec::new();
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else { break };
+                let deleted = store.gc_orphaned_archived_correlations(
+                    &mut cursors,
+                    CORRELATION_GC_BATCH,
+                    CORRELATION_GC_MAX_PAGES,
+                );
+                if deleted > 0 {
+                    tracing::info!(
+                        deleted,
+                        "archived-correlation orphan GC removed orphaned history rows (#2291)"
+                    );
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("archived-correlation orphan GC not started: {e}");
+    }
 }
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
@@ -7119,6 +7186,24 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
+                // #2291 review: a runtime snapshot adoption marker disables the
+                // shard's correlation GC BEFORE this batch's (later) events are
+                // projected. Retried like an export: it must not be dropped.
+                if batch.iter().any(|b| b.disable_correlation_gc) {
+                    retry_until_ok(
+                        || store.disable_correlation_gc(),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "disabling the correlation GC after snapshot \
+                                     adoption failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                }
                 // Signal liveness to the idle-purge tick: a batch means at least
                 // one durable command was applied since the last check.
                 activity.fetch_add(1, Ordering::Relaxed);
@@ -23107,7 +23192,7 @@ impl ServerImpl {
             }
             Ok(evs)
         };
-        bounded_deletion_copy(0, write_forward_timeout(), apply).await
+        bounded_deletion_copy(0, self.resource_deletion_proposal_limit, apply).await
     }
 
     /// Installs the cross-partition start fence of deletion `attempt`
@@ -23841,7 +23926,7 @@ impl ServerImpl {
         // local proposal identically (#2279 review), so a partition that lost
         // quorum yields a retryable 503 — the fence is then released and the
         // deletion fails — instead of parking the request indefinitely.
-        bounded_deletion_copy(p, write_forward_timeout(), attempt).await
+        bounded_deletion_copy(p, self.resource_deletion_proposal_limit, attempt).await
     }
 
     async fn apply_resource_deletion_copy_peer(
@@ -30225,6 +30310,9 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
+        // #2277: while the start-admission shed is active, held start timers
+        // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
+        let start_timers_held = part.start_admission_shed_active().await;
         let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
@@ -30240,7 +30328,7 @@ impl ServerImpl {
                 // invisible in `state.timers`, and `TriggerTimers` is the only
                 // path that rehydrates it — gating on hot timers alone never
                 // proposes the command, so those timers never fire.
-                let timers_due = journal.has_due_timers(now);
+                let timers_due = journal.timer_tick_due(now, start_timers_held);
                 // Only `Activated` jobs hold a lease deadline, and `ExpireJobs`
                 // reclaims exactly that set (it iterates `activated_jobs`). Gate on
                 // the same index rather than scanning every job: this pre-check runs
@@ -38607,6 +38695,16 @@ async fn main() {
     nano_server_net::cluster_tls::spawn_rotation();
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
+        // The standalone console serves plaintext only; refuse native TLS
+        // rather than silently leave the public console on http (#2627).
+        if security_config.public_tls.is_some() {
+            eprintln!(
+                "native TLS (NANOBPMN_TLS_CERT/KEY or [server.tls]) is not supported in \
+                 standalone-console mode (NANOBPMN_CONSOLE_STANDALONE); terminate TLS at a \
+                 reverse proxy or unset the TLS settings"
+            );
+            std::process::exit(2);
+        }
         // A security config file applies here too: build (and validate) the
         // configured gate before branching, or its providers would be
         // silently bypassed. Env-only keeps the console's own remote auth.
@@ -39519,6 +39617,16 @@ async fn main() {
             (None, None)
         }
     };
+    // Native public TLS and auto-mode cluster mTLS on the same public port
+    // would both take over TLS with different certs/auth: refuse (#2627).
+    if nano_server_net::public_tls::listener_plan(
+        security_config.public_tls.is_some(),
+        sniffed_cluster_router.is_some(),
+    ) == nano_server_net::public_tls::ListenerPlan::Conflict
+    {
+        eprintln!("{}", nano_server_net::public_tls::CONFLICT_MESSAGE);
+        std::process::exit(2);
+    }
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
@@ -40796,8 +40904,15 @@ async fn main() {
     #[cfg(feature = "console")]
     nano_server_console::workers::set_gateway_port(local_port);
 
+    let public_tls = security_config.public_tls.clone();
+    let scheme = if public_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     tracing::info!(
-        "NanoBPM gateway REST stub server listening on http://{addr}{}",
+        tls = public_tls.is_some(),
+        "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
         nanobpm_gateway_rest::BASE_PATH
     );
 
@@ -40807,6 +40922,8 @@ async fn main() {
     // self-contained distribution.
     #[cfg(feature = "console")]
     {
+        // Always http: loopback plaintext is served on the TLS listener and
+        // the loopback companion is plaintext, so this link works either way.
         let base = format!("http://127.0.0.1:{local_port}");
         println!("\nNano BPM is up:");
         println!("  Landing page   {base}/");
@@ -40952,6 +41069,38 @@ async fn main() {
         if let Err(e) = tls_side.await {
             tracing::error!("cluster TLS listener task on {addr} failed: {e}");
         }
+        await_companion(companion_task).await;
+        return;
+    }
+    if let Some(tls) = public_tls {
+        // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
+        // on this one port. Loopback clients that dial plaintext (in-process
+        // workers, trigger drivers, console proxies) are still served. The
+        // sniffed cluster-mTLS case was refused at startup.
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+        )]
+        let tls_listener =
+            nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
+                .expect("public TLS listener");
+        // Marker so served documents advertise https to remote clients.
+        // Added after the companion cloned `app`: it stays plaintext-only.
+        let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+        )]
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await
+        .expect("server error");
         await_companion(companion_task).await;
         return;
     }
@@ -80281,6 +80430,23 @@ mod resource_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Deadline for local resource-deletion proposals in tests on a real
+    /// fsync-backed log (#2657): generous enough that suite load cannot trip
+    /// it, still finite so a genuine hang fails rather than parks.
+    const TEST_DURABLE_PROPOSAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// #2657: production keeps the fast-forward deadline for local deletion
+    /// proposals; only tests widen it through the field.
+    #[test]
+    fn resource_deletion_proposal_limit_defaults_to_write_forward_timeout() {
+        let server = ServerImpl::default();
+        assert_eq!(
+            server.resource_deletion_proposal_limit,
+            write_forward_timeout()
+        );
+        assert!(TEST_DURABLE_PROPOSAL_LIMIT > write_forward_timeout());
+    }
+
     /// #1954 review: the request's `operationReference` is stamped on the
     /// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
     /// request produces carries it). Disk-backed: asserts the persisted
@@ -80314,7 +80480,11 @@ mod resource_deletion_tests {
                 Journal::from_engine_shared(p, engine, true, &writer)
             })
             .collect();
-        let server = build_server_in_memory(journals, topology);
+        let mut server = build_server_in_memory(journals, topology);
+        // #2657: this log fsyncs for real, so the production 2.5s proposal
+        // deadline is a race against host fsync latency under suite load.
+        // The test asserts the journaled reference, not the deadline.
+        server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
         deploy(&server, model("refd", false, "e")).await;
         let def = definition_key(&server, "refd", 1).await;
 

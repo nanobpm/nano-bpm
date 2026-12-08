@@ -36,7 +36,10 @@ mod builtins;
 pub(crate) mod env;
 mod error;
 mod eval;
-pub(crate) use eval::MAX_EVAL_ELEMENTS;
+pub(crate) use eval::{
+    charge_shared_source, charge_shared_steps, check_shared_source_headroom,
+    shared_budget_exhausted, shared_steps_remaining, with_shared_budget, MAX_EVAL_ELEMENTS,
+};
 mod lexer;
 mod parser;
 mod regex;
@@ -141,7 +144,7 @@ pub fn eval_bool(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<bool, Feel
 /// (and may re-evaluate conservatively).
 pub fn referenced_variables(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    if let Ok(tokens) = lex(expr) {
+    if let Ok(tokens) = lex_for_analysis(expr) {
         if let Ok(node) = parser::parse(tokens) {
             collect_vars(&node, &mut out);
         }
@@ -192,7 +195,7 @@ pub fn secret_reference_name(s: &str) -> Option<&str> {
 /// empty set.
 pub fn literal_secret_references(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    if let Ok(tokens) = lex(expr) {
+    if let Ok(tokens) = lex_for_analysis(expr) {
         if let Ok(node) = parser::parse(tokens) {
             collect_secret_paths(&node, &mut out);
         }
@@ -379,7 +382,7 @@ fn collect_vars(node: &ast::Node, out: &mut std::collections::BTreeSet<String>) 
 /// evaluation itself surfaces the parse error).
 pub fn free_variables(expr: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    if let Ok(tokens) = lex(expr) {
+    if let Ok(tokens) = lex_for_analysis(expr) {
         if let Ok(node) = parser::parse(tokens) {
             let mut bound = std::collections::BTreeSet::new();
             collect_free_vars(&node, &mut bound, &mut out);
@@ -745,6 +748,15 @@ fn count_secret_names_value(v: &Value, out: &mut BTreeMap<String, usize>) {
 /// charged too — #2390), then strips the marker and lexes. The single entry
 /// from an expression string to tokens.
 fn lex(expr: &str) -> Result<Vec<lexer::Tok>, FeelError> {
+    eval::charge_source(expr)?;
+    lexer::tokenize(strip_marker(expr))
+}
+
+/// [`lex`] for static analysis (variable / secret derivation): bounded per
+/// expression like [`lex`], but NOT charged to the shared source pool. The
+/// evaluation that follows charges the source once, so charging here too
+/// would count every analysed expression twice (#2608).
+fn lex_for_analysis(expr: &str) -> Result<Vec<lexer::Tok>, FeelError> {
     eval::check_source_len(expr)?;
     lexer::tokenize(strip_marker(expr))
 }

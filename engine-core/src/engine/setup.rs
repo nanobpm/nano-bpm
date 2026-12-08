@@ -73,10 +73,11 @@ impl Engine {
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
-            input_bounds: crate::model::InputBounds::Bounded,
+            input_bounds: crate::model::InputBounds::SharedEvalBudget,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
+            start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied: None,
@@ -361,6 +362,19 @@ impl Engine {
         self.start_dispatch_ack_envelope = enabled;
     }
 
+    /// Sets the start-admission stamp (#2277) the NEXT applied command runs
+    /// under: `true` withholds engine-internal starts (message starts are
+    /// dropped, timer starts stay armed, routed start dispatches are refused
+    /// retryably) while the command still advances existing instances.
+    ///
+    /// The decision belongs to the proposer, BEFORE the Raft log: a
+    /// replicating host stamps it on the entry envelope and every replica
+    /// sets it from there, so all replicas withhold the same starts. A host
+    /// must re-arm it before every apply so no command inherits another's.
+    pub fn set_start_admission_shed(&mut self, shed: bool) {
+        self.start_admission_shed = shed;
+    }
+
     /// Records the one-time `start-dispatch-ack-v1` latch (#2404) when the
     /// current envelope enables it, and returns whether the acknowledgement
     /// protocol is in effect. Called at every decision point that depends on
@@ -612,10 +626,11 @@ impl Engine {
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
-            input_bounds: crate::model::InputBounds::Bounded,
+            input_bounds: crate::model::InputBounds::SharedEvalBudget,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
+            start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied,

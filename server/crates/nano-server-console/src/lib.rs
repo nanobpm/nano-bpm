@@ -701,8 +701,10 @@ mod stack_page_tests {
 ///
 /// Prefers `X-Forwarded-Proto`/`Host` (set by a reverse proxy); falls back to the
 /// `Host` header with an `http` scheme, and finally to `http://localhost` when no
-/// host is advertised at all. No trailing slash.
-fn request_base_url(headers: &HeaderMap) -> String {
+/// host is advertised at all. No trailing slash. `native_tls` forces `https`:
+/// the request reached the native-TLS listener over TLS (see
+/// [`arrived_over_native_tls`]).
+fn request_base_url(headers: &HeaderMap, native_tls: bool) -> String {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -718,21 +720,36 @@ fn request_base_url(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| s.eq_ignore_ascii_case("https"))
         .map(|_| "https")
-        .unwrap_or("http");
+        .unwrap_or(if native_tls { "https" } else { "http" });
     format!("{scheme}://{host}")
+}
+
+/// Whether a request reached the native-TLS public listener over TLS (issue
+/// #2627). That listener serves plaintext to loopback peers only, so a
+/// non-loopback peer there is TLS. A loopback peer is reported as plaintext:
+/// `http` links stay reachable for it either way.
+fn arrived_over_native_tls(extensions: &axum::http::Extensions) -> bool {
+    extensions
+        .get::<nano_server_net::NativeTlsListener>()
+        .is_some()
+        && extensions
+            .get::<ConnectInfo<nano_server_net::PeerAddr>>()
+            .is_some_and(|ConnectInfo(peer)| !peer.0.ip().to_canonical().is_loopback())
 }
 
 /// Serves the agent authoring brief (ADR 0051) at `/agent` (+ `/agent.md`) — the
 /// "point your agent here" Markdown, rendered live for this node.
-async fn agent_brief_md(headers: HeaderMap) -> Response {
-    let body = agent_brief::render(&request_base_url(&headers));
+async fn agent_brief_md(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render(&base);
     serve_text("text/markdown; charset=utf-8", body, &headers)
 }
 
 /// Serves the `/llms.txt` discovery index (ADR 0051): a short, link-first pointer
 /// at the agent brief and this node's machine-readable specs.
-async fn llms_txt(headers: HeaderMap) -> Response {
-    let body = agent_brief::render_llms_txt(&request_base_url(&headers));
+async fn llms_txt(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render_llms_txt(&base);
     serve_text("text/plain; charset=utf-8", body, &headers)
 }
 
@@ -7455,10 +7472,10 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // No forwarded proto → http (the console is typically plain-http/local).
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // A proxy's X-Forwarded-Proto https wins so the printed URLs are reachable.
         h.insert("x-forwarded-proto", "https, http".parse().unwrap());
-        assert_eq!(request_base_url(&h), "https://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "https://nano.example.test");
     }
 
     #[test]
@@ -7467,16 +7484,46 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // A bogus/hostile scheme must not leak into emitted links — fall back to http.
         h.insert("x-forwarded-proto", "javascript".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // http is accepted and canonicalised.
         h.insert("x-forwarded-proto", "HTTP".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
+    }
+
+    #[test]
+    fn request_base_url_uses_https_for_native_tls_requests() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "nano.example.test".parse().unwrap());
+        assert_eq!(request_base_url(&h, true), "https://nano.example.test");
+    }
+
+    #[test]
+    fn arrived_over_native_tls_only_for_remote_peers_on_the_tls_listener() {
+        let ext = |marker: bool, ip: &str| {
+            let mut e = axum::http::Extensions::new();
+            if marker {
+                e.insert(nano_server_net::NativeTlsListener);
+            }
+            e.insert(ConnectInfo(nano_server_net::PeerAddr(
+                std::net::SocketAddr::new(ip.parse().unwrap(), 1),
+            )));
+            e
+        };
+        assert!(arrived_over_native_tls(&ext(true, "203.0.113.7")));
+        // Loopback (incl. IPv4-mapped) may be plaintext: keep http.
+        assert!(!arrived_over_native_tls(&ext(true, "127.0.0.1")));
+        assert!(!arrived_over_native_tls(&ext(true, "::ffff:127.0.0.1")));
+        // Plain listener (no marker): never https by inference.
+        assert!(!arrived_over_native_tls(&ext(false, "203.0.113.7")));
     }
 
     #[test]
     fn request_base_url_falls_back_to_localhost() {
         // No Host header at all (e.g. a bare HTTP/1.0 probe) still yields a URL.
-        assert_eq!(request_base_url(&HeaderMap::new()), "http://localhost");
+        assert_eq!(
+            request_base_url(&HeaderMap::new(), false),
+            "http://localhost"
+        );
     }
 
     #[tokio::test]
@@ -7484,7 +7531,7 @@ mod asset_encoding_tests {
         use axum::body::to_bytes;
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local:9000".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_TYPE)
@@ -7504,7 +7551,7 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "node.local".parse().unwrap());
         // Uncompressed branch (no Accept-Encoding) still carries both headers, so a
         // proxy neither caches a per-host body nor mixes up encoding variants.
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CACHE_CONTROL)
@@ -7525,7 +7572,7 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local".parse().unwrap());
         h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_ENCODING)

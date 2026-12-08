@@ -169,8 +169,10 @@ export default defineConfig({
     // third-party editor fetched only when used, not eager startup weight. Raise
     // the warning threshold above those known-large on-demand chunks so the
     // signal flags genuinely new regressions instead of firing on every build.
-    chunkSizeWarningLimit: 4000,
-    rollupOptions: {
+    // Vite 8 bundles and minifies with Rolldown/Oxc (#2686), whose CodeEditor
+    // (Monaco) chunk lands at ~4.3MB, so the threshold sits just above it.
+    chunkSizeWarningLimit: 4500,
+    rolldownOptions: {
       // The agentic tour journeys (src/lib/tour/journeys/agentic.ts) reach the
       // generated fetch API client (`src/gen`) and the SSE/EventSource client
       // (`src/lib/api.ts`) through dynamic `import()` on purpose: it keeps those

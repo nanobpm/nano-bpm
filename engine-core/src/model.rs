@@ -50,7 +50,11 @@ pub const MAX_STORED_VALUE_DEPTH: usize = 48;
 /// entry under that mark. An entry without it (everything a previous release
 /// wrote) is applied under [`InputBounds::Legacy`] on every replica, so a
 /// mixed-version cluster reaches identical results for the same entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+///
+/// The variants are ordered: each stamp applies every bound of the stamps
+/// below it, so `bounds >= InputBounds::Bounded` asks "does the #2390 audit
+/// apply".
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum InputBounds {
     /// The pre-#2390 behaviour: no stored-depth check at command ingress, at
     /// the FEEL result boundary or on dotted IO targets; no source-length or
@@ -58,8 +62,27 @@ pub enum InputBounds {
     /// no comparisons.
     Legacy,
     /// #2390: every bound of the budget audit applies.
-    #[default]
     Bounded,
+    /// #2608: [`InputBounds::Bounded`] plus the DMN evaluation limits — one
+    /// step and source budget shared by every FEEL expression of a decision
+    /// evaluation, and the hit-policy priority work charged to it. Marked by
+    /// the Raft leader only once every member advertises
+    /// `stored-value-bounds-v2`; a replica of the previous release (which
+    /// knows only `Bounded`) never applies an entry carrying it.
+    #[default]
+    SharedEvalBudget,
+}
+
+impl InputBounds {
+    /// Whether the #2390 budget-audit bounds apply.
+    pub fn audit_bounds(self) -> bool {
+        self >= InputBounds::Bounded
+    }
+
+    /// Whether the #2608 shared DMN evaluation budget applies.
+    pub fn shared_eval_budget(self) -> bool {
+        self >= InputBounds::SharedEvalBudget
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

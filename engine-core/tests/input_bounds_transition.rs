@@ -221,7 +221,7 @@ fn a_mixed_log_applies_each_entry_under_its_own_mark() {
 /// relaxes them.
 #[test]
 fn the_engine_default_is_bounded() {
-    assert_eq!(Engine::new().input_bounds(), InputBounds::Bounded);
+    assert_eq!(Engine::new().input_bounds(), InputBounds::SharedEvalBudget);
 }
 
 /// A routed continuation re-delivers a payload the cluster already accepted,
