@@ -15694,6 +15694,167 @@ mod tests {
         }
     }
 
+    /// #2578: a chunked signal broadcast survives a leader change. The
+    /// continuation is replicated engine state, so the new leader resumes the
+    /// chain where the killed one left it: every subscriber at broadcast time
+    /// receives the signal exactly once, a duplicate proposal of the finished
+    /// chain is a no-op, and the survivors end byte-identical.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_chunked_broadcast_resumes_exactly_once_after_failover() {
+        const CAP: usize = 3;
+        const SUBSCRIBERS: usize = 8;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (parts, engines) = boot_staging_group(&cluster, 3).await;
+        for e in &engines {
+            e.with(|j| j.set_fanout_cap_ceiling_for_test(CAP)).await;
+        }
+        let process = ProcessBuilder::new("await-signal")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "all-clear")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .expect("valid process");
+        let leader = &parts[0];
+        leader
+            .propose(Command::DeployProcess(process), 1_000)
+            .await
+            .expect("deploy");
+        for n in 0..SUBSCRIBERS {
+            leader
+                .propose(Command::create_instance("await-signal"), 1_001 + n as u64)
+                .await
+                .expect("create");
+        }
+        let correlated = |events: &[Event]| {
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+                .count()
+        };
+        let first = leader
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        assert_eq!(correlated(&first), CAP, "the first chunk is capped");
+        let pending = |e: &DeepthiHandle| {
+            let e = e.clone();
+            async move { e.with(|j| j.engine().pending_fanout_keys()).await }
+        };
+        let keys = pending(&engines[0]).await;
+        assert_eq!(keys.len(), 1, "the continuation is recorded");
+        let second = leader
+            .propose(Command::ContinueFanout { key: keys[0] }, 2_001)
+            .await
+            .expect("second chunk");
+        assert_eq!(correlated(&second), CAP);
+        let idx = last_log_index(leader);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies chunk 2");
+        }
+
+        parts[0].raft.shutdown().await.ok();
+        assert!(
+            wait_until(10_000, || matches!(
+                parts[1].raft.metrics().borrow().current_leader,
+                Some(1) | Some(2)
+            ))
+            .await,
+            "the survivors elect a new leader"
+        );
+        let new_leader = parts[1]
+            .raft
+            .metrics()
+            .borrow()
+            .current_leader
+            .and_then(|id| usize::try_from(id).ok())
+            .expect("new leader");
+        let leader = &parts[new_leader];
+        // The new leader's tick reads the replicated continuation.
+        assert_eq!(pending(&engines[new_leader]).await, keys);
+        let mut total = correlated(&first) + correlated(&second);
+        let mut now = 3_000;
+        while let Some(key) = pending(&engines[new_leader]).await.first().copied() {
+            let events = leader
+                .propose(Command::ContinueFanout { key }, now)
+                .await
+                .expect("next chunk");
+            assert!(correlated(&events) <= CAP);
+            total += correlated(&events);
+            now += 1;
+        }
+        assert_eq!(total, SUBSCRIBERS, "every subscriber got the signal once");
+        let dup = leader
+            .propose(Command::ContinueFanout { key: keys[0] }, now)
+            .await
+            .expect("duplicate proposal applies as a no-op");
+        assert!(dup.is_empty(), "a finished chain never repeats: {dup:?}");
+        let idx = last_log_index(leader);
+        for p in [&parts[1], &parts[2]] {
+            assert!(applied_at_least(p, idx).await, "survivor applies the chain");
+        }
+        for e in [&engines[1], &engines[2]] {
+            let completed = e
+                .with(|j| {
+                    j.engine()
+                        .state()
+                        .instances
+                        .values()
+                        .filter(|i| i.state == nanobpmn_engine_core::ProcessInstanceState::Completed)
+                        .count()
+                })
+                .await;
+            assert_eq!(completed, SUBSCRIBERS);
+            assert!(pending(e).await.is_empty());
+        }
+        assert_byte_identical(&[&engines[1], &engines[2]], "after failover").await;
+        for p in &parts[1..] {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    /// #2578 wire shape: the fan-out mark is additive (absent decodes as
+    /// unbounded, the previous release's behaviour), stamps the cluster
+    /// version a previous release refuses, and selects the engine cap.
+    #[test]
+    fn fanout_bounds_mark_wire_shape() {
+        let plain = ReplicatedCommand::new(Command::ResolveIncident { incident_key: 7 }, 1);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("fanout_bounds"), "{plain_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
+        assert!(!back.fanout_bounds);
+        assert_eq!(back.fanout_cap(), usize::MAX);
+        let mut marked = plain.clone();
+        marked.enable_fanout_bounds();
+        let marked_json = serde_json::to_string(&marked).unwrap();
+        assert!(marked_json.contains(r#""fanout_bounds":true"#), "{marked_json}");
+        assert!(
+            marked_json.contains(&format!(r#""cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#)),
+            "{marked_json}"
+        );
+        assert!(marked.approx_bytes() >= marked_json.len() as u64);
+        let back: ReplicatedCommand = serde_json::from_str(&marked_json).unwrap();
+        assert!(back.fanout_bounds);
+        assert_eq!(
+            back.fanout_cap(),
+            nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
+        );
+        // A mark without its cluster version is refused, never guessed.
+        let forged = marked_json.replace(
+            &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#),
+            "",
+        );
+        assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn rf3_new_leader_completes_a_unit_staged_by_a_killed_leader() {
         leader_killed_mid_stage(true).await;

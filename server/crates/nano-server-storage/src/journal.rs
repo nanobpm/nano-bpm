@@ -3683,6 +3683,13 @@ impl Journal {
 
     /// Test-only: shrinks the engine's per-drain activation budget so a
     /// replicated test can exhaust it with a small model (#2370).
+    /// Test-only: caps every fan-out this journal's engine applies, whatever
+    /// the entry's mark, so a replicated test chunks at small scale (#2578).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
+        self.engine.set_fanout_cap_ceiling_for_test(ceiling);
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_activation_budget_for_test(&mut self, budget: u32) {
         self.engine.set_activation_budget_for_test(budget);

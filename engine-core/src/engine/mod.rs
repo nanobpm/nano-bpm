@@ -396,6 +396,9 @@ pub struct Engine {
     /// (`usize::MAX`, unbounded). Host-set per command from the Raft entry,
     /// never persisted.
     fanout_cap: usize,
+    /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
+    /// in production. Host-local, never persisted.
+    fanout_cap_ceiling: usize,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
