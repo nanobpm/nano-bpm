@@ -91,6 +91,12 @@ pub struct ExportBatch {
     /// projected, so the waiter knows the read model reflects every event this
     /// partition committed before the fence. `None` on every event batch.
     pub fence: Option<oneshot::Sender<()>>,
+    /// `true` only on the empty marker batch a runtime snapshot adoption
+    /// enqueues (#2291 review): the adopted engine state holds instances that
+    /// were never projected into this shard, so the shard can no longer prove
+    /// an instance absent. The exporter permanently disables the shard's
+    /// archived-correlation GC before projecting anything queued after it.
+    pub disable_correlation_gc: bool,
 }
 
 impl ExportBatch {
@@ -100,6 +106,7 @@ impl ExportBatch {
             events,
             bytes,
             fence: None,
+            disable_correlation_gc: false,
         }
     }
 
@@ -109,6 +116,18 @@ impl ExportBatch {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: Some(fence),
+            disable_correlation_gc: false,
+        }
+    }
+
+    /// The empty marker batch that disables the shard's archived-correlation
+    /// GC after a runtime snapshot adoption (#2291 review).
+    pub fn disable_correlation_gc() -> Self {
+        Self {
+            events: Arc::new(Vec::new()),
+            bytes: 0,
+            fence: None,
+            disable_correlation_gc: true,
         }
     }
 }
@@ -1677,6 +1696,14 @@ impl Journal {
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
         self.evict_completed_retaining_cold_parents();
+        // #2291 review: the adopted state's instances never flowed through this
+        // shard's exporter, so a newer projected creation could make the
+        // correlation GC treat a snapshot-only (still live) instance as
+        // provably absent. Fail closed: disable the shard's GC, ahead of every
+        // event projected after the adoption.
+        if let Some((tx, _)) = self.exporter_sender() {
+            let _ = tx.send(ExportBatch::disable_correlation_gc());
+        }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
         // supersede whose retry never committed must be re-parked from the
@@ -10544,9 +10571,17 @@ mod tests {
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
         let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        // #2291 review: the adoption first queues the marker that disables the
+        // shard's correlation GC (snapshot-only instances were never projected),
+        // AHEAD of every event projected after the adoption.
+        let marker = rx
+            .try_recv()
+            .expect("snapshot adoption must queue the correlation-GC disable marker");
+        assert!(marker.disable_correlation_gc && marker.events.is_empty());
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
+        assert!(!batch.disable_correlation_gc);
         assert!(
             batch.events.iter().any(|e| e.instance_key() == Some(key)),
             "the created instance's events must reach the preserved exporter"

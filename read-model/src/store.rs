@@ -18192,6 +18192,8 @@ mod element_instance_tests {
         // never deleted.
         let base = temp_base("2291-reseed-capture");
         let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        assert!(shard.correlation_gc_enabled().unwrap());
         shard
             .export(&[
                 &deploy(),
@@ -18239,6 +18241,8 @@ mod element_instance_tests {
             .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
             .unwrap();
         let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        assert!(shard.correlation_gc_enabled().unwrap());
         let page = shard
             .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
             .unwrap();

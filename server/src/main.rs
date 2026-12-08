@@ -7152,6 +7152,24 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
+                // #2291 review: a runtime snapshot adoption marker disables the
+                // shard's correlation GC BEFORE this batch's (later) events are
+                // projected. Retried like an export: it must not be dropped.
+                if batch.iter().any(|b| b.disable_correlation_gc) {
+                    retry_until_ok(
+                        || store.disable_correlation_gc(),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "disabling the correlation GC after snapshot \
+                                     adoption failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                }
                 // Signal liveness to the idle-purge tick: a batch means at least
                 // one durable command was applied since the last check.
                 activity.fetch_add(1, Ordering::Relaxed);

@@ -117,6 +117,13 @@ pub trait ProjectionSink: Send + Sync {
         let _ = (max_keep, max_delete);
         Ok(nanobpmn_read_model::EvictionSummary::default())
     }
+
+    /// Permanently disables this shard's archived-correlation GC (#2291
+    /// review), e.g. after a runtime snapshot adoption left instances
+    /// unprojected. A no-op for sinks that keep no correlation archive.
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl ProjectionSink for ReadStore {
@@ -132,6 +139,10 @@ impl ProjectionSink for ReadStore {
         Ok(ReadStore::prune_terminal_instances(
             self, max_keep, max_delete,
         )?)
+    }
+
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        Ok(ReadStore::disable_correlation_gc(self)?)
     }
 }
 
