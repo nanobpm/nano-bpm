@@ -1278,7 +1278,13 @@ fn rebuild_schema_preserving_retractions(
         // are never reissued, and the NDJSON archive they guard is not part of
         // any rebuild, so no replay can make a kept tombstone wrong — while
         // dropping one would resurrect deleted history from the archive.
-        let instance_tombstones = instance_history_tombstones(conn).unwrap_or_default();
+        // A pre-v32 database has no tombstone table (nothing to carry); any
+        // other read failure propagates rather than silently dropping them.
+        let instance_tombstones = if table_exists(conn, "deleted_process_instances")? {
+            instance_history_tombstones(conn)?
+        } else {
+            Vec::new()
+        };
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
@@ -1316,6 +1322,17 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT resource_key FROM deleted_resources")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     rows.collect()
+}
+
+/// Whether `table` exists on `conn`.
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
 }
 
 /// Every instance-history deletion tombstone on `conn` (#1783), read so a
@@ -4466,12 +4483,6 @@ impl ReadStore {
             .collect()
     }
 
-    /// Look up a process instance, distinguishing absence from a failed read.
-    ///
-    /// Static SQL and an ensured schema make a *prepare*/decode failure a
-    /// corruption signal, but a file-backed page read can still fail at runtime
-    /// with `SQLITE_IOERR` — this fallible path lets a caller propagate that
-    /// instead of taking the infallible wrapper's fail-fast panic (#1357).
     /// Whether `key`'s history was explicitly deleted (#1783): a
     /// `ProcessInstanceHistoryDeleted` removed it (as the root or a resolved
     /// descendant). Read paths over the append-only NDJSON history archive
@@ -4512,6 +4523,12 @@ impl ReadStore {
         Ok(dropped)
     }
 
+    /// Look up a process instance, distinguishing absence from a failed read.
+    ///
+    /// Static SQL and an ensured schema make a *prepare*/decode failure a
+    /// corruption signal, but a file-backed page read can still fail at runtime
+    /// with `SQLITE_IOERR` — this fallible path lets a caller propagate that
+    /// instead of taking the infallible wrapper's fail-fast panic (#1357).
     pub fn try_process_instance(&self, key: Key) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(

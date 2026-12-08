@@ -9560,8 +9560,6 @@ fn resolve_archive_target(
         .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
 }
 
-/// Where this node reads archived history (#1783): derived from the archive
-/// target alone, never from the retention mode.
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the history archive's retention: at boot and then hourly, drops every
 /// tombstone whose key no retained archive segment can still hold.
@@ -9590,6 +9588,8 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
     }
 }
 
+/// Where this node reads archived history (#1783): derived from the archive
+/// target alone, never from the retention mode.
 fn cold_source(target: Option<&ArchiveTarget>) -> nano_server_storage::history_cold::ColdSource {
     use nano_server_storage::history_cold::ColdSource;
     match target {
