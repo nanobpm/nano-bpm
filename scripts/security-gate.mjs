@@ -205,7 +205,7 @@ export function analysisCoverage(analyses, sha, ancestors) {
  * No analysis of a commit predates the commit, so a window reaching back past
  * `notBefore` holds every analysis of `sha`, and one reaching back past the
  * committer date of every ancestor holds all of their analyses. That is the
- * whole supplied history, not just up to the nearest analysed ancestor:
+ * whole supplied history (HISTORY_DEPTH ancestors), not just up to the nearest analysed ancestor:
  * `analysisCoverage` requires every category any ancestor had, so a category
  * only an older ancestor ran must be read too. `ancestors` is sha's history,
  * newest first, as `{ sha, date }` (epoch ms).
@@ -501,6 +501,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export const MAX_ANALYSIS_PAGES = 10;
 
+/**
+ * How many ancestors of the commit form the history whose categories are
+ * required. Bounded so the newest-first window that must cover their analyses
+ * stays well inside MAX_ANALYSIS_PAGES even with many categories per commit
+ * plus scheduled scans; a category unused for this many commits is retired.
+ */
+export const HISTORY_DEPTH = 20;
+
 const ANALYSES_ORDER = "sort=created&direction=desc&per_page=100";
 
 /**
@@ -536,11 +544,11 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
 
   // The commit's history, newest first: its ancestors pick the baseline, and
   // its date bounds how far back to page (no analysis of it can be older).
-  const history = api([`repos/${repo}/commits?sha=${sha}&per_page=100`]);
+  const history = api([`repos/${repo}/commits?sha=${sha}&per_page=${HISTORY_DEPTH + 1}`]);
   if (!history.ok) return apiError(history, `reading the history of ${sha} failed: ${history.message}`);
   const commits = history.data ?? [];
   if (commits[0]?.sha !== sha) return fail(`could not read commit ${sha}.`);
-  const ancestors = commits.slice(1).map((c) => ({ sha: c.sha, date: Date.parse(c.commit?.committer?.date) }));
+  const ancestors = commits.slice(1, HISTORY_DEPTH + 1).map((c) => ({ sha: c.sha, date: Date.parse(c.commit?.committer?.date) }));
   const ancestorShas = ancestors.map((c) => c.sha);
   const committed = Date.parse(commits[0].commit?.committer?.date);
   const notBefore = Number.isFinite(committed) ? committed - CLOCK_SKEW_MS : -Infinity;

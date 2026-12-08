@@ -25,6 +25,7 @@ import {
   analysisCoverage,
   checkOverride,
   COLLECT_GRACE_MINUTES,
+  HISTORY_DEPTH,
   collectCodeScanning,
   evaluate,
   isOutage,
@@ -293,13 +294,13 @@ describe("collectCodeScanning", () => {
    * served 100 per page. The last entry is reused for the re-check made after
    * listing alerts.
    */
-  function fakeApi(polls, dates = DATES) {
+  function fakeApi(polls, dates = DATES, history = HISTORY) {
     const calls = [];
     let poll = -1;
     const api = (args) => {
       const path = args.at(-1);
       calls.push(path);
-      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(dates[sha]) })) };
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...history].map((sha) => ({ sha, commit: at(dates[sha]) })) };
       if (path.includes("/alerts")) return { ok: true, data: alertsPage };
       const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
       if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
@@ -367,6 +368,24 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
     assert.ok(calls.some((c) => c.includes("&page=2")));
     assert.match(r.message, /has not been analysed by CodeQL\|rust/);
+  });
+
+  it("bounds the history so 100 ancestors with many categories stay inside the page cap", async () => {
+    const shas = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(40, "0"));
+    const cats = Array.from({ length: 12 }, (_, i) => `cat${i}`);
+    const dates = { [SHA]: 1000 };
+    const list = [];
+    for (const c of cats) list.push(analysis(SHA, c, 1010));
+    shas.forEach((s, i) => {
+      dates[s] = 900 - i * 120;
+      for (const c of cats) list.push(analysis(s, c, dates[s] + 5));
+    });
+    assert.ok(list.length > 1000);
+    const { api, calls } = fakeApi([list], dates, shas);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.ok(!calls.some((c) => c.includes("&page=5")));
+    assert.ok(calls.some((c) => c.includes(`per_page=${HISTORY_DEPTH + 1}`)));
   });
 
   it("fails closed when the page cap stops it proving which categories are required", async () => {
