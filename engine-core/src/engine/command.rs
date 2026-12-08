@@ -1319,22 +1319,9 @@ impl Engine {
                 // deterministic by message key.
                 // Read from the deadline index (#2204): O(expired × log n),
                 // not a scan of the whole buffer per sweep.
-                let mut expired: Vec<Key> =
-                    self.state.expired_buffered_messages(now, self.fanout_cap);
-                // A message reserved by an in-flight remote delivery (#1949)
-                // outlives its deadline until the ack settles it: the instance
-                // may already have consumed it, and the re-drive of a lost
-                // delivery needs its variables. It expires on the first sweep
-                // after the settlement.
-                if !expired.is_empty() {
-                    let reserved: BTreeSet<Key> = self
-                        .state
-                        .message_subscriptions
-                        .values()
-                        .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
-                        .collect();
-                    expired.retain(|k| !reserved.contains(k));
-                }
+                let expired: Vec<Key> = self.state.expired_buffered_messages(now, self.fanout_cap);
+                // Messages reserved by an in-flight remote delivery (#1949)
+                // are skipped by the collector itself (#2578).
                 for message_key in expired {
                     self.emit(
                         &mut log,

@@ -4419,9 +4419,20 @@ impl State {
     /// At most `cap` are returned (#2578): the oldest deadlines first, the
     /// rest left for the next sweep.
     pub fn expired_buffered_messages(&self, now: u64, cap: usize) -> Vec<Key> {
+        // A message reserved by an in-flight remote delivery (#1949)
+        // outlives its deadline until the ack settles it. Reserved keys are
+        // skipped *inside* the capped walk, so the cap counts only messages
+        // that really expire: otherwise `cap` reserved oldest messages would
+        // starve every later expiry (#2578).
+        let reserved: BTreeSet<Key> = self
+            .message_subscriptions
+            .values()
+            .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
+            .collect();
         let mut expired: Vec<Key> = self
             .buffered_by_deadline
             .range(..=(now, Key::MAX))
+            .filter(|&&(_, key)| !reserved.contains(&key))
             .take(cap)
             .map(|&(_, key)| key)
             .collect();
