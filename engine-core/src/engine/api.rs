@@ -200,6 +200,89 @@ impl Engine {
         }
     }
 
+    /// Whether applying `command` can start a process instance on the
+    /// engine's own initiative (#2277) — a message start event, a timer start
+    /// event, or a routed start dispatch — i.e. the commands the host stamps
+    /// with the disk-pressure start-admission decision
+    /// ([`Engine::set_start_admission_shed`]). Exhaustive with no catch-all,
+    /// so a new `Command` variant (or a new start trigger such as signal
+    /// start events) must make a deliberate choice.
+    ///
+    /// Client creates (`CreateInstance`, `EvaluateConditionalStartEvents`) are
+    /// shed at the host's request edge instead. Deferred message starts
+    /// released when a holder instance ends were admitted at publish time and
+    /// are not withheld. `BroadcastSignal` starts nothing: the engine has no
+    /// signal start event.
+    pub fn command_may_start_instances(command: &Command) -> bool {
+        match command {
+            Command::CorrelateMessage { .. }
+            | Command::TriggerTimers { .. }
+            | Command::DispatchStartInstance { .. } => true,
+            Command::CancelInstance { .. }
+            | Command::ModifyInstance { .. }
+            | Command::MigrateInstance { .. }
+            | Command::CorrelateMessageSubscription { .. }
+            | Command::ActivateAdHocActivities { .. }
+            | Command::CompleteJob { .. }
+            | Command::RecoverStrandedCompletions { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::ResolveIncident { .. }
+            | Command::SetVariables { .. }
+            | Command::BroadcastSignal { .. }
+            | Command::ResumeInstance { .. }
+            | Command::DeployProcess(_)
+            | Command::DeployResources(_)
+            | Command::DeployDecisionRequirements(_)
+            | Command::DeployForms(_)
+            | Command::DeployGenericResources(_)
+            | Command::DeployBundle(_)
+            | Command::DeleteDecisionInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
+            | Command::CreateClusterVariable { .. }
+            | Command::UpdateClusterVariable { .. }
+            | Command::DeleteClusterVariable { .. }
+            | Command::EvaluateDecision { .. }
+            | Command::CreateInstance { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+            | Command::ExpireJobs { .. }
+            | Command::ExpireJobsByDurability { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJob { .. }
+            | Command::EvaluateConditionalStartEvents { .. }
+            | Command::OpenMessageSubscription { .. }
+            | Command::CloseMessageSubscription { .. }
+            | Command::AcknowledgeMessageCorrelation { .. }
+            | Command::ResumeMessageSubscription { .. }
+            | Command::ConfirmMessageSubscriptionResume { .. }
+            | Command::SettleMessageCorrelationReceipt { .. }
+            | Command::SuspendInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
+            | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
+            | Command::CreateAgentInstance { .. }
+            | Command::UpdateAgentInstance { .. }
+            | Command::CompleteAgentInstance { .. }
+            | Command::QuarantineOffheapOrphan { .. }
+            | Command::QuarantineColdOrphan { .. }
+            | Command::SetLenientCompletion { .. }
+            | Command::ActivateDeploymentInstallStaging {} => false,
+        }
+    }
+
     /// Resolves the live soft-activation deadlines of every soft-activated job
     /// on this partition that `command` could terminate by cascade (#1570).
     ///

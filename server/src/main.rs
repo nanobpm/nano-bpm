@@ -30148,6 +30148,9 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
+        // #2277: while the start-admission shed is active, held start timers
+        // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
+        let start_timers_held = part.start_admission_shed_active().await;
         let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
@@ -30163,7 +30166,7 @@ impl ServerImpl {
                 // invisible in `state.timers`, and `TriggerTimers` is the only
                 // path that rehydrates it — gating on hot timers alone never
                 // proposes the command, so those timers never fire.
-                let timers_due = journal.has_due_timers(now);
+                let timers_due = journal.timer_tick_due(now, start_timers_held);
                 // Only `Activated` jobs hold a lease deadline, and `ExpireJobs`
                 // reclaims exactly that set (it iterates `activated_jobs`). Gate on
                 // the same index rather than scanning every job: this pre-check runs
