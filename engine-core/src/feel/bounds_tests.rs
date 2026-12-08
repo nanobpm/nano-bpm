@@ -969,6 +969,37 @@ fn mode_result_buffer_and_sort_scratch_are_charged() {
 }
 
 #[test]
+fn mode_sort_comparisons_are_charged_after_counting() {
+    // #2604: with all-distinct values the count scan costs exactly
+    // 0 + 1 + .. + (n-1) steps, then the modes sort charges one step per
+    // comparison. Leave exactly the counting cost: counting must succeed and
+    // the sort's first comparison must trip the step budget.
+    use super::value::FeelVal;
+    let n = 200usize;
+    let items: Vec<FeelVal> = (0..n).rev().map(|i| FeelVal::num(i as f64)).collect();
+    let count_cost = n * (n - 1) / 2;
+    with_ctx(|ctx| {
+        ctx.budget
+            .work(MAX_EVAL_STEPS as usize - count_cost)
+            .unwrap();
+        let err =
+            super::builtins::call("mode", vec![FeelVal::List(items.clone())], ctx).unwrap_err();
+        assert!(err.0.contains("steps"), "{}", err.0);
+    });
+    // Counting alone fits an exact budget: with one value repeated there is
+    // a single mode, so no comparison runs. The extra item scans all n
+    // entries, so the headroom is the count cost plus n.
+    with_ctx(|ctx| {
+        ctx.budget
+            .work(MAX_EVAL_STEPS as usize - count_cost - n)
+            .unwrap();
+        let mut one = items.clone();
+        one.push(FeelVal::num(0.0));
+        assert!(super::builtins::call("mode", vec![FeelVal::List(one)], ctx).is_ok());
+    });
+}
+
+#[test]
 fn whitespace_padded_string_scans_are_charged() {
     // #2604: `trim`, `is blank` and `from json` scan their whole input even
     // when the result is a scalar or a short string. With the step budget
