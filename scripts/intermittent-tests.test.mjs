@@ -501,6 +501,22 @@ test("gate: a PR that closes the overdue issue is exempt for that issue only", (
   assert.deepEqual(partial.plan.overdue.map((o) => o.number), [8]);
 });
 
+const MERGIFY_BODY = [
+  "- [#42](/o/r/pull/42) fix: the test \\(\\#2423\\)",
+  "- [#43](/o/r/pull/43) other (#77)",
+  "```yaml",
+  "---",
+  "checking_base_sha: abc",
+  "pull_requests:",
+  "  - number: 42",
+  "    scopes: []",
+  "  - number: 43",
+  "    scopes: []",
+  "queue_base_sha: abc",
+  "...",
+  "```",
+].join("\n");
+
 test("gate: the exemption follows a fix PR into the merge queue (native and Mergify batch)", () => {
   const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
   const native = runGate({ repo: "o/r", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
@@ -510,9 +526,14 @@ test("gate: the exemption follows a fix PR into the merge queue (native and Merg
     pr: 99,
     headRef: "mergify/merge-queue/abc",
     now: NOW,
-    io: gateIo(issues, { 42: [7] }, { 99: "Merge queue batch:\n- #42 fix the test\n- #43 other" }),
+    io: gateIo(issues, { 42: [7] }, { 99: MERGIFY_BODY }),
   });
   assert.equal(mergify.plan.ok, true);
+  // Only the structured metadata names members: a `#N` in a queued PR's title is not one.
+  assert.deepEqual(gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: MERGIFY_BODY }).sort(), [42, 43, 99]);
+  // Missing or empty metadata fails closed.
+  assert.throws(() => gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: "batch #42" }), /failing closed/);
+  assert.throws(() => gatePrNumbers({ pr: 99, headRef: "mergify/merge-queue/abc", body: "pull_requests: []\n" }), /failing closed/);
   // An ordinary PR merely mentioning #42 in its body gets no exemption.
   assert.deepEqual(gatePrNumbers({ pr: 5, headRef: "feat/x", body: "see #42" }), [5]);
 });

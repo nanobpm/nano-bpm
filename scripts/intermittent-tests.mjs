@@ -693,16 +693,27 @@ export function gateReport(repo, plan, maxAgeDays = GATE_MAX_AGE_DAYS) {
  * The PR numbers whose closing references exempt issues: the PR under test,
  * plus, for a merge-queue run, the PRs the batch carries. GitHub's native
  * queue names the PR in its ref (`gh-readonly-queue/main/pr-123-<sha>`);
- * Mergify's batch draft PR (`mergify/merge-queue/*`) lists its PRs as `#N` in
- * its body.
+ * Mergify's batch draft PR (`mergify/merge-queue/*`) carries its PRs in the
+ * structured `pull_requests:` YAML metadata block of its body. Only that block
+ * is read: `#N` references in titles or prose are NOT batch members. Missing or
+ * unreadable metadata throws (fail closed).
  */
+export function mergifyBatchMembers(body) {
+  const text = String(body ?? "");
+  const block = text.match(/^pull_requests:[ \t]*\r?\n((?:[ \t]+.*\r?\n?)*)/m);
+  if (!block) throw new Error("Mergify batch PR body has no `pull_requests:` metadata; failing closed");
+  const nums = [...block[1].matchAll(/^[ \t]*-[ \t]+number:[ \t]*(\d+)[ \t]*$/gm)].map((m) => Number(m[1]));
+  if (nums.length === 0) throw new Error("Mergify batch PR metadata lists no pull requests; failing closed");
+  return nums;
+}
+
 export function gatePrNumbers({ pr, headRef, body }) {
   const out = new Set();
   if (pr) out.add(Number(pr));
   const native = String(headRef ?? "").match(/^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]+$/);
   if (native) out.add(Number(native[1]));
   if (/^(?:refs\/heads\/)?mergify\/merge-queue\//.test(String(headRef ?? ""))) {
-    for (const m of String(body ?? "").matchAll(/(?:^|[^\w/])#(\d+)\b/g)) out.add(Number(m[1]));
+    for (const n of mergifyBatchMembers(body)) out.add(n);
   }
   out.delete(0);
   return [...out].filter(Number.isInteger);
