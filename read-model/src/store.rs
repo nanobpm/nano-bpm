@@ -3002,21 +3002,28 @@ fn decode_archive_record_v1(
 /// best-effort, so a terminal instance can reach eviction without an archive
 /// copy; re-copying here (idempotent `INSERT OR REPLACE`) repairs that before
 /// [`retain_archived_evictions`] gates the delete. Must run outside any open
-/// transaction (it `ATTACH`es). A failure is logged: the gate then keeps the
-/// unarchived instances live.
+/// transaction (it `ATTACH`es). Returns whether the re-capture succeeded; a
+/// failure is logged and the caller must pass `false` to
+/// [`retain_archived_evictions`], which then keeps EVERY candidate live: an
+/// already-archived instance may hold a stale snapshot (e.g. a later
+/// `VariablesUpdated`), so a parent-row probe alone cannot prove the archive
+/// is current.
 #[cfg(feature = "native")]
-fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys: &[Key]) {
+#[must_use]
+fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys: &[Key]) -> bool {
     let Some(archive) = archive else {
-        return;
+        return true;
     };
     if let Err(e) = copy_terminal_to_archive(conn, archive, keys) {
         tracing::warn!(
             error = %e,
             count = keys.len(),
             "failed to re-capture eviction candidates into the terminal archive \
-             (#2291); unarchived instances are kept live until captured"
+             (#2291); candidates are kept live until captured"
         );
+        return false;
     }
+    true
 }
 
 /// Eviction gate (#2291): with a terminal archive configured, removes from the
@@ -3025,12 +3032,21 @@ fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys
 /// archive complete for every evicted instance, which the archived-correlation
 /// GC ([`ReadStore::instances_provably_absent`]) relies on. Fails closed: an
 /// unreadable or missing archive file evicts nothing. Without an archive
-/// (in-memory store) eviction is ungated.
+/// (in-memory store) eviction is ungated. `recaptured == false` (the
+/// pre-delete re-capture failed) also evicts nothing.
 #[cfg(feature = "native")]
-fn retain_archived_evictions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+fn retain_archived_evictions(
+    conn: &Connection,
+    archive: Option<&Path>,
+    recaptured: bool,
+) -> rusqlite::Result<()> {
     let Some(archive) = archive else {
         return Ok(());
     };
+    if !recaptured {
+        conn.execute("DELETE FROM _evict", [])?;
+        return Ok(());
+    }
     let keys: Vec<i64> = {
         let mut stmt = conn.prepare("SELECT key FROM _evict")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
@@ -3136,6 +3152,7 @@ fn prune_oldest_terminal_gated(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
         terminal_state_predicate("state")
     );
+    let mut recaptured = true;
     if terminal_archive.is_some() {
         let candidates: Vec<Key> = {
             let mut stmt = conn.prepare(&select)?;
@@ -3145,7 +3162,7 @@ fn prune_oldest_terminal_gated(
         };
         // Serialize the SQLite archive copy with every other writer.
         let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        rearchive_eviction_candidates(conn, terminal_archive, &candidates);
+        recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
     }
     let Some(hook) = archive else {
         let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3158,7 +3175,7 @@ fn prune_oldest_terminal_gated(
             &format!("INSERT INTO _evict(key) {select}"),
             params![batch as i64],
         )?;
-        retain_archived_evictions(&tx, terminal_archive)?;
+        retain_archived_evictions(&tx, terminal_archive, recaptured)?;
         let summary = evict_marked_instances(&tx)?;
         tx.commit()?;
         return Ok(summary);
@@ -3200,7 +3217,7 @@ fn prune_oldest_terminal_gated(
             }
         }
     }
-    retain_archived_evictions(&tx, terminal_archive)?;
+    retain_archived_evictions(&tx, terminal_archive, recaptured)?;
     let summary = evict_marked_instances(&tx)?;
     tx.commit()?;
     Ok(summary)
@@ -4239,6 +4256,7 @@ impl ReadStore {
         );
         // #2291: re-capture the candidates into the terminal archive before the
         // gated delete (outside the transaction: it ATTACHes).
+        let mut recaptured = true;
         if self.archive_path.is_some() {
             let candidates: Vec<Key> = {
                 let mut stmt = conn.prepare(&select)?;
@@ -4247,7 +4265,8 @@ impl ReadStore {
                 rows.map(|r| r.map(|k| k as Key))
                     .collect::<rusqlite::Result<Vec<Key>>>()?
             };
-            rearchive_eviction_candidates(&conn, self.archive_path.as_deref(), &candidates);
+            recaptured =
+                rearchive_eviction_candidates(&conn, self.archive_path.as_deref(), &candidates);
         }
         let tx = conn.transaction()?;
         // Materialize the keys to evict: of the terminal instances beyond the most
@@ -4262,7 +4281,7 @@ impl ReadStore {
             &format!("INSERT INTO _evict(key) {select}"),
             params![max_keep as i64, del_limit],
         )?;
-        retain_archived_evictions(&tx, self.archive_path.as_deref())?;
+        retain_archived_evictions(&tx, self.archive_path.as_deref(), recaptured)?;
         let summary = evict_marked_instances(&tx)?;
         if summary.count == 0 {
             tx.commit()?;
@@ -23613,6 +23632,54 @@ mod history_deletion_tests {
             assert!(store.process_instance(10).is_none(), "10 not pruned");
             assert!(store.try_process_instance_any(10).unwrap().is_some());
             assert_eq!(store.instances_provably_absent(&[10]).unwrap(), vec![false]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a failed re-capture of an ALREADY-archived instance must
+    /// keep it live on every eviction path — the archive's parent row may hold
+    /// a stale snapshot (a later update), so its presence proves nothing.
+    #[test]
+    fn eviction_keeps_archived_instance_when_recapture_fails() {
+        let dir = history_del_dir("evict-stale-archived");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            let events = [
+                created(10, None),
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                created(30, None),
+                Event::ProcessInstanceCompleted { instance_key: 30 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "precondition: 10 already archived");
+            a.execute_batch(
+                "CREATE TRIGGER inject_fail BEFORE INSERT ON process_instances \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(store.process_instance(10).is_some(), "prune evicted 10");
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            super::prune_oldest_terminal_gated(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                1,
+                Some(&archive),
+            )
+            .unwrap();
+            assert!(store.process_instance(10).is_some(), "pruner evicted 10");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

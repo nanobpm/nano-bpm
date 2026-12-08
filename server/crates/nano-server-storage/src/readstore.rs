@@ -278,16 +278,23 @@ impl ReadModel {
         limit: usize,
     ) -> rusqlite::Result<CorrelationGcPage> {
         shard.gc_orphaned_archived_correlations(cursor, limit, |keys| {
-            let mut out = Vec::with_capacity(keys.len());
-            for &k in keys {
-                out.push(match self.shard_for(k) {
-                    Some(owner) => owner
-                        .instances_provably_absent(&[k])?
-                        .first()
-                        .copied()
-                        .unwrap_or(false),
-                    None => false,
-                });
+            // One batched query per owning shard (not per key), with verdicts
+            // written back in the page's original order. Unrouted keys and a
+            // short owner answer stay `false` (fail closed: keep the row).
+            let mut out = vec![false; keys.len()];
+            let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Key>)> = BTreeMap::new();
+            for (i, &k) in keys.iter().enumerate() {
+                if let Some(&slot) = self.slot_by_partition.get(&partition_of(k)) {
+                    let g = groups.entry(slot).or_default();
+                    g.0.push(i);
+                    g.1.push(k);
+                }
+            }
+            for (slot, (idx, ks)) in groups {
+                let verdicts = self.shards[slot].instances_provably_absent(&ks)?;
+                for (i, v) in idx.into_iter().zip(verdicts) {
+                    out[i] = v;
+                }
             }
             Ok(out)
         })
