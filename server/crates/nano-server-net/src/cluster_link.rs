@@ -180,6 +180,10 @@ struct PeerSet {
     /// Per-host resolved addresses (indexed like `hosts`) and when they were
     /// last refreshed.
     resolved: RwLock<(Vec<Vec<IpAddr>>, Option<Instant>)>,
+    /// Single-flight guard for refreshes: concurrent admissions on a stale
+    /// cache wait for one refresh instead of each resolving every peer, so
+    /// unauthenticated connection bursts cannot amplify DNS work.
+    refresh: tokio::sync::Mutex<()>,
 }
 
 /// The handshake admission gate for the internal (`/cluster`) listener.
@@ -237,6 +241,7 @@ impl Admission {
                 hosts,
                 extra: extra.into_iter().map(canonical).collect(),
                 resolved: RwLock::new((Vec::new(), None)),
+                refresh: tokio::sync::Mutex::new(()),
             }),
             rate,
             burst,
@@ -364,20 +369,20 @@ impl Admission {
 }
 
 impl PeerSet {
+    /// The cached verdict for `ip`, or `None` when the cache is stale.
+    fn cached(&self, ip: IpAddr) -> Option<bool> {
+        let r = self.resolved.read().unwrap_or_else(|e| e.into_inner());
+        r.1.is_some_and(|at| at.elapsed() < RESOLVE_TTL)
+            .then(|| r.0.iter().any(|ips| ips.contains(&ip)))
+    }
+
     async fn contains(&self, ip: IpAddr) -> bool {
         if self.extra.contains(&ip) {
             return true;
         }
-        let (fresh, known) = {
-            let r = self.resolved.read().unwrap_or_else(|e| e.into_inner());
-            (
-                r.1.is_some_and(|at| at.elapsed() < RESOLVE_TTL),
-                r.0.iter().any(|ips| ips.contains(&ip)),
-            )
-        };
         // A stale cache decides nothing: a peer's old address must not stay
         // admitted after its DNS record moves.
-        if fresh {
+        if let Some(known) = self.cached(ip) {
             return known;
         }
         // A literal-IP peer needs no lookup: decide it without waiting on DNS.
@@ -387,6 +392,11 @@ impl PeerSet {
             .any(|(h, _)| h.parse::<IpAddr>().is_ok_and(|a| canonical(a) == ip))
         {
             return true;
+        }
+        // Single flight: whoever waited on another refresh reuses its result.
+        let _refresh = self.refresh.lock().await;
+        if let Some(known) = self.cached(ip) {
+            return known;
         }
         // Resolve every host concurrently, each under its own deadline, so one
         // stalled lookup cannot hold admission past the handshake deadline.
@@ -492,6 +502,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_stale_lookups_coalesce_into_one_refresh() {
+        let set = std::sync::Arc::new(PeerSet {
+            // Unresolvable: a lookup of its own would reject the address.
+            hosts: vec![("peer.invalid".into(), 1)],
+            extra: Vec::new(),
+            resolved: RwLock::new((Vec::new(), None)),
+            refresh: tokio::sync::Mutex::new(()),
+        });
+        // An in-flight refresh holds the single-flight guard…
+        let guard = set.refresh.lock().await;
+        let waiter = tokio::spawn({
+            let set = set.clone();
+            async move { set.contains(v4(7)).await }
+        });
+        tokio::task::yield_now().await;
+        // …and publishes its result before releasing it.
+        *set.resolved.write().unwrap() = (vec![vec![v4(7)]], Some(Instant::now()));
+        drop(guard);
+        // The waiter reuses that refresh rather than resolving again.
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn stale_cache_re_resolves_and_drops_moved_address() {
         let set = PeerSet {
             hosts: vec![("127.0.0.1".into(), 1)],
@@ -500,6 +533,7 @@ mod tests {
                 vec![vec![v4(9)]],
                 Instant::now().checked_sub(RESOLVE_TTL * 2),
             )),
+            refresh: tokio::sync::Mutex::new(()),
         };
         // The stale entry no longer admits the old address…
         assert!(!set.contains(v4(9)).await);
