@@ -74,6 +74,7 @@ impl Engine {
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
             input_bounds: crate::model::InputBounds::Bounded,
+            fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -225,6 +226,15 @@ impl Engine {
     /// pre-#2370 leader wrote replays with per-instance budgets everywhere.
     pub fn set_budget_scope(&mut self, scope: super::BudgetScope) {
         self.budget_scope = scope;
+    }
+
+    /// Sets the per-command fan-out bound the NEXT commands are applied under
+    /// (#2578; see [`super::MAX_FANOUT_PER_COMMAND`]). The Raft apply loop sets
+    /// it from each replicated entry's stamp, so an entry a pre-#2578 leader
+    /// wrote replays unbounded (`usize::MAX`) everywhere; tests lower it to
+    /// exercise chunking at small scale.
+    pub fn set_fanout_cap(&mut self, cap: usize) {
+        self.fanout_cap = cap;
     }
 
     /// Sets the input bounds the NEXT commands are applied under (#2390; see
@@ -613,6 +623,7 @@ impl Engine {
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
             input_bounds: crate::model::InputBounds::Bounded,
+            fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

@@ -2154,6 +2154,19 @@ pub enum Event {
         signal_key: Key,
         signal_name: String,
     },
+    /// A chunked fan-out (#2578) processed a chunk and has more to do: upserts
+    /// [`crate::state::State::pending_fanouts`] at `key` (the signal key of a
+    /// broadcast, the instance key of a cancellation). The leader re-proposes
+    /// a [`crate::Command::ContinueFanout`] for it until it is cleared.
+    FanoutContinuationRecorded {
+        /// The partition the fan-out runs on (a broadcast's signal key may
+        /// be foreign, #2168, so it cannot route the record).
+        partition: u64,
+        key: Key,
+        continuation: crate::state::FanoutContinuation,
+    },
+    /// A chunked fan-out (#2578) finished: removes its pending continuation.
+    FanoutContinuationCleared { partition: u64, key: Key },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -3131,7 +3144,11 @@ impl Event {
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
             | Event::MessageStartLockReleased { .. }
-            | Event::MessageStartLockReleaseDispatched { .. } => None,
+            | Event::MessageStartLockReleaseDispatched { .. }
+            // Continuation bookkeeping (#2578): the chunks it drives carry
+            // their own instance keys.
+            | Event::FanoutContinuationRecorded { .. }
+            | Event::FanoutContinuationCleared { .. } => None,
         }
     }
 
@@ -3410,7 +3427,9 @@ impl Event {
             Event::MessageStartLockAcquired { partition, .. }
             | Event::MessageStartDeferred { partition, .. }
             | Event::MessageStartDeferredRemoved { partition, .. }
-            | Event::MessageStartLockReleased { partition, .. } => *partition,
+            | Event::MessageStartLockReleased { partition, .. }
+            | Event::FanoutContinuationRecorded { partition, .. }
+            | Event::FanoutContinuationCleared { partition, .. } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.

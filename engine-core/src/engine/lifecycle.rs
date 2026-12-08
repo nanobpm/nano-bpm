@@ -3836,13 +3836,19 @@ impl Engine {
     }
 
     /// Whether the process instance owning `instance_key` is currently
-    /// suspended. A suspended instance makes no progress: its jobs are not
+    /// suspended, or terminating under a chunked cancel (#2578). Such an
+    /// instance makes no progress: its jobs are not
     /// activatable and its timers/other triggers do not fire (Camunda parity).
-    pub(super) fn instance_is_suspended(&self, instance_key: Key) -> bool {
+    pub(super) fn instance_is_halted(&self, instance_key: Key) -> bool {
         self.state
             .instances
             .get(&instance_key)
             .is_some_and(|i| i.state == ProcessInstanceState::Suspended)
+            // #2578: an instance mid-way through a chunked cancel is
+            // terminating; it makes no progress either (no timer fires, no job
+            // activates, no message or signal correlates) while the
+            // remaining chunks cancel what is left.
+            || self.cancel_is_pending(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against

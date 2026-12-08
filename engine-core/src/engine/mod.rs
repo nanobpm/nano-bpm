@@ -34,6 +34,7 @@ mod deploy;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
+mod fanout;
 mod flow_scope;
 pub(crate) mod gateway_route;
 mod incidents;
@@ -56,6 +57,7 @@ pub mod resource_deletion;
 mod setup;
 pub(crate) mod start_dispatch;
 mod start_message_guard;
+mod fanout_budget;
 mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
@@ -95,6 +97,7 @@ pub use memory::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
+pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
 
@@ -387,6 +390,12 @@ pub struct Engine {
     /// written before every member supported them says otherwise. Host-set
     /// per command from the Raft entry, never persisted.
     input_bounds: crate::model::InputBounds,
+    /// The per-command fan-out bound the next command is applied under
+    /// (#2578; see [`fanout_budget`]): [`fanout_budget::MAX_FANOUT_PER_COMMAND`]
+    /// unless a replicated entry written by a pre-#2578 leader says otherwise
+    /// (`usize::MAX`, unbounded). Host-set per command from the Raft entry,
+    /// never persisted.
+    fanout_cap: usize,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

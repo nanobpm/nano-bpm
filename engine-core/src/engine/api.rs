@@ -129,6 +129,9 @@ impl Engine {
     pub fn command_may_cascade_soft_jobs(command: &Command) -> bool {
         match command {
             Command::CancelInstance { .. }
+            // #2578: a cancel chunk cancels jobs; a signal chunk can
+            // interrupt an activity like the broadcast's first chunk.
+            | Command::ContinueFanout { .. }
             | Command::ModifyInstance { .. }
             | Command::MigrateInstance { .. }
             | Command::CorrelateMessageSubscription { .. }
@@ -508,7 +511,7 @@ impl Engine {
                     && (with_lease || job.lease_token.is_none())
                     // A suspended instance makes no progress: its jobs are
                     // not activatable until it is resumed (Camunda parity).
-                    && !self.instance_is_suspended(job.instance_key)
+                    && !self.instance_is_halted(job.instance_key)
             })
         };
         // Ready set: already in activation order, so its first `max_jobs`
@@ -830,22 +833,26 @@ impl Engine {
         now: u64,
         durable: Option<bool>,
     ) {
-        let mut expired: Vec<(Key, Key)> = self
+        let expired: Vec<(u64, Key)> = self
             .state
             .activated_jobs
             .iter()
             .filter_map(|key| {
                 let job = self.state.jobs.get(key)?;
+                let deadline = job.deadline.filter(|deadline| *deadline <= now)?;
                 (job.state == state::JobState::Activated
-                    && job.deadline.is_some_and(|deadline| deadline <= now)
                     && durable.is_none_or(|durable| {
                         durable == self.job_requires_durable_activation(*key)
                     }))
-                .then_some((job.key, job.instance_key))
+                .then_some((deadline, job.key))
             })
             .collect();
-        expired.sort_unstable();
-        for (job_key, instance_key) in expired {
+        // #2578: at most the fan-out cap expire per tick, oldest deadline
+        // first; the rest stays expired-but-locked for the next tick.
+        for job_key in self.earliest_first_within_cap(expired) {
+            let Some(instance_key) = self.state.jobs.get(&job_key).map(|j| j.instance_key) else {
+                continue;
+            };
             self.emit(
                 log,
                 Event::JobLockExpired {

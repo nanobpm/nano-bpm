@@ -2296,6 +2296,33 @@ pub struct AwaitingAck {
     pub delivery_key: Key,
 }
 
+/// A fan-out command that has processed a chunk and has more to do (#2578):
+/// durable engine state, written by [`crate::Event::FanoutContinuationRecorded`]
+/// and removed by [`crate::Event::FanoutContinuationCleared`], so it survives
+/// snapshots, replay and a leader change. The leader's tick reads
+/// [`State::pending_fanouts`] and proposes a
+/// [`crate::Command::ContinueFanout`] for each until it is cleared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FanoutContinuation {
+    /// A signal broadcast with subscriptions left to deliver. Snapshot
+    /// semantics (Zeebe parity): only subscriptions that existed when the
+    /// broadcast was processed (key at or below `watermark`) receive it.
+    SignalBroadcast {
+        signal_key: Key,
+        signal_name: String,
+        variables: BTreeMap<String, Value>,
+        /// The highest matching subscription key at the first chunk.
+        watermark: Key,
+        /// The last subscription key already delivered (exclusive bound).
+        cursor: Key,
+    },
+    /// An instance cancellation with records left to cancel. The instance is
+    /// `TERMINATING` from the first chunk; each chunk recomputes what is
+    /// still live, so no cursor is needed.
+    CancelInstance { instance_key: Key },
+}
+
 /// An open **signal** subscription holding a token on a signal catch element (or
 /// guarding an activity via a signal boundary) until a matching signal is
 /// broadcast. Unlike a [`MessageSubscription`], a signal correlates by **name
@@ -3460,6 +3487,14 @@ pub struct State {
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.
     pub signal_subscriptions: BTreeMap<Key, SignalSubscription>,
+    /// In-flight chunked fan-outs (#2578), keyed by the signal key of a
+    /// broadcast or the instance key of a cancellation. Additive
+    /// (`serde(default)`): older snapshots have none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_fanouts: BTreeMap<Key, FanoutContinuation>,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
@@ -4381,10 +4416,13 @@ impl State {
     /// Buffered messages past their deadline at `now` (`!is_live_at(now)`),
     /// ascending by message key, read from [`State::buffered_by_deadline`]:
     /// `O(expired × log n)`.
-    pub fn expired_buffered_messages(&self, now: u64) -> Vec<Key> {
+    /// At most `cap` are returned (#2578): the oldest deadlines first, the
+    /// rest left for the next sweep.
+    pub fn expired_buffered_messages(&self, now: u64, cap: usize) -> Vec<Key> {
         let mut expired: Vec<Key> = self
             .buffered_by_deadline
             .range(..=(now, Key::MAX))
+            .take(cap)
             .map(|&(_, key)| key)
             .collect();
         expired.sort_unstable();
@@ -4394,10 +4432,16 @@ impl State {
     /// Deferred message starts past their TTL at `now` (`deadline <= now`),
     /// in `(process_id, correlation_key, publish order)` order, read from
     /// [`State::deferred_starts_by_deadline`]: `O(expired × log n)`.
-    pub fn expired_deferred_starts(&self, now: u64) -> Vec<(String, String, Key)> {
+    /// At most `cap` are returned (#2578): the oldest deadlines first.
+    pub fn expired_deferred_starts(&self, now: u64, cap: usize) -> Vec<(String, String, Key)> {
         let mut expired: Vec<(&String, &String, u64, Key)> = Vec::new();
-        for (&(_, key), queues) in self.deferred_starts_by_deadline.range(..=(now, Key::MAX)) {
+        'deadlines: for (&(_, key), queues) in
+            self.deferred_starts_by_deadline.range(..=(now, Key::MAX))
+        {
             for (process_id, correlation_key) in queues {
+                if expired.len() >= cap {
+                    break 'deadlines;
+                }
                 let slot = self
                     .message_start_deferred
                     .get(process_id)
