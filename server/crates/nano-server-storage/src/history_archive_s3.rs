@@ -190,9 +190,15 @@ impl S3Config {
             .split_once("://")
             .map(|(_, rest)| rest.split_once('/').map_or("", |(_, p)| p))
             .unwrap_or("");
-        if has_dot_segment(endpoint_path) {
+        // Fail closed on any path the parser would rewrite (dot segments,
+        // `\\` treated as `/`, re-encoding): the signed raw path must equal
+        // the parsed path the client actually sends.
+        if has_dot_segment(endpoint_path)
+            || endpoint_path.contains('\\')
+            || parsed.path().trim_matches('/') != endpoint_path.trim_matches('/')
+        {
             return Err(format!(
-                "{ENV_ENDPOINT} path must not contain . or .. segments"
+                "{ENV_ENDPOINT} path must not contain . or .. segments or backslashes"
             ));
         }
         let access_key_id = val(ENV_ACCESS_KEY_ID)
@@ -1140,7 +1146,14 @@ mod tests {
         for p in ["reports/../history", "./x", "a/%2E%2e/b", "a/.%2e", ".."] {
             assert!(cfg_with(&[(ENV_PREFIX, p)]).is_err(), "prefix {p}");
         }
-        for e in ["http://h/a/../b", "http://h/./b", "http://h/%2e%2E"] {
+        for e in [
+            "http://h/a/../b",
+            "http://h/./b",
+            "http://h/%2e%2E",
+            "http://h/a\\..\\b",
+            "http://h/a\\b",
+            "http://h/a b",
+        ] {
             assert!(cfg_with(&[(ENV_ENDPOINT, e)]).is_err(), "endpoint {e}");
         }
         for b in ["..", ".", "a/b"] {
