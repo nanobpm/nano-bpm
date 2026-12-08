@@ -821,6 +821,32 @@ fn builtin_depth_limit_in_output_value_fails_the_decision() {
     }
 }
 
+/// #2650 review: a regex resource-limit failure (replacement output past
+/// `MAX_REPLACE_OUTPUT`) is terminal under the #2608 stamp, like the depth
+/// limits, so PRIORITY / OUTPUT ORDER cannot succeed past it.
+#[test]
+fn regex_resource_limit_in_output_value_fails_the_decision() {
+    let template = "$1".repeat(2001);
+    // outputValues see no input variables, so build the 5,000-byte capture
+    // inline.
+    let big = "string join(for i in 1..5000 return \"x\")";
+    for expr in [
+        format!("replace({big}, \"(.+)\", \"{template}\")"),
+        format!("[][replace({big}, \"(.+)\", \"{template}\")]"),
+    ] {
+        let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(
+                result.failure.is_some(),
+                "{policy}: regex resource limit in {expr} must be terminal"
+            );
+        }
+    }
+}
+
 /// #2608: variable copies are charged to the shared element budget, so many
 /// rules re-reading one large variable cannot copy unbounded data while
 /// spending only a few shared steps — in outputs and in unary tests alike.
