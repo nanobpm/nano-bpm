@@ -7077,34 +7077,63 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 ///
 /// Must run on a plain OS thread (the exporter thread): the HTTP transport
 /// hands batches over with `blocking_send`, which panics in an async context.
-fn redeliver_boot_tail(pid: u64, tail: &[Event], sink: &dyn ProjectionSink) -> ExportOutcome {
+fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> ExportOutcome {
+    redeliver_boot_tail_windowed(pid, tail, sink, BOOT_TAIL_WINDOW)
+}
+
+/// Upper bound on events handed to one `sink.export` call during boot-tail
+/// redelivery (#2634 review): the remote sink serializes a whole export call
+/// before sending its first chunk, so exporting an arbitrarily large tail at
+/// once would hold a second, serialized copy of the entire backlog in memory.
+/// Windows keep that copy bounded and let consumed events be freed as
+/// delivery progresses.
+const BOOT_TAIL_WINDOW: usize = 1024;
+
+fn redeliver_boot_tail_windowed(
+    pid: u64,
+    mut tail: Vec<Event>,
+    sink: &dyn ProjectionSink,
+    window: usize,
+) -> ExportOutcome {
+    let mut total = ExportOutcome {
+        terminal_keys: Vec::new(),
+        inflight_delta: 0,
+    };
     if tail.is_empty() {
-        return ExportOutcome {
-            terminal_keys: Vec::new(),
-            inflight_delta: 0,
-        };
+        return total;
     }
+    let window = window.max(1);
     tracing::info!(
         partition = pid,
         events = tail.len(),
+        window,
         "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
     );
-    let refs: Vec<&Event> = tail.iter().collect();
-    retry_until_ok(
-        || sink.export(&refs),
-        |attempt, e| {
-            crate::metrics::record_read_model_export_retry();
-            if attempt == 1 || attempt.is_multiple_of(64) {
-                tracing::warn!(
-                    partition = pid,
-                    attempt,
-                    "read-model boot-tail redelivery failed ({e}); retrying \
-                     (the tail is never dropped)"
-                );
-            }
-        },
-        std::thread::sleep,
-    )
+    while !tail.is_empty() {
+        let n = window.min(tail.len());
+        // Take the next window in log order and release it from the tail.
+        let batch: Vec<Event> = tail.drain(..n).collect();
+        tail.shrink_to(tail.len().saturating_mul(2));
+        let refs: Vec<&Event> = batch.iter().collect();
+        let outcome = retry_until_ok(
+            || sink.export(&refs),
+            |attempt, e| {
+                crate::metrics::record_read_model_export_retry();
+                if attempt == 1 || attempt.is_multiple_of(64) {
+                    tracing::warn!(
+                        partition = pid,
+                        attempt,
+                        "read-model boot-tail redelivery failed ({e}); retrying \
+                         (the tail is never dropped)"
+                    );
+                }
+            },
+            std::thread::sleep,
+        );
+        total.inflight_delta = total.inflight_delta.saturating_add(outcome.inflight_delta);
+        total.terminal_keys.extend(outcome.terminal_keys);
+    }
+    total
 }
 
 #[cfg(test)]
@@ -7146,7 +7175,7 @@ mod boot_redelivery_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn boot_redelivery_runs_off_the_async_context() {
         let delta = std::thread::spawn(|| {
-            redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 1 }).inflight_delta
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta
         })
         .join()
         .unwrap();
@@ -7182,7 +7211,7 @@ mod boot_redelivery_tests {
             failures: 2,
             calls: AtomicUsize::new(0),
         };
-        let outcome = redeliver_boot_tail(0, &tail(), &sink);
+        let outcome = redeliver_boot_tail(0, tail(), &sink);
         assert_eq!(outcome.terminal_keys, vec![7]);
         assert_eq!(sink.calls.load(Ordering::Relaxed), 3);
     }
@@ -7195,13 +7224,13 @@ mod boot_redelivery_tests {
         let gauge = AtomicUsize::new(0);
         inflight_saturating_add_signed(
             &gauge,
-            redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 1 }).inflight_delta,
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
         );
         inflight_saturating_add_signed(&gauge, 1); // unrelated new create
         inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
         assert_eq!(gauge.load(Ordering::Relaxed), 1);
         assert_eq!(
-            redeliver_boot_tail(0, &[], &BlockingSink { delta: 5 }).inflight_delta,
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
             0
         );
     }
@@ -7210,13 +7239,51 @@ mod boot_redelivery_tests {
     /// the caller so it is evicted/retired like a live batch's terminal.
     #[test]
     fn boot_redelivery_returns_terminal_keys() {
-        let outcome = redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 0 });
+        let outcome = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 0 });
         assert_eq!(outcome.terminal_keys, vec![1]);
         assert!(
-            redeliver_boot_tail(0, &[], &BlockingSink { delta: 0 })
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 0 })
                 .terminal_keys
                 .is_empty()
         );
+    }
+    /// A sink recording every export call's batch (as instance keys).
+    struct RecordingSink {
+        calls: std::sync::Mutex<Vec<Vec<u64>>>,
+    }
+
+    impl ProjectionSink for RecordingSink {
+        fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            let keys: Vec<u64> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                    _ => None,
+                })
+                .collect();
+            self.calls.lock().unwrap().push(keys.clone());
+            Ok(ExportOutcome {
+                terminal_keys: keys,
+                inflight_delta: 1,
+            })
+        }
+    }
+
+    /// #2634 review: a large recovered tail is exported in bounded windows
+    /// (bounding the serialized copy), in log order, with outcomes merged.
+    #[test]
+    fn boot_redelivery_exports_bounded_windows_in_order() {
+        let tail: Vec<Event> = (0..7)
+            .map(|k| Event::ProcessInstanceCompleted { instance_key: k })
+            .collect();
+        let sink = RecordingSink {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let outcome = redeliver_boot_tail_windowed(0, tail, &sink, 3);
+        let calls = sink.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+        assert_eq!(outcome.terminal_keys, (0..7).collect::<Vec<u64>>());
+        assert_eq!(outcome.inflight_delta, 3);
     }
 }
 
@@ -7382,8 +7449,7 @@ fn spawn_exporter(
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's.
-            let boot = redeliver_boot_tail(partition, &boot_tail, store.as_ref());
-            drop(boot_tail);
+            let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
             if boot.inflight_delta != 0 {
                 inflight_saturating_add_signed(&inflight, boot.inflight_delta);
             }
