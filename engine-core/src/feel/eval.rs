@@ -477,6 +477,18 @@ pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
 
 /// Charges `n` steps of work done outside FEEL (e.g. a DMN hit policy's
 /// priority comparisons) to the shared step budget, if one is installed.
+/// Steps left in the shared pool (`u64::MAX` when none is installed), so a
+/// caller can cap a sizing walk before charging it (#2608).
+pub(crate) fn shared_steps_remaining() -> u64 {
+    if !super::env::shared_eval_budget() {
+        return u64::MAX;
+    }
+    SHARED.with(|s| match s.get() {
+        Some(pool) => MAX_EVAL_STEPS.saturating_sub(pool.steps),
+        None => u64::MAX,
+    })
+}
+
 pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
     if !super::env::shared_eval_budget() {
         return Ok(());

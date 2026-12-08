@@ -888,11 +888,19 @@ fn input_context(
             continue;
         }
         if let Some(v) = ctx.get(&name) {
-            crate::feel::charge_shared_steps(value_nodes_capped(v, u64::MAX)).map_err(|e| e.0)?;
+            crate::feel::charge_shared_steps(value_nodes_capped(
+                v,
+                crate::feel::shared_steps_remaining().saturating_add(1),
+            ))
+            .map_err(|e| e.0)?;
             c.insert(name, v.clone());
         }
     }
-    crate::feel::charge_shared_steps(value_nodes_capped(input, u64::MAX)).map_err(|e| e.0)?;
+    crate::feel::charge_shared_steps(value_nodes_capped(
+        input,
+        crate::feel::shared_steps_remaining().saturating_add(1),
+    ))
+    .map_err(|e| e.0)?;
     c.insert(INPUT_VAR.to_string(), input.clone());
     Ok(c)
 }
@@ -1027,6 +1035,23 @@ mod value_nodes_capped_tests {
         assert!(!c.contains_key("unused"));
         assert_eq!(c.get("limit"), Some(&Value::Int(5)));
         assert_eq!(c.get(INPUT_VAR), Some(&Value::Int(1)));
+    }
+
+    /// #2608 adversarial review: deriving an input entry's free variables
+    /// must not charge its source to the shared pool — the evaluation charges
+    /// it once — so a table whose total source is just under the budget
+    /// still evaluates.
+    #[test]
+    fn input_entry_source_is_charged_once_under_shared_budget() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("limit".to_string(), Value::Int(5));
+        let expr = format!("{INPUT_VAR} < limit");
+        let len = u64::try_from(expr.len()).unwrap();
+        let r = crate::feel::with_shared_budget(|| {
+            crate::feel::charge_shared_source(crate::feel::MAX_EVAL_ELEMENTS - len).unwrap();
+            eval_bool_with_input(&expr, &Value::Int(1), &ctx)
+        });
+        assert_eq!(r, Ok(true));
     }
 
     /// Nested wide lists: queued children count against the cap, so the
