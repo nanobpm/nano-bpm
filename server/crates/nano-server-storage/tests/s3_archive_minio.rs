@@ -101,7 +101,7 @@ fn create_bucket(ep: &str, key: &str, secret: &str, bucket: &str) {
         .build()
         .unwrap();
     let status = rt.block_on(async {
-        reqwest::Client::new()
+        nano_tls::reqwest_client()
             .put(url)
             .header("authorization", auth)
             .header("x-amz-content-sha256", empty)
