@@ -487,7 +487,12 @@ impl HttpBatchTransport {
                         let depth_task = depth_bg.clone();
                         tokio::spawn(async move {
                             deliver_batch(&client, &endpoint, secret.as_deref(), &batch).await;
-                            batch.ack.ack();
+                            // The ack commits the watermark (a synchronous
+                            // SQLite write): run it on the blocking pool so it
+                            // never stalls this current-thread runtime's other
+                            // deliveries and retry timers.
+                            let ack = batch.ack;
+                            let _ = tokio::task::spawn_blocking(move || ack.ack()).await;
                             depth_task.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             drop(permit);
                         });
@@ -1041,6 +1046,29 @@ mod tests {
             hits_at_commit.load(Ordering::SeqCst) >= 2,
             "acked only after the retried POST succeeded"
         );
+    }
+
+    /// The watermark commit is a synchronous SQLite write; run on the sender's
+    /// current-thread runtime it would stall every other in-flight delivery and
+    /// retry timer, so it must run off that thread.
+    #[test]
+    fn http_transport_commits_off_the_sender_runtime_thread() {
+        let (addr, _hits) = spawn_status_then_ok(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let tx = std::sync::Mutex::new(tx);
+        let tracker = AckTracker::new(move |_| {
+            let name = std::thread::current().name().map(str::to_owned);
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(name);
+            Ok(())
+        });
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(1, b"[]".to_vec(), tracker.issue(1));
+        let name = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("commit ran");
+        assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
     #[test]
