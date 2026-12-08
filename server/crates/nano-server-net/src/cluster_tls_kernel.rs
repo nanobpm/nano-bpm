@@ -256,11 +256,6 @@ pub fn may_sign(used: u64, cap: u64) -> bool {
     used < cap.max(1)
 }
 
-/// Per-source handshake admission: a token bucket in milli-tokens.
-/// `tokens` is the bucket after the last decision, `elapsed_ms` the time since
-/// it, `rate` tokens per second and `burst` the bucket size (tokens). Returns
-/// whether this handshake is admitted and the bucket after it. Saturating:
-/// total for every input.
 /// A bucket's balance after `elapsed_ms` of refill, before any token is taken,
 /// capped at `burst * 1000`.
 pub fn refill(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> u64 {
@@ -269,6 +264,11 @@ pub fn refill(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> u64 {
         .min(burst.saturating_mul(1000))
 }
 
+/// Per-source handshake admission: a token bucket in milli-tokens.
+/// `tokens` is the bucket after the last decision, `elapsed_ms` the time since
+/// it, `rate` tokens per second and `burst` the bucket size (tokens). Returns
+/// whether this handshake is admitted and the bucket after it. Saturating:
+/// total for every input.
 pub fn admit_handshake(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> (bool, u64) {
     let refilled = refill(tokens, elapsed_ms, rate, burst);
     if refilled >= 1000 {

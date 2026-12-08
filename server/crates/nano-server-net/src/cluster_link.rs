@@ -175,7 +175,9 @@ pub enum Refusal {
 struct PeerSet {
     hosts: Vec<(String, u16)>,
     extra: Vec<IpAddr>,
-    resolved: RwLock<(Vec<IpAddr>, Option<Instant>)>,
+    /// Per-host resolved addresses (indexed like `hosts`) and when they were
+    /// last refreshed.
+    resolved: RwLock<(Vec<Vec<IpAddr>>, Option<Instant>)>,
 }
 
 /// The handshake admission gate for the internal (`/cluster`) listener.
@@ -358,7 +360,7 @@ impl PeerSet {
             let r = self.resolved.read().unwrap_or_else(|e| e.into_inner());
             (
                 r.1.is_some_and(|at| at.elapsed() < RESOLVE_TTL),
-                r.0.contains(&ip),
+                r.0.iter().any(|ips| ips.contains(&ip)),
             )
         };
         // A stale cache decides nothing: a peer's old address must not stay
@@ -366,16 +368,35 @@ impl PeerSet {
         if fresh {
             return known;
         }
-        let mut ips = Vec::new();
+        let mut fresh_ips = Vec::with_capacity(self.hosts.len());
         for (host, port) in &self.hosts {
-            if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), *port)).await {
-                ips.extend(addrs.map(|a| canonical(a.ip())));
-            }
+            fresh_ips.push(
+                tokio::net::lookup_host((host.as_str(), *port))
+                    .await
+                    .ok()
+                    .map(|addrs| addrs.map(|a| canonical(a.ip())).collect::<Vec<_>>()),
+            );
         }
-        let hit = ips.contains(&ip);
-        *self.resolved.write().unwrap_or_else(|e| e.into_inner()) = (ips, Some(Instant::now()));
+        let mut r = self.resolved.write().unwrap_or_else(|e| e.into_inner());
+        let ips = merge_resolved(std::mem::take(&mut r.0), fresh_ips);
+        let hit = ips.iter().any(|h| h.contains(&ip));
+        *r = (ips, Some(Instant::now()));
         hit
     }
+}
+
+/// Merges a refresh into the per-host cache: a host whose lookup failed
+/// (`None`) keeps its previous addresses, so a resolver blip does not reject
+/// every DNS-named peer for a whole TTL; a successful lookup replaces them.
+fn merge_resolved(old: Vec<Vec<IpAddr>>, fresh: Vec<Option<Vec<IpAddr>>>) -> Vec<Vec<IpAddr>> {
+    let mut old = old.into_iter();
+    fresh
+        .into_iter()
+        .map(|f| {
+            let prev = old.next().unwrap_or_default();
+            f.unwrap_or(prev)
+        })
+        .collect()
 }
 
 /// IPv4-mapped IPv6 sources compare as IPv4.
@@ -414,6 +435,46 @@ fn host_port(url: &str) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v4(a: u8) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, a))
+    }
+
+    #[test]
+    fn failed_lookup_keeps_previous_addresses() {
+        let merged = merge_resolved(
+            vec![vec![v4(1)], vec![v4(2)]],
+            vec![None, Some(vec![v4(3)])],
+        );
+        assert_eq!(merged, vec![vec![v4(1)], vec![v4(3)]]);
+    }
+
+    #[test]
+    fn first_failed_lookup_yields_empty() {
+        assert_eq!(
+            merge_resolved(Vec::new(), vec![None]),
+            vec![Vec::<IpAddr>::new()]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_cache_re_resolves_and_drops_moved_address() {
+        let set = PeerSet {
+            hosts: vec![("127.0.0.1".into(), 1)],
+            extra: Vec::new(),
+            resolved: RwLock::new((
+                vec![vec![v4(9)]],
+                Instant::now().checked_sub(RESOLVE_TTL * 2),
+            )),
+        };
+        // The stale entry no longer admits the old address…
+        assert!(!set.contains(v4(9)).await);
+        // …and the refreshed one admits the current address.
+        assert!(
+            set.contains(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                .await
+        );
+    }
 
     #[test]
     fn tracked_sources_stay_bounded_within_refill_window() {
