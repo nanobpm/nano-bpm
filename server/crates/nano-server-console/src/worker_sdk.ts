@@ -26,7 +26,6 @@
 // them) or call one of job.complete/job.fail/job.error explicitly. Throwing
 // fails the job. npm libraries are available via `npm:` specifiers.
 
-/** A row from a datasource query. */
 /** Lower bound on a server-requested heartbeat cadence (ms). */
 export const HEARTBEAT_MIN_MS = 100;
 /** Upper bound on a server-requested heartbeat cadence (ms). */
@@ -43,6 +42,7 @@ export function clampHeartbeatMs(ms: unknown): number {
   return Math.min(HEARTBEAT_MAX_MS, Math.max(HEARTBEAT_MIN_MS, Math.floor(n)));
 }
 
+/** A row from a datasource query. */
 export type WorkerRow = Record<string, unknown>;
 
 /** A typed table gateway (the RAD "TTable") over one table — manipulate rows as

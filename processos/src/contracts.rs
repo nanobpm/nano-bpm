@@ -332,9 +332,6 @@ pub struct Broker {
     pub port: u16,
 }
 
-/// HTTP client for Nano's public read contract. One-way: it only ever issues GETs
-/// against the gateway's `/console/api` surface — never the journal, read DB, or
-/// engine internals.
 /// Validate an engine key (a decimal `i64` rendered as a string) before it is
 /// spliced into a request path, so an engine/user-supplied value can never add
 /// path segments, a query, a fragment or userinfo to the outbound URL.
@@ -348,6 +345,9 @@ pub fn engine_key_segment(key: &str) -> Result<&str, String> {
     }
 }
 
+/// HTTP client for Nano's public read contract. One-way: it only ever issues GETs
+/// against the gateway's `/console/api` surface — never the journal, read DB, or
+/// engine internals.
 #[derive(Clone)]
 pub struct NanoClient {
     base_url: String,
