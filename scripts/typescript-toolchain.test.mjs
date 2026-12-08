@@ -73,8 +73,12 @@ test("an installed node_modules/.bin/tsc reports TypeScript 7", () => {
     if (!existsSync(join(root, dir, "node_modules", "typescript"))) continue;
     const bin = join(root, dir, "node_modules", ".bin", win ? "tsc.cmd" : "tsc");
     assert.ok(existsSync(bin), `${dir}: typescript installed but ${bin} is missing`);
-    // Windows shims are batch files: run them through the shell.
-    const r = spawnSync(win ? `"${bin}"` : bin, ["--version"], { cwd: join(root, dir), encoding: "utf8", shell: win });
+    // Windows shims are batch files: run them through the shell as ONE command
+    // string. Passing an args array with `shell: true` triggers Node's DEP0190.
+    const opts = { cwd: join(root, dir), encoding: "utf8" };
+    const r = win
+      ? spawnSync(`"${bin}" --version`, { ...opts, shell: true })
+      : spawnSync(bin, ["--version"], opts);
     assert.equal(r.status, 0, `${dir}: tsc --version failed: ${r.stderr}`);
     const v = /Version (\d+)/.exec(r.stdout)?.[1];
     assert.equal(Number(v), TS_MAJOR, `${dir}: linked tsc is ${r.stdout.trim()}`);
