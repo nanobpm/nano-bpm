@@ -38,15 +38,19 @@ pub fn app_log_dir() -> PathBuf {
     }
 }
 
-/// File name for a project's app log. Characters other than ASCII
-/// alphanumerics, `-`, `_` and `.` become `_`, so a name can never escape the
-/// logs directory.
+/// File name for a project's app log: `app-<readable>-<hash>.log`.
+///
+/// `<readable>` is the name lower-cased with characters other than ASCII
+/// alphanumerics, `-`, `_` and `.` replaced by `_`, so a name can never escape
+/// the logs directory. That alone is not injective (`a b`/`a_b`, and
+/// `Foo`/`foo` on case-insensitive filesystems), so `<hash>` (64-bit FNV-1a of
+/// the raw name) keeps distinct projects in distinct files.
 pub fn app_log_file_name(project: &str) -> String {
     let safe: String = project
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
+                c.to_ascii_lowercase()
             } else {
                 '_'
             }
@@ -57,7 +61,17 @@ pub fn app_log_file_name(project: &str) -> String {
     } else {
         safe
     };
-    format!("app-{safe}.log")
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in project.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("app-{safe}-{h:016x}.log")
+}
+
+/// Path of a project's active app log file under [`app_log_dir`].
+pub fn app_log_path(project: &str) -> PathBuf {
+    app_log_dir().join(app_log_file_name(project))
 }
 
 /// Rotation settings.
@@ -85,14 +99,6 @@ pub struct AppLogSink {
 }
 
 impl AppLogSink {
-    /// Opens the sink for `project` under [`app_log_dir`] with default rotation.
-    pub fn for_project(project: &str) -> Self {
-        Self::open(
-            app_log_dir().join(app_log_file_name(project)),
-            Rotation::default(),
-        )
-    }
-
     /// Starts a writer thread appending to `path`. Never fails: if the file
     /// cannot be opened, the writer retries on the next line and counts drops.
     pub fn open(path: PathBuf, rotation: Rotation) -> Self {
@@ -256,10 +262,32 @@ mod tests {
 
     #[test]
     fn file_name_cannot_escape_the_logs_dir() {
-        assert_eq!(app_log_file_name("Workforce"), "app-Workforce.log");
-        assert_eq!(app_log_file_name("../etc/x"), "app-.._etc_x.log");
-        assert_eq!(app_log_file_name(""), "app-_.log");
-        assert_eq!(app_log_file_name(".."), "app-_.log");
+        for (name, prefix) in [
+            ("Workforce", "app-workforce-"),
+            ("../etc/x", "app-.._etc_x-"),
+            ("", "app-_-"),
+            ("..", "app-_-"),
+        ] {
+            let f = app_log_file_name(name);
+            assert!(
+                f.starts_with(prefix) && f.ends_with(".log"),
+                "{name:?} -> {f}"
+            );
+            assert!(!f.contains('/') && !f.contains('\\'), "{f}");
+        }
+    }
+
+    #[test]
+    fn file_name_is_injective_across_sanitising_and_case() {
+        // Names that sanitise to the same text, or differ only in case
+        // (one file on macOS/Windows), must still get distinct files.
+        let names = ["a b", "a_b", "a/b", "Foo", "foo", "FOO", ".", "..", ""];
+        let files: std::collections::BTreeSet<String> = names
+            .iter()
+            .map(|n| app_log_file_name(n).to_ascii_lowercase())
+            .collect();
+        assert_eq!(files.len(), names.len());
+        assert_eq!(app_log_file_name("x"), app_log_file_name("x"));
     }
 
     #[test]

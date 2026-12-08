@@ -7951,9 +7951,13 @@ struct ProjectInner {
     detected_port: AtomicU32,
     /// Project name, used to tag on-disk log records.
     project: String,
-    /// Persistent rotating on-disk copy of every log line (#962), or `None`
-    /// in tests that build a bare inner.
-    file_sink: Option<super::app_log::AppLogSink>,
+    /// Where the persistent rotating on-disk copy of every log line goes
+    /// (#962), or `None` in tests that build a bare inner.
+    file_sink_path: Option<std::path::PathBuf>,
+    /// The sink, opened lazily on the first log line. `entry()` is reached
+    /// from read-only paths with unvalidated names, so opening eagerly would
+    /// spawn a writer thread per looked-up name.
+    file_sink: std::sync::OnceLock<super::app_log::AppLogSink>,
 }
 
 /// One NDJSON record in a project's on-disk app log.
@@ -7970,10 +7974,7 @@ impl ProjectInner {
     /// An inner whose log lines are also persisted to
     /// `<logs dir>/app-<project>.log`.
     fn for_project(name: &str) -> Arc<Self> {
-        Self::build(Some((
-            name.to_string(),
-            super::app_log::AppLogSink::for_project(name),
-        )))
+        Self::build(Some((name.to_string(), super::app_log::app_log_path(name))))
     }
 
     #[cfg(test)]
@@ -7981,8 +7982,8 @@ impl ProjectInner {
         Self::build(None)
     }
 
-    fn build(sink: Option<(String, super::app_log::AppLogSink)>) -> Arc<Self> {
-        let (project, file_sink) = match sink {
+    fn build(sink: Option<(String, std::path::PathBuf)>) -> Arc<Self> {
+        let (project, file_sink_path) = match sink {
             Some((n, s)) => (n, Some(s)),
             None => (String::new(), None),
         };
@@ -7999,7 +8000,8 @@ impl ProjectInner {
             log_ring: Mutex::new(VecDeque::with_capacity(LOG_RING_CAP)),
             detected_port: AtomicU32::new(0),
             project,
-            file_sink,
+            file_sink_path,
+            file_sink: std::sync::OnceLock::new(),
         })
     }
 
@@ -8016,7 +8018,10 @@ impl ProjectInner {
             }
             ring.push_back(line.clone());
         }
-        if let Some(sink) = &self.file_sink {
+        if let Some(path) = &self.file_sink_path {
+            let sink = self.file_sink.get_or_init(|| {
+                super::app_log::AppLogSink::open(path.clone(), super::app_log::Rotation::default())
+            });
             let rec = AppLogRecord {
                 ts_ms: line.ts_ms,
                 project: &self.project,
@@ -10400,6 +10405,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_lookups_open_no_app_log_sink() {
+        // #962 review: entry() is reached from read-only paths (logs history,
+        // subscribe, run_state) with unvalidated names; a lookup must not
+        // spawn a writer thread or create a file.
+        let inner = ProjectInner::for_project("probe-typo-name");
+        let _ = inner.log_ring.lock().await.len();
+        let _rx = inner.logs_tx.subscribe();
+        assert!(inner.file_sink.get().is_none());
+        inner.push_log("out", "hi".to_string()).await;
+        assert!(inner.file_sink.get().is_some());
+    }
+
+    #[tokio::test]
     async fn push_log_tees_to_the_on_disk_app_log() {
         // #962: the ring and SSE are unchanged, and every line also lands in
         // the persistent per-project NDJSON file.
@@ -10410,11 +10428,8 @@ mod tests {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let path = dir.join("app-proj.log");
-        let sink = super::super::app_log::AppLogSink::open(
-            path.clone(),
-            super::super::app_log::Rotation::default(),
-        );
-        let inner = ProjectInner::build(Some(("proj".to_string(), sink)));
+        let inner = ProjectInner::build(Some(("proj".to_string(), path.clone())));
+        assert!(inner.file_sink.get().is_none(), "sink opens lazily");
         for i in 0..(LOG_RING_CAP + 4) {
             inner.push_log("err", format!("warn {i}")).await;
         }
