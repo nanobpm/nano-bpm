@@ -2775,6 +2775,109 @@ fn decode_archive_record_v1(
     })
 }
 
+/// Column list for `variables` selects, in the order `map_variable` reads.
+const VARIABLE_COLS: &str = "key, instance_key, scope_key, name, value, \
+     process_definition_id, process_definition_key";
+
+#[cfg(feature = "native")]
+impl ArchivedInstance {
+    /// The archived `process_instances` row (#1783), decoded through the same
+    /// `map_instance` the live store uses, so a cold row can never drift from
+    /// a hot one. `None` when the record carries no such row or it does not
+    /// decode (a column missing from an older record).
+    pub fn process_instance_row(&self) -> Option<ProcessInstanceRow> {
+        self.decode_rows("process_instances", PROCESS_INSTANCE_COLS, map_instance)
+            .into_iter()
+            .next()
+    }
+
+    /// The archived `variables` rows, ordered by name (as
+    /// `ReadStore::instance_variables` returns them).
+    pub fn variable_rows(&self) -> Vec<VariableRow> {
+        let mut rows = self.decode_rows("variables", VARIABLE_COLS, map_variable);
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows
+    }
+
+    /// The archived `incidents` rows.
+    pub fn incident_rows(&self) -> Vec<IncidentRow> {
+        self.decode_rows("incidents", INCIDENT_COLS, map_incident)
+    }
+
+    /// Decodes the archived rows of `table` with the live store's row mapper:
+    /// each row's `cols` are bound as `SELECT ?1, ?2, …` on an in-memory
+    /// connection and handed to `map`, which reads by position exactly as it
+    /// does from the live table. Rows that do not decode are skipped.
+    fn decode_rows<T>(
+        &self,
+        table: &str,
+        cols: &str,
+        map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> Vec<T> {
+        let Some(serde_json::Value::Array(rows)) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        let Ok(conn) = Connection::open_in_memory() else {
+            return Vec::new();
+        };
+        let names: Vec<&str> = cols
+            .split(',')
+            .map(|c| {
+                let c = c.trim();
+                // `CAST(col AS TEXT)` and similar expressions: the column name
+                // is the first identifier inside.
+                c.trim_start_matches("CAST(")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(c)
+            })
+            .collect();
+        let sql = format!(
+            "SELECT {}",
+            (1..=names.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(obj) = row.as_object() else { continue };
+            let mut values = Vec::with_capacity(names.len());
+            for name in &names {
+                let v = match obj.get(*name) {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(rusqlite::types::Value::Null),
+                    Some(serde_json::Value::Bool(b)) => {
+                        Some(rusqlite::types::Value::Integer(i64::from(*b)))
+                    }
+                    Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                        Some(i) => Some(rusqlite::types::Value::Integer(i)),
+                        None => n.as_f64().map(rusqlite::types::Value::Real),
+                    },
+                    Some(serde_json::Value::String(t)) => {
+                        Some(rusqlite::types::Value::Text(t.clone()))
+                    }
+                    Some(_) => None,
+                };
+                match v {
+                    Some(v) => values.push(v),
+                    None => break,
+                }
+            }
+            if values.len() != names.len() {
+                continue;
+            }
+            if let Ok(r) = stmt.query_row(rusqlite::params_from_iter(values), map) {
+                out.push(r);
+            }
+        }
+        out
+    }
+}
+
 /// Evicts every instance listed in the TEMP `_evict` table from every
 /// instance-scoped table ([`PROCESS_INSTANCE_HISTORY_TABLES`] — the single
 /// canonical list, shared with history deletion so retention can never leave a
@@ -4827,9 +4930,9 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT key, instance_key, scope_key, name, value, \
-                 process_definition_id, process_definition_key FROM variables \
-                 WHERE instance_key = ?1 ORDER BY name",
+                &format!(
+                    "SELECT {VARIABLE_COLS} FROM variables WHERE instance_key = ?1 ORDER BY name"
+                ),
             )
             .or_corrupt("prepare instance variables");
         let rows = stmt
@@ -14552,6 +14655,60 @@ mod definition_xml_tests {
         assert_eq!(rec.format, super::ARCHIVE_RECORD_FORMAT);
         assert_eq!(rec.instance_key, 3);
         assert_eq!(rec.tables["process_instances"][0]["key"], 3);
+    }
+
+    /// #1783: an archived record decodes to exactly the rows the live store
+    /// served before eviction (same mappers, so cold and hot cannot drift).
+    #[test]
+    fn archived_rows_decode_identically_to_the_live_rows() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, (1u64 << 63) | 7);
+        let key = (1u64 << 63) | 7;
+        let live = store.process_instance(key).unwrap();
+        let live_vars = store.instance_variables(key);
+        assert!(!live_vars.is_empty());
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        assert!(store.process_instance(key).is_none());
+        let rec = super::decode_archive_record(&archived[0]).unwrap();
+        let cold = rec.process_instance_row().unwrap();
+        assert_eq!(cold.key, live.key);
+        assert_eq!(cold.process_id, live.process_id);
+        assert_eq!(cold.process_definition_key, live.process_definition_key);
+        assert_eq!(cold.version, live.version);
+        assert_eq!(cold.state, live.state);
+        assert_eq!(cold.start_date_ms, live.start_date_ms);
+        assert_eq!(cold.has_incident, live.has_incident);
+        assert_eq!(cold.tags, live.tags);
+        assert_eq!(cold.business_id, live.business_id);
+        let cold_vars = rec.variable_rows();
+        assert_eq!(cold_vars.len(), live_vars.len());
+        for (c, l) in cold_vars.iter().zip(&live_vars) {
+            assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
+        }
+        assert!(rec.incident_rows().is_empty());
+    }
+
+    #[test]
+    fn a_record_without_an_instance_row_decodes_to_none() {
+        let rec = super::decode_archive_record(FROZEN_FORMAT_1_RECORD).unwrap();
+        // The frozen sample's row lacks most columns: skipped, never panics.
+        assert!(rec.process_instance_row().is_none());
+        assert!(rec.variable_rows().is_empty());
     }
 
     #[test]

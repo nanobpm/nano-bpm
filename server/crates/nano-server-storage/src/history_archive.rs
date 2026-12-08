@@ -711,6 +711,20 @@ pub fn read_segment(
     max_record_bytes: usize,
     mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance),
 ) -> io::Result<ReadReport> {
+    read_segment_until(path, max_record_bytes, |rec| {
+        on_record(rec);
+        std::ops::ControlFlow::Continue(())
+    })
+}
+
+/// [`read_segment`] with early exit: reading stops as soon as `on_record`
+/// returns [`std::ops::ControlFlow::Break`] (a point lookup that found its
+/// key, or a cold read whose time budget ran out, #1783).
+pub fn read_segment_until(
+    path: &Path,
+    max_record_bytes: usize,
+    mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
+) -> io::Result<ReadReport> {
     use std::io::BufRead;
     let file = File::open(path)?;
     let mut reader =
@@ -766,7 +780,9 @@ pub fn read_segment(
                 match nanobpmn_read_model::decode_archive_record(text) {
                     Ok(rec) => {
                         report.records += 1;
-                        on_record(rec);
+                        if on_record(rec).is_break() {
+                            break;
+                        }
                     }
                     Err(e) => report.skip(line_no, e.to_string()),
                 }
