@@ -115,13 +115,17 @@ On every node:
    roll. To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
    `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA` (`files` mode; make
    them with `nanobpm-gateway-rest-server cluster-tls init/issue`, P-384 only;
-   a P-256 CA refuses to start). Files mode serves `/cluster` only on the
-   `NANOBPMN_INTERNAL_ADDR` listener and needs `https://` peer URLs; see
-   [docs/security/cluster.md](security/cluster.md) for the routing this needs.
-3. Nodes on separate hosts listen on a non-loopback address, so they also need
+   a P-256 CA refuses to start). Files mode needs `https://` peer URLs; see
+   [docs/security/cluster.md](security/cluster.md).
+3. **Open the internal cluster port between the nodes** (https://github.com/nanobpm/nano-bpm/issues/2674):
+   `/cluster` is now served only on a dedicated internal listener at each node's
+   `NANOBPMN_NODES` port + 1000 (8080 → 9080), never on the client port. Peers
+   dial it there, so it must be reachable node-to-node (keep it closed to
+   clients). `NANOBPMN_INTERNAL_ADDR`, if set, must use that port.
+4. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.
-4. Stop all nodes, upgrade all of them, start them.
+5. Stop all nodes, upgrade all of them, start them.
 
 **Rolling out mutual TLS (`[cluster.mtls]`).** A node with mTLS on accepts
 only peers that present a certificate from the cluster CA, so enable it on

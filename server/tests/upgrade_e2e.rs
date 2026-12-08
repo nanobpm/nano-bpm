@@ -36,9 +36,11 @@ helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,18 +91,6 @@ impl Bin {
     }
 }
 
-/// Reserve `n` distinct free ports. Every listener stays bound until all `n`
-/// are allocated, so the OS cannot hand the same port out twice.
-fn reserve_ports(n: usize) -> Vec<u16> {
-    let listeners: Vec<TcpListener> = (0..n)
-        .map(|_| TcpListener::bind(("127.0.0.1", 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
-}
-
 /// One cluster member's fixed identity (port, data dir, log file) across
 /// binary swaps.
 struct Member {
@@ -132,7 +122,7 @@ impl Cluster {
                 std::process::id()
             ));
         std::fs::create_dir_all(&root).unwrap();
-        let ports = reserve_ports(NODES);
+        let ports = ports::reserve_node_ports::<NODES>();
         let nodes = ports
             .iter()
             .map(|p| format!("http://127.0.0.1:{p}"))

@@ -21,6 +21,8 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -177,19 +179,33 @@ fn exit_code_within(mut child: Child, timeout: Duration) -> Option<i32> {
     panic!("gateway did not exit within {timeout:?}");
 }
 
-fn two_node_env(port: u16) -> String {
-    format!(
-        "http://127.0.0.1:{port},http://127.0.0.1:{}",
-        reserve_port()
+/// Reserves this node's port and a peer's (each with its derived internal
+/// cluster port free, #2674) and returns `(port, NANOBPMN_NODES)`.
+fn two_node_env() -> (u16, String) {
+    let [port, peer] = ports::reserve_node_ports::<2>();
+    (
+        port,
+        format!("http://127.0.0.1:{port},http://127.0.0.1:{peer}"),
     )
+}
+
+/// Polls `probe` until it answers (the listener is up) or 30 s pass.
+fn eventually(mut probe: impl FnMut() -> Option<u16>) -> Option<u16> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = probe();
+        if status.is_some() || Instant::now() >= deadline {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
 fn multi_node_without_secret_refuses_to_start() {
     for secret in [None, Some("")] {
         let scratch = ScratchDir::new();
-        let port = reserve_port();
-        let nodes = two_node_env(port);
+        let (port, nodes) = two_node_env();
         let mut cmd = base_command(
             &scratch,
             port,
@@ -228,8 +244,7 @@ fn single_node_never_upgrades_cluster_channel() {
 #[test]
 fn auto_mode_default_never_serves_cluster_in_plaintext() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
-    let nodes = two_node_env(port);
+    let (port, nodes) = two_node_env();
     let _gw = boot(
         &scratch,
         port,
@@ -240,13 +255,20 @@ fn auto_mode_default_never_serves_cluster_in_plaintext() {
         ],
     );
     assert_eq!(cluster_upgrade(port, Some(SECRET)), Some(404));
+    // #2674: the derived internal listener terminates the cluster TLS; a
+    // plaintext dial there is refused before any HTTP is spoken.
+    let internal = ports::internal_port(port);
+    assert_eq!(cluster_upgrade(internal, Some(SECRET)), None);
 }
 
+/// #2674: a multi-node gateway serves `/cluster` only on its dedicated
+/// internal listener, bound on the port derived from its `NANOBPMN_NODES`
+/// entry with no extra configuration; the public port never mounts it, even
+/// with cluster TLS off.
 #[test]
-fn public_listener_rejects_missing_or_wrong_secret() {
+fn derived_internal_listener_gates_the_secret_and_public_omits_cluster() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
-    let nodes = two_node_env(port);
+    let (port, nodes) = two_node_env();
     let _gw = boot(
         &scratch,
         port,
@@ -254,20 +276,28 @@ fn public_listener_rejects_missing_or_wrong_secret() {
             ("NANOBPMN_NODES", &nodes),
             ("NANOBPMN_NODE_ID", "0"),
             ("NANOBPMN_CLUSTER_SECRET", SECRET),
-            // The plaintext secret gate (#2575: auto mTLS is the default).
             ("NANOBPMN_CLUSTER_TLS", "off"),
         ],
     );
-    assert_eq!(cluster_upgrade(port, None), Some(401));
-    assert_eq!(cluster_upgrade(port, Some("wrong")), Some(401));
+    let internal = ports::internal_port(port);
+    assert_eq!(eventually(|| cluster_upgrade(internal, None)), Some(401));
+    assert_eq!(cluster_upgrade(internal, Some("wrong")), Some(401));
+    for secret in [None, Some(SECRET), Some("wrong")] {
+        assert_eq!(
+            cluster_upgrade(port, secret),
+            Some(404),
+            "the public listener never mounts /cluster (secret {secret:?})"
+        );
+    }
 }
 
+/// `NANOBPMN_INTERNAL_ADDR` overrides only the internal listener's bind
+/// address; its port must be the one peers derive.
 #[test]
-fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() {
+fn internal_addr_override_binds_the_derived_port() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
-    let internal = reserve_port();
-    let nodes = two_node_env(port);
+    let (port, nodes) = two_node_env();
+    let internal = ports::internal_port(port);
     let internal_addr = format!("127.0.0.1:{internal}");
     let _gw = boot(
         &scratch,
@@ -280,22 +310,30 @@ fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() 
             ("NANOBPMN_CLUSTER_TLS", "off"),
         ],
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut internal_status = None;
-    while Instant::now() < deadline {
-        internal_status = cluster_upgrade(internal, None);
-        if internal_status.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(internal_status, Some(401));
-    assert_eq!(cluster_upgrade(internal, Some("wrong")), Some(401));
-    let public = cluster_upgrade(port, Some(SECRET)).expect("request public /cluster");
-    assert_eq!(
-        public, 404,
-        "public listener must not mount /cluster when an internal listener is configured"
-    );
+    assert_eq!(eventually(|| cluster_upgrade(internal, None)), Some(401));
+    assert_eq!(cluster_upgrade(port, Some(SECRET)), Some(404));
+}
+
+/// An override whose port differs from the derived one would leave peers
+/// dialling a port nothing listens on: refuse to boot (exit 2).
+#[test]
+fn internal_addr_on_a_non_derived_port_refuses_to_start() {
+    let scratch = ScratchDir::new();
+    let (port, nodes) = two_node_env();
+    let internal_addr = format!("127.0.0.1:{}", reserve_port());
+    let child = base_command(
+        &scratch,
+        port,
+        &[
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+            ("NANOBPMN_INTERNAL_ADDR", &internal_addr),
+        ],
+    )
+    .spawn()
+    .expect("spawn server binary");
+    assert_eq!(exit_code_within(child, Duration::from_secs(30)), Some(2));
 }
 
 fn tls_fixture(name: &str) -> String {
@@ -309,31 +347,20 @@ fn tls_fixture(name: &str) -> String {
 #[test]
 fn cluster_tls_that_would_leave_cluster_in_plaintext_refuses_to_start() {
     let cert = tls_fixture("node.pem");
-    let key = tls_fixture("node.key");
     let ca = tls_fixture("ca.pem");
-    let no_internal: Vec<(&str, &str)> = vec![
-        ("NANOBPMN_CLUSTER_TLS_CERT", &cert),
-        ("NANOBPMN_CLUSTER_TLS_KEY", &key),
-    ];
     let cert_without_key: Vec<(&str, &str)> = vec![("NANOBPMN_CLUSTER_TLS_CERT", &cert)];
     let ca_without_cert: Vec<(&str, &str)> = vec![("NANOBPMN_CLUSTER_TLS_CA", &ca)];
-    for (label, tls_env, internal) in [
-        ("tls without internal listener", no_internal, false),
-        ("cert without key", cert_without_key, true),
-        ("ca without cert", ca_without_cert, true),
+    for (label, tls_env) in [
+        ("cert without key", cert_without_key),
+        ("ca without cert", ca_without_cert),
     ] {
         let scratch = ScratchDir::new();
-        let port = reserve_port();
-        let nodes = two_node_env(port);
-        let internal_addr = format!("127.0.0.1:{}", reserve_port());
+        let (port, nodes) = two_node_env();
         let mut env: Vec<(&str, &str)> = vec![
             ("NANOBPMN_NODES", &nodes),
             ("NANOBPMN_NODE_ID", "0"),
             ("NANOBPMN_CLUSTER_SECRET", SECRET),
         ];
-        if internal {
-            env.push(("NANOBPMN_INTERNAL_ADDR", &internal_addr));
-        }
         env.extend(tls_env);
         let child = base_command(&scratch, port, &env)
             .spawn()
@@ -378,10 +405,8 @@ fn tls_cluster_upgrade(port: u16, who: Option<&str>) -> Option<u16> {
 #[test]
 fn internal_listener_with_cluster_tls_requires_a_cluster_ca_peer() {
     let scratch = ScratchDir::new();
-    let port = reserve_port();
-    let internal = reserve_port();
-    let nodes = two_node_env(port);
-    let internal_addr = format!("127.0.0.1:{internal}");
+    let (port, nodes) = two_node_env();
+    let internal = ports::internal_port(port);
     let cert = tls_fixture("node.pem");
     let key = tls_fixture("node.key");
     let ca = tls_fixture("ca.pem");
@@ -392,7 +417,6 @@ fn internal_listener_with_cluster_tls_requires_a_cluster_ca_peer() {
             ("NANOBPMN_NODES", &nodes),
             ("NANOBPMN_NODE_ID", "0"),
             ("NANOBPMN_CLUSTER_SECRET", SECRET),
-            ("NANOBPMN_INTERNAL_ADDR", &internal_addr),
             ("NANOBPMN_CLUSTER_TLS_CERT", &cert),
             ("NANOBPMN_CLUSTER_TLS_KEY", &key),
             ("NANOBPMN_CLUSTER_TLS_CA", &ca),
@@ -424,4 +448,8 @@ fn internal_listener_with_cluster_tls_requires_a_cluster_ca_peer() {
         None,
         "plaintext on a TLS listener"
     );
+    // #2674: no first-byte sniffing — the public port never serves /cluster,
+    // neither in plaintext nor over the cluster TLS.
+    assert_eq!(cluster_upgrade(port, None), Some(404));
+    assert_eq!(tls_cluster_upgrade(port, Some("client")), None);
 }

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use common::server_command;
 use nano_server_net::cluster_tls::{AutoTls, ClusterTls, ClusterTlsPaths, client_config, rustls};
 use nano_server_net::secret::ClusterSecretSet;
-use ports::reserve_ports;
+use ports::{internal_port, reserve_node_ports};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -79,7 +79,10 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
 }
 
 fn boot(dir: &Path, config_toml: Option<String>) -> (ServerGuard, u16) {
-    let [port, internal, peer] = reserve_ports::<3>();
+    // The internal listener binds on the port derived from this node's
+    // `NANOBPMN_NODES` entry (#2674); no override needed.
+    let [port, peer] = reserve_node_ports::<2>();
+    let internal = internal_port(port);
     let nodes = format!("http://127.0.0.1:{port},http://127.0.0.1:{peer}");
     let data = dir.join(format!("data-{port}"));
     std::fs::create_dir_all(&data).unwrap();
@@ -90,7 +93,7 @@ fn boot(dir: &Path, config_toml: Option<String>) -> (ServerGuard, u16) {
         .env("NANOBPMN_NODES", nodes)
         .env("NANOBPMN_NODE_ID", "0")
         .env("NANOBPMN_CLUSTER_SECRET", SECRET)
-        .env("NANOBPMN_INTERNAL_ADDR", format!("127.0.0.1:{internal}"))
+        .env_remove("NANOBPMN_INTERNAL_ADDR")
         .env_remove("NANOBPM_CONFIG")
         .env_remove("NANOBPM_API_TOKEN")
         .env_remove("NANOBPMN_CLUSTER_TLS_CERT")

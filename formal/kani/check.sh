@@ -88,6 +88,7 @@ ALL_HARNESSES=(
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total
+  cluster_channel_never_public
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -98,7 +99,7 @@ harness_crate() {
   case "$1" in
     chain_decide_first_non_abstain | authorizer_decide_sound_and_complete | \
       cluster_tls_select_mode_is_fail_closed | cluster_tls_scalar_check_is_sound | \
-      cluster_tls_expiry_is_total) echo server/crates/nano-server-net ;;
+      cluster_tls_expiry_is_total | cluster_channel_never_public) echo server/crates/nano-server-net ;;
     *) echo engine-core ;;
   esac
 }

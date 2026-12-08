@@ -371,7 +371,7 @@ impl PeerLink {
         // of forwarded creates/jobs can never delay an AppendEntries/Vote past its
         // election deadline (head-of-line isolation for the replication transport).
         let (out_app, app_tasks, remote_features) = Self::dial(
-            &ws_url(base_url),
+            &ws_url(base_url)?,
             pending_app.clone(),
             app_connected.clone(),
             secret.as_deref(),
@@ -387,7 +387,7 @@ impl PeerLink {
         // Raft-lane abort handles are deliberately dropped (not tracked): the
         // lane is never torn down by an app-lane retirement (#1582).
         let (out_raft, _raft_tasks, _) = Self::dial(
-            &raft_ws_url(base_url),
+            &raft_ws_url(base_url)?,
             pending_raft.clone(),
             raft_connected.clone(),
             secret.as_deref(),
@@ -2223,14 +2223,21 @@ pub async fn connect_cluster_ws(
     .await
 }
 
-/// Maps a peer's HTTP base URL to its intra-cluster falcon WebSocket URL.
-/// `http://h:p` → `ws://h:p/cluster`, `https://…` → `wss://…`.
+/// Maps a peer's public base URL (its `NANOBPMN_NODES` entry) to the WebSocket
+/// URL of its dedicated internal cluster listener (#2674): the same host, on the
+/// derived internal port, path `/cluster`. `http://h:8080` →
+/// `ws://h:9080/cluster`, `https://…` → `wss://…`.
 ///
-/// Targets the authenticated `/cluster` channel (ADR 0039), not the public
-/// `/falcon` client channel: peer traffic carries the full intra-cluster
-/// protocol, which the public channel deliberately refuses.
-fn ws_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
+/// Targets the authenticated `/cluster` channel (ADR 0039), never the public
+/// client port: a peer whose internal port cannot be derived is refused rather
+/// than dialled on its public port.
+fn ws_url(base_url: &str) -> Result<String, PeerError> {
+    let internal = nano_server_net::cluster_addr::internal_base_url(base_url).ok_or_else(|| {
+        PeerError::Connect(format!(
+            "peer {base_url}: cannot derive its internal cluster port (#2674)"
+        ))
+    })?;
+    let trimmed = internal.trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -2239,7 +2246,7 @@ fn ws_url(base_url: &str) -> String {
         // Assume a bare host:port is plaintext.
         format!("ws://{trimmed}")
     };
-    format!("{ws_base}/cluster")
+    Ok(format!("{ws_base}/cluster"))
 }
 
 /// The dedicated Raft-lane socket URL: the falcon WS tagged `?raft=1`.
@@ -2247,8 +2254,8 @@ fn ws_url(base_url: &str) -> String {
 /// socket apart from app-forwarding sockets; functionally the server serves both
 /// identically, but isolating Raft RPCs on their own connection keeps them clear
 /// of any app-command backlog.
-fn raft_ws_url(base_url: &str) -> String {
-    format!("{}?raft=1", ws_url(base_url))
+fn raft_ws_url(base_url: &str) -> Result<String, PeerError> {
+    Ok(format!("{}?raft=1", ws_url(base_url)?))
 }
 
 fn request_timeout() -> Duration {
@@ -2699,13 +2706,13 @@ mod tests {
 
     #[test]
     fn ws_url_maps_scheme_and_appends_path() {
-        assert_eq!(ws_url("http://10.0.0.2:8080"), "ws://10.0.0.2:8080/cluster");
-        assert_eq!(
-            ws_url("http://10.0.0.2:8080/"),
-            "ws://10.0.0.2:8080/cluster"
-        );
-        assert_eq!(ws_url("https://node:443"), "wss://node:443/cluster");
-        assert_eq!(ws_url("host:9000"), "ws://host:9000/cluster");
+        let url = |u: &str| ws_url(u).unwrap();
+        // #2674: peers dial the derived internal cluster port, never the public one.
+        assert_eq!(url("http://10.0.0.2:8080"), "ws://10.0.0.2:9080/cluster");
+        assert_eq!(url("http://10.0.0.2:8080/"), "ws://10.0.0.2:9080/cluster");
+        assert_eq!(url("https://node:443"), "wss://node:1443/cluster");
+        assert_eq!(url("host:9000"), "ws://host:10000/cluster");
+        assert!(ws_url("http://host:65000").is_err());
         assert_eq!(
             upgrade_ws_url("ws://10.0.0.2:8080/cluster", true),
             "wss://10.0.0.2:8080/cluster"
@@ -3152,7 +3159,17 @@ mod tests {
             }
         });
 
-        let err = match PeerLink::connect_as(&format!("http://{addr}"), Some(1)).await {
+        let err = match PeerLink::connect_as(
+            &format!(
+                "http://{}:{}",
+                addr.ip(),
+                nano_server_net::cluster_channel_kernel::advertised_port_for_internal(addr.port())
+                    .expect("an ephemeral port lies above the cluster port offset")
+            ),
+            Some(1),
+        )
+        .await
+        {
             Ok(_) => panic!("a rejecting gateway must fail the dial"),
             Err(e) => e.to_string(),
         };

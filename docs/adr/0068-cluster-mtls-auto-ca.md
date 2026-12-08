@@ -64,6 +64,8 @@ feature does not use P-256 anywhere:
 
 ### Placement
 
+> **Superseded by [ADR 0070](0070-dedicated-internal-cluster-listener.md)** (https://github.com/nanobpm/nano-bpm/issues/2674): `/cluster` is now always served on a dedicated internal listener (client port + 1000); the public-port TLS sniffer below was removed.
+
 When `NANOBPMN_INTERNAL_ADDR` is set, `/cluster` is served there with TLS, as before. Without
 it, auto mode serves `/cluster` on the public port, but only to connections whose first byte
 is a TLS handshake record; plaintext connections reach the public app, which does not mount

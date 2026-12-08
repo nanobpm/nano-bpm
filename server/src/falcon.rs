@@ -700,13 +700,15 @@ pub fn cluster_router(
         .with_state(state)
 }
 
-/// Reads the optional dedicated internal listen address for the intra-cluster
-/// `/cluster` channel from `NANOBPMN_INTERNAL_ADDR` (e.g. `10.0.0.2:9090` or
-/// `0.0.0.0:9090`). When set, the gateway serves `/cluster` **only** on this
-/// listener and omits it from the public app, so operators can bind it to a
-/// private interface and firewall the public port. When unset, `/cluster` is
-/// served on the main gateway listener (path + shared-secret isolation only).
-/// See ADR 0039.
+/// Reads the optional override for the internal cluster listener's bind
+/// address from `NANOBPMN_INTERNAL_ADDR` (e.g. `10.0.0.2:9080` or
+/// `0.0.0.0:9080`), to bind it to a private interface. A multi-node gateway
+/// always serves `/cluster` on its dedicated internal listener, never on the
+/// public port (#2674); without this override the listener binds the public
+/// listener's IP on the port derived from this node's `NANOBPMN_NODES` entry
+/// ([`nano_server_net::cluster_channel_kernel::internal_port`]). The override's
+/// port must equal that derived port, which is where peers dial. See ADR 0039
+/// and ADR 0070.
 pub fn internal_addr_from_env() -> Option<std::net::SocketAddr> {
     std::env::var("NANOBPMN_INTERNAL_ADDR")
         .ok()
@@ -714,87 +716,34 @@ pub fn internal_addr_from_env() -> Option<std::net::SocketAddr> {
         .and_then(|s| s.parse().ok())
 }
 
-/// Where the intra-cluster `/cluster` channel is mounted (#2302 item 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClusterMount {
-    /// Not mounted at all: a single-node gateway has no peers, so the
-    /// intra-cluster channel is pure attack surface.
-    None,
-    /// On the dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`), the
-    /// preferred placement.
-    Internal,
-    /// Merged into the public app, isolated by path and shared secret only.
-    Public,
-    /// On the public port, but only for connections that open with a TLS
-    /// handshake (auto-mode cluster mTLS, #2575): plaintext connections reach
-    /// the public app, which does not mount `/cluster`.
-    PublicTls,
-}
+pub use nano_server_net::cluster_channel_kernel::{
+    ChannelInputs, ClusterChannelError, ClusterMount, plan_cluster_channel,
+};
 
-/// The cluster transport the planner places (#2575).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClusterTransport {
-    /// No TLS on peer links (single node, `off`, or no peers).
-    Plaintext,
-    /// Operator-provided files (`files` mode): served on the internal listener.
-    Files,
-    /// The secret-derived CA (`auto` mode): internal listener when configured,
-    /// else TLS-sniffed on the public port.
-    Auto,
-}
-
-/// Why the gateway refuses to start its intra-cluster channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClusterChannelError {
-    /// A multi-node topology without `NANOBPMN_CLUSTER_SECRET`: the channel
-    /// would accept unauthenticated peers, so boot fails closed.
-    MissingSecret,
-    /// Cluster TLS (`NANOBPMN_CLUSTER_TLS_*`) is configured but the channel
-    /// would be served on the plaintext public listener: TLS is terminated
-    /// only on the dedicated internal listener, so boot fails closed rather
-    /// than silently serving peers in the clear (#2302 item 4).
-    TlsRequiresInternalListener,
-}
-
-impl std::fmt::Display for ClusterChannelError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingSecret => f.write_str(
-                "a multi-node topology requires NANOBPMN_CLUSTER_SECRET: the intra-cluster \
-                 /cluster channel would otherwise accept unauthenticated peers (ADR 0039)",
-            ),
-            Self::TlsRequiresInternalListener => f.write_str(
-                "cluster TLS files mode is set but NANOBPMN_INTERNAL_ADDR is not: files-mode TLS \
-                 is served only on the dedicated internal listener, so the /cluster channel \
-                 would otherwise run in plaintext on the public listener",
-            ),
-        }
-    }
-}
-
-/// Decides whether and where to mount `/cluster` (#2302 item 1). Pure, so every
-/// topology is covered by a unit test: a single node never mounts it, and a
-/// multi-node topology without a shared secret fails closed instead of serving
-/// an unauthenticated channel. With a secret, the internal listener wins when
-/// configured. When cluster TLS is configured (#2302 item 4) the channel must
-/// be on the internal listener, the only one that terminates TLS.
-pub fn plan_cluster_channel(
-    single_node: bool,
-    has_secret: bool,
-    has_internal_addr: bool,
-    transport: ClusterTransport,
-) -> Result<ClusterMount, ClusterChannelError> {
-    if single_node {
-        return Ok(ClusterMount::None);
-    }
-    if !has_secret {
-        return Err(ClusterChannelError::MissingSecret);
-    }
-    match (has_internal_addr, transport) {
-        (true, _) => Ok(ClusterMount::Internal),
-        (false, ClusterTransport::Auto) => Ok(ClusterMount::PublicTls),
-        (false, ClusterTransport::Files) => Err(ClusterChannelError::TlsRequiresInternalListener),
-        (false, ClusterTransport::Plaintext) => Ok(ClusterMount::Public),
+/// The operator-facing reason the gateway refuses to start its intra-cluster
+/// channel.
+pub fn cluster_channel_error_message(e: ClusterChannelError) -> String {
+    use nano_server_net::cluster_channel_kernel::CLUSTER_PORT_OFFSET;
+    match e {
+        ClusterChannelError::MissingSecret => "a multi-node topology requires \
+             NANOBPMN_CLUSTER_SECRET: the intra-cluster /cluster channel would otherwise accept \
+             unauthenticated peers (ADR 0039)"
+            .to_string(),
+        ClusterChannelError::NoInternalPort => format!(
+            "cannot plan the dedicated internal cluster listener: this node's NANOBPMN_NODES \
+             entry needs a port at most {} (the internal cluster port is the advertised port \
+             + {CLUSTER_PORT_OFFSET}); /cluster is never served on the public port (ADR 0070)",
+            u16::MAX - CLUSTER_PORT_OFFSET
+        ),
+        ClusterChannelError::InternalPortMismatch {
+            configured,
+            derived,
+        } => format!(
+            "NANOBPMN_INTERNAL_ADDR binds port {configured}, but peers dial this node's \
+             internal cluster listener on port {derived} (its NANOBPMN_NODES port + \
+             {CLUSTER_PORT_OFFSET}); set NANOBPMN_INTERNAL_ADDR to <ip>:{derived} or unset it \
+             (ADR 0070)"
+        ),
     }
 }
 
@@ -6070,113 +6019,6 @@ mod asyncapi_spec_guard {
                 !frame.is_public(),
                 "intra-cluster frame {frame:?} must be refused on the client channel"
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod cluster_channel_plan_tests {
-    use super::{ClusterChannelError, ClusterMount, ClusterTransport, plan_cluster_channel};
-
-    #[test]
-    fn single_node_never_mounts_cluster_channel() {
-        for secret in [false, true] {
-            for internal in [false, true] {
-                assert_eq!(
-                    plan_cluster_channel(true, secret, internal, ClusterTransport::Plaintext),
-                    Ok(ClusterMount::None)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn multi_node_without_secret_fails_closed() {
-        for internal in [false, true] {
-            assert_eq!(
-                plan_cluster_channel(false, false, internal, ClusterTransport::Plaintext),
-                Err(ClusterChannelError::MissingSecret)
-            );
-        }
-    }
-
-    #[test]
-    fn multi_node_with_secret_prefers_internal_listener() {
-        assert_eq!(
-            plan_cluster_channel(false, true, true, ClusterTransport::Plaintext),
-            Ok(ClusterMount::Internal)
-        );
-        assert_eq!(
-            plan_cluster_channel(false, true, false, ClusterTransport::Plaintext),
-            Ok(ClusterMount::Public)
-        );
-    }
-
-    /// The defect class: in no topology is an unauthenticated `/cluster`
-    /// mounted (every mounted plan implies a secret).
-    #[test]
-    fn no_topology_mounts_an_unauthenticated_channel() {
-        for single in [false, true] {
-            for internal in [false, true] {
-                if let Ok(ClusterMount::Internal | ClusterMount::Public) =
-                    plan_cluster_channel(single, false, internal, ClusterTransport::Plaintext)
-                {
-                    panic!(
-                        "unauthenticated /cluster mounted (single={single}, internal={internal})"
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod cluster_tls_plan_tests {
-    //! #2302 item 4: cluster TLS is never silently downgraded to plaintext.
-    use super::*;
-
-    #[test]
-    fn cluster_tls_is_served_on_the_internal_listener() {
-        assert_eq!(
-            plan_cluster_channel(false, true, true, ClusterTransport::Files),
-            Ok(ClusterMount::Internal)
-        );
-        assert_eq!(
-            plan_cluster_channel(false, true, true, ClusterTransport::Auto),
-            Ok(ClusterMount::Internal)
-        );
-    }
-
-    #[test]
-    fn auto_tls_without_internal_listener_sniffs_tls_on_the_public_port() {
-        assert_eq!(
-            plan_cluster_channel(false, true, false, ClusterTransport::Auto),
-            Ok(ClusterMount::PublicTls)
-        );
-    }
-
-    #[test]
-    fn cluster_tls_without_internal_listener_fails_closed() {
-        assert_eq!(
-            plan_cluster_channel(false, true, false, ClusterTransport::Files),
-            Err(ClusterChannelError::TlsRequiresInternalListener)
-        );
-    }
-
-    /// The defect class: with cluster TLS configured, no multi-node plan mounts
-    /// `/cluster` on the plaintext public listener.
-    #[test]
-    fn no_plan_with_cluster_tls_mounts_on_the_public_listener() {
-        for secret in [false, true] {
-            for internal in [false, true] {
-                for tls in [ClusterTransport::Files, ClusterTransport::Auto] {
-                    assert_ne!(
-                        plan_cluster_channel(false, secret, internal, tls),
-                        Ok(ClusterMount::Public),
-                        "secret={secret}, internal={internal}, tls={tls:?}"
-                    );
-                }
-            }
         }
     }
 }
