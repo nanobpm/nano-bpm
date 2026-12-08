@@ -66,7 +66,9 @@ export function parseNextestLog(log) {
   const out = new Map();
   const re = /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[\s*[\d.]+m?s\]\s+(?:\(\s*\d+\/\d+\)\s+)?(\S+)\s+(\S+)\s*$/;
   for (const raw of log.split("\n")) {
-    const m = stripLogPrefix(raw).match(re);
+    // CI forces colour (CARGO_TERM_COLOR): an unstripped line was never
+    // matched, so the failure lost its binary id (#2680).
+    const m = stripAnsi(stripLogPrefix(raw)).match(re);
     if (!m) continue;
     const [, binary, test] = m;
     const name = `${binary} ${test}`;
@@ -221,13 +223,14 @@ export function parseJunit(xml) {
 export function parseCargoTestLog(log) {
   const out = new Map();
   for (const raw of log.split("\n")) {
-    const m = stripLogPrefix(raw).match(/^\s*test (\S+) \.\.\. FAILED\s*$/);
+    const m = stripAnsi(stripLogPrefix(raw)).match(/^\s*test (\S+) \.\.\. FAILED\s*$/);
     if (m && !out.has(m[1])) out.set(m[1], { name: m[1], framework: "cargo", binary: null, test: m[1], file: null });
   }
   return [...out.values()];
 }
 
-const stripAnsi = (s) => s.replace(/\u001b\[[0-9;]*m/g, "");
+// GitHub's downloaded logs spell ESC as the two characters `^[` (#2680).
+const stripAnsi = (s) => s.replace(/(?:\u001b|\^\[)\[[0-9;]*m/g, "");
 
 /**
  * Failing tests in node:test's `spec` reporter output (Node 24's default on a
@@ -294,7 +297,12 @@ export function parseVitestLog(log) {
 
 /** Every failing test found in a log (nextest, cargo test, node:test TAP/spec, Vitest). */
 export function parseLog(log, opts) {
-  return [...parseNextestLog(log), ...parseCargoTestLog(log), ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
+  const nextest = parseNextestLog(log);
+  // nextest echoes each failing test's libtest output (`test x ... FAILED`):
+  // that is the same failure, not a second test (#2680 filed both).
+  const seen = new Set(nextest.map((t) => t.test));
+  const cargo = parseCargoTestLog(log).filter((t) => !seen.has(t.test));
+  return [...nextest, ...cargo, ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
 }
 
 // ---------------------------------------------------------------------------
@@ -349,13 +357,148 @@ export function crateDirMatches(dir, crate) {
   return c === d || c.endsWith(`-${d}`);
 }
 
+// Dependency manifests and lockfiles: a change to one changes what every test
+// of that package runs against (a Dependabot bump that breaks an import, #2680).
+const MANIFESTS = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.toml", "Cargo.lock"]);
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Whether `text` names the repo path `f` as a whole path (repo-relative, or
+ * under a GitHub runner checkout), not as the tail of a longer path.
+ */
+export function namesPath(text, f) {
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=]|/home/runner/work/[^/\\s]+/[^/\\s]+/)${escapeRe(f)}(?=$|[\\s'"\`:),\\]])`, "m");
+  return re.test(text);
+}
+
+/**
+ * The failure output of one test in a run log: the lines after its nextest
+ * `FAIL` line, or after its node:test `✖ <leaf>` line, up to the next test
+ * result. A guard test that scans the whole tree (lint matrix, TLS provider
+ * guard) names the offending file there, which ties it to the change (#2680).
+ */
+export function failureExcerpt(log, t) {
+  const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
+  const out = [];
+  const leaf = String(t.name).split(" > ").pop();
+  const isStart =
+    t.framework === "nextest"
+      ? (l) => /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[/.test(l) && l.trimEnd().endsWith(` ${t.binary} ${t.test}`)
+      : t.framework === "cargo"
+        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. FAILED)\s*$/.test(l) && l.includes(` ${t.test} `)
+        : (l) => /^\s*(?:\u2716|not ok \d+ -) /.test(l) && l.includes(leaf);
+  const isEnd =
+    t.framework === "nextest"
+      ? (l) => /^\s*(?:PASS|FAIL|SKIP|SIG[A-Z]+|TIMEOUT|ABORT|LEAK|START|SLOW|Cancelling|Summary)\b/.test(l) || /^\s*\u2500+\s*$/.test(l)
+      : t.framework === "cargo"
+        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. (?:ok|FAILED)|failures:|test result:)/.test(l)
+        : (l) => /^\s*(?:\u2714|\u2716|\u25b6|\u2139|test at |(?:not )?ok \d+ -|# Subtest:)/.test(l);
+  // libtest under --nocapture prints the panic inline, before the result line.
+  const fn = t.test ? t.test.split("::").pop() : null;
+  for (let i = 0; i < lines.length; i++) {
+    if (fn && lines[i].includes(`thread '${fn}'`) && lines[i].includes("panicked at")) {
+      out.push(...lines.slice(i, i + 4));
+      continue;
+    }
+    if (!isStart(lines[i])) continue;
+    for (let j = i + 1; j < lines.length && !isEnd(lines[j]); j++) out.push(lines[j]);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Repo paths a test's source mentions (string literals and doc text with a `/`).
+ * `../` prefixes (paths relative to the crate) are dropped.
+ */
+export function referencedPaths(source) {
+  const out = new Set();
+  for (const m of String(source).matchAll(/[\w.-]+(?:\/[\w.-]+)+/g)) {
+    const p = m[0].replace(/^(?:\.\.?\/)+/, "").replace(/[.]+$/, "");
+    if (p.includes("/") && !/^(?:https?|node):?/.test(p)) out.add(p);
+  }
+  return [...out];
+}
+
+const dirOf = (f) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "");
+
+/**
+ * The repo path of a test's source, when it can be found: the test file, or a
+ * nextest integration-test binary's `<crate dir>/tests/<name>.rs`. `repoFiles`
+ * is the repository's file list at the run's head.
+ */
+export function testSourcePath(t, repoFiles) {
+  const files = repoFiles ?? [];
+  if (t.file) {
+    if (files.includes(t.file)) return t.file;
+    return files.find((f) => f.endsWith(`/${t.file}`)) ?? null;
+  }
+  const kind = t.binary?.split("::")[1];
+  if (!kind || kind.includes("/")) return null;
+  const crate = t.binary.split("::")[0];
+  return files.find((f) => f.endsWith(`/tests/${kind}.rs`) && crateDirMatches(f.slice(0, -`/tests/${kind}.rs`.length), crate)) ?? null;
+}
+
 /**
  * Decide whether a failure is a suspected intermittent failure.
- * `changedFiles` are the paths changed by the run's change (PR diff, else the
- * head commit). Returns { intermittent, reason }.
+ * `changedFiles` are the paths changed by the run's change (the whole PR diff,
+ * else the head commit). `ctx` carries optional evidence beyond the names:
+ * - `workflowPath`: the workflow file of the failing run;
+ * - `excerpt`: the test's failure output (see failureExcerpt);
+ * - `repoFiles`: the repository's file list at the run's head;
+ * - `source`: the test's source text (see testSourcePath).
+ * Returns { intermittent, reason }.
  */
-export function classify(t, changedFiles) {
+export function classify(t, changedFiles, ctx = {}) {
   if (!Array.isArray(changedFiles)) throw new Error("classify: the change's changed files are unknown; refusing to classify without evidence");
+  const tied = classifyByContext(t, changedFiles, ctx);
+  if (tied) return { intermittent: false, reason: tied };
+  // Plain `cargo test` output names no target. A panic inside `tests/<x>.rs`
+  // shows an integration test, which no crate root holds: without this, a
+  // PR-scoped harness (upgrade_e2e runs only on PRs touching main.rs) could
+  // never surface a real intermittent failure once the whole PR diff is used.
+  const panic = t.framework === "cargo" && !t.binary && !t.file ? (ctx.excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
+  return classifyByName(panic ? { ...t, file: panic[1], integration: true } : t, changedFiles);
+}
+
+/**
+ * The ties that need more than the test's name (#2680): each is a class of
+ * real red the name-only rules filed as intermittent.
+ */
+function classifyByContext(t, changedFiles, { workflowPath, excerpt, repoFiles, source }) {
+  for (const f of changedFiles) {
+    // The change edited the harness that ran the test (the run's own workflow,
+    // or a composite action it uses): the failure is the change's own.
+    if ((workflowPath && f === workflowPath) || f.startsWith(".github/actions/"))
+      return `change touches ${f}, the CI harness that ran the test`;
+    // A whole-tree guard names the offending file in its failure output.
+    if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
+    // A dependency bump of the test's own package (or crate).
+    const base = basename(f);
+    if (MANIFESTS.has(base)) {
+      const d = dirOf(f);
+      const crate = t.binary ? t.binary.split("::")[0] : null;
+      if (t.file && (d === "" || t.file.startsWith(`${d}/`) || (repoFiles ?? []).includes(`${d}/${t.file}`)))
+        return `change touches ${f}, a dependency manifest of the test's package`;
+      if (crate && d !== "" && crateDirMatches(d, crate)) return `change touches ${f}, a dependency manifest of the test's crate`;
+    }
+  }
+  // A guard over a named surface: the test's source mentions a path in the
+  // same directory as a changed file (`formal/kani/check.sh` → `formal/kani/README.md`).
+  if (source) {
+    const refs = referencedPaths(source);
+    for (const f of changedFiles) {
+      for (const r of refs) {
+        const rd = dirOf(r);
+        if (f === r || f.endsWith(`/${r}`) || f.startsWith(`${r}/`) || (rd.includes("/") && dirOf(f) === rd))
+          return `change touches ${f}, which the test's source references (${r})`;
+      }
+    }
+  }
+  return null;
+}
+
+function classifyByName(t, changedFiles) {
   const stems = subjectStems(t);
   const rust = t.framework === "nextest" || t.framework === "cargo";
   // A unit test (lib or bin target, or plain `cargo test` with no binary id)
@@ -364,7 +507,7 @@ export function classify(t, changedFiles) {
   // output names no crate, so any crate root counts (fail toward "not intermittent").
   const crate = rust && t.binary ? t.binary.split("::")[0] : null;
   const kind = t.binary?.includes("::") ? t.binary.split("::")[1] : t.binary ? "lib" : null;
-  const roots = !rust
+  const roots = !rust || t.integration
     ? []
     : kind === null
       ? ["src/main.rs", "src/lib.rs"]
@@ -507,14 +650,49 @@ function junitFromArtifacts(repo, id) {
 // A rename changes both paths: a test still importing the old name breaks.
 export const FILES_JQ = "[.files[] | .filename, (.previous_filename // empty)]";
 
+/**
+ * Where the run's change is diffed from. A `pull_request` run's
+ * `pull_requests` array is often EMPTY (a PR whose base is not the default
+ * branch, a closed PR, a fork): the head commit alone then hides every earlier
+ * commit of the PR, so a guard broken in commit 1 and still red in commit 3
+ * was filed as intermittent (#2680). `pulls` are the PRs that contain the head
+ * commit (`commits/{sha}/pulls`); the PR whose head is this commit wins, else
+ * the first. Returns { compare: "<base>...<head>" } or { commit: sha }.
+ */
+export function changeSource(run, pulls = []) {
+  const pr = run.pull_requests?.[0];
+  if (pr?.base?.sha) return { compare: `${pr.base.sha}...${run.head_sha}` };
+  const list = Array.isArray(pulls) ? pulls : [];
+  const own = list.find((p) => p?.head?.sha === run.head_sha) ?? list.find((p) => p?.head?.ref === run.head_branch) ?? list[0];
+  if (own?.base?.ref) return { compare: `${own.base.ref}...${run.head_sha}` };
+  return { commit: run.head_sha };
+}
+
 function changedFiles(repo, run) {
   // No try/catch: an unavailable diff is not evidence that the change is
   // unrelated, so the run fails loudly instead of classifying everything.
-  const pr = run.pull_requests?.[0];
-  if (pr?.base?.sha) {
-    return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", FILES_JQ]);
+  const pulls = run.pull_requests?.[0]?.base?.sha ? [] : ghJson(["api", `repos/${repo}/commits/${run.head_sha}/pulls`]);
+  const src = changeSource(run, pulls);
+  if (src.compare) return ghJson(["api", `repos/${repo}/compare/${src.compare}`, "--jq", FILES_JQ]);
+  return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
+}
+
+/** The repository's file list at `sha` (empty when unavailable: evidence only adds ties). */
+function repoFilesAt(repo, sha) {
+  try {
+    return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
+  } catch {
+    return [];
   }
-  return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", FILES_JQ]);
+}
+
+/** A file's text at `sha`, or null. */
+function fileAt(repo, path, sha) {
+  try {
+    return gh(["api", `repos/${repo}/contents/${path}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
+  } catch {
+    return null;
+  }
 }
 
 function trackedIssues(repo) {
@@ -549,7 +727,8 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     return [];
   }
   const failures = new Map();
-  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(runLogs(repo, id))]) if (!failures.has(t.name)) failures.set(t.name, t);
+  const logText = runLogs(repo, id);
+  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(logText)]) if (!failures.has(t.name)) failures.set(t.name, t);
   if (failures.size === 0) {
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
@@ -558,9 +737,17 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const actions = [];
+  let repoFiles = null;
   if (!dryRun) ensureLabel(repo);
   for (const t of failures.values()) {
-    const c = classify(t, changed);
+    const ctx = { workflowPath: run.path, excerpt: failureExcerpt(logText, t) };
+    let c = classify(t, changed, ctx);
+    if (c.intermittent) {
+      // Only a suspect costs the tree and source lookups.
+      repoFiles ??= repoFilesAt(repo, run.head_sha);
+      const srcPath = testSourcePath(t, repoFiles);
+      c = classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
+    }
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;

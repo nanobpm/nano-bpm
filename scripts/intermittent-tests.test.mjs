@@ -7,8 +7,13 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  changeSource,
   classify,
   drainRuns,
+  failureExcerpt,
+  namesPath,
+  referencedPaths,
+  testSourcePath,
   drainWorkflows,
   watchedWorkflows,
   crateDirMatches,
@@ -448,4 +453,147 @@ test("parseJunit: Maven Surefire failures map to their Java source; CI uploads t
   assert.equal(classify(t, ["clients/nano-bernd-jvm/src/main/java/io/nano/Bar.java"]).intermittent, true);
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   assert.match(ci, /name: junit-jvm\n\s+path: clients\/nano-bernd-jvm\/target\/surefire-reports\//);
+});
+
+// ---------------------------------------------------------------------------
+// #2680: classes of real red the name-only classifier filed as intermittent.
+// Every fixture is an excerpt of the real run that filed the false positive.
+// ---------------------------------------------------------------------------
+
+test("changeSource: a pull_request run with an empty pull_requests array is diffed as the whole PR, not its head commit", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596): the head commit
+  // only touched tests; the PR (https://github.com/nanobpm/nano-bpm/pull/2593) added the
+  // unregistered Kani harness two commits earlier.
+  const sha = "50c116f1603b780a46e9728c995da3f20763b0b9";
+  const run = { head_sha: sha, head_branch: "feat/m19-confirm-p0-2432", event: "pull_request", pull_requests: [] };
+  const pulls = [{ number: 2593, head: { sha, ref: "feat/m19-confirm-p0-2432" }, base: { ref: "main" } }];
+  assert.deepEqual(changeSource(run, pulls), { compare: `main...${sha}` });
+  // A stacked PR is diffed against ITS base (epic branch), not the default branch.
+  const stacked = [{ number: 2566, head: { sha: "06da", ref: "feat/phase2" }, base: { ref: "epic/security-provider" } }];
+  assert.deepEqual(changeSource({ head_sha: "06da", head_branch: "feat/phase2", pull_requests: [] }, stacked), { compare: "epic/security-provider...06da" });
+  // The payload's own PR still wins; no PR at all is a push: the head commit.
+  assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [{ base: { sha: "b" } }] }, pulls), { compare: "b...h" });
+  assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [] }, []), { commit: "h" });
+});
+
+test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/48011071822 (#2685): the PR added a workflow.
+  const t = { name: "Dependabot auto-queue workflow triggers and conditions (#2483)", framework: "node", file: "console/scripts/merge-gates.test.mjs" };
+  const changed = [".github/workflows/ci.yml", ".github/workflows/security-gate-check.yml", "scripts/security-gate.mjs"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { workflowPath: ".github/workflows/ci.yml" }).intermittent, false);
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47723397376 (#2597, #2598): a composite action.
+  const g = { name: "cache-bearing composite actions gate every cache step on the ci scope and forward it", framework: "node", file: "scripts/workflow-hardening.test.mjs" };
+  assert.equal(classify(g, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml" }).intermittent, false);
+  assert.equal(classify(g, ["docs/x.md"], { workflowPath: ".github/workflows/ci.yml" }).intermittent, true);
+});
+
+const NEXTEST_GUARD_LOG = [
+  "server (test)\tTest\t2026-12-07T14:12:38.5176278Z         FAIL [   0.056s] (1634/2849) nano-tls::provider_guard no_first_party_crate_enables_the_ring_provider",
+  "server (test)\tTest\t2026-12-07T14:12:38.5181024Z   stderr ───",
+  "server (test)\tTest\t2026-12-07T14:12:38.5181630Z     thread 'no_first_party_crate_enables_the_ring_provider' (9193) panicked at crates/nano-tls/tests/provider_guard.rs:327:5:",
+  "server (test)\tTest\t2026-12-07T14:12:38.5182460Z     first-party crates enable the rustls `ring` provider; use aws-lc-rs via nano_tls (#2451):",
+  'server (test)\tTest\t2026-12-07T14:12:38.5183249Z     /home/runner/work/nano-bpm/nano-bpm/server/crates/nano-server-net/Cargo.toml: reqwest: "rustls-tls"',
+  "server (test)\tTest\t2026-12-07T14:12:38.5184499Z   Cancelling due to test failure: 3 tests still running",
+  "server (test)\tTest\t2026-12-07T14:12:38.6000000Z         PASS [   0.292s] (1635/2849) nano-server-storage varspill::tests::x /home/runner/work/nano-bpm/nano-bpm/docs/x.md",
+].join("\n");
+
+const SPEC_GUARD_LOG = [
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6100000Z \u2716 failing tests:",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6108760Z test at scripts/clippy-matrix.test.mjs:35:1",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6109492Z \u2716 the live matrix covers every production crate, feature and cfg, and ci.yml runs it (3222.872217ms)",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6109972Z   AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6111307Z   +   'engine-core/src/engine/fanout_budget.rs: #[cfg(kani)] is compiled by no clippy-matrix entry for engine-core'",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6111912Z   - []",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6200000Z \u2714 every entry denies warnings and is runnable (0.680675ms)",
+].join("\n");
+
+test("classify: a whole-tree guard whose failure output names a changed file is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47837644028 (#2615): the PR's Cargo.toml.
+  const [t] = parseNextestLog(NEXTEST_GUARD_LOG);
+  const excerpt = failureExcerpt(NEXTEST_GUARD_LOG, t);
+  assert.match(excerpt, /nano-server-net\/Cargo\.toml/);
+  assert.doesNotMatch(excerpt, /docs\/x\.md/, "the excerpt stops at the next test result");
+  const changed = ["server/crates/nano-server-net/Cargo.toml", "server/crates/nano-server-net/src/security/oidc.rs"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { excerpt }).intermittent, false);
+  assert.equal(classify(t, ["docs/x.md"], { excerpt }).intermittent, true);
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47978575097 (#2554): a new #[cfg(kani)] file.
+  const spec = parseLog(SPEC_GUARD_LOG).find((x) => x.name.startsWith("the live matrix"));
+  const ex2 = failureExcerpt(SPEC_GUARD_LOG, spec);
+  assert.equal(classify(spec, ["engine-core/src/engine/fanout_budget.rs"], { excerpt: ex2 }).intermittent, false);
+  assert.equal(classify(spec, ["engine-core/src/engine/fanout.rs"], { excerpt: ex2 }).intermittent, true, "a path prefix is not the path");
+});
+
+test("namesPath: whole paths only, repo-relative or under the runner checkout", () => {
+  assert.equal(namesPath("/home/runner/work/r/r/Cargo.toml: x", "Cargo.toml"), true);
+  assert.equal(namesPath("/home/runner/work/r/r/server/Cargo.toml: x", "Cargo.toml"), false);
+  assert.equal(namesPath("'engine-core/src/a.rs: x'", "engine-core/src/a.rs"), true);
+  assert.equal(namesPath("engine-core/src/a.rs.bak", "engine-core/src/a.rs"), false);
+});
+
+test("classify: a dependency bump of the test's own package is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47366942367 (#2548-#2552): dmn-moddle bump,
+  // node ran from spec-app/ so the failing file is named package-relative.
+  const t = { name: "test/feel.test.mjs", framework: "node", file: "test/feel.test.mjs" };
+  const changed = ["spec-app/package-lock.json", "spec-app/package.json"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { repoFiles: ["spec-app/test/feel.test.mjs"] }).intermittent, false);
+  assert.equal(classify(t, ["website/package.json"], { repoFiles: ["spec-app/test/feel.test.mjs"] }).intermittent, true, "another package's bump");
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47367079826 (#2553): website markdown-it bump.
+  const w = { name: "website markdown-it is pinned to the console's (one renderer, one version)", framework: "node", file: "website/build.test.mjs" };
+  assert.equal(classify(w, ["website/package.json"], {}).intermittent, false);
+  // A crate's own manifest ties its tests; another crate's does not.
+  const [r] = parseNextestLog("FAIL [ 1.0s] nano-tls::provider_guard x");
+  assert.equal(classify(r, ["server/crates/nano-tls/Cargo.toml"], {}).intermittent, false);
+  assert.equal(classify(r, ["engine-core/Cargo.toml"], {}).intermittent, true);
+});
+
+test("classify: a guard whose source names a sibling of a changed file is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596): the guard reads
+  // formal/kani/check.sh; the PR added a harness and touched formal/kani/README.md.
+  const [t] = parseNextestLog("FAIL [ 0.1s] nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh");
+  const repoFiles = ["engine-core/tests/kani_harness_registry.rs", "formal/kani/check.sh"];
+  assert.equal(testSourcePath(t, repoFiles), "engine-core/tests/kani_harness_registry.rs");
+  const source = '//! `formal/kani/check.sh`\nlet s = fs::read_to_string(root.join("../formal/kani/check.sh"));';
+  const changed = ["engine-core/src/engine/resource_deletion/kani_proofs.rs", "formal/kani/README.md"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { repoFiles, source }).intermittent, false);
+  assert.equal(classify(t, ["formal/tla/x.tla"], { repoFiles, source }).intermittent, true);
+  assert.deepEqual(referencedPaths('x("../formal/kani/check.sh")'), ["formal/kani/check.sh"]);
+});
+
+test("nextest log: coloured FAIL lines keep their binary id, and the echoed libtest line is not a second test", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596 tracked the bare name)
+  // and https://github.com/nanobpm/nano-bpm/actions/runs/47243175887 (#2543 + #2544: one failure, two issues).
+  const E = "engine-core (clippy + test)\tUNKNOWN STEP\t2026-12-07T00:25:36.2677089Z ";
+  const log = [
+    // GitHub's log download spells ESC as the literal two characters `^[`.
+    `${E}^[[31;1m        FAIL^[[0m [   0.096s] (2316/2479) ^[[35;1mnanobpmn-engine-core::kani_harness_registry^[[0m ^[[34;1mevery_kani_harness_is_registered_in_check_sh^[[0m`,
+    `${E}    test every_kani_harness_is_registered_in_check_sh ... FAILED`,
+    `${E}    \u001b[0m\u001b[31;1mthread 'every_kani_harness_is_registered_in_check_sh' (8587) panicked at tests/kani_harness_registry.rs:56:5:\u001b[0m`,
+  ].join("\n");
+  assert.deepEqual(
+    parseLog(log).map((t) => t.name),
+    ["nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh"],
+  );
+  assert.equal(parseNextestLog("\u001b[31;1mFAIL\u001b[0m [ 1.0s] \u001b[35mc::t\u001b[0m x")[0].binary, "c::t", "a real ESC too");
+  // Plain `cargo test` output (no nextest) is still collected.
+  assert.deepEqual(parseLog(`${E}test a::b ... FAILED`).map((t) => t.name), ["a::b"]);
+});
+
+test("classify: a plain cargo-test failure that panics in tests/<x>.rs is an integration test, not tied to every crate root", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47969908550 (#2557): the upgrade harness runs
+  // only on PRs that touch server/src/main.rs, so a crate-root tie would hide every real recurrence.
+  const U = "upgrade\tUNKNOWN STEP\t2026-12-08T02:26:37.4636440Z ";
+  const log = [
+    `${U}thread 'partition_log_deployments_survive_a_real_quiesced_upgrade' (14337) panicked at tests/upgrade_e2e.rs:1414:9:`,
+    `${U}creates of after_upgrade through node 2 never covered every partition ([true, false, true])`,
+    `${U}test partition_log_deployments_survive_a_real_quiesced_upgrade ... FAILED`,
+  ].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  assert.equal(classify(t, ["server/src/main.rs"]).intermittent, false, "no evidence: any crate root still counts");
+  assert.equal(classify(t, ["server/src/main.rs"], { excerpt }).intermittent, true);
+  assert.equal(classify(t, ["server/tests/upgrade_e2e.rs"], { excerpt }).intermittent, false);
 });
