@@ -6980,31 +6980,13 @@ fn build_server(
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
-        let boot = redeliver_boot_tail(
-            pid,
-            boot_tails.remove(&pid).unwrap_or_default(),
-            sink.as_ref(),
-        );
-        // The recovered tail's genuine creates/terminals are now tracked by the
-        // sink, so the in-flight gauge must count them too — otherwise a later
-        // terminal for a recovered instance subtracts unrelated new work.
-        if boot.inflight_delta != 0 {
-            inflight_saturating_add_signed(&server.inflight, boot.inflight_delta);
-        }
-        // Terminals in the recovered tail are reaped exactly like a live
-        // batch's: evicted from hot state and, under RF>1, broadcast to
-        // followers — else they linger as never-reaped `Active` shells.
-        retire_terminal_keys(
-            boot.terminal_keys,
-            if server.engine.topology().effective_rf() > 1 {
-                Some(&server.pending_retirements)
-            } else {
-                None
-            },
-            &server.engine,
-        );
+        // The boot-staged tail (#2634) is shipped by the exporter thread itself,
+        // before its first live batch: log order is preserved, and a saturated
+        // or unreachable remote transport stalls only projection (with the usual
+        // retry backpressure), never startup.
         spawn_exporter(
             pid,
+            boot_tails.remove(&pid).unwrap_or_default(),
             rx,
             sink,
             queued,
@@ -7086,15 +7068,16 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 }
 
 /// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
-/// projection `sink` BEFORE the exporter thread starts, so it precedes every
-/// new batch in log order. Returns the export's outcome: the caller must apply
-/// its in-flight delta to the gauge and retire its terminal keys. Boot-fatal on failure, like catch-up itself.
+/// projection `sink`. Called by the exporter thread before it consumes its
+/// first live batch, so the tail precedes every new batch in log order. Like a
+/// live batch, the tail is never dropped: a failing export (e.g. the remote
+/// sink unavailable) is retried with capped backoff. Returns the export's
+/// outcome; the caller applies its in-flight delta and retires its terminal
+/// keys exactly as for a live batch.
 ///
-/// `build_server` runs inside `#[tokio::main]`, and the HTTP transport hands
-/// batches over with `blocking_send`, which panics in an async context. The
-/// export therefore runs on a plain OS thread that is joined before returning,
-/// keeping the ordering barrier ahead of `spawn_exporter`.
-fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> ExportOutcome {
+/// Must run on a plain OS thread (the exporter thread): the HTTP transport
+/// hands batches over with `blocking_send`, which panics in an async context.
+fn redeliver_boot_tail(pid: u64, tail: &[Event], sink: &dyn ProjectionSink) -> ExportOutcome {
     if tail.is_empty() {
         return ExportOutcome {
             terminal_keys: Vec::new(),
@@ -7107,20 +7090,21 @@ fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) ->
         "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
     );
     let refs: Vec<&Event> = tail.iter().collect();
-    let joined = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name(format!("boot-redeliver-{pid}"))
-            .spawn_scoped(scope, || sink.export(&refs))
-            .map(|handle| handle.join())
-    });
-    match joined {
-        Ok(Ok(Ok(outcome))) => outcome,
-        Ok(Ok(Err(e))) => {
-            panic!("failed to redeliver the boot tail of read-model shard {pid}: {e}")
-        }
-        Ok(Err(_)) => panic!("boot-tail redelivery thread for read-model shard {pid} panicked"),
-        Err(e) => panic!("failed to spawn the boot-tail redelivery thread for shard {pid}: {e}"),
-    }
+    retry_until_ok(
+        || sink.export(&refs),
+        |attempt, e| {
+            crate::metrics::record_read_model_export_retry();
+            if attempt == 1 || attempt.is_multiple_of(64) {
+                tracing::warn!(
+                    partition = pid,
+                    attempt,
+                    "read-model boot-tail redelivery failed ({e}); retrying \
+                     (the tail is never dropped)"
+                );
+            }
+        },
+        std::thread::sleep,
+    )
 }
 
 #[cfg(test)]
@@ -7156,14 +7140,51 @@ mod boot_redelivery_tests {
         vec![Event::ProcessInstanceCompleted { instance_key: 1 }]
     }
 
-    /// #2634 review: boot redelivery must not run a blocking sink on the
-    /// async startup thread (`#[tokio::main]`).
+    /// #2634 review: boot redelivery runs on the exporter's plain OS thread,
+    /// so a blocking sink works even when the server boots under
+    /// `#[tokio::main]` (startup never runs the export itself).
     #[tokio::test(flavor = "multi_thread")]
     async fn boot_redelivery_runs_off_the_async_context() {
-        assert_eq!(
-            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
-            1
-        );
+        let delta = std::thread::spawn(|| {
+            redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 1 }).inflight_delta
+        })
+        .join()
+        .unwrap();
+        assert_eq!(delta, 1);
+    }
+
+    /// A sink that is unavailable (like a 503-ing / saturated remote
+    /// transport) for its first `failures` calls.
+    struct FlakySink {
+        failures: usize,
+        calls: AtomicUsize,
+    }
+
+    impl ProjectionSink for FlakySink {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call < self.failures {
+                anyhow::bail!("remote sink unavailable");
+            }
+            Ok(ExportOutcome {
+                terminal_keys: vec![7],
+                inflight_delta: 0,
+            })
+        }
+    }
+
+    /// #2634 review: an unavailable remote sink must neither panic (boot-fatal)
+    /// nor drop the tail — the redelivery retries until it lands, like a live
+    /// batch on the exporter thread.
+    #[test]
+    fn boot_redelivery_retries_an_unavailable_sink() {
+        let sink = FlakySink {
+            failures: 2,
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = redeliver_boot_tail(0, &tail(), &sink);
+        assert_eq!(outcome.terminal_keys, vec![7]);
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 3);
     }
 
     /// #2634 review: the boot export's in-flight delta is returned so the
@@ -7174,13 +7195,13 @@ mod boot_redelivery_tests {
         let gauge = AtomicUsize::new(0);
         inflight_saturating_add_signed(
             &gauge,
-            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
+            redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 1 }).inflight_delta,
         );
         inflight_saturating_add_signed(&gauge, 1); // unrelated new create
         inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
         assert_eq!(gauge.load(Ordering::Relaxed), 1);
         assert_eq!(
-            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
+            redeliver_boot_tail(0, &[], &BlockingSink { delta: 5 }).inflight_delta,
             0
         );
     }
@@ -7189,10 +7210,10 @@ mod boot_redelivery_tests {
     /// the caller so it is evicted/retired like a live batch's terminal.
     #[test]
     fn boot_redelivery_returns_terminal_keys() {
-        let outcome = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 0 });
+        let outcome = redeliver_boot_tail(0, &tail(), &BlockingSink { delta: 0 });
         assert_eq!(outcome.terminal_keys, vec![1]);
         assert!(
-            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 0 })
+            redeliver_boot_tail(0, &[], &BlockingSink { delta: 0 })
                 .terminal_keys
                 .is_empty()
         );
@@ -7330,6 +7351,7 @@ fn retry_until_ok<T, E>(
 )]
 fn spawn_exporter(
     partition: u64,
+    boot_tail: Vec<Event>,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -7357,6 +7379,19 @@ fn spawn_exporter(
         .name("nanobpmn-exporter".into())
         .spawn(move || {
             let mut since_prune = 0usize;
+            // Boot-tail redelivery (#2634) runs here, ahead of every live
+            // batch, so it never blocks startup. Its outcome is applied exactly
+            // like a live batch's.
+            let boot = redeliver_boot_tail(partition, &boot_tail, store.as_ref());
+            drop(boot_tail);
+            if boot.inflight_delta != 0 {
+                inflight_saturating_add_signed(&inflight, boot.inflight_delta);
+            }
+            if !boot.terminal_keys.is_empty() {
+                instances_changed.notify_waiters();
+                since_prune += boot.terminal_keys.len();
+                retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+            }
             // Exporter profiling (NANOBPMN_EXPORTER_PROFILE): every 5 s log the
             // projection rate, busy%, and — critically — the share of busy time
             // spent inside `store.export` (the single SQLite writer). If busy≈100%
