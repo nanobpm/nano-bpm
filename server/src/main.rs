@@ -10743,7 +10743,7 @@ impl ServerImpl {
                 let first = if self.placement_mode.balances() {
                     self.next_create_placement_weighted(&[])
                 } else {
-                    self.engine.next_create_placement()
+                    self.next_create_placement_leader_aware()
                 };
                 if let Some(resp) = self
                     .forward_create_rerouting(
@@ -10762,7 +10762,7 @@ impl ServerImpl {
                 {
                     return Ok(resp);
                 }
-            } else if let Some(node) = self.engine.next_create_placement() {
+            } else if let Some(node) = self.next_create_placement_leader_aware() {
                 return Ok(self
                     .forward_create(
                         node,
@@ -17878,6 +17878,53 @@ impl ServerImpl {
         }
     }
 
+    /// The node a create placed on partition `p` must be sent to, or `None` to
+    /// create locally. Under Raft this is the partition's CURRENT leader (falling
+    /// back to the static owner while the leader is unknown), via the pure
+    /// [`crate::placement::create_target`] kernel; without Raft it is the static
+    /// owner. Routing to a static owner that no longer leads `p` starves `p` of
+    /// creates until leadership returns (#2690).
+    fn create_target_of(&self, p: u64) -> Option<u32> {
+        let owner = self.engine.owner_of(p);
+        if !self.raft_replicated() {
+            return owner;
+        }
+        let leader = self
+            .raft
+            .get(p)
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
+    }
+
+    /// Round-robin create placement over every partition, leader-aware under
+    /// Raft ([`Self::create_target_of`]). Same cursor and same answer as
+    /// `next_create_placement` without Raft.
+    fn next_create_placement_leader_aware(&self) -> Option<u32> {
+        if !self.raft_replicated() {
+            return self.engine.next_create_placement();
+        }
+        let p = self.engine.next_create_partition()?;
+        self.create_target_of(p)
+    }
+
+    /// The reroute sibling of [`Self::next_create_placement_leader_aware`]: the
+    /// next placement whose target is not in `tried`, `None` when the sweep
+    /// reaches a local slot or exhausts every partition.
+    fn next_create_placement_leader_aware_avoiding(&self, tried: &[u32]) -> Option<u32> {
+        if !self.raft_replicated() {
+            return self.engine.next_create_placement_avoiding(tried);
+        }
+        for _ in 0..self.engine.partition_count() {
+            let p = self.engine.next_create_partition()?;
+            match self.create_target_of(p) {
+                None => return None,
+                Some(node) if !tried.contains(&node) => return Some(node),
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
     /// Load-aware weighted create placement (ADR 0014 `balanced`). Enumerates
     /// every partition's owner, weights each inversely to its gossiped composite
     /// load (a shedding, or already-`tried`, owner gets weight 0 and is never
@@ -17893,7 +17940,7 @@ impl ServerImpl {
         if n <= 1 {
             return None;
         }
-        let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.engine.owner_of(p)).collect();
+        let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.create_target_of(p)).collect();
         let local_weight = crate::placement::placement_weight(self.create_load_index());
         let weights: Vec<u128> = owners
             .iter()
@@ -18000,7 +18047,7 @@ impl ServerImpl {
                     target = if self.placement_mode.balances() {
                         self.next_create_placement_weighted(&tried)
                     } else {
-                        self.engine.next_create_placement_avoiding(&tried)
+                        self.next_create_placement_leader_aware_avoiding(&tried)
                     };
                 }
             }
@@ -31078,7 +31125,14 @@ impl ServerImpl {
     /// known remote leader yet (the caller sheds a retryable 503).
     fn leader_node_for_create(&self) -> Option<u32> {
         let node_id = self.engine.topology().node_id as u64;
-        (0..self.engine.topology().num_partitions)
+        let n = self.engine.topology().num_partitions;
+        // Start the scan at the round-robin cursor rather than partition 0, so a
+        // node that leads nothing spreads its forwarded creates over every
+        // remote-led partition instead of always handing them to the leader of
+        // the lowest one (#2690).
+        let start = self.engine.next_create_partition().unwrap_or(0);
+        (0..n)
+            .map(|i| (start + i) % n.max(1))
             .find_map(|p| {
                 self.raft
                     .get(p)
