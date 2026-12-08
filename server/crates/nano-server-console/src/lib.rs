@@ -1342,7 +1342,22 @@ fn app_view_strip_request_header(name: &str) -> bool {
             | "trailer"
             | "upgrade"
             | "content-length"
+            | APP_VIEW_PREFIX_HEADER
     ) || FORWARDING_HEADERS.contains(&name)
+}
+
+/// The request header carrying the proxy's public path prefix upstream (issue
+/// #1038), so a proxied app can reconstruct its own public URL. Always stripped
+/// from the client request (see [`app_view_strip_request_header`]) and set by
+/// the proxy itself, so an app only ever sees the proxy's own value.
+const APP_VIEW_PREFIX_HEADER: &str = "x-forwarded-prefix";
+
+/// The public path prefix an app is served under through the app-view proxy:
+/// `/console/app-view/{name}`. The single source for both the request-side
+/// `X-Forwarded-Prefix` and the response-side `Location` rewrite. `name` must
+/// already have passed [`workspace::is_safe_name`].
+fn app_view_public_prefix(name: &str) -> String {
+    format!("/console/app-view/{name}")
 }
 
 /// Response headers we must not copy back: hop-by-hop, length/transfer framing
@@ -1377,20 +1392,33 @@ fn app_view_strip_response_header(name: &str) -> bool {
 /// (`http://127.0.0.1:{port}/foo`) targets; anything else (cross-host absolute,
 /// relative) is passed through unchanged.
 fn app_view_rewrite_location(value: &str, name: &str, port: u16) -> String {
-    let prefix = format!("/console/app-view/{name}");
+    let prefix = app_view_public_prefix(name);
     for origin in [
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
     ] {
         if let Some(rest) = value.strip_prefix(&origin) {
             let rest = if rest.is_empty() { "/" } else { rest };
-            return format!("{prefix}{rest}");
+            return app_view_prefix_path(&prefix, rest);
         }
     }
     if value.starts_with('/') && !value.starts_with("//") {
-        return format!("{prefix}{value}");
+        return app_view_prefix_path(&prefix, value);
     }
     value.to_string()
+}
+
+/// Prepend the mount `prefix` to a root-relative `path`, unless the path is
+/// already under the mount (a prefix-aware app honouring `X-Forwarded-Prefix`).
+/// The check is on a path boundary, so `/console/app-view/acme2` is not treated
+/// as being under `/console/app-view/acme`.
+fn app_view_prefix_path(prefix: &str, path: &str) -> String {
+    if let Some(after) = path.strip_prefix(prefix)
+        && (after.is_empty() || after.starts_with(['/', '?', '#']))
+    {
+        return path.to_string();
+    }
+    format!("{prefix}{path}")
 }
 
 /// Base path (`/console/app-view/{name}`) → redirect to the trailing-slash form
@@ -1542,6 +1570,7 @@ async fn app_view_proxy_inner(
         req = req.header(k, v);
     }
     req = req.header(local_operator::PROXIED_HEADER, "1");
+    req = req.header(APP_VIEW_PREFIX_HEADER, app_view_public_prefix(&name));
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1686,6 +1715,9 @@ async fn app_view_ws_tunnel(
         local_operator::PROXIED_HEADER,
         axum::http::HeaderValue::from_static("1"),
     );
+    if let Ok(prefix) = axum::http::HeaderValue::from_str(&app_view_public_prefix(&name)) {
+        request.headers_mut().insert(APP_VIEW_PREFIX_HEADER, prefix);
+    }
 
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -5274,6 +5306,31 @@ mod app_view_proxy_tests {
     }
 
     #[test]
+    fn strips_client_supplied_forwarded_prefix() {
+        // Issue #1038: the proxy sets its own value; a client one never survives.
+        assert!(app_view_strip_request_header("x-forwarded-prefix"));
+    }
+
+    #[test]
+    fn public_prefix_is_a_safe_header_value_for_every_safe_name() {
+        // Issue #1038: `name` is validated by `is_safe_name` before the prefix is
+        // built, so the value can carry no header/CRLF or extra path separator.
+        for name in ["acme", "my-app", "app_1", "Workforce"] {
+            assert!(super::workspace::is_safe_name(name), "{name}");
+            let p = super::app_view_public_prefix(name);
+            assert_eq!(p, format!("/console/app-view/{name}"));
+            assert!(axum::http::HeaderValue::from_str(&p).is_ok());
+            assert_eq!(p.matches('/').count(), 3, "{p}");
+        }
+        for bad in ["a/b", "a\r\nx: y", "..", "a b", ""] {
+            assert!(
+                !super::workspace::is_safe_name(bad),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn strips_framing_guards_and_length_from_responses() {
         for h in [
             "x-frame-options",
@@ -5317,6 +5374,39 @@ mod app_view_proxy_tests {
             app_view_rewrite_location("http://127.0.0.1:3000", "acme", 3000),
             "/console/app-view/acme/"
         );
+    }
+
+    #[test]
+    fn does_not_double_prefix_locations_already_under_the_mount() {
+        // Root-relative, already prefixed (prefix-aware app honouring X-Forwarded-Prefix).
+        for (input, want) in [
+            (
+                "/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            ("/console/app-view/acme", "/console/app-view/acme"),
+            ("/console/app-view/acme?x=1", "/console/app-view/acme?x=1"),
+            // Loopback-absolute, already prefixed.
+            (
+                "http://127.0.0.1:3000/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            (
+                "http://localhost:3000/console/app-view/acme/",
+                "/console/app-view/acme/",
+            ),
+            // Path-boundary: a sibling mount is NOT under ours, so it is prefixed.
+            (
+                "/console/app-view/acme2/x",
+                "/console/app-view/acme/console/app-view/acme2/x",
+            ),
+        ] {
+            assert_eq!(
+                app_view_rewrite_location(input, "acme", 3000),
+                want,
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -5444,7 +5534,7 @@ mod app_view_ws_tests {
     /// context. Accepts the upgrade but exchanges no frames.
     #[allow(clippy::type_complexity)]
     async fn start_auth_capturing_upstream(
-        tx: mpsc::UnboundedSender<(Option<String>, Option<String>)>,
+        tx: mpsc::UnboundedSender<(Option<String>, Option<String>, Vec<String>)>,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5460,7 +5550,13 @@ mod app_view_ws_tests {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned)
                         };
-                        let _ = tx.send((get("cookie"), get("authorization")));
+                        let prefixes = req
+                            .headers()
+                            .get_all("x-forwarded-prefix")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        let _ = tx.send((get("cookie"), get("authorization"), prefixes));
                         Ok(resp)
                     };
                     let _ = tokio_tungstenite::accept_hdr_async(stream, callback).await;
@@ -5628,7 +5724,7 @@ mod app_view_ws_tests {
             .await
             .expect("handshake should succeed");
 
-        let (cookie, authorization) =
+        let (cookie, authorization, _prefixes) =
             tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .ok()
@@ -5636,6 +5732,38 @@ mod app_view_ws_tests {
                 .expect("upstream should observe the handshake");
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // Issue #1038: the WS tunnel sets X-Forwarded-Prefix to the public mount
+    // and never forwards a client-supplied value.
+    #[tokio::test]
+    async fn ws_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "ws_prefix";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_auth_capturing_upstream(tx).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_console().await;
+
+        let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-prefix", HeaderValue::from_static("/evil"));
+        let (_ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("handshake should succeed");
+
+        let (_, _, prefixes) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("upstream should observe the handshake");
+        assert_eq!(prefixes, vec![format!("/console/app-view/{name}")]);
 
         super::projects::supervisor().test_force_stopped(name).await;
     }
@@ -5779,6 +5907,47 @@ mod app_view_ws_tests {
             "malformed WebSocket handshake must be 400, got: {head:?}"
         );
 
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // ---- Issue #1038: X-Forwarded-Prefix on the upstream request ----
+
+    #[tokio::test]
+    async fn app_view_http_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "fwd_prefix";
+        let console = start_console().await;
+        // Mock upstream echoing every x-forwarded-prefix value it received.
+        let up = Router::new().route(
+            "/{*rest}",
+            any(|h: axum::http::HeaderMap| async move {
+                h.get_all("x-forwarded-prefix")
+                    .iter()
+                    .map(|v| v.to_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, up).await.unwrap();
+        });
+        super::projects::supervisor()
+            .test_force_running(name, up_port)
+            .await;
+        let body = nano_tls::reqwest_client()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/api/x"
+            ))
+            .header("x-forwarded-prefix", "/evil")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, format!("/console/app-view/{name}"));
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
