@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub mod agent_brief;
+pub mod app_log;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
@@ -4765,10 +4766,10 @@ mod missing_toolchain_tests {
 
 /// `DELETE /console/api/projects/{name}` — remove a project (must be stopped).
 pub async fn project_delete(name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before deleting it".to_string(),
+            "stop the application (and wait for any compile) before deleting it".to_string(),
         ));
     }
     // `delete_project` synchronously retires the project's data worker (a
@@ -4783,6 +4784,8 @@ pub async fn project_delete(name: &str) -> ApiResult {
             // project reusing this name re-creates its table on a fresh
             // datasource rather than trusting a stale memo.
             triggers::forget_inbox(name);
+            // Release the project's log sink thread and file (#962).
+            projects::supervisor().forget(name).await;
             Ok(serde_json::Value::Null)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4797,10 +4800,10 @@ pub async fn project_delete(name: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/rename` — rename a project (must be stopped).
 pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before renaming it".to_string(),
+            "stop the application (and wait for any compile) before renaming it".to_string(),
         ));
     }
     // `rename_project` synchronously retires the project's data worker (a
@@ -4818,6 +4821,12 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             // `ensure_inbox` skip the `CREATE`, so enqueue/drain fail on the
             // missing `trigger_inbox` table.
             triggers::forget_inbox(name);
+            // The old name's supervisor entry and log sink are dead (#962).
+            // A display-only rename keeps the same identity, so its ring,
+            // subscribers and sink stay.
+            if cfg.name != name {
+                projects::supervisor().forget(name).await;
+            }
             json_response(cfg)
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
