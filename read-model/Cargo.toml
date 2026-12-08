@@ -43,7 +43,9 @@ tracing = { version = "0.1", default-features = false }
 # not try to compile a wasm32-only crate — the sibling's real build is
 # `--features wasm --target wasm32-unknown-unknown`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sqlite-wasm-rs = { version = "0.5", optional = true }
+# 0.6 moved the clock/RNG/sleep host hooks behind `wasm-bindgen`; without it the
+# final wasm link fails on undefined `rust_sqlite_wasm_host_*` symbols (#2481).
+sqlite-wasm-rs = { version = "0.6", optional = true, features = ["wasm-bindgen"] }
 # `wasm32-unknown-unknown` has no platform clock, so `std::time::SystemTime::now()`
 # panics there. The projection stamps element-instance timestamps via `now_ms()`,
 # which on wasm reads JS `Date.now()` through `js-sys` (the browser/node clock).

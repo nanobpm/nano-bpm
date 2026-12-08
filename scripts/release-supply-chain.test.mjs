@@ -890,6 +890,102 @@ test('no workflow or release script disables npm provenance', () => {
   assert.deepEqual(offenders, []);
 });
 
+// Portability (#2403): the script and its fixture tests run on macOS (BSD
+// userland) as well as Linux CI, so GNU-only constructs are banned.
+// Each pattern scans the rest of one simple command (up to `;`, `|`, `&` or a
+// newline, after backslash continuations are joined), so a banned option is
+// caught after other options, inside a combined flag group (`-Pn`) or with an
+// attached argument (`-i''`, `-i.bak`). Quoted text is masked first, so a `|`
+// or `;` inside an argument (`sed -e 's|a|b|' -i f`) is not a command boundary.
+const ARGS = String.raw`[^\n;|&]*\s`;
+const GNU_ONLY = [
+  [new RegExp(String.raw`\bfind\b${ARGS}-printf\b`), 'find -printf'],
+  [new RegExp(String.raw`\bsed\b${ARGS}(?:-[a-zA-Z]*i|--in-place\b)`), 'sed -i (in-place differs between GNU and BSD)'],
+  [new RegExp(String.raw`\breadlink\b${ARGS}(?:-[a-zA-Z]*f|--canonicalize\b)`), 'readlink -f'],
+  [new RegExp(String.raw`\bstat\b${ARGS}(?:-[a-zA-Z]*c|--format\b|--printf\b)`), 'stat -c'],
+  [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
+  [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
+];
+// Masks literal quoted text so quoted | ; & are not command boundaries, but keeps
+// command substitutions ($(...) and backticks) inside double quotes visible: they
+// execute, so `x="$(find . -printf ...)"` must still be inspected.
+export function maskQuoted(line) {
+  let out = '', i = 0;
+  const n = line.length;
+  // Copies a $(...) substitution starting at j (line[j..j+1] === '$('), masking quotes inside it.
+  const subst = (j) => {
+    let depth = 0, k = j + 1;
+    for (; k < n; k++) {
+      if (line[k] === '(') depth++;
+      else if (line[k] === ')' && --depth === 0) break;
+      else if (line[k] === "'" || line[k] === '"') {
+        const close = line.indexOf(line[k], k + 1);
+        if (close < 0) break;
+        k = close;
+      }
+    }
+    const end = Math.min(k + 1, n);
+    return [line.slice(j, j + 2) + maskQuoted(line.slice(j + 2, end)), end];
+  };
+  while (i < n) {
+    const c = line[i];
+    if (c === "'") {
+      const close = line.indexOf("'", i + 1);
+      if (close < 0) { out += line.slice(i); break; }
+      out += "'" + '_'.repeat(close - i - 1) + "'"; i = close + 1;
+    } else if (c === '"') {
+      out += '"'; i++;
+      while (i < n && line[i] !== '"') {
+        if (line[i] === '\\' && i + 1 < n) { out += '__'; i += 2; }
+        else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
+        else if (line[i] === '`') {
+          const close = line.indexOf('`', i + 1);
+          if (close < 0) { out += line.slice(i); i = n; }
+          else { out += '`' + maskQuoted(line.slice(i + 1, close)) + '`'; i = close + 1; }
+        } else { out += '_'; i++; }
+      }
+      if (i < n) { out += '"'; i++; }
+    } else if (c === '\\' && i + 1 < n) { out += line.slice(i, i + 2); i += 2; }
+    else { out += c; i++; }
+  }
+  return out;
+}
+// Quoted text is masked BEFORE comments are stripped, so a ` #` inside a quoted
+// argument (`grep -e ' #' -P f`) is not mistaken for a comment that hides the rest.
+export function gnuOnlyViolations(text) {
+  const masked = text.split('\n').map((l) => maskQuoted(l).replace(/(^|\s)#.*$/, '')).join('\n');
+  return joinContinuations(masked).split('\n')
+    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
+}
+
+test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'publish-release-assets.sh');
+  assert.deepEqual(gnuOnlyViolations(readFileSync(script, 'utf8')), []);
+});
+
+test('gnuOnlyViolations flags each banned construct and ignores comments', () => {
+  for (const l of ['sed -e s/a/b/ f', 'date -u +%s', 'grep -nF x f', 'stat x; echo -d', 'find . -name x | grep -c y',
+    "echo 'x | sed -i y'", "grep -e 'a|b' f | sed -n p"]) {
+    assert.deepEqual(gnuOnlyViolations(l), [], l);
+  }
+  for (const l of ["find . -printf '%f'", 'sed -i s/a/b/ f', 'readlink -f x', 'stat -c %s f', 'date -d now', 'grep -P x f',
+    // combined flags, attached arguments, preceding options, long forms
+    'grep -Pn pattern file', "sed -i'' 's/a/b/' file", 'sed -i.bak s/a/b/ f', 'sed -n -i s/a/b/ f', 'date -u -d now',
+    'readlink -e -f x', 'stat -L -c %s f', 'date --date=now', 'grep --perl-regexp x f', 'find . -type f -printf x',
+    // backslash continuations
+    "find . \\\n  -printf '%f'", 'grep -n \\\n  -P x f',
+    // separators inside quoted arguments are not command boundaries
+    "sed -e 's|a|b|' -i file", "grep -e 'a|b' -P file", 'sed -e "s;a;b;" -i f', "grep -e 'a&b' -P f",
+    // command substitutions inside double quotes execute and must be inspected
+    'local_files="$(find . -mindepth 1 -printf \'%f\\n\')"', 'x="a $(sed -i s/a/b/ f) b"', 'x="`readlink -f y`"',
+    "x=\"`sed -e 's|a|b|' -i f`\"",
+    // a ` #` inside a quoted argument is not a comment
+    "grep -e ' #.*' -P file", "sed -e 's/a/ #/' -i file", 'grep -e " #" \\\n  -P f']) {
+    assert.equal(gnuOnlyViolations(l).length, 1, l);
+  }
+  assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
+});
+
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
 // directory. `release/.draft` marks a draft; `release/.state.<name>` overrides
 // an asset's upload state; `release/.nodigest` hides digests (older GitHub);

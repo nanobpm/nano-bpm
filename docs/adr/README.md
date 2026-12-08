@@ -77,6 +77,7 @@ New ADRs take the next free number and follow the house shape: a `# ADR NNNN —
 | [0065](0065-deno-removal.md) | Deno removal: Node (≥ 22.6) is the sole JS/TS runtime | Accepted | 2026-10-13 |
 | [0066](0066-replication-model.md) | Replication model: event replication vs. command replication with enforced determinism | Accepted (option C) | 2026-11-18 |
 | [0067](0067-event-gateway-runtime-latch.md) | Event-based gateway runtime latch and replay contract | Accepted | 2026-11-27 |
+| [0068](0068-cluster-mtls-auto-ca.md) | Cluster mTLS by default: a CA derived from the cluster secret | Accepted | 2026-12-07 |
 
 ## Reading paths
 

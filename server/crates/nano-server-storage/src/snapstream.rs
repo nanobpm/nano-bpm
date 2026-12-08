@@ -382,6 +382,10 @@ pub struct SpillStores {
     /// Row pins taken at capture (#1880): they keep every captured off-heap
     /// row readable until the write is done. See [`crate::varspill::RowPin`].
     pub pins: Vec<crate::varspill::RowPin>,
+    /// Capture-bound stable read view of `varstore` (#1893): resolves each
+    /// lean payload as of the capture, never a newer re-spilled one. See
+    /// [`crate::varstore::VarPin`].
+    pub varstore_pin: Option<crate::varstore::VarPin>,
 }
 
 /// Store-backed streaming write (#1337): the production entry point. Streams
@@ -420,6 +424,7 @@ pub fn write_streaming_snapshot_from_stores(
         legacy,
         absences,
         pins,
+        varstore_pin,
     } = stores;
     // Shared by both readers; held until the write is done (#1880, #1885).
     let pins = Arc::new(pins);
@@ -444,6 +449,7 @@ pub fn write_streaming_snapshot_from_stores(
                 legacy.as_ref(),
                 absences.as_ref(),
                 &pins,
+                varstore_pin.as_ref(),
             )
         },
         control_only,
@@ -821,6 +827,7 @@ fn write_multi_streaming_snapshot_inner(
             legacy,
             absences,
             pins,
+            varstore_pin,
         } = stores;
         // Reuse the single-partition spill-resolution closure logic per row.
         let resolve = |snap: &mut InstanceSnapshot| {
@@ -831,6 +838,7 @@ fn write_multi_streaming_snapshot_inner(
                 legacy.as_ref(),
                 absences.as_ref(),
                 &pins,
+                varstore_pin.as_ref(),
             )
         };
         let push = |chunk: &mut Vec<(u64, InstanceSnapshot)>,
@@ -938,10 +946,14 @@ fn resolve_spilled_from_stores(
     legacy: Option<&Arc<VarSpillStore>>,
     absences: Option<&crate::journal::OrphanInbox>,
     pins: &[crate::varspill::RowPin],
+    varstore_pin: Option<&crate::varstore::VarPin>,
 ) -> std::io::Result<()> {
     let key = snap.instance.key;
     let resolved = if let Some(vs) = varstore {
-        match vs.try_get(key).map_err(|e| invalid_data(&e.to_string()))? {
+        match vs
+            .try_get_as_of(key, varstore_pin)
+            .map_err(|e| invalid_data(&e.to_string()))?
+        {
             Some(vars) => Some(vars),
             None => {
                 // A lean var-store miss is a definitive absence ONLY once the
@@ -1688,6 +1700,7 @@ mod tests {
                 legacy: None,
                 absences: None,
                 pins: Vec::new(),
+                varstore_pin: None,
             },
             false,
         );
@@ -1746,6 +1759,7 @@ mod tests {
                 legacy: Some(cold),
                 absences: Some(absences.clone()),
                 pins: Vec::new(),
+                varstore_pin: None,
             },
             false,
         );
@@ -1834,6 +1848,7 @@ mod tests {
                 legacy: None,
                 absences: None,
                 pins,
+                varstore_pin: None,
             },
             false,
         )
@@ -1874,6 +1889,97 @@ mod tests {
         assert_eq!(
             live_cold.instance.variables.get("data"),
             Some(&Value::Str("NEWER-cold".to_string()))
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #1893: the lean-mode counterpart of #1885. In lean mode the streaming
+    // capture must also hold the authoritative `VarStore` stable: a captured
+    // variable-spilled instance that is rehydrated, mutated and RE-SPILLED
+    // (`put_current`) — or whose payload a checkpoint rewrites — before the
+    // off-thread writer resolves it must still serialize AS OF THE CAPTURE.
+    // Deterministic: capture → mutate + re-spill → serialize.
+    #[test]
+    fn lean_streaming_snapshot_reads_varstore_as_of_capture_despite_respill() {
+        let engine = engine_with_instances(1);
+        let (control, instances) = Engine::decompose_state_for_streaming(engine.state().clone());
+        let mut snap = instances.into_iter().next().expect("one instance");
+        let key = snap.instance.key;
+        let captured_payload = match snap.instance.variables.get("data") {
+            Some(Value::Str(s)) => s.clone(),
+            other => panic!("missing payload: {other:?}"),
+        };
+
+        // Lean spill: the payload goes to the authoritative store's pending log.
+        let varstore = Arc::new(VarStore::open(None).expect("var store"));
+        varstore
+            .put_current(0, key, &snap.instance.variables)
+            .expect("spill to var store");
+        snap.instance.variables = Arc::new(BTreeMap::new());
+        snap.instance.variables_spilled = true;
+
+        // Capture: the view is taken with the spilled flags.
+        let varstore_pin = Some(varstore.pin_view([key]));
+
+        // Mutate + re-spill after the capture, then a checkpoint rewrites the
+        // authoritative row too — before the write.
+        let mut newer = BTreeMap::new();
+        newer.insert("data".to_string(), Value::Str("NEWER-lean".to_string()));
+        varstore.put_current(0, key, &newer).expect("re-spill");
+        varstore.mark_capture(0).expect("mark");
+        varstore
+            .checkpoint(0, 9, &[(key, &newer)], &[])
+            .expect("checkpoint");
+
+        let path = tmp_path("respill-1893");
+        write_streaming_snapshot_from_stores(
+            &path,
+            &header_line(),
+            7,
+            None,
+            StreamingCapture {
+                control: control_snapshot(&control, &engine),
+                resident: vec![snap],
+            },
+            &[],
+            SpillStores {
+                cold: None,
+                spill: None,
+                varstore: Some(Arc::clone(&varstore)),
+                legacy: None,
+                absences: None,
+                pins: Vec::new(),
+                varstore_pin,
+            },
+            false,
+        )
+        .expect("streaming write");
+
+        let mut restored: BTreeMap<Key, String> = BTreeMap::new();
+        read_streaming_snapshot(
+            &path,
+            |_control, _covered| {},
+            |snap| {
+                let data = match snap.instance.variables.get("data") {
+                    Some(Value::Str(s)) => s.clone(),
+                    other => panic!("restored instance missing payload: {other:?}"),
+                };
+                restored.insert(snap.instance.key, data);
+            },
+        )
+        .expect("streaming read");
+        assert_eq!(
+            restored.get(&key),
+            Some(&captured_payload),
+            "lean payload must serialize as of the capture, not the re-spilled row"
+        );
+
+        // The view (owned by the write) is released: the live payload is newer.
+        let live = varstore.try_get(key).expect("read").expect("row");
+        assert_eq!(
+            live.get("data"),
+            Some(&Value::Str("NEWER-lean".to_string()))
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

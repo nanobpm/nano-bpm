@@ -41,7 +41,7 @@ fn make_ca(dir: &Path, name: &str) -> (Ca, PathBuf) {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, name);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let path = dir.join(format!("{name}.pem"));
     std::fs::write(&path, cert.pem()).unwrap();
@@ -55,7 +55,7 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf, Vec<u8>) {
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
     let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
     let (c, k) = (
         dir.join(format!("{name}.pem")),
