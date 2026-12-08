@@ -6980,7 +6980,7 @@ fn build_server(
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
-        let boot_delta = redeliver_boot_tail(
+        let boot = redeliver_boot_tail(
             pid,
             boot_tails.remove(&pid).unwrap_or_default(),
             sink.as_ref(),
@@ -6988,9 +6988,21 @@ fn build_server(
         // The recovered tail's genuine creates/terminals are now tracked by the
         // sink, so the in-flight gauge must count them too — otherwise a later
         // terminal for a recovered instance subtracts unrelated new work.
-        if boot_delta != 0 {
-            inflight_saturating_add_signed(&server.inflight, boot_delta);
+        if boot.inflight_delta != 0 {
+            inflight_saturating_add_signed(&server.inflight, boot.inflight_delta);
         }
+        // Terminals in the recovered tail are reaped exactly like a live
+        // batch's: evicted from hot state and, under RF>1, broadcast to
+        // followers — else they linger as never-reaped `Active` shells.
+        retire_terminal_keys(
+            boot.terminal_keys,
+            if server.engine.topology().effective_rf() > 1 {
+                Some(&server.pending_retirements)
+            } else {
+                None
+            },
+            &server.engine,
+        );
         spawn_exporter(
             pid,
             rx,
@@ -7075,16 +7087,19 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 
 /// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
 /// projection `sink` BEFORE the exporter thread starts, so it precedes every
-/// new batch in log order. Returns the export's net in-flight delta, which the
-/// caller must apply to the gauge. Boot-fatal on failure, like catch-up itself.
+/// new batch in log order. Returns the export's outcome: the caller must apply
+/// its in-flight delta to the gauge and retire its terminal keys. Boot-fatal on failure, like catch-up itself.
 ///
 /// `build_server` runs inside `#[tokio::main]`, and the HTTP transport hands
 /// batches over with `blocking_send`, which panics in an async context. The
 /// export therefore runs on a plain OS thread that is joined before returning,
 /// keeping the ordering barrier ahead of `spawn_exporter`.
-fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> i64 {
+fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> ExportOutcome {
     if tail.is_empty() {
-        return 0;
+        return ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        };
     }
     tracing::info!(
         partition = pid,
@@ -7099,7 +7114,7 @@ fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) ->
             .map(|handle| handle.join())
     });
     match joined {
-        Ok(Ok(Ok(outcome))) => outcome.inflight_delta,
+        Ok(Ok(Ok(outcome))) => outcome,
         Ok(Ok(Err(e))) => {
             panic!("failed to redeliver the boot tail of read-model shard {pid}: {e}")
         }
@@ -7119,13 +7134,19 @@ mod boot_redelivery_tests {
     }
 
     impl ProjectionSink for BlockingSink {
-        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "boot redelivery ran inside an async context"
             );
             Ok(ExportOutcome {
-                terminal_keys: Vec::new(),
+                terminal_keys: events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                        _ => None,
+                    })
+                    .collect(),
                 inflight_delta: self.delta,
             })
         }
@@ -7140,7 +7161,7 @@ mod boot_redelivery_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn boot_redelivery_runs_off_the_async_context() {
         assert_eq!(
-            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }),
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
             1
         );
     }
@@ -7153,14 +7174,27 @@ mod boot_redelivery_tests {
         let gauge = AtomicUsize::new(0);
         inflight_saturating_add_signed(
             &gauge,
-            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }),
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
         );
         inflight_saturating_add_signed(&gauge, 1); // unrelated new create
         inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
         assert_eq!(gauge.load(Ordering::Relaxed), 1);
         assert_eq!(
-            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }),
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
             0
+        );
+    }
+
+    /// #2634 adversarial review: a terminal in the recovered tail must reach
+    /// the caller so it is evicted/retired like a live batch's terminal.
+    #[test]
+    fn boot_redelivery_returns_terminal_keys() {
+        let outcome = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 0 });
+        assert_eq!(outcome.terminal_keys, vec![1]);
+        assert!(
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 0 })
+                .terminal_keys
+                .is_empty()
         );
     }
 }
@@ -7171,6 +7205,66 @@ fn build_server_in_memory(journals: Vec<Journal>, topology: cluster::Topology) -
     let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
     let store = Arc::new(ReadModel::in_memory_partitions(&owned));
     build_server(journals, store, topology)
+}
+
+/// Retires exported terminal instance keys: buffers them for the RF>1
+/// follower retirement digest and evicts their hot engine state on the
+/// partition that minted each key. Shared by the steady-state exporter and the
+/// boot-tail redelivery (#2634), so a terminal in the recovered tail is reaped
+/// exactly like one in a live batch.
+fn retire_terminal_keys(
+    completed: Vec<u64>,
+    retirements: Option<&RetirementBuffer>,
+    engine: &Partitions,
+) {
+    if completed.is_empty() {
+        return;
+    }
+    // Under RF>1, buffer the same terminal keys for broadcast to
+    // this partition's followers (the retirement digest). Leader-local
+    // completion + this exporter eviction never enter the raft log, so
+    // a follower replica would otherwise pile them up as never-reaped
+    // `Active` shells. Grouped by minting partition (a batch may span
+    // the shard's owned partitions); the ~500 ms tick drains + sends.
+    if let Some(buf) = retirements {
+        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
+        for &key in &completed {
+            buf.entry(nanobpmn_engine_core::partition_of(key))
+                .or_default()
+                .push(key);
+        }
+    }
+    // Reclaim hot state for the whole batch; no per-batch
+    // shrink_to_fit (reallocating every map needlessly throttles
+    // command throughput — capacity is reused by new instances).
+    // Each instance lives on the partition that minted its key, so
+    // route the eviction there. Fire-and-forget: the exporter has
+    // no reply to wait for.
+    if engine.is_single() {
+        engine.all()[0].spawn_job(move |journal| {
+            journal.evict_instances(&completed);
+        });
+    } else {
+        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
+            std::collections::HashMap::new();
+        for key in completed {
+            by_partition
+                .entry(nanobpmn_engine_core::partition_of(key) as usize)
+                .or_default()
+                .push(key);
+        }
+        for (idx, keys) in by_partition {
+            // Route by GLOBAL partition id: `all()` is the compacted
+            // slice of owned handles, so it cannot be indexed by id.
+            // A completed instance is always owned locally (it came
+            // from this node's read-store export), so this resolves.
+            if let Some(handle) = engine.local_for_partition(idx as u64) {
+                handle.spawn_job(move |journal| {
+                    journal.evict_instances(&keys);
+                });
+            }
+        }
+    }
 }
 
 /// Applies a signed delta to an in-flight instance gauge atomically, saturating
@@ -7399,53 +7493,7 @@ fn spawn_exporter(
                 // state. notify_waiters() is a no-op when nobody is waiting.
                 instances_changed.notify_waiters();
                 since_prune += completed.len();
-                if !completed.is_empty() {
-                    // Under RF>1, buffer the same terminal keys for broadcast to
-                    // this partition's followers (the retirement digest). Leader-local
-                    // completion + this exporter eviction never enter the raft log, so
-                    // a follower replica would otherwise pile them up as never-reaped
-                    // `Active` shells. Grouped by minting partition (a batch may span
-                    // the shard's owned partitions); the ~500 ms tick drains + sends.
-                    if let Some(buf) = &retirements {
-                        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        for &key in &completed {
-                            buf.entry(nanobpmn_engine_core::partition_of(key))
-                                .or_default()
-                                .push(key);
-                        }
-                    }
-                    // Reclaim hot state for the whole batch; no per-batch
-                    // shrink_to_fit (reallocating every map needlessly throttles
-                    // command throughput — capacity is reused by new instances).
-                    // Each instance lives on the partition that minted its key, so
-                    // route the eviction there. Fire-and-forget: the exporter has
-                    // no reply to wait for.
-                    if engine.is_single() {
-                        engine.all()[0].spawn_job(move |journal| {
-                            journal.evict_instances(&completed);
-                        });
-                    } else {
-                        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
-                            std::collections::HashMap::new();
-                        for key in completed {
-                            by_partition
-                                .entry(nanobpmn_engine_core::partition_of(key) as usize)
-                                .or_default()
-                                .push(key);
-                        }
-                        for (idx, keys) in by_partition {
-                            // Route by GLOBAL partition id: `all()` is the compacted
-                            // slice of owned handles, so it cannot be indexed by id.
-                            // A completed instance is always owned locally (it came
-                            // from this node's read-store export), so this resolves.
-                            if let Some(handle) = engine.local_for_partition(idx as u64) {
-                                handle.spawn_job(move |journal| {
-                                    journal.evict_instances(&keys);
-                                });
-                            }
-                        }
-                    }
-                }
+                retire_terminal_keys(completed, retirements.as_ref(), &engine);
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
