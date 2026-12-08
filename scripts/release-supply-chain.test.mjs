@@ -895,7 +895,8 @@ test('no workflow or release script disables npm provenance', () => {
 // Each pattern scans the rest of one simple command (up to `;`, `|`, `&` or a
 // newline, after backslash continuations are joined), so a banned option is
 // caught after other options, inside a combined flag group (`-Pn`) or with an
-// attached argument (`-i''`, `-i.bak`).
+// attached argument (`-i''`, `-i.bak`). Quoted text is masked first, so a `|`
+// or `;` inside an argument (`sed -e 's|a|b|' -i f`) is not a command boundary.
 const ARGS = String.raw`[^\n;|&]*\s`;
 const GNU_ONLY = [
   [new RegExp(String.raw`\bfind\b${ARGS}-printf\b`), 'find -printf'],
@@ -905,9 +906,13 @@ const GNU_ONLY = [
   [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
   [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
+// Replace the contents of single/double-quoted strings with `_` (quotes kept).
+export function maskQuoted(line) {
+  return line.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => q[0] + '_'.repeat(q.length - 2) + q[0]);
+}
 export function gnuOnlyViolations(text) {
   return stripComments(text).split('\n')
-    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
+    .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(maskQuoted(l))).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
 test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
@@ -916,7 +921,8 @@ test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
 });
 
 test('gnuOnlyViolations flags each banned construct and ignores comments', () => {
-  for (const l of ['sed -e s/a/b/ f', 'date -u +%s', 'grep -nF x f', 'stat x; echo -d', 'find . -name x | grep -c y']) {
+  for (const l of ['sed -e s/a/b/ f', 'date -u +%s', 'grep -nF x f', 'stat x; echo -d', 'find . -name x | grep -c y',
+    "echo 'x | sed -i y'", "grep -e 'a|b' f | sed -n p"]) {
     assert.deepEqual(gnuOnlyViolations(l), [], l);
   }
   for (const l of ["find . -printf '%f'", 'sed -i s/a/b/ f', 'readlink -f x', 'stat -c %s f', 'date -d now', 'grep -P x f',
@@ -924,7 +930,9 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     'grep -Pn pattern file', "sed -i'' 's/a/b/' file", 'sed -i.bak s/a/b/ f', 'sed -n -i s/a/b/ f', 'date -u -d now',
     'readlink -e -f x', 'stat -L -c %s f', 'date --date=now', 'grep --perl-regexp x f', 'find . -type f -printf x',
     // backslash continuations
-    "find . \\\n  -printf '%f'", 'grep -n \\\n  -P x f']) {
+    "find . \\\n  -printf '%f'", 'grep -n \\\n  -P x f',
+    // separators inside quoted arguments are not command boundaries
+    "sed -e 's|a|b|' -i file", "grep -e 'a|b' -P file", 'sed -e "s;a;b;" -i f', "grep -e 'a&b' -P f"]) {
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
