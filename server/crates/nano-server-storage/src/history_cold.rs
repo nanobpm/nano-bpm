@@ -538,6 +538,7 @@ fn read_segments(
         let base = scanned;
         let mut index = 0u64;
         let mut wanted: Vec<(u64, ArchivedInstance)> = Vec::new();
+        let mut incomplete: bool;
         let mut over_retained = false;
         let report = read_segment_until(
             &path,
@@ -574,6 +575,7 @@ fn read_segments(
             Ok(report) => {
                 coverage.corrupt_records = coverage.corrupt_records.saturating_add(report.corrupt);
                 let torn = report.torn_tail.is_some();
+                incomplete = torn;
                 if let Some(torn) = report.torn_tail {
                     coverage.unavailable.push(Unavailable {
                         file: seg.file.clone(),
@@ -592,6 +594,7 @@ fn read_segments(
                     // record off its batch, so archive times cannot be trusted.
                     let read = index.saturating_add(report.corrupt);
                     if read != expected {
+                        incomplete = true;
                         coverage.unavailable.push(Unavailable {
                             file: seg.file.clone(),
                             reason: format!(
@@ -638,7 +641,11 @@ fn read_segments(
                 coverage.truncated = Some(t);
                 break;
             }
-            None => mark_scanned(&mut per_partition, seg),
+            // An available but incomplete segment (torn tail, record-count
+            // mismatch) stays in `segmentsTotal` without advancing the covered
+            // time range: its missing batches are not covered.
+            None if !incomplete => mark_scanned(&mut per_partition, seg),
+            None => {}
         }
         if satisfied {
             break;
@@ -654,6 +661,26 @@ fn mark_scanned(per_partition: &mut BTreeMap<u64, PartitionCoverage>, seg: &Segm
         p.from_ms = Some(p.from_ms.map_or(lo, |f| f.min(lo)));
         p.to_ms = Some(p.to_ms.map_or(hi, |t| t.max(hi)));
     }
+}
+
+/// The archive's acknowledgement generation: every manifest's name and
+/// length. Manifests are append-only (one line per acknowledged batch), so any
+/// archive append between two calls changes the value. `None` when the
+/// directory cannot be listed. A caller that reads the archive and then the
+/// hot store compares the generation taken before the archive read with one
+/// taken after the hot read: a change means retention may have archived and
+/// pruned an instance in between, so it is in neither read.
+pub fn archive_generation(dir: &Path) -> Option<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if manifest_partition(&name).is_some() {
+            out.push((name, entry.metadata().ok()?.len()));
+        }
+    }
+    out.sort();
+    Some(out)
 }
 
 /// Get by key: finds `key` in the archive under `dir` through the manifests'
@@ -981,6 +1008,7 @@ mod tests {
             cov.unavailable[0].reason.contains("unacknowledged"),
             "{cov:?}"
         );
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
     }
 
     #[test]
@@ -1141,6 +1169,50 @@ mod tests {
         assert!(found.is_none());
         assert!(!cov.complete(), "{cov:?}");
         assert!(cov.unavailable[0].reason.contains("short segment"));
+        // An incomplete segment is not counted as covered (its manifest time
+        // range includes the missing batch).
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+        assert_eq!(cov.partitions[0].from_ms, None, "{cov:?}");
+    }
+
+    #[test]
+    fn archive_generation_changes_with_every_acknowledged_append() {
+        let d = tmp();
+        assert_eq!(archive_generation(d.path()), Some(vec![]));
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        let g1 = archive_generation(d.path());
+        assert_eq!(g1, archive_generation(d.path()));
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        assert_ne!(g1, archive_generation(d.path()));
+        assert_eq!(archive_generation(&d.path().join("missing")), None);
+    }
+
+    #[test]
+    fn a_torn_segment_is_not_counted_as_scanned() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        drop(a);
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let len = std::fs::metadata(&seg).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
+        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+        assert_eq!(cov.partitions[0].to_ms, None, "{cov:?}");
     }
 
     #[test]

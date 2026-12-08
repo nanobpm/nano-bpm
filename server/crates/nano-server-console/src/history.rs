@@ -458,6 +458,16 @@ fn merge_page(
     (all.into_iter().map(|(_, d)| d).collect(), total)
 }
 
+/// Whether the archive may have changed between two
+/// [`history_cold::archive_generation`] snapshots. An unreadable snapshot is
+/// treated as a change (fail closed).
+fn archive_moved(before: Option<&Vec<(String, u64)>>, after: Option<&Vec<(String, u64)>>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => b != a,
+        _ => true,
+    }
+}
+
 /// `GET /console/api/instances?include=archive` — one page over hot and
 /// archived history, with a completeness notice. `state` must already be a
 /// recognized console state (or `None` for no constraint).
@@ -481,15 +491,20 @@ pub async fn instances_with_archive(
             ArchiveCompletenessDto::not_available(
                 "no history archive is configured (NANOBPMN_HISTORY_ARCHIVE_DIR)".to_string(),
             ),
+            None,
         ),
         ColdSource::Unreadable(reason) => (
             Vec::new(),
             Vec::new(),
             ArchiveCompletenessDto::not_available(reason),
+            None,
         ),
         ColdSource::Dir(dir) => {
             let store = server.store().clone();
+            let gen_dir = dir.clone();
             let read = run_cold(ColdBudget::default(), move |b| {
+                // Taken before the scan: compared after the hot fetch below.
+                let generation = history_cold::archive_generation(&dir);
                 let mut rows = Vec::new();
                 let mut deferred = Vec::new();
                 let mut undecodable = 0u64;
@@ -512,19 +527,20 @@ pub async fn instances_with_archive(
                     ControlFlow::Continue(())
                 });
                 coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
-                (rows, deferred, coverage)
+                (rows, deferred, coverage, generation)
             })
             .await;
-            let (rows, deferred, coverage) =
-                read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage()));
+            let (rows, deferred, coverage, generation) =
+                read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage(), None));
             (
                 rows,
                 deferred,
                 ArchiveCompletenessDto::from_coverage(&coverage),
+                Some((gen_dir, generation)),
             )
         }
     };
-    let (mut cold, deferred, notice) = cold;
+    let (mut cold, deferred, notice, handoff) = cold;
     // The window is sized for every cold row that may join the page (deferred
     // ones included); a wider window is safe, merge positions are exact.
     let (hot_start, hot_len) = hot_window(offset, limit, cold.len().saturating_add(deferred.len()));
@@ -548,6 +564,24 @@ pub async fn instances_with_archive(
             "{ambiguous} instance(s) moved from the hot store to the archive during this read; \
              the page and total may be off by that many"
         ));
+    }
+    // An instance archived and pruned after the scan but before the hot fetch
+    // is in neither read. Retention appends to a manifest before it prunes,
+    // so an unchanged generation proves no such move happened.
+    if let Some((dir, before)) = handoff {
+        let after = tokio::task::spawn_blocking(move || history_cold::archive_generation(&dir))
+            .await
+            .ok()
+            .flatten();
+        if archive_moved(before.as_ref(), after.as_ref()) {
+            notice.complete = false;
+            notice.reason.get_or_insert_with(|| {
+                "the history archive was appended to during this read; instances moved \
+                 from the hot store to the archive meanwhile may be missing from the page \
+                 and total"
+                    .to_string()
+            });
+        }
     }
     // Hot wins: a captured hot row may have been evicted (and archived) before
     // the cold scan checked hot membership.
@@ -750,6 +784,21 @@ mod tests {
         assert_eq!(off["available"], false);
         assert_eq!(off["complete"], false);
         assert!(off["truncatedBy"].is_null());
+    }
+
+    #[test]
+    fn the_hot_cold_handoff_is_complete_only_for_an_unchanged_archive() {
+        let g = |n: u64| vec![("manifest-p1.ndjson".to_string(), n)];
+        assert!(!archive_moved(Some(&g(10)), Some(&g(10))));
+        // Retention appended (archived, then may have pruned) in between.
+        assert!(archive_moved(Some(&g(10)), Some(&g(20))));
+        // A new partition's manifest appeared.
+        let mut two = g(10);
+        two.push(("manifest-p2.ndjson".to_string(), 5));
+        assert!(archive_moved(Some(&g(10)), Some(&two)));
+        // Unreadable either side: fail closed.
+        assert!(archive_moved(None, Some(&g(10))));
+        assert!(archive_moved(Some(&g(10)), None));
     }
 
     #[tokio::test]
