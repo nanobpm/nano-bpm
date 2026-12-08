@@ -542,6 +542,22 @@ fn cumulative_expression_source_length_is_charged() {
     );
 }
 
+/// #2608: each expression's source is charged to the shared pool exactly
+/// once. Total source at ~60% of the budget must evaluate; a double charge
+/// (once on lex, again on tokenize) would reject it.
+#[test]
+fn cumulative_source_under_the_budget_is_charged_once() {
+    let entry = format!("\"{}\"", "y".repeat(110_000));
+    let rules: String = (0..55).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    assert!(
+        result.failure.is_none(),
+        "{:?}",
+        result.failure.map(|f| f.message)
+    );
+}
+
 /// #2608: computation is charged across all rules of one decision: each
 /// output entry stays under the per-expression step budget, but together
 /// they exceed it.

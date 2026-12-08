@@ -343,7 +343,17 @@ pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
         return Ok(());
     }
     let mut budget = Budget::default();
-    budget.charge(src.len())?;
+    budget.charge(src.len())
+}
+
+/// [`check_source_len`] plus the cumulative charge of `src` to the shared
+/// pool. Called exactly once per expression, from `feel::lex` — never from
+/// the lexer, which re-checks the stripped source and would double-charge it.
+pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
+    check_source_len(src)?;
+    if !super::env::bounded() {
+        return Ok(());
+    }
     // Under a shared budget the sources of all its evaluations are charged
     // cumulatively: a unary-test list split into many short fragments, or
     // the wrapper expressions built around them, cannot each pass the

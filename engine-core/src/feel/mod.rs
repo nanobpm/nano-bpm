@@ -747,7 +747,7 @@ fn count_secret_names_value(v: &Value, out: &mut BTreeMap<String, usize>) {
 /// charged too — #2390), then strips the marker and lexes. The single entry
 /// from an expression string to tokens.
 fn lex(expr: &str) -> Result<Vec<lexer::Tok>, FeelError> {
-    eval::check_source_len(expr)?;
+    eval::charge_source(expr)?;
     lexer::tokenize(strip_marker(expr))
 }
 
