@@ -551,6 +551,13 @@ pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, 
             s.set(Some(cur));
         }
     });
+    // Fail closed: a success that left the shared pool spent (e.g. a nested
+    // probe that suppressed a budget error) must not escape (#2608).
+    if result.is_ok() && shared_budget_exhausted() {
+        return Err(FeelError(
+            "evaluation exceeded its shared resource budget".to_string(),
+        ));
+    }
     result
 }
 

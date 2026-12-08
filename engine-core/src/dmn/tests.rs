@@ -802,7 +802,12 @@ fn too_deep_output_value_fails_the_decision() {
 #[test]
 fn builtin_depth_limit_in_output_value_fails_the_decision() {
     let path = vec!["\"k\""; 300].join(",");
-    for expr in [format!("context put({{}}, [{path}], 1)")] {
+    for expr in [
+        format!("context put({{}}, [{path}], 1)"),
+        // A suppressed nested index probe must not hide the exhaustion.
+        format!("[][context put({{}}, [{path}], 1)]"),
+        "[][context put({}, for i in 1..300 return \"k\", 1)]".to_string(),
+    ] {
         let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
         for policy in ["PRIORITY", "OUTPUT ORDER"] {
             let drg =
