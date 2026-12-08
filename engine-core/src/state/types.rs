@@ -4413,6 +4413,14 @@ impl State {
             .is_some_and(|(&(deadline, _), _)| deadline <= now)
     }
 
+    /// Whether a `TriggerTimers(now)` would sweep at least one buffered
+    /// message (#2578 review): one past its deadline and not reserved by an
+    /// in-flight remote delivery. The Raft tick gate consults this so a
+    /// capped sweep's backlog keeps being swept after the last timer fires.
+    pub fn has_expired_buffered_message(&self, now: u64) -> bool {
+        !self.expired_buffered_messages(now, 1).is_empty()
+    }
+
     /// Buffered messages past their deadline at `now` (`!is_live_at(now)`),
     /// ascending by message key, read from [`State::buffered_by_deadline`]:
     /// `O(expired × log n)`.

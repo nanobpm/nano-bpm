@@ -1979,6 +1979,8 @@ fn a_reserved_message_does_not_starve_the_capped_expiry_sweep() {
     let second = state.buffered_messages[&other[0]].deadline;
     assert!(first <= second && reserved[0] < other[0]);
     let now = second + 1;
+    assert!(rig.message.state().has_expired_buffered_message(now));
+    assert!(!rig.message.state().has_expired_buffered_message(first - 1));
     let swept = rig.on_message(Command::TriggerTimers { now }, now);
     let expired: Vec<Key> = swept
         .iter()
@@ -1993,6 +1995,9 @@ fn a_reserved_message_does_not_starve_the_capped_expiry_sweep() {
         .state()
         .buffered_messages
         .contains_key(&reserved[0]));
+    // Only the reserved message is left past its deadline: no further sweep
+    // is due, so the tick gate stops proposing one.
+    assert!(!rig.message.state().has_expired_buffered_message(now));
 }
 
 /// Copilot r4693719494 (#1949): draining N buffered messages to a remote

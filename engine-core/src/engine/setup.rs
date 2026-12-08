@@ -235,7 +235,9 @@ impl Engine {
     /// wrote replays unbounded (`usize::MAX`) everywhere; tests lower it to
     /// exercise chunking at small scale.
     pub fn set_fanout_cap(&mut self, cap: usize) {
-        self.fanout_cap = cap.min(self.fanout_cap_ceiling);
+        // A zero cap would make collectors disagree with the kernel's
+        // "zero means one" rule (#2578 review): normalise it once here.
+        self.fanout_cap = cap.max(1).min(self.fanout_cap_ceiling);
     }
 
     /// Test-only: lowers every fan-out cap this engine is later given
@@ -244,8 +246,8 @@ impl Engine {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
-        self.fanout_cap_ceiling = ceiling;
-        self.fanout_cap = self.fanout_cap.min(ceiling);
+        self.fanout_cap_ceiling = ceiling.max(1);
+        self.fanout_cap = self.fanout_cap.min(self.fanout_cap_ceiling);
     }
 
     /// Sets the input bounds the NEXT commands are applied under (#2390; see

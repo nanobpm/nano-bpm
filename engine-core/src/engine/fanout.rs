@@ -403,6 +403,21 @@ impl Engine {
         }
     }
 
+    /// The remaining recipient window of a pending signal-broadcast chunk at
+    /// `key` (#2578 review): subscription keys in `(cursor, watermark]`.
+    /// Subscribers outside it — already delivered, or created after the
+    /// broadcast — never receive this chunk, so the host must not page them
+    /// in (an unreadable one would otherwise reject the chunk). `None` for a
+    /// cancel continuation or nothing pending.
+    pub fn fanout_signal_window(&self, key: Key) -> Option<(Key, Key)> {
+        match self.state.pending_fanouts.get(&key)? {
+            state::FanoutContinuation::SignalBroadcast {
+                watermark, cursor, ..
+            } => Some((*cursor, *watermark)),
+            state::FanoutContinuation::CancelInstance { .. } => None,
+        }
+    }
+
     // ---- cancel phases (collectors) --------------------------------------
 
     fn cancel_phase_len(&self, instance_key: Key, phase: usize) -> usize {

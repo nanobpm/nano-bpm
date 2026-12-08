@@ -503,6 +503,12 @@ pub struct Journal {
     /// low-throughput counterpart to variable spill: where variable spill bounds a
     /// large *active* backlog, cold spill bounds a large *parked* one.
     cold: Option<ColdSpill>,
+    /// #2578 review: while preparing residency for a `ContinueFanout` signal
+    /// chunk, the chunk's remaining recipient window `(cursor, watermark]` of
+    /// subscription keys. Subscribers outside it (delivered already, or created
+    /// after the broadcast) cannot receive this signal, so an unreadable row
+    /// among them must not reject the chunk and halt Raft apply.
+    fanout_signal_window: Option<(Key, Key)>,
     /// The authoritative durable variable store, when lean-snapshot mode is on.
     /// Under lean mode the periodic snapshot carries only control state; every
     /// live instance's current variables live here instead. Variable spill
@@ -1481,6 +1487,7 @@ impl Journal {
             fresh: true,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1522,6 +1529,7 @@ impl Journal {
             fresh: false,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1850,6 +1858,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1900,6 +1909,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1958,6 +1968,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -2010,6 +2021,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -2888,7 +2900,13 @@ impl Journal {
                 }
             }
             Command::BroadcastSignal { signal_name, .. } => {
-                for sub in state.signal_subscriptions.values() {
+                let window = self.fanout_signal_window;
+                for (sub_key, sub) in &state.signal_subscriptions {
+                    if window.is_some_and(|(cursor, watermark)| {
+                        *sub_key <= cursor || *sub_key > watermark
+                    }) {
+                        continue;
+                    }
                     if sub.state == MessageSubscriptionState::Open
                         && &sub.signal_name == signal_name
                     {
@@ -3281,7 +3299,15 @@ impl Journal {
         if let Command::ContinueFanout { key } = command
             && let Some(proxy) = self.engine.fanout_residency_proxy(*key)
         {
-            return self.ensure_resident_for_command(&proxy);
+            // #2578 review: a signal chunk reaches only the subscribers left
+            // in its saved `(cursor, watermark]` window; scope preparation to
+            // them so an unreadable subscriber outside it (one created after
+            // the broadcast) cannot reject the chunk and halt Raft apply.
+            let previous = self.fanout_signal_window;
+            self.fanout_signal_window = self.engine.fanout_signal_window(*key);
+            let result = self.ensure_resident_for_command(&proxy);
+            self.fanout_signal_window = previous;
+            return result;
         }
         // Timer holds are per-tick: never let one leak into a later command.
         self.engine.clear_timer_holds();
@@ -3292,6 +3318,14 @@ impl Journal {
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
         let mut targets = cold.index.command_targets(command);
+        // #2578 review: keys are allocated monotonically, so a cold instance
+        // keyed above a signal chunk's watermark was created after the
+        // broadcast and holds no subscription in its window: skip it.
+        if let (Command::BroadcastSignal { .. }, Some((_, watermark))) =
+            (command, self.fanout_signal_window)
+        {
+            targets.retain(|k| *k <= watermark);
+        }
         // #2447 review: the index routes every gated command to a witness,
         // but only the engine knows whether the decision will read the live
         // count at all. A stale or tombstoned fence (or begin) reads none and
@@ -5305,6 +5339,10 @@ impl Journal {
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.
             || self.engine.state().has_expired_deferred_start(now)
+            // A capped expiry sweep (#2578) can leave buffered messages past
+            // their deadline after the last due timer fired; keep ticking
+            // until that backlog is swept.
+            || self.engine.state().has_expired_buffered_message(now)
             || self
                 .cold
                 .as_ref()
@@ -13126,6 +13164,89 @@ mod tests {
             .connect("timeout", "timed-out")
             .build()
             .expect("valid timed process")
+    }
+
+    fn signal_wait_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigwait")
+            .start_event("s")
+            .signal_intermediate_catch_event("sig", "go")
+            .end_event("e")
+            .connect("s", "sig")
+            .connect("sig", "e")
+            .build()
+            .expect("valid signal process")
+    }
+
+    // #2578 review: a `ContinueFanout` signal chunk prepares only the
+    // subscribers left in its saved window. An unreadable cold subscriber
+    // created AFTER the broadcast cannot receive it, so it must not reject the
+    // chunk (under Raft apply that would halt the state machine).
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_post_watermark_subscriber() {
+        let (_, mut journal, mut keys, paths) =
+            replica_pair("fanout-window-2578", signal_wait_model, 3);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        assert!(!events.is_empty());
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        let (late_events, _) = journal
+            .apply_command_at(Command::create_instance("sigwait"), 0)
+            .unwrap();
+        let late = late_events.iter().find_map(|e| e.instance_key()).unwrap();
+        keys.push(late);
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", late);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the late subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining snapshot recipients");
+    }
+
+    // #2578 review: a capped buffered-message expiry sweep can leave a backlog
+    // after the final timer fired; the Raft tick gate must keep proposing
+    // `TriggerTimers` until it is swept.
+    #[test]
+    fn has_due_timers_covers_expired_buffered_messages() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        for i in 0..2 {
+            journal
+                .apply_synced(Command::CorrelateMessage {
+                    message_name: format!("nobody-{i}"),
+                    correlation_key: "c".into(),
+                    variables: BTreeMap::new(),
+                    business_id: None,
+                    message_key: None,
+                    time_to_live: Some(10),
+                    message_id: None,
+                    deadline: None,
+                })
+                .unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(
+            journal.has_due_timers(now),
+            "expired messages await a sweep"
+        );
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped sweep left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog swept");
     }
 
     // #1470: the same shape for a due cold timer under Raft apply.

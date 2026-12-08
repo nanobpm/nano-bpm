@@ -430,3 +430,80 @@ fn child_completion_does_not_release_a_pending_cancel_parent() {
         .values()
         .any(|id| id == "c1"));
 }
+
+/// #2578 review: a zero cap is normalised to one, so a multi-recipient
+/// broadcast chunks one recipient at a time and loses no delivery.
+#[test]
+fn zero_cap_is_normalised_and_a_broadcast_delivers_to_every_recipient() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(0);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..3 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    let correlated =
+        |events: &[Event]| count(events, |e| matches!(e, Event::SignalCorrelated { .. }));
+    let first = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    assert_eq!(correlated(&first), 1);
+    assert_eq!(recorded(&first), 1, "the rest is continued, not dropped");
+    let mut total = correlated(&first);
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert_eq!(correlated(&events), 1);
+        total += correlated(&events);
+    }
+    assert_eq!(total, 3);
+}
+
+/// #2578 review: a zero test ceiling is normalised too.
+#[test]
+fn zero_cap_ceiling_is_normalised_to_one() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap_ceiling_for_test(0);
+    engine.set_fanout_cap(usize::MAX);
+    assert_eq!(engine.fanout_cap, 1);
+}
+
+/// #2578 review: a continuation reports the saved recipient window.
+#[test]
+fn signal_continuation_exposes_its_recipient_window() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..3 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    let subs: Vec<Key> = engine
+        .state()
+        .signal_subscriptions
+        .keys()
+        .copied()
+        .collect();
+    let (cursor, watermark) = engine.fanout_signal_window(key).unwrap();
+    assert_eq!(watermark, *subs.last().unwrap());
+    assert!(subs.iter().filter(|k| **k > cursor).count() == 2);
+}
