@@ -504,12 +504,10 @@ fn apply_hit_policy(
             }
         }
         HitPolicy::Priority => {
-            let priorities =
-                output_priorities(decision, &table.outputs, matched.len(), fail, retained)?;
-            let best = matched.iter().enumerate().min_by(|(_, a), (_, b)| {
-                priority_key(&a.per_output, &priorities)
-                    .cmp(&priority_key(&b.per_output, &priorities))
-            });
+            let priorities = output_priorities(decision, &table.outputs, fail, retained)?;
+            let keys = priority_keys(decision, matched, &priorities, fail)?;
+            let best = (0..matched.len()).min_by(|&a, &b| keys[a].cmp(&keys[b]));
+            let best = best.and_then(|i| matched.get(i).map(|m| (i, m)));
             match best {
                 Some((i, m)) => Ok((m.row_output.clone(), vec![i])),
                 None => Ok((Value::Null, vec![])),
@@ -527,13 +525,18 @@ fn apply_hit_policy(
             all,
         )),
         HitPolicy::OutputOrder => {
-            let priorities =
-                output_priorities(decision, &table.outputs, matched.len(), fail, retained)?;
+            let priorities = output_priorities(decision, &table.outputs, fail, retained)?;
+            let keys = priority_keys(decision, matched, &priorities, fail)?;
+            // Keys are computed once, so the sort itself only compares
+            // `Vec<usize>` keys: charge its `n log n` comparisons of
+            // `columns` entries each.
+            let n = matched.len() as u64;
+            let log = u64::from(u64::BITS - n.leading_zeros()).max(1);
+            let cols = (table.outputs.len() as u64).max(1);
+            crate::feel::charge_shared_steps(n.saturating_mul(log).saturating_mul(cols))
+                .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))?;
             let mut order: Vec<usize> = all;
-            order.sort_by(|&a, &b| {
-                priority_key(&matched[a].per_output, &priorities)
-                    .cmp(&priority_key(&matched[b].per_output, &priorities))
-            });
+            order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
             let list = Value::List(
                 order
                     .iter()
@@ -583,23 +586,19 @@ fn aggregate(
 /// priority order (earlier = higher priority).
 ///
 /// The lists are retained for the whole hit-policy pass, so they are charged
-/// to the decision's retained-bytes budget, and the `rules × values`
-/// comparisons the priority keys make are charged to the shared step budget
-/// (#2608).
+/// to the decision's retained-bytes budget (#2608). A value that fails to
+/// evaluate keeps its old meaning (no priority), but a budget failure is
+/// terminal and is propagated, never folded into that fallback.
 fn output_priorities(
     decision: &Decision,
     outputs: &[OutputClause],
-    rules: usize,
     fail: &impl Fn(String) -> EvaluationFailure,
     retained: &mut Retained,
 ) -> Result<Vec<Vec<Value>>, EvaluationFailure> {
     let mut all = Vec::with_capacity(outputs.len());
-    let mut values_total: u64 = 0;
     for o in outputs {
         let mut list = Vec::with_capacity(o.output_values.len());
         for t in &o.output_values {
-            // An unparseable value keeps its old meaning (no priority), but
-            // a spent budget is terminal, never suppressed.
             let v = match feel::eval(t, &BTreeMap::new()) {
                 Ok(v) => v,
                 Err(e) if crate::feel::shared_budget_exhausted() => {
@@ -610,29 +609,71 @@ fn output_priorities(
             retained.charge(&v, 1, decision)?;
             list.push(v);
         }
-        values_total = values_total.saturating_add(list.len() as u64);
         all.push(list);
     }
-    // Two keys per comparison, each scanning every column's value list.
-    let work = values_total.saturating_mul(rules as u64).saturating_mul(2);
-    crate::feel::charge_shared_steps(work)
-        .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))?;
     Ok(all)
 }
 
-/// A comparable priority key for a rule's outputs: the index of each output value
-/// within its column's priority list (lower = higher priority; unknown = last).
-fn priority_key(per_output: &[Value], priorities: &[Vec<Value>]) -> Vec<usize> {
-    per_output
+/// The priority key of every matched rule, computed once: per output
+/// column, the index of the rule's value within that column's priority list
+/// (lower = higher priority; unknown = last).
+///
+/// Each comparison is structural, so before making it the work it can do —
+/// the smaller operand's node count, which bounds `values_equal`'s scan — is
+/// charged to the decision's shared step budget (#2608).
+fn priority_keys(
+    decision: &Decision,
+    matched: &[RuleMatch],
+    priorities: &[Vec<Value>],
+    fail: &impl Fn(String) -> EvaluationFailure,
+) -> Result<Vec<Vec<usize>>, EvaluationFailure> {
+    let charge = |n: u64| {
+        crate::feel::charge_shared_steps(n)
+            .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))
+    };
+    let sizes: Vec<Vec<u64>> = priorities
         .iter()
-        .enumerate()
-        .map(|(col, value)| {
-            priorities
-                .get(col)
-                .and_then(|list| list.iter().position(|v| values_equal(v, value)))
-                .unwrap_or(usize::MAX)
-        })
-        .collect()
+        .map(|list| list.iter().map(value_nodes).collect())
+        .collect();
+    let mut keys = Vec::with_capacity(matched.len());
+    for m in matched {
+        let mut key = Vec::with_capacity(m.per_output.len());
+        for (col, value) in m.per_output.iter().enumerate() {
+            let (Some(list), Some(list_sizes)) = (priorities.get(col), sizes.get(col)) else {
+                key.push(usize::MAX);
+                continue;
+            };
+            let own = value_nodes(value);
+            let work = list_sizes
+                .iter()
+                .fold(0u64, |acc, &s| acc.saturating_add(s.min(own)));
+            charge(work)?;
+            key.push(
+                list.iter()
+                    .position(|v| values_equal(v, value))
+                    .unwrap_or(usize::MAX),
+            );
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// The number of nodes in `v` (the value itself plus every nested list item
+/// and map entry): an upper bound on the steps one structural equality
+/// against it can take. Iterative, so a deep value cannot overflow the stack.
+fn value_nodes(v: &Value) -> u64 {
+    let mut count: u64 = 0;
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        count = count.saturating_add(1);
+        match cur {
+            Value::List(items) => stack.extend(items.iter()),
+            Value::Map(m) => stack.extend(m.values()),
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Evaluates whether a decision-table input entry (a DMN unary test) matches the
@@ -663,6 +704,10 @@ fn positive_list_matches(
     input: &Value,
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
+    // The split copies the whole raw entry, so refuse one that cannot fit in
+    // the shared source budget before copying it; the fragments are charged
+    // as they are lexed (#2608).
+    crate::feel::check_shared_source_headroom(list.len()).map_err(|e| e.0)?;
     for test in split_top_level_commas(list) {
         if subtest_matches(&test, input, ctx)? {
             return Ok(true);

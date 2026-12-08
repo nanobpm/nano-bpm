@@ -486,8 +486,13 @@ fn priority_rule_outputs_are_charged() {
 /// whole hit-policy pass and must be charged too.
 #[test]
 fn priority_output_value_lists_are_charged() {
-    let literal = format!("\"{}\"", "v".repeat(1_000_000));
-    let values: Vec<String> = (0..11).map(|_| literal.clone()).collect();
+    // Large values built from compact expressions: the source stays far under
+    // the source budget, so only retention charging can reject them.
+    let value = format!(
+        "string join(for i in 1..1000 return \"{}\")",
+        "v".repeat(200)
+    );
+    let values: Vec<String> = (0..60).map(|_| value.clone()).collect();
     let ov = format!(
         "<outputValues id=\"ov\"><text>{}</text></outputValues>",
         values.join(",")
@@ -501,7 +506,90 @@ fn priority_output_value_lists_are_charged() {
     let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
     let failure = result.failure.expect("priority lists must be charged");
     assert!(
-        failure.message.contains("retained bytes") || failure.message.contains("source bytes"),
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: a priority value whose evaluation hits a budget limit fails the
+/// decision even when the limit did not exhaust the shared counters — an
+/// oversized source (refused before it is charged) and an allocation-budget
+/// failure — instead of falling back to a null priority.
+#[test]
+fn priority_value_budget_failures_are_not_swallowed() {
+    let oversized = format!("\"{}\"", "v".repeat(10_000_001));
+    let allocation = format!(
+        "string join(for i in 1..2000 return \"{}\")",
+        "v".repeat(6_000)
+    );
+    for (name, value) in [("source", oversized), ("allocation", allocation)] {
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let ov = format!("<outputValues id=\"ov\"><text>{value}</text></outputValues>");
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(result.failure.is_some(), "{name}/{policy} was swallowed");
+        }
+    }
+}
+
+/// #2608: priority lookups compare values structurally, so a list priority
+/// value costs a scan of its items, not one step. Lists sharing a long prefix
+/// must be charged per node visited.
+#[test]
+fn structural_priority_comparisons_are_charged() {
+    let prefix: Vec<String> = (0..99).map(|_| "0".to_string()).collect();
+    let list = |last: usize| format!("[{},{last}]", prefix.join(","));
+    let values: Vec<String> = (1..=2000).map(list).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", &list(0))).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: structural comparisons must be charged"));
+        assert!(failure.message.contains("steps"), "{}", failure.message);
+    }
+}
+
+/// #2608: OUTPUT ORDER computes each rule's key once and sorts on them, so a
+/// small table still orders its matches by priority.
+#[test]
+fn output_order_sorts_by_priority() {
+    let rules = format!(
+        "{}{}{}",
+        rule("&gt; 1", "\"c\""),
+        rule("&gt; 1", "\"a\""),
+        rule("&gt; 1", "\"b\"")
+    );
+    let ov = "<outputValues id=\"ov\"><text>\"a\",\"b\",\"c\"</text></outputValues>";
+    let drg = parse_dmn(&single_input_table("OUTPUT ORDER", &rules, ov)).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    assert_eq!(
+        result.decision_output,
+        Value::List(vec![
+            Value::Str("a".into()),
+            Value::Str("b".into()),
+            Value::Str("c".into())
+        ])
+    );
+}
+
+/// #2608: a raw unary-test list is copied whole when split, so it must fit in
+/// the source budget even when its first fragment already matches.
+#[test]
+fn raw_unary_test_list_is_bounded_before_splitting() {
+    let entry = format!("10{}", ",1".repeat(5_000_001));
+    let drg = parse_dmn(&single_input_table("COLLECT", &rule(&entry, "1"), "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("raw entry must be bounded");
+    assert!(
+        failure.message.contains("source bytes"),
         "{}",
         failure.message
     );

@@ -112,6 +112,7 @@ impl Budget {
         let mut total: u64 = 1;
         while let Some((cur, depth)) = stack.pop() {
             if depth > MAX_VALUE_DEPTH {
+                self.exhausted = true;
                 return Err(value_too_deep());
             }
             let below = depth.saturating_add(1);
@@ -184,6 +185,7 @@ impl Budget {
         let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
         while let Some((cur, depth)) = stack.pop() {
             if depth > MAX_VALUE_DEPTH {
+                self.exhausted = true;
                 return Err(value_too_deep());
             }
             let below = depth.saturating_add(1);
@@ -350,7 +352,10 @@ pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
 /// pool. Called exactly once per expression, from `feel::lex` — never from
 /// the lexer, which re-checks the stripped source and would double-charge it.
 pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
-    check_source_len(src)?;
+    if let Err(e) = check_source_len(src) {
+        mark_shared_exhausted();
+        return Err(e);
+    }
     if !super::env::bounded() {
         return Ok(());
     }
@@ -365,6 +370,8 @@ pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
                 .saturating_add(u64::try_from(src.len()).unwrap_or(u64::MAX));
             s.set(Some(pool));
             if pool.source > MAX_EVAL_ELEMENTS {
+                pool.exhausted = true;
+                s.set(Some(pool));
                 return Err(FeelError(format!(
                     "the expressions of one evaluation exceeded the budget of \
                      {MAX_EVAL_ELEMENTS} source bytes"
@@ -384,6 +391,44 @@ struct SharedPool {
     steps: u64,
     /// Expression source bytes lexed so far.
     source: u64,
+    /// Sticky: set once any budget limit (steps, source bytes, allocation,
+    /// depth) fired inside the shared scope, so a caller that falls back on
+    /// ordinary evaluation errors can tell a budget failure apart even when
+    /// it did not exhaust the cumulative counters (#2608).
+    exhausted: bool,
+}
+
+/// Marks the installed shared budget (if any) as spent.
+fn mark_shared_exhausted() {
+    SHARED.with(|s| {
+        if let Some(mut pool) = s.get() {
+            pool.exhausted = true;
+            s.set(Some(pool));
+        }
+    });
+}
+
+/// Refuses a raw entry that would not fit in the shared source budget still
+/// available, *before* the caller copies or splits it. Charges nothing: the
+/// pieces are charged as they are lexed, so the entry is not counted twice
+/// (#2608).
+pub(crate) fn check_shared_source_headroom(len: usize) -> Result<(), FeelError> {
+    if !super::env::bounded() {
+        return Ok(());
+    }
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    let fits = SHARED.with(|s| match s.get() {
+        Some(pool) => pool.source.saturating_add(len) <= MAX_EVAL_ELEMENTS,
+        None => len <= MAX_EVAL_ELEMENTS,
+    });
+    if fits {
+        return Ok(());
+    }
+    mark_shared_exhausted();
+    Err(FeelError(format!(
+        "the expressions of one evaluation exceeded the budget of \
+         {MAX_EVAL_ELEMENTS} source bytes"
+    )))
 }
 
 thread_local! {
@@ -419,6 +464,8 @@ pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
             pool.steps = pool.steps.saturating_add(n);
             s.set(Some(pool));
             if pool.steps > MAX_EVAL_STEPS {
+                pool.exhausted = true;
+                s.set(Some(pool));
                 return Err(FeelError(format!(
                     "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
                 )));
@@ -434,8 +481,9 @@ pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
 /// propagate it instead of suppressing a budget error (#2608).
 pub(crate) fn shared_budget_exhausted() -> bool {
     SHARED.with(|s| {
-        s.get()
-            .is_some_and(|p| p.steps > MAX_EVAL_STEPS || p.source > MAX_EVAL_ELEMENTS)
+        s.get().is_some_and(|p| {
+            p.exhausted || p.steps > MAX_EVAL_STEPS || p.source > MAX_EVAL_ELEMENTS
+        })
     })
 }
 
@@ -455,9 +503,11 @@ pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, 
     ctx.budget.steps = pool.steps;
     let result = eval_node(node, &mut ctx);
     let steps = ctx.budget.steps;
+    let exhausted = ctx.budget.is_exhausted();
     SHARED.with(|s| {
         if let Some(mut cur) = s.get() {
             cur.steps = cur.steps.max(steps);
+            cur.exhausted |= exhausted;
             s.set(Some(cur));
         }
     });

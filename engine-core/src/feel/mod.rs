@@ -37,7 +37,8 @@ pub(crate) mod env;
 mod error;
 mod eval;
 pub(crate) use eval::{
-    charge_shared_steps, shared_budget_exhausted, with_shared_budget, MAX_EVAL_ELEMENTS,
+    charge_shared_steps, check_shared_source_headroom, shared_budget_exhausted, with_shared_budget,
+    MAX_EVAL_ELEMENTS,
 };
 mod lexer;
 mod parser;
