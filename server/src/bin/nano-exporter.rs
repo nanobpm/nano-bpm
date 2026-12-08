@@ -422,7 +422,8 @@ impl ElasticsearchTarget {
         }
         // ES returns 200 even when individual items error; surface the aggregate
         // `errors` flag so a mapping problem is retried rather than lost.
-        let parsed: Value = serde_json::from_str(&resp.text().await?)?;
+        let parsed: Value =
+            serde_json::from_str(&resp.text().await.map_err(reqwest::Error::without_url)?)?;
         if parsed.get("errors").and_then(Value::as_bool) == Some(true) {
             anyhow::bail!("elasticsearch _bulk reported item-level errors");
         }
