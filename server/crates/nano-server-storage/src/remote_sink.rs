@@ -246,8 +246,11 @@ struct AckState {
     next: u64,
     /// Lowest sequence number not yet acknowledged.
     floor: u64,
-    /// Acknowledged batches above `floor` (out-of-order acks), by sequence.
-    early: std::collections::BTreeMap<u64, usize>,
+    /// Acknowledged batches above `floor` (out-of-order acks), coalesced into
+    /// disjoint, non-adjacent ranges keyed by start: `start -> (end_exclusive,
+    /// events)`. Coalescing bounds the map by the number of *gaps* (batches
+    /// still unacknowledged), not by the number of acks behind a stalled batch.
+    early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
 }
@@ -280,14 +283,32 @@ impl AckTracker {
 
     fn acknowledge(&self, seq: u64, events: usize) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.early.insert(seq, events);
-        loop {
-            let floor = st.floor;
-            let Some(n) = st.early.remove(&floor) else {
-                break;
-            };
+        if seq >= st.floor {
+            let mut start = seq;
+            let mut end = seq.saturating_add(1);
+            let mut n = events;
+            // Merge with the range ending exactly at `seq`.
+            let prev = st
+                .early
+                .range(..seq)
+                .next_back()
+                .map(|(s, (e, c))| (*s, *e, *c));
+            if let Some((ps, _, pc)) = prev.filter(|(_, pe, _)| *pe == seq) {
+                st.early.remove(&ps);
+                start = ps;
+                n = n.saturating_add(pc);
+            }
+            // Merge with the range starting right after `seq`.
+            if let Some((ne, nc)) = st.early.remove(&end) {
+                end = ne;
+                n = n.saturating_add(nc);
+            }
+            st.early.insert(start, (end, n));
+        }
+        let floor = st.floor;
+        if let Some((end, n)) = st.early.remove(&floor) {
             st.uncommitted = st.uncommitted.saturating_add(n);
-            st.floor = st.floor.saturating_add(1);
+            st.floor = end;
         }
         if st.uncommitted == 0 {
             return;
@@ -924,6 +945,38 @@ mod tests {
         first.ack();
         assert_eq!(store.exported_position(), start + 3);
         assert_eq!(sink.unacked_batches(), 0);
+    }
+
+    #[test]
+    fn acks_behind_a_stalled_batch_coalesce_into_bounded_state() {
+        let committed = Arc::new(Mutex::new(0usize));
+        let c = committed.clone();
+        let tracker = AckTracker::new(move |n| {
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        let stalled = tracker.issue(1);
+        // Ack later batches in a scrambled order behind the stalled one.
+        let mut later: Vec<Ack> = (0..1000).map(|_| tracker.issue(2)).collect();
+        let mut odd = Vec::new();
+        let mut i = 0;
+        while let Some(a) = later.pop() {
+            if i % 2 == 0 {
+                a.ack();
+            } else {
+                odd.push(a);
+            }
+            i += 1;
+        }
+        for a in odd {
+            a.ack();
+        }
+        assert_eq!(tracker.state.lock().unwrap().early.len(), 1);
+        assert_eq!(*committed.lock().unwrap(), 0);
+        stalled.ack();
+        assert_eq!(*committed.lock().unwrap(), 2001);
+        assert_eq!(tracker.outstanding(), 0);
+        assert!(tracker.state.lock().unwrap().early.is_empty());
     }
 
     #[test]

@@ -35,7 +35,8 @@
 //!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
-//! * [`StdoutTarget`] — logs batch summaries; the default when no ES URL is set,
+//! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
+//!   durable); the default when no ES URL is set,
 //!   so the service runs standalone for smoke tests.
 
 use std::sync::Arc;
@@ -379,8 +380,11 @@ impl ElasticsearchTarget {
 }
 
 /// The ES `_bulk` body for an archive batch: one `index` action per record with
-/// a deterministic `_id` (`p<partition>-<instanceKey>`), so a redelivered batch
-/// overwrites rather than duplicates.
+/// a content-qualified `_id` (`p<partition>-<instanceKey>-<fnv64(record)>`).
+/// A redelivered identical record overwrites itself (idempotent), while a
+/// differing snapshot of the same instance (a terminal instance can still take
+/// variable updates between retries) gets its own immutable document, so a
+/// stale write completing late can never overwrite an acknowledged one.
 fn archive_bulk_body(partition: u64, records: &[Value]) -> anyhow::Result<String> {
     let mut body = String::with_capacity(records.len() * 256);
     for record in records {
@@ -388,13 +392,26 @@ fn archive_bulk_body(partition: u64, records: &[Value]) -> anyhow::Result<String
             .get("instanceKey")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow::anyhow!("archive record without instanceKey"))?;
-        let action = serde_json::json!({ "index": { "_id": format!("p{partition}-{key}") } });
+        let source = serde_json::to_string(record)?;
+        let digest = fnv1a64(source.as_bytes());
+        let action =
+            serde_json::json!({ "index": { "_id": format!("p{partition}-{key}-{digest:016x}") } });
         body.push_str(&action.to_string());
         body.push('\n');
-        body.push_str(&serde_json::to_string(record)?);
+        body.push_str(&source);
         body.push('\n');
     }
     Ok(body)
+}
+
+/// FNV-1a 64-bit: a stable (toolchain-independent) content digest for ids.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[async_trait::async_trait]
@@ -440,12 +457,15 @@ impl RemoteTarget for StdoutTarget {
         Ok(())
     }
 
+    /// The stdout target stores nothing, so it must never acknowledge an
+    /// archive batch: a 204 would let the node permanently evict history that
+    /// exists nowhere. Rejecting keeps eviction fail-closed.
     async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
-        tracing::info!(
-            "nano-exporter[stdout]: partition {partition} archived {} history record(s)",
+        anyhow::bail!(
+            "nano-exporter[stdout]: partition {partition}: refusing to archive {} history \
+             record(s) — the stdout target is not durable; set NANO_EXPORTER_ES_URL",
             records.len()
-        );
-        Ok(())
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -741,10 +761,35 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0]["index"]["_id"], "p3-11");
+        let id0 = lines[0]["index"]["_id"].as_str().unwrap().to_string();
+        assert!(id0.starts_with("p3-11-"), "{id0}");
         assert_eq!(lines[1]["instanceKey"], 11);
-        assert_eq!(lines[2]["index"]["_id"], "p3-12");
+        assert!(
+            lines[2]["index"]["_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("p3-12-")
+        );
         // Same batch again yields the same ids: a retry overwrites, never duplicates.
         assert_eq!(archive_bulk_body(3, &records).unwrap(), body);
+    }
+
+    #[test]
+    fn differing_snapshots_of_one_instance_never_share_an_archive_id() {
+        // An older snapshot completing after a newer one must not overwrite it.
+        let old = parse_archive_records(b"{\"format\":1,\"instanceKey\":11,\"v\":1}\n").unwrap();
+        let new = parse_archive_records(b"{\"format\":1,\"instanceKey\":11,\"v\":2}\n").unwrap();
+        let id = |r: &[Value]| {
+            let b = archive_bulk_body(3, r).unwrap();
+            let first: Value = serde_json::from_str(b.lines().next().unwrap()).unwrap();
+            first["index"]["_id"].as_str().unwrap().to_string()
+        };
+        assert_ne!(id(&old), id(&new));
+    }
+
+    #[tokio::test]
+    async fn stdout_target_never_acknowledges_an_archive() {
+        let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
+        assert!(StdoutTarget.write_archive(3, &records).await.is_err());
     }
 }
