@@ -239,6 +239,22 @@ export function movedPast(analyses, sha, keys) {
 }
 
 /**
+ * The tool/categories whose newest successful analysis of `sha` in `after`
+ * is absent from `before`: an analysis that completed in between, so alerts
+ * listed in between may not reflect it.
+ */
+export function analysesChanged(before, after, sha) {
+  // Identify an analysis by id, falling back to its category and time.
+  const identity = (a) => `${a.id ?? ""}|${analysisKey(a)}|${a.created_at}`;
+  const seen = new Set(before.map(identity));
+  const changed = new Set();
+  for (const a of after) {
+    if (a.commit_sha === sha && !a.error && !seen.has(identity(a))) changed.add(analysisKey(a));
+  }
+  return [...changed];
+}
+
+/**
  * Whether a failed `gh api` call is a GitHub outage (fails open) rather than
  * our own misconfiguration (fails closed). `res` is { status, message } as
  * returned by the gh helper: `status` is the HTTP status, or null when no
@@ -533,6 +549,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   const failedMessage = (failed) => `code scanning failed to analyse ${sha} (${failed.join("; ")}). Re-run the analysis, then re-run this release.`;
 
   let coverage;
+  let collected = [];
   for (;;) {
     const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors), overBudget);
     if (!res.ok) {
@@ -541,6 +558,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       if (seen.length) return fail(failedMessage(seen));
       return apiError(res, `listing analyses failed: ${res.message}`);
     }
+    collected = res.data;
     coverage = analysisCoverage(res.data, sha, ancestorShas);
     if (!coverage.hasAny) return { status: "missing", message: `no code scanning analyses for ${ref}.${tagHint}`, alerts: [] };
     if (coverage.failed.length) return fail(failedMessage(coverage.failed));
@@ -624,6 +642,12 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
       message = message ? `${message} ${text}` : text;
     }
+  }
+  // An analysis of the commit that completed between the wait and the recheck
+  // may have changed the alerts after they were listed: fail closed.
+  const changed = analysesChanged(collected, after.data, sha);
+  if (changed.length) {
+    return fail(`code scanning finished a new analysis of ${sha.slice(0, 12)} (${changed.join(", ")}) while its alerts were being read, so they may be stale. Re-run this release.`);
   }
   return { status: "ok", ...(message ? { message } : {}), alerts };
 }

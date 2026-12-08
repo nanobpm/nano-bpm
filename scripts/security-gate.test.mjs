@@ -321,6 +321,21 @@ describe("collectCodeScanning", () => {
     assert.equal(calls.filter((c) => c.includes("&page=1")).length, 3);
   });
 
+  it("fails closed when a new analysis of the commit lands while alerts are read", async () => {
+    // The rerun at minute 40 completes after the wait saw minute 30's analysis.
+    const { api } = fakeApi([done, [analysis(SHA, "js", 40), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /new analysis of a{12}.*js/);
+  });
+
+  it("fails closed when a new category analyses the commit while alerts are read, even with waiting disabled", async () => {
+    const { api } = fakeApi([done, [analysis(SHA, "rust", 40), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /new analysis.*rust/);
+  });
+
   it("pages back until it finds an older analysis of the commit", async () => {
     const filler = Array.from({ length: 150 }, (_, i) => analysis(NEXT, "js", 200 - i));
     const { api, calls } = fakeApi([[...filler, ...done]]);
