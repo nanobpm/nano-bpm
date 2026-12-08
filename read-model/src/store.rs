@@ -1002,16 +1002,20 @@ fn establish_correlation_gc_floor(archive: &Path, pending: &[i64]) -> rusqlite::
     {
         let mut stmt =
             tx.prepare("SELECT DISTINCT instance_key FROM correlated_message_subscriptions")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        let rows = rows
-            .collect::<rusqlite::Result<Vec<i64>>>()?
-            .into_iter()
-            .chain(pending.iter().copied());
-        for k in rows {
+        // Stream: only the per-partition maxima stay in memory, never the
+        // whole archived key set (#2291 review).
+        let mut fold = |k: i64| {
             let f = floors.entry(partition_of(k as Key)).or_insert(k);
             if k > *f {
                 *f = k;
             }
+        };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            fold(r.get::<_, i64>(0)?);
+        }
+        for &k in pending {
+            fold(k);
         }
     }
     for (p, f) in &floors {
@@ -1654,7 +1658,32 @@ fn copy_terminal_to_archive(
         return Ok(());
     }
     attach_archive(conn, archive)?;
-    let result = (|| -> rusqlite::Result<()> {
+    // One savepoint around the whole capture (#2291 review): the instance row
+    // and its dependent rows land in the archive atomically, so a failed
+    // dependent copy can never leave a parent row behind that the eviction
+    // gate ([`retain_archived_evictions`]) would mistake for a complete capture.
+    let result = conn
+        .execute_batch("SAVEPOINT terminal_copy")
+        .and_then(|()| {
+            let r = copy_terminal_rows(conn, keys);
+            match r {
+                Ok(()) => conn.execute_batch("RELEASE terminal_copy"),
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK TO terminal_copy; RELEASE terminal_copy");
+                    Err(e)
+                }
+            }
+        });
+    // Always detach, even on error, so a later attach does not fail with
+    // "database terminal_archive is already in use".
+    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    result
+}
+
+/// The row copies of [`copy_terminal_to_archive`]; the caller owns the
+/// enclosing savepoint and the archive attachment.
+fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+    {
         // Materialize the keys into a temp table rather than string-joining them
         // into a single inline `IN (...)` literal: a large catch-up/rebuild batch
         // can hold very many terminal keys, and an inline list would build an
@@ -1694,11 +1723,7 @@ fn copy_terminal_to_archive(
         }
         conn.execute_batch("DELETE FROM _terminal_copy")?;
         Ok(())
-    })();
-    // Always detach, even on error, so a later attach does not fail with
-    // "database terminal_archive is already in use".
-    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
-    result
+    }
 }
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
@@ -23542,6 +23567,35 @@ mod history_deletion_tests {
             assert_eq!(store.instances_provably_absent(&[10]).unwrap(), vec![false]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a capture whose dependent-table copy fails must leave no
+    /// parent row in the archive, for every dependent table, so the eviction
+    /// gate never treats a partial capture as complete.
+    #[test]
+    fn failed_dependent_copy_leaves_no_archived_instance_row() {
+        for (i, table) in super::TERMINAL_ARCHIVE_DEP_TABLES.iter().enumerate() {
+            let dir = history_del_dir(&format!("partial-capture-{i}"));
+            let path = dir.join("read-model.sqlite");
+            {
+                let store = ReadStore::open(Some(&path)).unwrap();
+                let archive = store.archive_path.clone().expect("file-backed archive");
+                store.export(&[&created(10, None)]).unwrap();
+                let a = rusqlite::Connection::open(&archive).unwrap();
+                a.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+                let conn = store.prune_connection().unwrap().unwrap();
+                assert!(super::copy_terminal_to_archive(&conn, &archive, &[10]).is_err());
+                let n: i64 = a
+                    .query_row(
+                        "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 0, "partial capture left a parent row ({table})");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1948 review: batch deletion's candidate set must include instances
