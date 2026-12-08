@@ -261,6 +261,129 @@ impl DirArchive {
     }
 }
 
+/// Request header naming the shard on `POST /archive` (same as `/ingest`).
+pub const PARTITION_HEADER: &str = "x-nano-partition";
+
+/// An archive target that ships each eviction batch to `nano-exporter`'s
+/// `POST /archive` endpoint (#2271) and is acknowledged only by a 2xx, which
+/// the exporter returns once its downstream target has accepted the batch. Any
+/// other outcome is an `Err`, so the read model rolls the eviction back and
+/// retries it on a later pass: nothing is deleted that nano-exporter has not
+/// acknowledged. Wrap it in a [`BoundedArchive`] (see [`BoundedArchive::exporter`]).
+///
+/// The body is the batch as NDJSON (one versioned archive record per line,
+/// exactly the lines a [`DirArchive`] segment holds), so both targets carry
+/// the same record format.
+pub struct ExporterArchive {
+    endpoint: String,
+    secret: Option<String>,
+    partition: u64,
+    timeout: std::time::Duration,
+    max_body: usize,
+    client: reqwest::Client,
+    rt: tokio::runtime::Runtime,
+}
+
+/// Default byte budget for one archive POST: well under nano-exporter's
+/// default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB), so a batch of large
+/// records is split instead of being rejected with 413 on every pass.
+pub const DEFAULT_EXPORTER_ARCHIVE_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Splits `lines` into NDJSON bodies of at most `budget` bytes each,
+/// preserving order. A single line larger than the budget goes alone.
+fn ndjson_chunks(lines: &[String], budget: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in lines {
+        let need = line.len().saturating_add(1);
+        if !cur.is_empty() && cur.len().saturating_add(need) > budget {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+impl ExporterArchive {
+    /// `endpoint` is the full archive URL (e.g. `https://exporter:9700/archive`);
+    /// `secret` is the shared `x-nano-exporter-secret`. Each POST is bounded by
+    /// `timeout`.
+    pub fn new(
+        endpoint: String,
+        secret: Option<String>,
+        partition: u64,
+        timeout: std::time::Duration,
+    ) -> io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // The client's connector needs a reactor in scope to build.
+        let client = {
+            let _guard = rt.enter();
+            crate::remote_sink::build_exporter_client().map_err(io::Error::other)?
+        };
+        Ok(Self {
+            endpoint,
+            secret,
+            partition,
+            timeout,
+            max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
+            client,
+            rt,
+        })
+    }
+
+    /// Overrides the per-POST byte budget (match nano-exporter's
+    /// `NANO_EXPORTER_MAX_BODY_BYTES` if it was lowered).
+    #[must_use]
+    pub fn with_max_body(mut self, max_body: usize) -> Self {
+        self.max_body = max_body.max(1);
+        self
+    }
+
+    /// Ships one eviction batch; `Ok` only once nano-exporter acknowledged
+    /// every chunk of it. The batch is split under the per-POST byte budget;
+    /// a failed chunk fails the whole batch, so the eviction rolls back and
+    /// the already-acked chunks are re-sent later (duplicates, never a loss:
+    /// archive ids are idempotent).
+    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+        for body in ndjson_chunks(lines, self.max_body) {
+            self.post(body)?;
+        }
+        Ok(())
+    }
+
+    fn post(&mut self, body: String) -> io::Result<()> {
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .timeout(self.timeout)
+            .header(PARTITION_HEADER, self.partition)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
+        if let Some(secret) = &self.secret {
+            req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
+        }
+        let status = self
+            .rt
+            // Built inside the runtime: the request timeout arms a tokio timer.
+            .block_on(async move { req.body(body).send().await })
+            // Strip the URL: it may carry query credentials, and callers log this error.
+            .map_err(|e| io::Error::other(e.without_url()))?
+            .status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "nano-exporter archive POST returned {status}; batch not acknowledged"
+            )))
+        }
+    }
+}
+
 /// Takes the exclusive, non-blocking writer lock for `partition` in `dir` and
 /// records this process's pid in it. Fails fast (naming the holder's pid, if
 /// it recorded one) when another process already archives this shard there.
@@ -302,6 +425,17 @@ impl BoundedArchive {
     ) -> io::Result<Self> {
         Self::spawn(
             Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
+            timeout,
+        )
+    }
+
+    /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target, #2271).
+    pub fn exporter(
+        mut archive: ExporterArchive,
+        timeout: std::time::Duration,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            Box::new(move |lines: &[String]| archive.append(lines)),
             timeout,
         )
     }
@@ -1268,5 +1402,129 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["file"], "history-p0-20261121-0001.ndjson.gz");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One-shot HTTP server answering `status_line`; returns the raw request.
+    fn one_shot_http(
+        status_line: &'static str,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let _ = sock.write_all(
+                format!("{status_line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            tx.send(String::from_utf8_lossy(&req).into_owned()).unwrap();
+        });
+        (addr, rx)
+    }
+
+    #[test]
+    fn exporter_archive_acks_on_2xx_with_ndjson_body_and_secret() {
+        let (addr, rx) = one_shot_http("HTTP/1.1 204 No Content");
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            Some("s3cret".into()),
+            7,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        a.append(&[
+            r#"{"instanceKey":1}"#.to_string(),
+            r#"{"instanceKey":2}"#.to_string(),
+        ])
+        .unwrap();
+        let req = rx.recv().unwrap();
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.starts_with("post /archive"), "{req}");
+        assert!(lower.contains("x-nano-partition: 7"), "{req}");
+        assert!(lower.contains("x-nano-exporter-secret: s3cret"), "{req}");
+        assert!(
+            req.ends_with("{\"instanceKey\":1}\n{\"instanceKey\":2}\n"),
+            "{req}"
+        );
+    }
+
+    #[test]
+    fn exporter_archive_non_2xx_is_not_an_ack() {
+        let (addr, _rx) = one_shot_http("HTTP/1.1 503 Service Unavailable");
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+    }
+
+    #[test]
+    fn exporter_archive_unreachable_is_not_an_ack() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut a = ExporterArchive::new(
+            format!("http://127.0.0.1:{port}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+    }
+
+    #[test]
+    fn ndjson_chunks_split_under_budget_preserving_order() {
+        let lines: Vec<String> = (0..5).map(|i| format!("{{\"k\":{i}}}")).collect();
+        // each line is 7 bytes + newline = 8
+        let chunks = ndjson_chunks(&lines, 16);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.len() <= 16));
+        assert_eq!(
+            chunks.concat(),
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>()
+        );
+        // oversized single line goes alone; empty input yields no POST
+        assert_eq!(ndjson_chunks(&lines[..2], 1).len(), 2);
+        assert!(ndjson_chunks(&[], 16).is_empty());
+    }
+
+    #[test]
+    fn exporter_archive_splits_a_batch_over_max_body_into_acked_posts() {
+        let (a1, r1) = one_shot_http("HTTP/1.1 204 No Content");
+        let lines = vec![
+            r#"{"instanceKey":1}"#.to_string(),
+            r#"{"instanceKey":2}"#.to_string(),
+        ];
+        // First POST goes to a server that acks; with a budget fitting one
+        // line, the second POST needs another ack and the server is gone, so
+        // the batch as a whole is NOT acknowledged.
+        let mut a = ExporterArchive::new(
+            format!("http://{a1}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_max_body(20);
+        assert!(a.append(&lines).is_err());
+        let req = r1.recv().unwrap();
+        assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
     }
 }

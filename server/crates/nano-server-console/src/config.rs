@@ -237,6 +237,20 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Bound on one history archive write (#2304). A write that hangs past it is rolled back (nothing is deleted), eviction pauses until the target responds, and WAL reclamation continues.",
     ),
     (
+        "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+        "Exporter & read model",
+        "History archive endpoint",
+        "(unset)",
+        "nano-exporter `POST /archive` URL that evicted history is archived to (#2271), authenticated with NANOBPMN_EXPORTER_SECRET. A batch is deleted only once nano-exporter acknowledges it. If an archive directory is also set, the directory wins.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES",
+        "Exporter & read model",
+        "History archive max POST body (bytes)",
+        "8388608 (8 MiB)",
+        "Largest archive POST sent to nano-exporter. Must not exceed nano-exporter's NANO_EXPORTER_MAX_BODY_BYTES, or every chunk is rejected with 413.",
+    ),
+    (
         "NANOBPMN_HISTORY_RETENTION_MB",
         "Exporter & read model",
         "History retention budget (MB)",
