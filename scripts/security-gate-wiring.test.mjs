@@ -57,6 +57,21 @@ test('a status-function `if:` must require the gate result explicitly', () => {
     violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', "${{ !cancelled() && needs.security-gate.result == 'success' }}"))),
     [],
   );
+  assert.deepEqual(
+    violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', "${{ always() && (needs.security-gate.result == 'success') && (needs.build.result == 'success' || needs.build.result == 'skipped') }}"))),
+    [],
+  );
+  // Gate success must be a mandatory conjunct: OR branches, negation and a
+  // comparison nested inside an OR all let the job run after the gate fails.
+  for (const cond of [
+    "${{ !cancelled() || needs.security-gate.result == 'success' }}",
+    "${{ always() && (needs.security-gate.result == 'success' || needs.build.result == 'success') }}",
+    "${{ always() && !(needs.security-gate.result == 'success') }}",
+    "${{ always() && needs.security-gate.result != 'success' }}",
+    "${{ (always() && needs.security-gate.result == 'success') || failure() }}",
+  ]) {
+    assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', cond))).length, 1, cond);
+  }
 });
 
 test('the gate call must pass mode, overrides, key, permissions and the main ref for tags', () => {

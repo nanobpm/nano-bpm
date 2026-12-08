@@ -36,6 +36,56 @@ export function ancestors(jobs, id, seen = new Set()) {
   return seen;
 }
 
+/** Strip `${{ }}` and any parentheses that enclose the whole expression. */
+function unwrap(expr) {
+  let e = expr.trim().replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
+  for (;;) {
+    if (!e.startsWith('(') || !e.endsWith(')')) return e;
+    let depth = 0;
+    for (let i = 0; i < e.length; i += 1) {
+      if (e[i] === '(') depth += 1;
+      else if (e[i] === ')') depth -= 1;
+      if (depth === 0 && i < e.length - 1) return e;
+    }
+    e = e.slice(1, -1).trim();
+  }
+}
+
+/** Split `expr` on a top-level operator (outside parentheses and quotes). */
+function splitTop(expr, op) {
+  const parts = [];
+  let depth = 0;
+  let quote = false;
+  let start = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const c = expr[i];
+    if (c === "'") quote = !quote;
+    if (quote) continue;
+    if (c === '(') depth += 1;
+    else if (c === ')') depth -= 1;
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      parts.push(expr.slice(start, i));
+      start = i + op.length;
+      i += op.length - 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+/**
+ * True only when `needs.<gate>.result == 'success'` is a mandatory top-level
+ * conjunct of `cond`, so no execution path (an `||` branch, a negation) can
+ * run the job without the gate having succeeded. Fails closed: any other
+ * shape, including a top-level `||`, is rejected.
+ */
+export function requiresSuccess(cond, gate) {
+  const e = unwrap(cond);
+  if (splitTop(e, '||').length > 1) return false;
+  const want = new RegExp(`^needs\\.${gate}\\.result\\s*==\\s*'success'$|^'success'\\s*==\\s*needs\\.${gate}\\.result$`);
+  return splitTop(e, '&&').some((c) => want.test(unwrap(c)));
+}
+
 /** Violations of the gate call itself. */
 export function gateCallViolations(doc, id, job) {
   const why = [];
@@ -71,7 +121,7 @@ export function violations(file, text) {
     const cond = String(jobs[job.id]?.if ?? '');
     if (STATUS_FN.test(cond)) {
       const direct = asList(jobs[job.id]?.needs).filter((d) => gates.has(d));
-      const required = direct.some((g) => new RegExp(`needs\\.${g}\\.result\\s*==\\s*'success'`).test(cond));
+      const required = direct.some((g) => requiresSuccess(cond, g));
       if (!required) why.push(`${key} uses a status function in \`if:\` so it must list the gate in \`needs\` and require needs.<gate>.result == 'success'`);
     }
   }

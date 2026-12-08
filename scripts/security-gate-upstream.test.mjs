@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ISSUE_TITLE, MARKER, MAX_BODY, issueBody, plan, readPin } from './security-gate-drift.mjs';
+import { ISSUE_TITLE, MARKER, MAX_BODY, fileDrift, isNotFound, issueBody, plan, readPin } from './security-gate-drift.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pin = readPin();
@@ -71,4 +71,19 @@ test('drift issue plan: one issue, created, updated, left alone or closed', () =
   assert.deepEqual(plan({ number: 7, body: 'a' }, 'b'), { action: 'update', number: 7 });
   assert.deepEqual(plan({ number: 7, body: 'b' }, 'b'), { action: 'none', number: 7 });
   assert.deepEqual(plan({ number: 7, body: 'a' }, null), { action: 'close', number: 7 });
+});
+
+test('drift: a file deleted or renamed upstream is reported, not fatal; other errors still throw', () => {
+  const f = { upstream: 'a.mjs', local: 'b.mjs' };
+  const diff = (a, b, label) => `${label}:${a}->${b}`;
+  assert.equal(fileDrift(f, 'x', 'x', diff), null);
+  assert.equal(fileDrift(f, 'x', 'y', diff).diff, 'a.mjs:x->y');
+  const gone = fileDrift(f, 'x', null, diff);
+  assert.equal(gone.deleted, true);
+  assert.match(gone.diff, /deleted or renamed upstream\):x->$/);
+  assert.throws(() => fileDrift(f, null, 'y', diff), /pinned commit/);
+  assert.equal(isNotFound({ status: 1, stderr: 'gh: Not Found (HTTP 404)' }), true);
+  for (const r of [{ status: 1, stderr: 'gh: Bad credentials (HTTP 401)' }, { status: 1, stderr: 'dial tcp: timeout' }, { status: 0, stdout: 'HTTP 404' }]) {
+    assert.equal(isNotFound(r), false);
+  }
 });

@@ -448,6 +448,15 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
+  for (const status of [401, 403, 404, 422]) {
+    it(`fails closed when the freshness recheck returns ${status}`, async () => {
+      const { api } = fakeApi([done, { ok: false, status, message: "forbidden" }]);
+      const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+      assert.equal(r.status, "error");
+      assert.notEqual(r.infra, true);
+    });
+  }
+
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });

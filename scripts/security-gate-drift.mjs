@@ -69,8 +69,30 @@ function gh(args, input) {
   return r.stdout;
 }
 
+/** True when a failed `gh api` run reports HTTP 404 (and nothing else). */
+export function isNotFound(r) {
+  return r.status !== 0 && /\bHTTP 404\b/.test(`${r.stderr ?? ''}${r.stdout ?? ''}`);
+}
+
+/** File contents at `ref`, or null when the path does not exist there (404). Other errors throw. */
 function fileAt(repo, path, ref) {
-  return gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${path}?ref=${ref}`]);
+  const args = ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${path}?ref=${ref}`];
+  const r = run('gh', args);
+  if (r.status === 0) return r.stdout;
+  if (isNotFound(r)) return null;
+  throw new Error(`gh ${args.join(' ')} failed: ${r.stderr}`);
+}
+
+/**
+ * The drift entry for one tracked file, or null when unchanged. A file
+ * missing at the upstream head was deleted or renamed: report it with a
+ * diff against empty. A file missing at the pin means the pin is wrong.
+ */
+export function fileDrift(f, pinned, latest, diff) {
+  if (pinned === null) throw new Error(`${f.upstream} does not exist at the pinned commit`);
+  if (pinned === latest) return null;
+  if (latest === null) return { ...f, deleted: true, diff: diff(pinned, '', `${f.upstream} (deleted or renamed upstream)`) };
+  return { ...f, diff: diff(pinned, latest, f.upstream) };
 }
 
 function unifiedDiff(a, b, label) {
@@ -89,9 +111,8 @@ async function main() {
   const headSha = gh(['api', `repos/${pin.repo}/commits/${pin.branch}`, '--jq', '.sha']).trim();
   const changed = [];
   for (const f of pin.files) {
-    const pinned = fileAt(pin.repo, f.upstream, pin.commit);
-    const latest = fileAt(pin.repo, f.upstream, headSha);
-    if (pinned !== latest) changed.push({ ...f, diff: unifiedDiff(pinned, latest, f.upstream) });
+    const d = fileDrift(f, fileAt(pin.repo, f.upstream, pin.commit), fileAt(pin.repo, f.upstream, headSha), unifiedDiff);
+    if (d) changed.push(d);
   }
   const body = issueBody(pin, headSha, changed);
   const open = JSON.parse(gh(['issue', 'list', '-R', repo, '--state', 'open', '--search', `"${ISSUE_TITLE}" in:title`, '--json', 'number,title,body']))

@@ -552,6 +552,9 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
     const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
     if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+    // Only an outage fails open; a permission or validation error
+    // (401/403/404/422) is a misconfiguration and fails closed.
+    if (!isOutage(after)) return apiError(after, `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed: ${after.message}`);
     // Keep the alerts already read: they still block. Only the freshness
     // check fails open.
     const note = `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed (${after.message}), so freshness was not verified.`;
