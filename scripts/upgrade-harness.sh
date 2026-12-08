@@ -91,12 +91,22 @@ check_straddle() {
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
+# Whether REF's FEATURES_SRC names FEATURE. Never `git show | grep -q` here:
+# under `pipefail`, grep -q exits on the first match, git show dies of SIGPIPE,
+# and the pipeline "fails" -- so a ref CARRYING the feature read as lacking it
+# and became the old build (#2669). Capture the blob first instead.
+ref_has_feature() {
+  local ref="$1" feature="$2" src
+  src=$(git -C "$ROOT" show "$ref:$FEATURES_SRC" 2>/dev/null) || return 1
+  [[ "$src" == *"\"$feature\""* ]]
+}
+
 cmd_old_ref() {
   local feature="$1" tag
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$tag:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$tag" "$feature"; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
       local boundary rc=0
@@ -150,7 +160,7 @@ unreleased_old_ref() {
   git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
   for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
     git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$commit:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$commit" "$feature"; then
       version=$(ref_version "$commit") || return 1
       rc=0
       check_straddle "$version" >/dev/null || rc=$?

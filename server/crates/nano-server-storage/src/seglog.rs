@@ -7166,6 +7166,7 @@ mod tests {
             recovery.first_index,
             &surviving,
             Some(engine.engine_state()),
+            TailRoute::Local,
         )
         .expect("catch-up succeeds");
         assert_eq!(
@@ -7191,7 +7192,7 @@ mod tests {
         store.establish_correlation_gc_floor().expect("floor");
         store.advance_exported(500).expect("advance");
         // Ahead of the (empty) surviving tail above floor 100, no snapshot.
-        catch_up_shard(&store, 100, &[], None).expect("rebuild");
+        catch_up_shard(&store, 100, &[], None, TailRoute::Local).expect("rebuild");
         assert!(
             !store.correlation_gc_enabled().expect("read gc state"),
             "an incomplete rebuild must disable the correlation GC"
@@ -7202,7 +7203,7 @@ mod tests {
         let full = ReadStore::open(Some(&dir0.join("read-model.sqlite"))).expect("open");
         full.establish_correlation_gc_floor().expect("floor");
         full.advance_exported(5).expect("advance");
-        catch_up_shard(&full, 0, &[], None).expect("rebuild");
+        catch_up_shard(&full, 0, &[], None, TailRoute::Local).expect("rebuild");
         assert!(full.correlation_gc_enabled().expect("read gc state"));
 
         let _ = fs::remove_dir_all(&dir);
