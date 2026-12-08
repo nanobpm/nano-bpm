@@ -1,0 +1,471 @@
+//! `/cluster` link visibility and handshake admission (issue #2454).
+//!
+//! * **Visibility.** Every completed peer TLS handshake is logged with the
+//!   signature scheme the peer authenticated with and the key-exchange group,
+//!   and counted per `(direction, scheme, group)` for
+//!   [`prometheus_text`]. In TLS 1.3 a key's scheme is fixed by its type
+//!   (ML-DSA-65 → `ML_DSA_65`, P-384 → `ECDSA_NISTP384_SHA384`), so it is read
+//!   from the peer's certificate.
+//! * **Admission.** Before a handshake can make this node sign anything, the
+//!   source address must be a configured peer (when a peer list is known) and
+//!   within a per-address handshake rate ([`kernel::admit_handshake`]). A
+//!   host that is not a peer gets no handshake at all, so it cannot collect
+//!   signatures for a side-channel attack (ePrint 2026/472).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::cluster_ca;
+use crate::cluster_tls_kernel as kernel;
+
+/// Which side of a link this node was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LinkDirection {
+    /// This node accepted the connection.
+    Inbound,
+    /// This node dialled the peer.
+    Outbound,
+}
+
+impl LinkDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
+}
+
+/// The negotiated security of one link.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkSecurity {
+    /// The signature scheme the peer authenticated with (`ML_DSA_65`,
+    /// `ECDSA_NISTP384_SHA384`, or `unknown`).
+    pub peer_signature: String,
+    /// The key-exchange group (`X25519MLKEM768`, …, or `unknown`).
+    pub key_exchange: String,
+}
+
+/// Process-wide `/cluster` TLS counters.
+#[derive(Debug, Default)]
+pub struct LinkStats {
+    links: Mutex<BTreeMap<(LinkDirection, LinkSecurity), u64>>,
+    /// Leaves retired at the signature cap.
+    pub leaf_cap_rotations: AtomicU64,
+    /// Connections refused before the handshake: source not a peer.
+    pub refused_non_peer: AtomicU64,
+    /// Connections refused before the handshake: handshake rate exceeded.
+    pub refused_rate_limited: AtomicU64,
+}
+
+/// The process-wide [`LinkStats`].
+pub fn link_stats() -> &'static LinkStats {
+    static STATS: OnceLock<LinkStats> = OnceLock::new();
+    STATS.get_or_init(LinkStats::default)
+}
+
+/// Reads the negotiated security of a finished handshake.
+pub fn describe(conn: &rustls::CommonState) -> LinkSecurity {
+    let key_exchange = conn
+        .negotiated_key_exchange_group()
+        .map(|g| format!("{:?}", g.name()))
+        .unwrap_or_else(|| "unknown".into());
+    let peer_signature = conn
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(|leaf| cluster_ca::cert_sig_alg(leaf).ok().flatten())
+        .map(|alg| format!("{:?}", cluster_ca::sig_alg_scheme(alg)))
+        .unwrap_or_else(|| "unknown".into());
+    LinkSecurity {
+        peer_signature,
+        key_exchange,
+    }
+}
+
+/// Logs and counts one established `/cluster` link.
+pub fn record_link(
+    direction: LinkDirection,
+    conn: &rustls::CommonState,
+    peer: &str,
+) -> LinkSecurity {
+    let sec = describe(conn);
+    tracing::info!(
+        direction = direction.as_str(),
+        peer,
+        peer_signature = %sec.peer_signature,
+        key_exchange = %sec.key_exchange,
+        "cluster TLS link established"
+    );
+    let mut links = link_stats()
+        .links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let n = links.entry((direction, sec.clone())).or_insert(0);
+    *n = n.saturating_add(1);
+    sec
+}
+
+/// Prometheus exposition of the `/cluster` TLS counters.
+pub fn prometheus_text() -> String {
+    let stats = link_stats();
+    let mut out = String::from(
+        "# HELP nanobpm_cluster_tls_links_total Established /cluster TLS links by peer signature scheme and key-exchange group.\n\
+         # TYPE nanobpm_cluster_tls_links_total counter\n",
+    );
+    let links = stats.links.lock().unwrap_or_else(|e| e.into_inner());
+    for ((dir, sec), n) in links.iter() {
+        out.push_str(&format!(
+            "nanobpm_cluster_tls_links_total{{direction=\"{}\",peer_signature=\"{}\",key_exchange=\"{}\"}} {n}\n",
+            dir.as_str(),
+            sec.peer_signature,
+            sec.key_exchange
+        ));
+    }
+    drop(links);
+    out.push_str(&format!(
+        "# HELP nanobpm_cluster_tls_leaf_cap_rotations_total Auto-mode leaves retired at the per-key signature cap.\n\
+         # TYPE nanobpm_cluster_tls_leaf_cap_rotations_total counter\n\
+         nanobpm_cluster_tls_leaf_cap_rotations_total {}\n\
+         # HELP nanobpm_cluster_tls_refused_total /cluster connections refused before the TLS handshake.\n\
+         # TYPE nanobpm_cluster_tls_refused_total counter\n\
+         nanobpm_cluster_tls_refused_total{{reason=\"non_peer\"}} {}\n\
+         nanobpm_cluster_tls_refused_total{{reason=\"rate_limited\"}} {}\n",
+        stats.leaf_cap_rotations.load(Ordering::Relaxed),
+        stats.refused_non_peer.load(Ordering::Relaxed),
+        stats.refused_rate_limited.load(Ordering::Relaxed),
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Admission.
+// ---------------------------------------------------------------------------
+
+/// Turns the peer-address filter off (`off`); on by default when peers are
+/// configured.
+pub const PEER_FILTER_ENV: &str = "NANOBPMN_CLUSTER_PEER_FILTER";
+/// Extra source IPs allowed on the internal listener (comma separated), e.g.
+/// a standalone console or a load balancer health check.
+pub const ALLOWED_SOURCES_ENV: &str = "NANOBPMN_CLUSTER_ALLOWED_SOURCES";
+/// Overrides the per-source handshake rate: `<per-second>/<burst>`, e.g.
+/// `20/100`.
+pub const HANDSHAKE_RATE_ENV: &str = "NANOBPMN_CLUSTER_HANDSHAKE_RATE";
+/// Default sustained handshakes per second per source address. Peers make a
+/// handful per reconnect or console probe; a side-channel attack needs many
+/// thousands of signatures.
+pub const DEFAULT_HANDSHAKE_RATE: u64 = 20;
+/// Default handshake burst per source address.
+pub const DEFAULT_HANDSHAKE_BURST: u64 = 100;
+/// How long resolved peer host names are trusted before an unknown source
+/// triggers a re-resolve.
+const RESOLVE_TTL: Duration = Duration::from_secs(10);
+/// Bound on tracked source addresses; idle (full) buckets are pruned past it.
+const MAX_TRACKED_SOURCES: usize = 4096;
+
+/// Why a connection was refused before its handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The source is not a configured peer.
+    NonPeer,
+    /// The source exceeded its handshake rate.
+    RateLimited,
+}
+
+#[derive(Debug)]
+struct PeerSet {
+    hosts: Vec<(String, u16)>,
+    extra: Vec<IpAddr>,
+    resolved: RwLock<(Vec<IpAddr>, Option<Instant>)>,
+}
+
+/// The handshake admission gate for the internal (`/cluster`) listener.
+#[derive(Debug)]
+pub struct Admission {
+    peers: Option<PeerSet>,
+    rate: u64,
+    burst: u64,
+    buckets: Mutex<HashMap<IpAddr, (u64, Instant)>>,
+    warned: Mutex<std::collections::HashSet<IpAddr>>,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self::rate_limit_only(DEFAULT_HANDSHAKE_RATE, DEFAULT_HANDSHAKE_BURST)
+    }
+}
+
+/// Bound on non-peer sources warned about individually.
+const MAX_WARNED_SOURCES: usize = 1024;
+
+static INSTALLED: OnceLock<Arc<Admission>> = OnceLock::new();
+
+/// Installs the process-wide admission gate (once, at boot).
+pub fn install_admission(admission: Admission) -> bool {
+    INSTALLED.set(Arc::new(admission)).is_ok()
+}
+
+impl Admission {
+    /// The installed gate, or a rate-limit-only default.
+    pub fn effective() -> Arc<Self> {
+        Arc::clone(INSTALLED.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    /// Rate limiting only: every source address may handshake.
+    pub fn rate_limit_only(rate: u64, burst: u64) -> Self {
+        Self {
+            peers: None,
+            rate,
+            burst,
+            buckets: Mutex::new(HashMap::new()),
+            warned: Mutex::new(Default::default()),
+        }
+    }
+
+    /// Only the hosts of `peer_urls` (resolved, re-resolved on a miss) and
+    /// `extra` may handshake, each within the rate limit.
+    pub fn peers_only(peer_urls: &[String], extra: Vec<IpAddr>, rate: u64, burst: u64) -> Self {
+        let hosts = peer_urls
+            .iter()
+            .filter_map(|u| host_port(u))
+            .collect::<Vec<_>>();
+        Self {
+            peers: Some(PeerSet {
+                hosts,
+                extra,
+                resolved: RwLock::new((Vec::new(), None)),
+            }),
+            rate,
+            burst,
+            buckets: Mutex::new(HashMap::new()),
+            warned: Mutex::new(Default::default()),
+        }
+    }
+
+    /// The gate for a node whose topology lists `peer_urls`, configured by
+    /// [`PEER_FILTER_ENV`] and [`ALLOWED_SOURCES_ENV`] through `lookup`.
+    pub fn from_lookup(
+        peer_urls: &[String],
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let filter = lookup(PEER_FILTER_ENV)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty());
+        let on = match filter.as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(format!("{PEER_FILTER_ENV} must be `on` or `off`")),
+        };
+        let mut extra = Vec::new();
+        for item in lookup(ALLOWED_SOURCES_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra.push(
+                item.parse::<IpAddr>()
+                    .map_err(|_| format!("{ALLOWED_SOURCES_ENV}: `{item}` is not an IP address"))?,
+            );
+        }
+        let (rate, burst) = match lookup(HANDSHAKE_RATE_ENV).filter(|v| !v.trim().is_empty()) {
+            None => (DEFAULT_HANDSHAKE_RATE, DEFAULT_HANDSHAKE_BURST),
+            Some(v) => v
+                .trim()
+                .split_once('/')
+                .and_then(|(r, b)| Some((r.trim().parse().ok()?, b.trim().parse().ok()?)))
+                .filter(|(r, b): &(u64, u64)| *r >= 1 && *b >= 1)
+                .ok_or_else(|| {
+                    format!("{HANDSHAKE_RATE_ENV} must be `<per-second>/<burst>`, both >= 1")
+                })?,
+        };
+        if on && !peer_urls.is_empty() {
+            Ok(Self::peers_only(peer_urls, extra, rate, burst))
+        } else {
+            Ok(Self::rate_limit_only(rate, burst))
+        }
+    }
+
+    /// Decides whether `source` may start a TLS handshake. Counts refusals.
+    pub async fn admit(&self, source: IpAddr) -> Result<(), Refusal> {
+        let source = canonical(source);
+        if let Some(peers) = &self.peers
+            && !peers.contains(source).await
+        {
+            link_stats().refused_non_peer.fetch_add(1, Ordering::Relaxed);
+            let first = {
+                let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+                warned.len() < MAX_WARNED_SOURCES && warned.insert(source)
+            };
+            if first {
+                tracing::warn!(
+                    %source,
+                    "cluster TLS: refused a connection from an address that is not a configured peer, before the handshake. If it is a standalone console or a health check, add it to {ALLOWED_SOURCES_ENV}"
+                );
+            }
+            return Err(Refusal::NonPeer);
+        }
+        if !self.take_token(source, Instant::now()) {
+            link_stats()
+                .refused_rate_limited
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(%source, "cluster TLS: handshake rate exceeded");
+            return Err(Refusal::RateLimited);
+        }
+        Ok(())
+    }
+
+    fn take_token(&self, source: IpAddr, now: Instant) -> bool {
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let full = self.burst.saturating_mul(1000);
+        if buckets.len() >= MAX_TRACKED_SOURCES && !buckets.contains_key(&source) {
+            let (rate, burst) = (self.rate, self.burst);
+            buckets.retain(|_, (tokens, at)| {
+                let elapsed = now.saturating_duration_since(*at).as_millis();
+                let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
+                kernel::admit_handshake(*tokens, elapsed, rate, burst).1 < full
+            });
+        }
+        let (tokens, at) = buckets.get(&source).copied().unwrap_or((full, now));
+        let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+        let (admit, after) = kernel::admit_handshake(tokens, elapsed, self.rate, self.burst);
+        buckets.insert(source, (after, now));
+        admit
+    }
+}
+
+impl PeerSet {
+    async fn contains(&self, ip: IpAddr) -> bool {
+        if self.extra.contains(&ip) {
+            return true;
+        }
+        let (fresh, known) = {
+            let r = self.resolved.read().unwrap_or_else(|e| e.into_inner());
+            (
+                r.1.is_some_and(|at| at.elapsed() < RESOLVE_TTL),
+                r.0.contains(&ip),
+            )
+        };
+        if known {
+            return true;
+        }
+        if fresh {
+            return false;
+        }
+        let mut ips = Vec::new();
+        for (host, port) in &self.hosts {
+            if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), *port)).await {
+                ips.extend(addrs.map(|a| canonical(a.ip())));
+            }
+        }
+        let hit = ips.contains(&ip);
+        *self.resolved.write().unwrap_or_else(|e| e.into_inner()) = (ips, Some(Instant::now()));
+        hit
+    }
+}
+
+/// IPv4-mapped IPv6 sources compare as IPv4.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// `(host, port)` of a peer base URL (`http://h:p`, `https://[::1]:p`, …).
+fn host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let default = if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        443
+    } else {
+        80
+    };
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, tail) = v6.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .map_or(Some(default), |p| p.parse().ok())?;
+        return Some((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None => Some((authority.to_string(), default)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(
+            host_port("http://10.0.0.1:8080"),
+            Some(("10.0.0.1".into(), 8080))
+        );
+        assert_eq!(
+            host_port("https://node-a.example/x"),
+            Some(("node-a.example".into(), 443))
+        );
+        assert_eq!(host_port("http://[::1]:9"), Some(("::1".into(), 9)));
+        assert_eq!(host_port("nonsense"), None);
+    }
+
+    #[tokio::test]
+    async fn non_peer_is_refused_and_peer_admitted() {
+        let gate = Admission::peers_only(
+            &["http://10.9.9.9:8080".to_string()],
+            vec!["192.0.2.7".parse().unwrap()],
+            100,
+            100,
+        );
+        assert_eq!(
+            gate.admit("127.0.0.1".parse().unwrap()).await,
+            Err(Refusal::NonPeer)
+        );
+        assert_eq!(gate.admit("10.9.9.9".parse().unwrap()).await, Ok(()));
+        assert_eq!(
+            gate.admit("::ffff:10.9.9.9".parse().unwrap()).await,
+            Ok(())
+        );
+        assert_eq!(gate.admit("192.0.2.7".parse().unwrap()).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn per_source_rate_limit() {
+        let gate = Admission::rate_limit_only(1, 3);
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        for _ in 0..3 {
+            assert_eq!(gate.admit(a).await, Ok(()));
+        }
+        assert_eq!(gate.admit(a).await, Err(Refusal::RateLimited));
+        // Another source has its own bucket.
+        assert_eq!(gate.admit(b).await, Ok(()));
+    }
+
+    #[test]
+    fn env_configuration() {
+        let peers = vec!["http://10.0.0.1:8080".to_string()];
+        let none = |_: &str| None;
+        assert!(Admission::from_lookup(&peers, none).unwrap().peers.is_some());
+        let off = |n: &str| (n == PEER_FILTER_ENV).then(|| "off".to_string());
+        assert!(Admission::from_lookup(&peers, off).unwrap().peers.is_none());
+        assert!(Admission::from_lookup(&[], none).unwrap().peers.is_none());
+        let bad = |n: &str| (n == ALLOWED_SOURCES_ENV).then(|| "nope".to_string());
+        assert!(Admission::from_lookup(&peers, bad).is_err());
+        let bad = |n: &str| (n == PEER_FILTER_ENV).then(|| "maybe".to_string());
+        assert!(Admission::from_lookup(&peers, bad).is_err());
+        let rate = |n: &str| (n == HANDSHAKE_RATE_ENV).then(|| "3/7".to_string());
+        let gate = Admission::from_lookup(&peers, rate).unwrap();
+        assert_eq!((gate.rate, gate.burst), (3, 7));
+        for bad in ["3", "0/7", "3/0", "x/y"] {
+            let l = |n: &str| (n == HANDSHAKE_RATE_ENV).then(|| bad.to_string());
+            assert!(Admission::from_lookup(&peers, l).is_err(), "{bad}");
+        }
+    }
+}

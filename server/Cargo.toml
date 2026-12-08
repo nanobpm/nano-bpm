@@ -148,7 +148,7 @@ nanobpmn-engine-wasm = { path = "../engine-wasm", features = ["read-model"] }
 # Security provider epic (#2533) test support: secret-free log assertions, test
 # certificates for cluster mTLS, JWT minting for the in-process mock IdP.
 tracing-test = "0.2"
-rcgen = "0.13"
+rcgen = "0.14"
 jsonwebtoken = "9.3"
 tempfile = "3"
 

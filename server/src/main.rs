@@ -35771,6 +35771,11 @@ async fn metrics_body(server: &ServerImpl) -> String {
         );
     }
 
+    // `/cluster` TLS link security (#2454): negotiated signature scheme and
+    // key-exchange group per link, leaf signature-cap rotations, and
+    // connections refused before the handshake.
+    body.push_str(&nano_server_net::cluster_link::prometheus_text());
+
     // Scrape-computed active-instance COUNT. Deliberately not an always-on gauge
     // (kept out of the hot path); computed here so a scrape reports the true
     // count rather than the created−completed backlog proxy.

@@ -2208,7 +2208,8 @@ pub async fn connect_cluster_ws(
     ),
     tokio_tungstenite::tungstenite::Error,
 > {
-    tokio_tungstenite::connect_async_tls_with_config(
+    let peer = request.uri().to_string();
+    let connected = tokio_tungstenite::connect_async_tls_with_config(
         request,
         Some(
             tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2220,7 +2221,17 @@ pub async fn connect_cluster_ws(
         true,
         Some(connector),
     )
-    .await
+    .await?;
+    // Log and count the negotiated signature scheme and key-exchange group
+    // of every TLS peer link (#2454).
+    if let tokio_tungstenite::MaybeTlsStream::Rustls(tls) = connected.0.get_ref() {
+        nano_server_net::cluster_link::record_link(
+            nano_server_net::cluster_link::LinkDirection::Outbound,
+            tls.get_ref().1,
+            &peer,
+        );
+    }
+    Ok(connected)
 }
 
 /// Maps a peer's HTTP base URL to its intra-cluster falcon WebSocket URL.
