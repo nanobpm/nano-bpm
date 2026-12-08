@@ -35,6 +35,7 @@ mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
 mod fanout;
+mod fanout_budget;
 mod flow_scope;
 pub(crate) mod gateway_route;
 mod incidents;
@@ -57,7 +58,6 @@ pub mod resource_deletion;
 mod setup;
 pub(crate) mod start_dispatch;
 mod start_message_guard;
-mod fanout_budget;
 mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
@@ -83,6 +83,7 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
+pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;
 use lifecycle::{gate_activated, opens_start_chain, RoutingFailure};
@@ -97,7 +98,6 @@ pub use memory::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
-pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
 

@@ -1,40 +1,102 @@
-# Bounding per-command fan-out (design draft, #2578)
+# Bounding per-command fan-out (#2578)
 
-Status: **draft — awaiting design decision** (https://github.com/nanobpm/nano-bpm/issues/2578)
+Status: **decided and implemented** (https://github.com/nanobpm/nano-bpm/issues/2578).
+The decisions are recorded at https://github.com/nanobpm/nano-bpm/pull/2647#issuecomment-7501441140.
 
 `MAX_ACTIVATIONS_PER_COMMAND` (`engine-core/src/engine/step_budget.rs`) is charged
-per call-tree root, so these commands do work proportional to partition state:
+per call-tree root. Before this change, the commands below did work in
+proportion to partition state, so a single command could stall a replica:
 
-| Command | Fan-out |
-|---|---|
-| `BroadcastSignal` | every matching signal subscription |
-| `TriggerTimers` | every due timer, each to quiescence |
-| `ExpireJobs` / `ExpireJobsByDurability` | every expired lock |
-| `CancelInstance` | every job/timer/subscription of the instance tree |
-| `ActivateJobs` / `ActivateJobsByKey` | `max_jobs` / `job_keys` uncapped |
+| Command | Fan-out | Bounding |
+|---|---|---|
+| `TriggerTimers` | every due timer | truncate |
+| `ExpireJobs` / `ExpireJobsByDurability` | every expired lock | truncate |
+| `ActivateJobs` / `ActivateJobsByKey` | `max_jobs` / `job_keys` | truncate |
+| `BroadcastSignal` | every matching signal subscription | continuation |
+| `CancelInstance` | every job, timer and subscription of the instance tree | continuation |
 
-## Proposed approach
+Every path is capped at `MAX_FANOUT_PER_COMMAND`
+(`engine-core/src/engine/fanout_budget.rs`). Below the cap, behaviour and events
+are byte-identical to the unbounded engine.
 
-1. **Engine-side caps where semantics allow truncation** (no protocol change):
-   `ActivateJobs.max_jobs` and `ActivateJobsByKey.job_keys` clamp to a constant
-   (`MAX_JOBS_PER_ACTIVATION`); `ExpireJobs*` and `TriggerTimers` process at most
-   `MAX_FANOUT_PER_COMMAND` items in deterministic key order. The rest stays due
-   and is picked up by the next tick, which the leader already re-proposes.
-2. **Continuation for must-complete fan-out** (`BroadcastSignal`, `CancelInstance`):
-   the command processes a deterministic prefix (ordered by subscription / element
-   key) and emits a new additive `Event::FanoutContinuation { kind, cursor }`; the
-   leader re-proposes a new `Command::ContinueFanout { cursor }` until no cursor is
-   emitted. Replay re-applies events, so it is deterministic. Additive variants →
-   no `SNAPSHOT_FORMAT_VERSION` bump; golden corpus refreshed.
-3. **Pure kernel** `engine/fanout_budget.rs`: `(remaining: usize, cap: usize) ->
-   (take: usize, continue: bool)`, with a Kani harness.
-4. Adversarial tests per path (scaled down to stay inside CI time).
+## Pure kernel
 
-## Open questions
+The decision lives in `fanout_budget.rs`, in two functions:
 
-- Broadcast semantics: a signal broadcast is visible to subscriptions created
-  *between* chunks. Acceptable, or must the cursor snapshot the subscriber set?
-- Cancel: while a cancel is mid-flight, the instance is in a partially cancelled
-  state; should other commands against it be rejected until it finishes?
-- Who re-proposes continuations — the leader's tick loop (server) or a
-  self-scheduling internal command queue in engine-core?
+- `plan_chunk` returns how many items to take and whether a continuation remains.
+- `truncate` clamps a candidate list.
+
+Both are total: they cannot panic and their arithmetic saturates. They take only
+plain integers and slices. The Kani harness `fanout_chunk_is_bounded_and_progresses`
+proves three things:
+
+- a chunk never exceeds the cap;
+- a chunk takes at least one item while items remain;
+- the chunks sum to the total.
+
+The collector, `engine/fanout.rs`, gathers keys from `State` in deterministic
+order and calls the kernel.
+
+## Truncation (decision 1)
+
+`TriggerTimers`, `ExpireJobs*` and `ActivateJobs*` process at most the cap.
+Timers and expiries are taken in (deadline, key) order. Whatever is left stays
+due, and the leader's next tick re-proposes these commands as it already did.
+Drain tests in `engine-core/src/engine/tests/fanout.rs` show that repeated ticks
+drain everything exactly once and oldest first.
+
+## Continuations (decisions 2 and 3)
+
+A must-complete fan-out runs its first chunk inline. If work remains, the
+command records `Event::FanoutContinuationRecorded { partition, key,
+continuation }`. That event is applied into replicated engine state
+(`state.pending_fanouts`). The last chunk emits `Event::FanoutContinuationCleared`.
+
+- **Signal broadcast uses snapshot semantics.** The continuation keeps a key
+  watermark: the highest subscription key that existed at broadcast time. A
+  subscriber created between chunks never receives the signal, and every
+  recipient gets it exactly once.
+- **Cancel is terminating from chunk 1.** `instance_is_halted` covers suspended
+  instances and instances with a pending cancel. Commands addressed to the
+  instance or its jobs are rejected the way Zeebe rejects them for a
+  terminating instance (`pending_cancel_rejection`: job / scope not found). Its
+  jobs never activate. A repeated `CancelInstance` is idempotent: it is
+  accepted, emits no events and starts no second chain.
+- **The leader proposes the next chunk through the log.** There is no in-memory
+  queue. The server partition tick reads `pending_fanout_keys()` and proposes
+  `Command::ContinueFanout { key }` for each key, so every replica applies the
+  same chunk.
+  - The state is replicated, so a new leader resumes the chain after failover.
+  - A duplicate proposal never repeats a chunk. It finds the key either cleared
+    (a no-op) or already advanced (it runs the next chunk).
+  - `rf3_chunked_broadcast_resumes_exactly_once_after_failover`
+    (`nano-server-raft`) kills the leader in the middle of a chain to test this.
+  - The standalone (non-Raft) tick applies continuations directly through
+    `Journal::continue_fanouts`.
+- **Cold tier.** `ContinueFanout` brings into residency the same instances as
+  the command it continues, and resolves the same cascade deadlines
+  (`Engine::fanout_residency_proxy`).
+
+## Rolling upgrade
+
+A replica on the previous release runs every fan-out unbounded. The cap is
+therefore a replicated per-entry decision, following the `stored_value_bounds`
+latch:
+
+- Members advertise `FEATURE_FANOUT_BOUNDS` (`fanout-bounds-v1`).
+- The leader marks an entry `fanout_bounds` only while every member advertises
+  that feature.
+- The mark stamps `CLUSTER_VERSION_FANOUT_BOUNDS` (3). A v0.18.0 binary
+  therefore fails closed on a marked entry instead of applying it unbounded.
+- Every replica applies an entry under its mark (`fanout_cap_for`). An unmarked
+  entry runs unbounded.
+- A marked entry is never shipped to a peer that does not advertise the feature.
+
+The in-browser `TestEngine` (engine-wasm) has no tick to propose continuations,
+so it runs every fan-out whole.
+
+## Replay compatibility
+
+The new `Event` variants and `Command::ContinueFanout` are additive. There is no
+`SNAPSHOT_FORMAT_VERSION` bump, and the golden corpus (`command_shapes.v6.json`)
+has been refreshed.

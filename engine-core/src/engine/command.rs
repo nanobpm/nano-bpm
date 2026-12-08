@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    fanout_budget,
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
-    install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_dispatch, start_message_guard, step_guard,
-    Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout_budget,
+    gate_activated, install_stage, limit_error_message, message_start_lock, migration,
+    opens_start_chain, publication_decision, resource_deletion, start_dispatch,
+    start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
+    StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -1319,7 +1319,8 @@ impl Engine {
                 // deterministic by message key.
                 // Read from the deadline index (#2204): O(expired × log n),
                 // not a scan of the whole buffer per sweep.
-                let mut expired: Vec<Key> = self.state.expired_buffered_messages(now, self.fanout_cap);
+                let mut expired: Vec<Key> =
+                    self.state.expired_buffered_messages(now, self.fanout_cap);
                 // A message reserved by an in-flight remote delivery (#1949)
                 // outlives its deadline until the ack settles it: the instance
                 // may already have consumed it, and the re-drive of a lost

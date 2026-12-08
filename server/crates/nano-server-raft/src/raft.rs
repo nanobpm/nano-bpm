@@ -7806,13 +7806,18 @@ mod tests {
                 .contains("cluster_version")
         );
 
-        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":3,"some_future_latch":true}"#;
-        let err = serde_json::from_str::<ReplicatedCommand>(future)
+        // One past the newest version this build supports, derived so a
+        // future latch bump keeps the probe in the future.
+        let past = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = format!(
+            r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"start_dispatch_ack":true,"cluster_version":{past},"some_future_latch":true}}"#
+        );
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains("committed cluster version 3")
+            err.contains(&format!("committed cluster version {past}"))
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
@@ -15758,7 +15763,10 @@ mod tests {
         assert_eq!(correlated(&second), CAP);
         let idx = last_log_index(leader);
         for p in &parts {
-            assert!(applied_at_least(p, idx).await, "every replica applies chunk 2");
+            assert!(
+                applied_at_least(p, idx).await,
+                "every replica applies chunk 2"
+            );
         }
 
         parts[0].raft.shutdown().await.ok();
@@ -15808,7 +15816,9 @@ mod tests {
                         .state()
                         .instances
                         .values()
-                        .filter(|i| i.state == nanobpmn_engine_core::ProcessInstanceState::Completed)
+                        .filter(|i| {
+                            i.state == nanobpmn_engine_core::ProcessInstanceState::Completed
+                        })
                         .count()
                 })
                 .await;
@@ -15835,9 +15845,14 @@ mod tests {
         let mut marked = plain.clone();
         marked.enable_fanout_bounds();
         let marked_json = serde_json::to_string(&marked).unwrap();
-        assert!(marked_json.contains(r#""fanout_bounds":true"#), "{marked_json}");
         assert!(
-            marked_json.contains(&format!(r#""cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#)),
+            marked_json.contains(r#""fanout_bounds":true"#),
+            "{marked_json}"
+        );
+        assert!(
+            marked_json.contains(&format!(
+                r#""cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#
+            )),
             "{marked_json}"
         );
         assert!(marked.approx_bytes() >= marked_json.len() as u64);

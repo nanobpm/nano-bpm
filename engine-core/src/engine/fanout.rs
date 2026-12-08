@@ -555,7 +555,12 @@ impl Engine {
                 } else {
                     None
                 };
-                (t.key, t.element_instance_key, t.element_id.clone(), listener)
+                (
+                    t.key,
+                    t.element_instance_key,
+                    t.element_id.clone(),
+                    listener,
+                )
             })
             .collect()
     }
