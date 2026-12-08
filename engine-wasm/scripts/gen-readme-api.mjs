@@ -54,6 +54,9 @@ export const OPERATION_ALIASES = {
 
 const snakeToCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 
+/** Escape text for a Markdown table cell: backslashes first-class, so `\\|` cannot break out. */
+export const mdCell = (s) => s.replace(/[\\|]/g, "\\$&");
+
 /** Parse the exported TestEngine methods out of lib.rs. */
 export function parseExports(src, { allReadModel = false } = {}) {
   const lines = src.split("\n");
@@ -250,9 +253,8 @@ export function render(methods, ops) {
         m.kind === "constructor" ? `new TestEngine(${args})` : m.kind === "getter" ? `${m.jsName}` : `${m.jsName}(${args})`;
       const link = (f) => `[\`${op.operationId}\`](../spec/${f}) (\`${op.method} ${op.path}\`)`;
       const schemaCell = (x) => (!x ? "—" : x.ref ? `\`${x.ref}\`` : `inline \`${x.inline}\` schema`);
-      const cell = (s) => s.replace(/[\\|]/g, "\\$&");
       out.push(
-        `| \`${cell(call)}\` | ${m.kind === "getter" ? "property: " : ""}${cell(m.returns)} | ${op ? link(op.file) : "—"} | ${schemaCell(op?.request)} | ${schemaCell(op?.response)} | ${cell(m.summary)} |`,
+        `| \`${mdCell(call)}\` | ${m.kind === "getter" ? "property: " : ""}${mdCell(m.returns)} | ${op ? link(op.file) : "—"} | ${schemaCell(op?.request)} | ${schemaCell(op?.response)} | ${mdCell(m.summary)} |`,
       );
     }
   }

@@ -1682,4 +1682,11 @@ test('esc escapes every RegExp metacharacter, including backslash', async () => 
   for (const s of ['a$b', 'a\\b', 'x.*+?^${}()|[]/y', '\\$']) {
     assert.ok(new RegExp(`^${esc(s)}$`).test(s), s);
   }
+  // Literal, not merely self-matching: each metacharacter must reject a stand-in.
+  for (const ch of '.*+?^${}()|[]/\\') {
+    assert.equal(esc(ch), `\\${ch}`, ch);
+    const re = new RegExp(`^a${esc(ch)}b$`);
+    assert.ok(re.test(`a${ch}b`), ch);
+    assert.ok(!re.test('aXb') && !re.test('ab') && !re.test(`a${ch}${ch}b`), ch);
+  }
 });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { BEGIN, END, OPERATION_ALIASES, generate, parseExports, parseSpec, render, splice } from "./gen-readme-api.mjs";
+import { BEGIN, END, OPERATION_ALIASES, generate, mdCell, parseExports, parseSpec, render, splice } from "./gen-readme-api.mjs";
 
 const LIB = `
 #[wasm_bindgen]
@@ -170,4 +170,14 @@ test("a lean @deprecated method names its replacing route in the summary (#2046)
   assert.match(m.summary, /^\*\*Deprecated\*\* \(Use `handle\("POST", "\/process-instances\/\{key\}\/cancellation", …\)`\)\. Cancel an instance\.$/);
   const [f] = parseExports(src.replace(/^#\[cfg.*\n/, ""), { allReadModel: true });
   assert.equal(f.readModel, true);
+});
+
+// CodeQL js/incomplete-sanitization (nanobpm/nano-bpm#2679): a backslash right
+// before a pipe must not survive as an escape that re-opens the cell boundary.
+test("mdCell escapes backslashes as well as pipes", () => {
+  assert.equal(mdCell("a|b"), "a\\|b");
+  assert.equal(mdCell("a\\|b"), "a\\\\\\|b");
+  assert.equal(mdCell("c:\\x"), "c:\\\\x");
+  // Every pipe in the output is escaped by an odd run of backslashes.
+  for (const m of mdCell("x\\|\\\\|y").matchAll(/(\\*)\|/g)) assert.equal(m[1].length % 2, 1);
 });
