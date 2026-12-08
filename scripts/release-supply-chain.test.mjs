@@ -906,9 +906,49 @@ const GNU_ONLY = [
   [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
   [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
-// Replace the contents of single/double-quoted strings with `_` (quotes kept).
+// Masks literal quoted text so quoted | ; & are not command boundaries, but keeps
+// command substitutions ($(...) and backticks) inside double quotes visible: they
+// execute, so `x="$(find . -printf ...)"` must still be inspected.
 export function maskQuoted(line) {
-  return line.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => q[0] + '_'.repeat(q.length - 2) + q[0]);
+  let out = '', i = 0;
+  const n = line.length;
+  // Copies a $(...) substitution starting at j (line[j..j+1] === '$('), masking quotes inside it.
+  const subst = (j) => {
+    let depth = 0, k = j + 1;
+    for (; k < n; k++) {
+      if (line[k] === '(') depth++;
+      else if (line[k] === ')' && --depth === 0) break;
+      else if (line[k] === "'" || line[k] === '"') {
+        const close = line.indexOf(line[k], k + 1);
+        if (close < 0) break;
+        k = close;
+      }
+    }
+    const end = Math.min(k + 1, n);
+    return [line.slice(j, j + 2) + maskQuoted(line.slice(j + 2, end)), end];
+  };
+  while (i < n) {
+    const c = line[i];
+    if (c === "'") {
+      const close = line.indexOf("'", i + 1);
+      if (close < 0) { out += line.slice(i); break; }
+      out += "'" + '_'.repeat(close - i - 1) + "'"; i = close + 1;
+    } else if (c === '"') {
+      out += '"'; i++;
+      while (i < n && line[i] !== '"') {
+        if (line[i] === '\\' && i + 1 < n) { out += '__'; i += 2; }
+        else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
+        else if (line[i] === '`') {
+          const close = line.indexOf('`', i + 1);
+          const e = close < 0 ? n : close + 1;
+          out += line.slice(i, e); i = e;
+        } else { out += '_'; i++; }
+      }
+      if (i < n) { out += '"'; i++; }
+    } else if (c === '\\' && i + 1 < n) { out += line.slice(i, i + 2); i += 2; }
+    else { out += c; i++; }
+  }
+  return out;
 }
 export function gnuOnlyViolations(text) {
   return stripComments(text).split('\n')
@@ -932,7 +972,9 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     // backslash continuations
     "find . \\\n  -printf '%f'", 'grep -n \\\n  -P x f',
     // separators inside quoted arguments are not command boundaries
-    "sed -e 's|a|b|' -i file", "grep -e 'a|b' -P file", 'sed -e "s;a;b;" -i f', "grep -e 'a&b' -P f"]) {
+    "sed -e 's|a|b|' -i file", "grep -e 'a|b' -P file", 'sed -e "s;a;b;" -i f', "grep -e 'a&b' -P f",
+    // command substitutions inside double quotes execute and must be inspected
+    'local_files="$(find . -mindepth 1 -printf \'%f\\n\')"', 'x="a $(sed -i s/a/b/ f) b"', 'x="`readlink -f y`"']) {
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
