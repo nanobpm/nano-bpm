@@ -3318,13 +3318,18 @@ impl Journal {
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
         let mut targets = cold.index.command_targets(command);
-        // #2578 review: keys are allocated monotonically, so a cold instance
-        // keyed above a signal chunk's watermark was created after the
-        // broadcast and holds no subscription in its window: skip it.
-        if let (Command::BroadcastSignal { .. }, Some((_, watermark))) =
+        // #2578 review: a signal chunk delivers only to subscriptions keyed in
+        // its `(cursor, watermark]` window. Page in exactly the cold instances
+        // holding one: an already-delivered persistent subscriber (at or below
+        // the cursor) or one created after the broadcast (above the
+        // watermark) never receives the chunk, so its unreadable row must not
+        // reject it.
+        if let (Command::BroadcastSignal { signal_name, .. }, Some((cursor, watermark))) =
             (command, self.fanout_signal_window)
         {
-            targets.retain(|k| *k <= watermark);
+            targets = cold
+                .index
+                .instances_for_signal_window(signal_name, cursor, watermark);
         }
         // #2447 review: the index routes every gated command to a witness,
         // but only the engine knows whether the decision will read the live
@@ -13219,6 +13224,63 @@ mod tests {
             chunks += 1;
         }
         assert_eq!(chunks, 2, "the two remaining snapshot recipients");
+    }
+
+    fn persistent_signal_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigpersist")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                nanobpmn_engine_core::EventSubProcessTrigger::Signal {
+                    signal_name: "go".into(),
+                },
+                false,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .expect("valid persistent-signal process")
+    }
+
+    // #2578 review: a non-interrupting signal event sub-process keeps its
+    // subscription OPEN after delivery. Once delivered (subscription key at or
+    // below the chunk's cursor) it is outside the remaining window, so an
+    // unreadable cold row for it must not reject a later chunk either — the
+    // cold index must window on the SUBSCRIPTION key, not the instance key.
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_already_delivered_persistent_subscriber() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-delivered-2578", persistent_signal_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        // The first recipient was delivered and still holds its open
+        // subscription; spill it again and make its row unreadable.
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", keys[0]);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the delivered subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining recipients");
     }
 
     // #2578 review: a capped buffered-message expiry sweep can leave a backlog

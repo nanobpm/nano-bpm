@@ -39,9 +39,10 @@ struct ColdFacets {
     /// (message name, correlation key) of each *open* subscription, for
     /// `CorrelateMessage`.
     messages: Vec<(String, String)>,
-    /// Signal name of each *open* signal subscription, for `BroadcastSignal`
-    /// (#2126).
-    signals: Vec<String>,
+    /// (signal name, subscription key) of each *open* signal subscription,
+    /// for `BroadcastSignal` (#2126) and its windowed continuation chunks
+    /// (#2578).
+    signals: Vec<(String, Key)>,
     /// `due_at` of each *armed* (`Created`) timer, for `TriggerTimers`.
     timers: Vec<u64>,
     /// Keys of every user task the instance owns, for user-task commands.
@@ -82,7 +83,10 @@ pub struct ColdIndex {
     by_job: BTreeMap<Key, Key>,
     by_job_type: BTreeMap<String, BTreeSet<Key>>,
     by_message: BTreeMap<(String, String), BTreeSet<Key>>,
-    by_signal: BTreeMap<String, BTreeSet<Key>>,
+    /// Signal name -> instance key -> its open subscription keys. The
+    /// subscription keys let a `ContinueFanout` chunk page in only the
+    /// subscribers left in its `(cursor, watermark]` window (#2578 review).
+    by_signal: BTreeMap<String, BTreeMap<Key, BTreeSet<Key>>>,
     by_timer: BTreeMap<u64, BTreeSet<Key>>,
     by_user_task: BTreeMap<Key, Key>,
     by_incident: BTreeMap<Key, Key>,
@@ -142,8 +146,10 @@ impl ColdIndex {
                 self.by_signal
                     .entry(sub.signal_name.clone())
                     .or_default()
-                    .insert(key);
-                facets.signals.push(sub.signal_name.clone());
+                    .entry(key)
+                    .or_default()
+                    .insert(sub.key);
+                facets.signals.push((sub.signal_name.clone(), sub.key));
             }
         }
         for timer in &snapshot.timers {
@@ -226,7 +232,7 @@ impl ColdIndex {
                 }
             }
         }
-        for name in facets.signals {
+        for (name, _) in facets.signals {
             if let Some(set) = self.by_signal.get_mut(&name) {
                 set.remove(&key);
                 if set.is_empty() {
@@ -579,9 +585,33 @@ impl ColdIndex {
     /// (#2126), ascending — the ones a `BroadcastSignal` must rehydrate.
     pub fn instances_for_signal(&self, signal_name: &str) -> Vec<Key> {
         match self.by_signal.get(signal_name) {
-            Some(set) => set.iter().copied().collect(),
+            Some(set) => set.keys().copied().collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Cold instances holding an open `signal_name` subscription whose key
+    /// lies in `(cursor, watermark]`, ascending — the only ones a windowed
+    /// signal `ContinueFanout` chunk can deliver to (#2578 review). A
+    /// subscriber at or below `cursor` was already delivered (a persistent
+    /// one, e.g. a non-interrupting event sub-process, stays open), and one
+    /// above `watermark` was created after the broadcast.
+    pub fn instances_for_signal_window(
+        &self,
+        signal_name: &str,
+        cursor: Key,
+        watermark: Key,
+    ) -> Vec<Key> {
+        let Some(set) = self.by_signal.get(signal_name) else {
+            return Vec::new();
+        };
+        if cursor >= watermark {
+            return Vec::new();
+        }
+        set.iter()
+            .filter(|(_, subs)| subs.range(cursor + 1..=watermark).next().is_some())
+            .map(|(inst, _)| *inst)
+            .collect()
     }
 
     /// Cold instances holding an armed timer due at or before `now` — the ones a
@@ -1061,6 +1091,36 @@ mod tests {
         idx.remove(400);
         assert!(idx.command_targets(&cast("go")).is_empty());
         assert!(idx.by_signal.is_empty());
+    }
+
+    /// #2578 review: a windowed signal chunk pages in only cold instances
+    /// with an open subscription keyed in `(cursor, watermark]`.
+    #[test]
+    fn signal_window_selects_by_subscription_key() {
+        use nanobpmn_engine_core::SignalSubscription;
+        let mut idx = ColdIndex::default();
+        for (inst, sub) in [(10, 12), (20, 22), (30, 32)] {
+            let mut snap = snapshot_with_job(inst, inst + 1, "w");
+            snap.signal_subscriptions.push(SignalSubscription {
+                key: sub,
+                instance_key: inst,
+                element_instance_key: 0,
+                element_id: "s".into(),
+                signal_name: "go".into(),
+                state: MessageSubscriptionState::Open,
+                kind: MessageSubscriptionKind::IntermediateCatch,
+            });
+            idx.insert(&snap);
+        }
+        assert_eq!(
+            idx.instances_for_signal_window("go", 0, 32),
+            vec![10, 20, 30]
+        );
+        // Delivered (<= cursor) and post-broadcast (> watermark) are excluded.
+        assert_eq!(idx.instances_for_signal_window("go", 12, 22), vec![20]);
+        assert!(idx.instances_for_signal_window("go", 32, 32).is_empty());
+        assert!(idx.instances_for_signal_window("go", 40, 10).is_empty());
+        assert!(idx.instances_for_signal_window("other", 0, 99).is_empty());
     }
 
     #[test]
