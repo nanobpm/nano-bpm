@@ -8039,6 +8039,17 @@ impl ProjectInner {
     /// on-disk sink as soon as the phase is terminal, so publishing the phase
     /// first would let a concurrent `forget` close the sink before the exit
     /// diagnostics were written (#962). Every exit path goes through here.
+    /// Records the compile's final line, then releases the compile guard.
+    /// `forget` only evicts (and closes the sink) once `compiling` is clear,
+    /// so logging first means the last build line can never be dropped.
+    async fn finish_compile(&self, result: &Result<Vec<String>, String>) {
+        match result {
+            Ok(_) => self.push_log("sys", "compile complete".into()).await,
+            Err(e) => self.push_log("sys", format!("compile failed: {e}")).await,
+        }
+        self.compiling.store(false, Ordering::Relaxed);
+    }
+
     async fn finish_run(&self, phase: Phase, line: String, error: Option<String>) {
         debug_assert!(phase.is_terminal());
         if let Some(e) = error {
@@ -8561,6 +8572,19 @@ impl ProjectSupervisor {
         // guard. Matches the console's `appIsRunning`.
         match self.existing_entry(name).await {
             Some(inner) => !inner.phase.lock().await.is_terminal(),
+            None => false,
+        }
+    }
+
+    /// Whether `name` is running *or* compiling. Delete and rename gate on
+    /// this: removing a project mid-compile would leave the build writing
+    /// into a vanished directory and keep its supervisor entry (and log sink)
+    /// alive, since `forget` never evicts a compiling entry.
+    pub async fn is_busy(&self, name: &str) -> bool {
+        match self.existing_entry(name).await {
+            Some(inner) => {
+                inner.compiling.load(Ordering::Relaxed) || !inner.phase.lock().await.is_terminal()
+            }
             None => false,
         }
     }
@@ -9387,11 +9411,7 @@ impl ProjectSupervisor {
             }
             Err(e) => Err(format!("failed to spawn {}: {e}", argv[0])),
         };
-        inner.compiling.store(false, Ordering::Relaxed);
-        match &result {
-            Ok(_) => inner.push_log("sys", "compile complete".into()).await,
-            Err(e) => inner.push_log("sys", format!("compile failed: {e}")).await,
-        }
+        inner.finish_compile(&result).await;
         result
     }
 }
@@ -10559,6 +10579,35 @@ mod tests {
         assert!(inner.file_sink.get().is_none());
         inner.push_log("out", "hi".to_string()).await;
         assert!(inner.file_sink.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn finish_compile_logs_before_releasing_the_compile_guard() {
+        // #962: `forget` evicts once `compiling` is clear, so the final build
+        // line must be recorded while the guard is still held.
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        for (result, line) in [
+            (Ok(vec![]), "compile complete".to_string()),
+            (Err("x".to_string()), "compile failed: x".to_string()),
+        ] {
+            let inner = sup.claim_compile("c").await.expect("claim");
+            assert!(sup.is_busy("c").await, "a compiling project is busy");
+            let ring = inner.log_ring.lock().await;
+            let fut = inner.finish_compile(&result);
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+            assert!(
+                inner.compiling.load(Ordering::Relaxed),
+                "guard released before the final line was logged"
+            );
+            drop(ring);
+            fut.await;
+            assert!(inner.log_ring.lock().await.iter().any(|l| l.text == line));
+            assert!(!sup.is_busy("c").await);
+            assert!(sup.forget("c").await);
+        }
     }
 
     #[tokio::test]

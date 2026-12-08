@@ -4658,10 +4658,10 @@ mod missing_toolchain_tests {
 
 /// `DELETE /console/api/projects/{name}` — remove a project (must be stopped).
 pub async fn project_delete(name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before deleting it".to_string(),
+            "stop the application (and wait for any compile) before deleting it".to_string(),
         ));
     }
     // `delete_project` synchronously retires the project's data worker (a
@@ -4692,10 +4692,10 @@ pub async fn project_delete(name: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/rename` — rename a project (must be stopped).
 pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before renaming it".to_string(),
+            "stop the application (and wait for any compile) before renaming it".to_string(),
         ));
     }
     // `rename_project` synchronously retires the project's data worker (a
