@@ -5488,7 +5488,7 @@ mod app_view_ws_tests {
     /// context. Accepts the upgrade but exchanges no frames.
     #[allow(clippy::type_complexity)]
     async fn start_auth_capturing_upstream(
-        tx: mpsc::UnboundedSender<(Option<String>, Option<String>)>,
+        tx: mpsc::UnboundedSender<(Option<String>, Option<String>, Vec<String>)>,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5504,7 +5504,13 @@ mod app_view_ws_tests {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned)
                         };
-                        let _ = tx.send((get("cookie"), get("authorization")));
+                        let prefixes = req
+                            .headers()
+                            .get_all("x-forwarded-prefix")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        let _ = tx.send((get("cookie"), get("authorization"), prefixes));
                         Ok(resp)
                     };
                     let _ = tokio_tungstenite::accept_hdr_async(stream, callback).await;
@@ -5672,7 +5678,7 @@ mod app_view_ws_tests {
             .await
             .expect("handshake should succeed");
 
-        let (cookie, authorization) =
+        let (cookie, authorization, _prefixes) =
             tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .ok()
@@ -5680,6 +5686,38 @@ mod app_view_ws_tests {
                 .expect("upstream should observe the handshake");
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // Issue #1038: the WS tunnel sets X-Forwarded-Prefix to the public mount
+    // and never forwards a client-supplied value.
+    #[tokio::test]
+    async fn ws_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "ws_prefix";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_auth_capturing_upstream(tx).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_console().await;
+
+        let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-prefix", HeaderValue::from_static("/evil"));
+        let (_ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("handshake should succeed");
+
+        let (_, _, prefixes) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("upstream should observe the handshake");
+        assert_eq!(prefixes, vec![format!("/console/app-view/{name}")]);
 
         super::projects::supervisor().test_force_stopped(name).await;
     }
