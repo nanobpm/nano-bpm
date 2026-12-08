@@ -1610,7 +1610,7 @@ impl TlsListener {
     /// Every connection passes the installed [`Admission`] gate (peer source
     /// address, per-source handshake rate) before its handshake (#2454).
     pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
-        Self::build(listener, config, false, Admission::effective())
+        Self::build(listener, config, false, Some(Admission::effective()))
     }
 
     /// [`Self::new`] with an explicit admission gate.
@@ -1619,26 +1619,34 @@ impl TlsListener {
         config: Arc<rustls::ServerConfig>,
         admission: Arc<Admission>,
     ) -> std::io::Result<Self> {
-        Self::build(listener, config, false, admission)
+        Self::build(listener, config, false, Some(admission))
     }
 
     /// Like [`Self::new`], but a connection from a loopback peer that does not
     /// open with a TLS handshake is served as plaintext on the same port
     /// (issue #2627: in-process workers, trigger drivers and console proxies
     /// dial `http://127.0.0.1:<port>`). Any other non-TLS connection is
-    /// dropped before HTTP is read. TLS connections still pass admission.
+    /// dropped before HTTP is read.
+    ///
+    /// This is the **public** HTTPS listener: its clients are ordinary HTTPS
+    /// clients, not cluster peers, so it never passes the cluster
+    /// [`Admission`] gate (peer-only source filter, per-source handshake rate)
+    /// and never records a cluster link. Only the concurrent-handshake cap and
+    /// handshake timeout bound it.
     pub fn with_loopback_plaintext(
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
-        Self::build(listener, config, true, Admission::effective())
+        Self::build(listener, config, true, None)
     }
 
+    /// `admission` is `Some` for a cluster listener (gate + link accounting)
+    /// and `None` for the public HTTPS listener.
     fn build(
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
         loopback_plaintext: bool,
-        admission: Arc<Admission>,
+        admission: Option<Arc<Admission>>,
     ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -1656,7 +1664,7 @@ impl TlsListener {
                 let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let conn_tx = tx.clone();
-                let admission = Arc::clone(&admission);
+                let admission = admission.clone();
                 let slots = Arc::clone(&slots);
                 // A peer that can never be served plaintext takes its handshake
                 // slot before a task is spawned, so the cap bounds its socket
@@ -1690,7 +1698,11 @@ impl TlsListener {
                                     Err(_) => return,
                                 },
                             };
-                            match admit_and_accept(&admission, &acceptor, stream, addr).await {
+                            let accepted = match admission.as_deref() {
+                                Some(gate) => admit_and_accept(gate, &acceptor, stream, addr).await,
+                                None => accept_public(&acceptor, stream).await,
+                            };
+                            match accepted {
                                 Some(tls) => ServedStream::Tls(Box::new(tls)),
                                 None => return,
                             }
@@ -1731,6 +1743,18 @@ async fn admit_and_accept(
     .ok()??;
     crate::cluster_link::record_link(LinkDirection::Inbound, tls.get_ref().1, &addr.to_string());
     Some(tls)
+}
+
+/// Completes a public HTTPS handshake within [`HANDSHAKE_TIMEOUT`]: no
+/// cluster admission and no cluster link record.
+async fn accept_public(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    stream: TcpStream,
+) -> Option<TlsStream<TcpStream>> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Whether a connection whose first byte is `first` speaks TLS. Plaintext
@@ -1815,7 +1839,7 @@ pub fn split_public_listener_with_admission(
             let conn_plain = plain_tx.clone();
             let conn_tls = tls_tx.clone();
             let slots = Arc::clone(&slots);
-            let admission = Arc::clone(&admission);
+            let admission = admission.clone();
             tokio::spawn(async move {
                 let mut first = [0u8; 1];
                 let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
