@@ -20,6 +20,9 @@
 //    closed automatically: a fix PR with a red/green reproduction closes them.
 // 4. List: `list` prints the open `intermittent-test` issues, for the nwf
 //    operator and the stalled-PR check.
+// 5. Gate (#2531): `gate` fails a PR (a required check) while any open
+//    `intermittent-test` issue is older than --max-age-days (default 3),
+//    except the issues the PR itself closes, so the fix can always merge.
 //
 // This file is the ONE implementation. Other repositories adopt it by
 // reference through the reusable workflow
@@ -30,6 +33,7 @@
 //   node scripts/intermittent-tests.mjs run --repo OWNER/NAME --run-id ID [--drain-days N] [--dry-run]
 //   node scripts/intermittent-tests.mjs backfill --repo OWNER/NAME --since YYYY-MM-DD [--workflow NAME] [--dry-run]
 //   node scripts/intermittent-tests.mjs list --repo OWNER/NAME
+//   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--head-ref REF] [--max-age-days 3]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -630,6 +634,112 @@ export function drainWorkflows({ trigger, watchFile, list }) {
   return ws.includes(trigger) ? ws : [trigger, ...ws];
 }
 
+// ---------------------------------------------------------------------------
+// Gate (#2531)
+// ---------------------------------------------------------------------------
+
+export const GATE_MAX_AGE_DAYS = 3;
+const DAY_MS = 86400000;
+
+/**
+ * Pure age-gate decision. `issues` are the OPEN `intermittent-test` issues as
+ * { number, title, createdAt }; `exempt` are the issue numbers the PR under
+ * test closes. An issue is overdue when it has been open for STRICTLY more
+ * than `maxAgeDays` (an issue exactly `maxAgeDays` old still passes). An issue
+ * whose creation time cannot be read is treated as overdue (fail closed).
+ * Returns { ok, overdue: [{ number, title, ageDays }], exempted: [number] }.
+ */
+export function planGate({ issues, now, maxAgeDays = GATE_MAX_AGE_DAYS, exempt = [] }) {
+  if (!Array.isArray(issues)) throw new Error("gate: the intermittent-test issue list is unavailable; refusing to pass without evidence");
+  if (!Number.isFinite(maxAgeDays) || maxAgeDays < 0) throw new Error(`gate: invalid max age ${maxAgeDays}`);
+  const exemptSet = new Set(exempt.map(Number));
+  const overdue = [];
+  const exempted = [];
+  for (const i of issues) {
+    const created = Date.parse(i.createdAt);
+    const ageMs = Number.isFinite(created) ? now - created : Infinity;
+    if (!(ageMs > maxAgeDays * DAY_MS)) continue;
+    if (exemptSet.has(Number(i.number))) {
+      exempted.push(Number(i.number));
+      continue;
+    }
+    overdue.push({ number: Number(i.number), title: i.title, ageDays: ageMs / DAY_MS });
+  }
+  overdue.sort((a, b) => b.ageDays - a.ageDays);
+  return { ok: overdue.length === 0, overdue, exempted };
+}
+
+/** The human-readable gate report (failure lists every overdue issue). */
+export function gateReport(repo, plan, maxAgeDays = GATE_MAX_AGE_DAYS) {
+  const lines = [];
+  for (const n of plan.exempted) lines.push(`exempt: https://github.com/${repo}/issues/${n} is closed by this PR`);
+  if (plan.ok) {
+    lines.push(`ok: no open ${LABEL} issue is older than ${maxAgeDays} days`);
+    return lines.join("\n");
+  }
+  lines.push(`FAIL: ${plan.overdue.length} open ${LABEL} issue(s) older than ${maxAgeDays} days:`);
+  for (const o of plan.overdue) {
+    const age = Number.isFinite(o.ageDays) ? `${o.ageDays.toFixed(1)} days` : "unknown age";
+    lines.push(`  https://github.com/${repo}/issues/${o.number} (${age}) ${o.title ?? ""}`.trimEnd());
+  }
+  lines.push(
+    "Fix the test or the code it exercises (red/green), in a PR that closes the issue (`Fixes #N`); that PR is exempt from this gate.",
+    "Do NOT retry or re-run: AGENTS.md \"No Such Thing as Flaky Tests\" and \"No Test Retries\".",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * The PR numbers whose closing references exempt issues: the PR under test,
+ * plus, for a merge-queue run, the PRs the batch carries. GitHub's native
+ * queue names the PR in its ref (`gh-readonly-queue/main/pr-123-<sha>`);
+ * Mergify's batch draft PR (`mergify/merge-queue/*`) lists its PRs as `#N` in
+ * its body.
+ */
+export function gatePrNumbers({ pr, headRef, body }) {
+  const out = new Set();
+  if (pr) out.add(Number(pr));
+  const native = String(headRef ?? "").match(/^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]+$/);
+  if (native) out.add(Number(native[1]));
+  if (/^(?:refs\/heads\/)?mergify\/merge-queue\//.test(String(headRef ?? ""))) {
+    for (const m of String(body ?? "").matchAll(/(?:^|[^\w/])#(\d+)\b/g)) out.add(Number(m[1]));
+  }
+  out.delete(0);
+  return [...out].filter(Number.isInteger);
+}
+
+const CLOSING_QUERY =
+  "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){pullRequest(number:$pr){closingIssuesReferences(first:100){nodes{number repository{nameWithOwner}}}}}}";
+
+/** Issue numbers in `repo` that PR `pr` closes on merge (its closing references). */
+function closingIssues(repo, pr) {
+  const [owner, name] = repo.split("/");
+  const nodes = ghJson(["api", "graphql", "-f", `query=${CLOSING_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `pr=${pr}`, "--jq", ".data.repository.pullRequest.closingIssuesReferences.nodes"]);
+  return (nodes ?? []).filter((n) => n.repository?.nameWithOwner?.toLowerCase() === repo.toLowerCase()).map((n) => n.number);
+}
+
+/**
+ * Run the gate. Every read is fatal on error (fail closed). `io` is injectable
+ * for tests: { openIssues(repo), prBody(repo, pr), closingIssues(repo, pr) }.
+ */
+export function runGate({ repo, pr, headRef, maxAgeDays = GATE_MAX_AGE_DAYS, now = Date.now(), io = null }) {
+  const x = io ?? {
+    openIssues: (r) => ghJson(["issue", "list", "-R", r, "--label", LABEL, "--state", "open", "--limit", "1000", "--json", "number,title,createdAt"]),
+    prBody: (r, n) => ghJson(["pr", "view", String(n), "-R", r, "--json", "body"]).body,
+    closingIssues,
+  };
+  let issues;
+  try {
+    issues = x.openIssues(repo);
+  } catch (e) {
+    throw new Error(`gate: cannot read the open ${LABEL} issues of ${repo}; failing closed: ${String(e?.stderr || e?.message || e)}`);
+  }
+  const body = pr && /^(?:refs\/heads\/)?mergify\/merge-queue\//.test(String(headRef ?? "")) ? x.prBody(repo, pr) : "";
+  const exempt = gatePrNumbers({ pr, headRef, body }).flatMap((n) => x.closingIssues(repo, n));
+  const plan = planGate({ issues, now, maxAgeDays, exempt });
+  return { plan, report: gateReport(repo, plan, maxAgeDays) };
+}
+
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   const opts = { cmd };
@@ -677,8 +787,17 @@ function main(argv) {
   } else if (o.cmd === "list") {
     const open = trackedIssues(o.repo).filter((i) => i.state === "OPEN");
     for (const i of open) console.log(`https://github.com/${o.repo}/issues/${i.number}\t${trackedName(i) ?? i.title}`);
+  } else if (o.cmd === "gate") {
+    const maxAgeDays = o.maxAgeDays === undefined ? GATE_MAX_AGE_DAYS : Number(o.maxAgeDays);
+    const pr = o.pr ? Number(o.pr) : null;
+    const { plan, report } = runGate({ repo: o.repo, pr, headRef: o.headRef, maxAgeDays });
+    console.log(report);
+    if (!plan.ok) {
+      for (const d of plan.overdue) console.error(`::error::intermittent-test issue https://github.com/${o.repo}/issues/${d.number} is older than ${maxAgeDays} days: fix the test or the code, do not retry`);
+      process.exitCode = 1;
+    }
   } else {
-    throw new Error(`unknown command ${o.cmd} (run | backfill | list)`);
+    throw new Error(`unknown command ${o.cmd} (run | backfill | list | gate)`);
   }
 }
 

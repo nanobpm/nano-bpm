@@ -175,6 +175,12 @@ merge_protections:
       - or:
           - check-success=console (typecheck + test)
           - check-skipped=console (typecheck + test)
+      # Intermittent-test age gate (#2531): fails while an open
+      # `intermittent-test` issue is older than 3 days (a PR closing it is
+      # exempt). Never change-gated; skipped only on push to main.
+      - or:
+          - check-success=intermittent-tests (age gate)
+          - check-skipped=intermittent-tests (age gate)
 
 # AUTO-MERGE OFF. There is deliberately NO `merge_protections_settings.
 # auto_merge_conditions` key here: omitting it is Mergify's documented way to

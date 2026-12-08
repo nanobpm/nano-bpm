@@ -24,6 +24,9 @@ import {
   parseNodeTapLog,
   planUpsert,
   trackedName,
+  gatePrNumbers,
+  planGate,
+  runGate,
 } from "./intermittent-tests.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -448,4 +451,90 @@ test("parseJunit: Maven Surefire failures map to their Java source; CI uploads t
   assert.equal(classify(t, ["clients/nano-bernd-jvm/src/main/java/io/nano/Bar.java"]).intermittent, true);
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   assert.match(ci, /name: junit-jvm\n\s+path: clients\/nano-bernd-jvm\/target\/surefire-reports\//);
+});
+
+// ---------------------------------------------------------------------------
+// Age gate (#2531)
+// ---------------------------------------------------------------------------
+
+const NOW = Date.parse("2026-12-10T12:00:00Z");
+const daysAgo = (d) => new Date(NOW - d * 86400000).toISOString();
+const gateIo = (issues, closing = {}, bodies = {}) => ({
+  openIssues: () => issues,
+  prBody: (_r, n) => bodies[n] ?? "",
+  closingIssues: (_r, n) => closing[n] ?? [],
+});
+
+test("gate: no overdue intermittent-test issue passes", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "t", createdAt: daysAgo(1) }]) });
+  assert.equal(plan.ok, true);
+  assert.match(report, /^ok:/m);
+  assert.equal(runGate({ repo: "o/r", now: NOW, io: gateIo([]) }).plan.ok, true);
+});
+
+test("gate: an issue older than 3 days fails, listing its URL and age and saying not to retry", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "Intermittent test: x", createdAt: daysAgo(3.5) }]) });
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.overdue.map((o) => o.number), [7]);
+  assert.match(report, /https:\/\/github\.com\/o\/r\/issues\/7 \(3\.5 days\)/);
+  assert.match(report, /Fix the test or the code/);
+  assert.match(report, /Do NOT retry/);
+});
+
+test("gate: an issue exactly at the 3-day boundary still passes; one millisecond later fails", () => {
+  const at = new Date(NOW - 3 * 86400000).toISOString();
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: at }], now: NOW }).ok, true);
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: at }], now: NOW + 1 }).ok, false);
+});
+
+test("gate: a PR that closes the overdue issue is exempt for that issue only", () => {
+  const issues = [
+    { number: 7, title: "a", createdAt: daysAgo(5) },
+    { number: 8, title: "b", createdAt: daysAgo(5) },
+  ];
+  const fix = runGate({ repo: "o/r", pr: 42, now: NOW, io: gateIo(issues.slice(0, 1), { 42: [7] }) });
+  assert.equal(fix.plan.ok, true);
+  assert.deepEqual(fix.plan.exempted, [7]);
+  assert.match(fix.report, /issues\/7 is closed by this PR/);
+  const partial = runGate({ repo: "o/r", pr: 42, now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(partial.plan.ok, false);
+  assert.deepEqual(partial.plan.overdue.map((o) => o.number), [8]);
+});
+
+test("gate: the exemption follows a fix PR into the merge queue (native and Mergify batch)", () => {
+  const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
+  const native = runGate({ repo: "o/r", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(native.plan.ok, true);
+  const mergify = runGate({
+    repo: "o/r",
+    pr: 99,
+    headRef: "mergify/merge-queue/abc",
+    now: NOW,
+    io: gateIo(issues, { 42: [7] }, { 99: "Merge queue batch:\n- #42 fix the test\n- #43 other" }),
+  });
+  assert.equal(mergify.plan.ok, true);
+  // An ordinary PR merely mentioning #42 in its body gets no exemption.
+  assert.deepEqual(gatePrNumbers({ pr: 5, headRef: "feat/x", body: "see #42" }), [5]);
+});
+
+test("gate: an unreadable issue list fails closed, never a silent pass", () => {
+  const io = { ...gateIo([]), openIssues: () => { throw new Error("HTTP 502"); } };
+  assert.throws(() => runGate({ repo: "o/r", pr: 1, now: NOW, io }), /cannot read the open intermittent-test issues.*failing closed.*HTTP 502/);
+  assert.throws(() => planGate({ issues: undefined, now: NOW }), /refusing to pass/);
+  // An unreadable creation time counts as overdue.
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: "garbage" }], now: NOW }).ok, false);
+  // A failing closing-reference lookup propagates too.
+  const io2 = { ...gateIo([]), closingIssues: () => { throw new Error("graphql down"); } };
+  assert.throws(() => runGate({ repo: "o/r", pr: 1, now: NOW, io: io2 }), /graphql down/);
+});
+
+test("gate: CI runs it as a required, never change-gated check (#2531)", () => {
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  const job = ci.match(/\n  intermittent-tests-gate:\n([\s\S]*?)(?=\n  [\w-]+:\n)/);
+  assert.ok(job, "ci.yml must define the intermittent-tests-gate job");
+  assert.match(job[1], /name: intermittent-tests \(age gate\)/);
+  assert.match(job[1], /scripts\/intermittent-tests\.mjs gate/);
+  assert.doesNotMatch(job[1], /needs: changes/);
+  const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
+  assert.match(agents, /"name": "intermittent-tests \(age gate\)"/);
 });

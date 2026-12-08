@@ -318,6 +318,37 @@ jobs:
             echo '::error file=server/crates/nano-server-console/src/lib.rs::server/crates/nano-server-console/src/landing.html is missing but server/crates/nano-server-console/src/lib.rs still include_str!("landing.html").'
             exit 1
           fi
+  # Intermittent-test age gate (#2531): fails while any open
+  # `intermittent-test` issue is older than 3 days, except the issues this PR
+  # closes (so the fix can always merge). Never change-gated: an overdue
+  # intermittent failure blocks every PR until someone root-causes it
+  # (AGENTS.md "No Such Thing as Flaky Tests"). Not run on push to main: main
+  # itself is not the place to block; PRs and the merge queue are.
+  intermittent-tests-gate:
+    name: intermittent-tests (age gate)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts/intermittent-tests.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Fail on intermittent-test issues older than 3 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref || github.event.merge_group.head_ref }}
+        run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --head-ref "$HEAD_REF" --max-age-days 3
+
   fmt:
     name: rustfmt (pinned nightly)
     # linker: rustfmt only — never compiles or links Rust.
