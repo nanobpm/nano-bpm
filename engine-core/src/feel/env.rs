@@ -220,4 +220,67 @@ mod tests {
         let second = with_env(&mut env, || next_u64().unwrap());
         assert_ne!(first, second);
     }
+
+    fn deep_value(levels: usize) -> Value {
+        let mut v = Value::Int(1);
+        for _ in 0..levels {
+            v = Value::List(vec![v]);
+        }
+        v
+    }
+
+    fn deep_feel(levels: usize) -> crate::feel::value::FeelVal {
+        crate::feel::value::FeelVal::from_value(deep_value(levels))
+    }
+
+    fn with_bounds<R>(bounds: crate::model::InputBounds, f: impl FnOnce() -> R) -> R {
+        let mut env = EvalEnv::new(0, 0);
+        env.bounds = bounds;
+        with_env(&mut env, f)
+    }
+
+    /// #2650 review: a too-deep value is a terminal budget error only under
+    /// the `SharedEvalBudget` stamp. Under older stamps a depth error stays
+    /// a plain evaluation error, so the filter-index probe still suppresses
+    /// it exactly as the previous release did (replica parity).
+    #[test]
+    fn depth_error_marks_exhausted_only_under_shared_eval_budget() {
+        use crate::model::InputBounds;
+        let deep = deep_value(crate::feel::eval::MAX_VALUE_DEPTH + 2);
+        let deep_f = deep_feel(crate::feel::eval::MAX_VALUE_DEPTH + 2);
+        for (bounds, expect) in [
+            (InputBounds::Legacy, false),
+            (InputBounds::Bounded, false),
+            (InputBounds::SharedEvalBudget, true),
+        ] {
+            with_bounds(bounds, || {
+                let mut b = crate::feel::eval::Budget::default();
+                assert!(b.charge_base(&deep).is_err());
+                assert_eq!(b.is_exhausted(), expect, "charge_base {bounds:?}");
+                let mut b = crate::feel::eval::Budget::default();
+                assert!(b.charge_copy(&deep_f).is_err());
+                assert_eq!(b.is_exhausted(), expect, "charge_copy {bounds:?}");
+            });
+        }
+    }
+
+    /// #2650 review: `[][deep]` under an older stamp still yields `[]`
+    /// (the probe error is suppressed), as the previous release does.
+    #[test]
+    fn legacy_index_suppresses_depth_error() {
+        use crate::model::InputBounds;
+        let mut ctx = std::collections::BTreeMap::new();
+        ctx.insert(
+            "deep".to_string(),
+            deep_value(crate::feel::eval::MAX_VALUE_DEPTH + 2),
+        );
+        for bounds in [InputBounds::Legacy, InputBounds::Bounded] {
+            let got = with_bounds(bounds, || crate::feel::eval("[][deep]", &ctx));
+            assert_eq!(got, Ok(Value::List(vec![])), "{bounds:?}");
+        }
+        let got = with_bounds(InputBounds::SharedEvalBudget, || {
+            crate::feel::eval("[][deep]", &ctx)
+        });
+        assert!(got.is_err(), "{got:?}");
+    }
 }

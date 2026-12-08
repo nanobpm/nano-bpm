@@ -112,7 +112,9 @@ impl Budget {
         let mut total: u64 = 1;
         while let Some((cur, depth)) = stack.pop() {
             if depth > MAX_VALUE_DEPTH {
-                self.exhausted = true;
+                // Terminal only under the #2608 stamp: older stamps keep a
+                // depth error suppressible (replica parity, #2650 review).
+                self.exhausted |= super::env::shared_eval_budget();
                 return Err(value_too_deep());
             }
             let below = depth.saturating_add(1);
@@ -185,7 +187,9 @@ impl Budget {
         let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
         while let Some((cur, depth)) = stack.pop() {
             if depth > MAX_VALUE_DEPTH {
-                self.exhausted = true;
+                // Terminal only under the #2608 stamp: older stamps keep a
+                // depth error suppressible (replica parity, #2650 review).
+                self.exhausted |= super::env::shared_eval_budget();
                 return Err(value_too_deep());
             }
             let below = depth.saturating_add(1);
