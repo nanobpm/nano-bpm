@@ -6974,7 +6974,67 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
+    spawn_correlation_orphan_gc(Arc::downgrade(&server.store));
     server
+}
+
+/// Archived instances examined per shard per GC page (#2291).
+const CORRELATION_GC_BATCH: usize = 512;
+
+/// Pages read per shard per GC pass (#2291 review): a pass stops early once
+/// the shard's sweep wraps, and otherwise keeps pace with archive growth of up
+/// to `CORRELATION_GC_BATCH * CORRELATION_GC_MAX_PAGES` instances per interval.
+const CORRELATION_GC_MAX_PAGES: usize = 64;
+
+/// How often the archived-correlation orphan GC runs (#2291):
+/// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
+fn correlation_gc_interval() -> Option<std::time::Duration> {
+    let secs = std::env::var("NANOBPMN_CORRELATION_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
+/// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
+/// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
+/// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
+/// weak reference and exits once the read model is dropped.
+fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
+    let Some(interval) = correlation_gc_interval() else {
+        tracing::info!("archived-correlation orphan GC: disabled");
+        return;
+    };
+    // #2291: every boot path catches the read model up with the journal
+    // before `build_server`, so the GC floor fixed here covers any pre-upgrade
+    // correlation that catch-up archived.
+    if let Some(s) = store.upgrade() {
+        s.establish_correlation_gc_floors();
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nanobpmn-corr-gc".into())
+        .spawn(move || {
+            let mut cursors = Vec::new();
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else { break };
+                let deleted = store.gc_orphaned_archived_correlations(
+                    &mut cursors,
+                    CORRELATION_GC_BATCH,
+                    CORRELATION_GC_MAX_PAGES,
+                );
+                if deleted > 0 {
+                    tracing::info!(
+                        deleted,
+                        "archived-correlation orphan GC removed orphaned history rows (#2291)"
+                    );
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("archived-correlation orphan GC not started: {e}");
+    }
 }
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
@@ -7105,6 +7165,24 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
+                // #2291 review: a runtime snapshot adoption marker disables the
+                // shard's correlation GC BEFORE this batch's (later) events are
+                // projected. Retried like an export: it must not be dropped.
+                if batch.iter().any(|b| b.disable_correlation_gc) {
+                    retry_until_ok(
+                        || store.disable_correlation_gc(),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "disabling the correlation GC after snapshot \
+                                     adoption failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                }
                 // Signal liveness to the idle-purge tick: a batch means at least
                 // one durable command was applied since the last check.
                 activity.fetch_add(1, Ordering::Relaxed);

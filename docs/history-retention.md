@@ -163,6 +163,34 @@ does. Each append therefore runs on its own thread and is bounded by
 - When the blocked append returns, eviction resumes. Its batch was rolled back
   already and is archived again, so the archive may hold a duplicate.
 
+## Archived correlation history GC
+
+Correlation history (`correlated_message_subscriptions`) is written through to
+each shard's terminal archive, because for an instance evicted below the
+snapshot floor the archive is its only copy. A background GC
+(`NANOBPMN_CORRELATION_GC_INTERVAL_SECS`, default `300`, `0` disables) removes
+an archived row only once its instance is **provably** gone: the instance's
+owning shard holds it neither live nor in its archive, and has already
+projected a newer instance of the same partition (so projection lag, a journal
+replay or a reseed in progress never qualifies). Rows whose owning partition
+is not hosted on this node, and rows the live store still holds, are kept.
+Each pass examines at most 512 archived instances per shard.
+
+"Not in its archive" only proves the instance is gone because eviction is
+gated on the terminal archive: the export-time capture is best-effort, so
+before evicting, the pruner re-captures each candidate and keeps live any
+terminal instance the archive still does not hold (or every candidate, if the
+archive cannot be read). A persistently failing archive therefore stops
+eviction rather than letting the GC delete an instance's last history.
+A below-floor reseed likewise archives every terminal instance before it wipes
+the live tables, and fails if it cannot.
+
+Archives written before this gate existed may lack instances an older binary
+pruned unarchived. So the first time a binary with the GC opens an archive, it
+records a per-partition floor: the highest instance key with archived
+correlation history. The GC never deletes rows at or below that floor, and
+deletes nothing if no floor was recorded.
+
 ## Observability (Prometheus)
 
 | Metric | Meaning |
