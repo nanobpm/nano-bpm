@@ -17,7 +17,7 @@
 //! record format):
 //!
 //! ```text
-//! <prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<archivedAtMs>-<seq>.ndjson.zst
+//! <prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<archivedAtMs>-<seq>-<n>.ndjson.zst
 //! ```
 //!
 //! `date` is the UTC day the instance **started** (`start_date_ms` of its
