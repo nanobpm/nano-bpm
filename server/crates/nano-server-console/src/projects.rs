@@ -8405,9 +8405,6 @@ impl ProjectSupervisor {
             .clone()
     }
 
-    /// Looks up an existing supervisor entry without creating one. Unlike
-    /// [`entry`], this never inserts, so read-only callers (e.g. `app_ui`)
-    /// can't grow the map with arbitrary/untracked names.
     /// Drops a stopped project's supervisor entry and closes its on-disk log
     /// sink (bounded), so deleting or renaming projects never accumulates
     /// writer threads or open files. A later run under the same name starts a
@@ -8433,6 +8430,9 @@ impl ProjectSupervisor {
         true
     }
 
+    /// Looks up an existing supervisor entry without creating one. Unlike
+    /// [`entry`], this never inserts, so read-only callers (e.g. `app_ui`)
+    /// can't grow the map with arbitrary/untracked names.
     async fn existing_entry(&self, name: &str) -> Option<Arc<ProjectInner>> {
         self.projects.lock().await.get(name).cloned()
     }
