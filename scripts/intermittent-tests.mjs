@@ -298,18 +298,61 @@ export function parseVitestLog(log) {
 const NEXTEST_START = /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[/;
 const NEXTEST_END = (l) => /^\s*(?:PASS|FAIL|SKIP|SIG[A-Z]+|TIMEOUT|ABORT|LEAK|START|SLOW|Cancelling|Summary)\b/.test(l) || /^\s*\u2500+\s*$/.test(l);
 
+// GitHub `--log` job/step column (`<job>\t<step>\t...`): a block never spans two.
+const logSection = (raw) => {
+  const tabbed = raw.split("\t");
+  return tabbed.length >= 3 ? tabbed.slice(0, 2).join("\t") : "";
+};
+
+/**
+ * Per line of a log, whether it lies inside a nextest diagnostic block (a
+ * failing test's echoed output, the start line excluded). nextest's final
+ * `Summary [...]` repeats each `FAIL [...]` line with no output after it:
+ * those summary entries are not block starts, so a summary followed by
+ * another job's output cannot swallow it. A block also ends at a change of
+ * job/step section.
+ */
+export function nextestBlockMask(log) {
+  const lines = log.split("\n");
+  const mask = new Array(lines.length).fill(false);
+  let inBlock = false;
+  let inSummary = false;
+  let section = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const l = stripAnsi(stripLogPrefix(raw));
+    const sec = logSection(raw);
+    if (sec !== section) {
+      inBlock = false;
+      inSummary = false;
+      section = sec;
+    }
+    if (/^\s*Summary\s+\[/.test(l)) {
+      inBlock = false;
+      inSummary = true;
+      continue;
+    }
+    if (inSummary) {
+      if (NEXTEST_END(l) && !/^\s*\u2500+\s*$/.test(l)) continue;
+      inSummary = false;
+    }
+    if (NEXTEST_START.test(l)) {
+      inBlock = true;
+      continue;
+    }
+    if (inBlock && NEXTEST_END(l)) inBlock = false;
+    mask[i] = inBlock;
+  }
+  return mask;
+}
+
 /** The log with every nextest failure block (its echoed test output) removed. */
 export function withoutNextestBlocks(log) {
-  const lines = log.split("\n");
-  const keep = [];
-  let inBlock = false;
-  for (const raw of lines) {
-    const l = stripAnsi(stripLogPrefix(raw));
-    if (NEXTEST_START.test(l)) inBlock = true;
-    else if (inBlock && NEXTEST_END(l)) inBlock = false;
-    if (!inBlock) keep.push(raw);
-  }
-  return keep.join("\n");
+  const mask = nextestBlockMask(log);
+  return log
+    .split("\n")
+    .filter((_, i) => !mask[i])
+    .join("\n");
 }
 
 /** Every failing test found in a log (nextest, cargo test, node:test TAP/spec, Vitest). */
@@ -406,6 +449,7 @@ export function failureExcerpt(log, t, others = []) {
     if (others.some((o) => o !== t && o.name !== t.name && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
   }
   const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
+  const mask = t.framework === "nextest" ? nextestBlockMask(log) : null;
   const out = [];
   const leaf = String(t.name).split(" > ").pop();
   const isStart =
@@ -430,6 +474,12 @@ export function failureExcerpt(log, t, others = []) {
       continue;
     }
     if (!isStart(lines[i])) continue;
+    if (t.framework === "nextest") {
+      // Only a real block start owns the lines after it (not a Summary entry).
+      if (!(i + 1 < lines.length && mask[i + 1])) continue;
+      for (let j = i + 1; j < lines.length && mask[j]; j++) out.push(lines[j]);
+      continue;
+    }
     for (let j = i + 1; j < lines.length && !isEnd(lines[j]); j++) out.push(lines[j]);
   }
   return out.join("\n");

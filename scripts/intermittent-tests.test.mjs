@@ -685,3 +685,36 @@ test("classify: a package-lock bump ties a Playwright test reported relative to 
   assert.equal(classify(t, ["console/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, false);
   assert.equal(classify(t, ["website/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, true);
 });
+
+test("nextest final summary does not reopen a block over the next job's output (#2680)", () => {
+  const body = [
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+    "test tests::round_trip ... FAILED",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+    "------------",
+    "Summary [ 2.0s] 2 tests run: 1 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+  ];
+  const cargo = ["test tests::other_job ... FAILED", "thread 'tests::other_job' panicked at crate-b/src/changed.rs:1:1"];
+  // Same section (plain log) and across a GitHub job/step boundary.
+  for (const log of [
+    [...body, ...cargo].join("\n"),
+    [...body.map((l) => `nextest\tTest\t${l}`), ...cargo.map((l) => `cargo\tTest\t${l}`)].join("\n"),
+  ]) {
+    const found = parseLog(log);
+    assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+    assert.doesNotMatch(failureExcerpt(log, found[0], found), /changed\.rs/);
+    assert.match(failureExcerpt(log, found[0], found), /round_trip \.\.\. FAILED/);
+  }
+});
+
+test("a nextest block ends at a job/step section change (#2680)", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin tests::t",
+    "nextest\tTest\tthread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "cargo\tTest\ttest tests::u ... FAILED",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+  assert.doesNotMatch(failureExcerpt(log, found[0], found), /tests::u/);
+});
