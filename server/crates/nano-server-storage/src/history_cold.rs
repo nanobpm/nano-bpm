@@ -54,6 +54,10 @@ pub struct ColdBudget {
     /// (blank, corrupt, unknown format, over-long), so malformed input cannot
     /// keep a read busy past the budget.
     pub max_records: usize,
+    /// Decoded bytes of matching records buffered at most (their JSON size):
+    /// `max_bytes` bounds compressed input only, and compressible records can
+    /// decode far larger. Reaching it truncates with [`Truncation::Bytes`].
+    pub max_retained_bytes: u64,
     /// Manifest batch entries indexed at most (and manifest lines read).
     pub max_manifest_entries: usize,
     /// Wall-time limit for the whole read, manifest indexing included; checked
@@ -67,6 +71,7 @@ impl Default for ColdBudget {
             max_segments: 64,
             max_bytes: 256 * 1024 * 1024,
             max_records: 10_000,
+            max_retained_bytes: 64 * 1024 * 1024,
             max_manifest_entries: 262_144,
             timeout: Duration::from_secs(5),
         }
@@ -114,7 +119,8 @@ pub struct Unavailable {
 pub enum Truncation {
     /// `max_segments` reached.
     Segments,
-    /// `max_bytes` reached.
+    /// `max_bytes` (compressed input) or `max_retained_bytes` (decoded,
+    /// buffered records) reached.
     Bytes,
     /// `max_records` reached.
     Records,
@@ -198,6 +204,15 @@ impl Segment {
     /// range), so it is never used to date a record when counts exist. Without
     /// counts (an old manifest) or past them, the record's batch is unknown and
     /// the segment's last archive time is the best bound.
+    /// Records the manifest acknowledges for this segment; `None` when an old
+    /// manifest omits a batch's count.
+    fn expected_records(&self) -> Option<u64> {
+        let mut n = 0u64;
+        for b in &self.batches {
+            n = n.saturating_add(b.instances?);
+        }
+        Some(n)
+    }
     fn archived_at(&self, index: u64) -> u64 {
         let mut end = 0u64;
         for b in &self.batches {
@@ -219,6 +234,38 @@ fn manifest_partition(name: &str) -> Option<u64> {
         .strip_suffix(".ndjson")?
         .parse()
         .ok()
+}
+
+/// Parses `history-p<n>-<day>-<seq>.ndjson.gz` → `n`.
+fn segment_partition(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("history-p")?;
+    if !rest.ends_with(".ndjson.gz") {
+        return None;
+    }
+    rest.split('-').next()?.parse().ok()
+}
+
+/// Counts bytes written, to size a record without buffering its encoding.
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Decoded (JSON) size of a record's tables.
+fn retained_size(rec: &ArchivedInstance) -> u64 {
+    let mut n = ByteCount(0);
+    // Writing to a counter cannot fail; an error would only under-count.
+    let _ = serde_json::to_writer(&mut n, &rec.tables);
+    n.0
 }
 
 /// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
@@ -283,6 +330,9 @@ fn load_segments(
         }
     };
     let mut manifests: Vec<(u64, String)> = Vec::new();
+    // Partitions that hold segment files: each needs its manifest, else its
+    // acknowledged segments would silently read as an empty archive.
+    let mut segment_partitions: BTreeSet<u64> = BTreeSet::new();
     for entry in entries {
         if started.elapsed() >= budget.timeout {
             coverage.truncated = Some(Truncation::Timeout);
@@ -293,6 +343,8 @@ fn load_segments(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if let Some(p) = manifest_partition(&name) {
                     manifests.push((p, name));
+                } else if let Some(p) = segment_partition(&name) {
+                    segment_partitions.insert(p);
                 }
             }
             Err(e) => coverage.unavailable.push(Unavailable {
@@ -302,6 +354,14 @@ fn load_segments(
         }
     }
     manifests.sort();
+    for p in segment_partitions {
+        if !manifests.iter().any(|(m, _)| *m == p) {
+            coverage.unavailable.push(Unavailable {
+                file: format!("manifest-p{p}.ndjson"),
+                reason: "manifest missing for a partition that has segment files".to_string(),
+            });
+        }
+    }
     // Keyed by file name: batches of one segment are merged.
     let mut segments: BTreeMap<String, Segment> = BTreeMap::new();
     let mut entries_read = 0usize;
@@ -425,6 +485,7 @@ fn read_segments(
     let mut opened = 0usize;
     let mut bytes = 0u64;
     let mut scanned = 0u64;
+    let mut retained = 0u64;
     let max_lines = u64::try_from(budget.max_records).unwrap_or(u64::MAX);
     for seg in segments {
         if coverage.truncated.is_some() {
@@ -459,6 +520,7 @@ fn read_segments(
         let base = scanned;
         let mut index = 0u64;
         let mut wanted: Vec<(u64, ArchivedInstance)> = Vec::new();
+        let mut over_retained = false;
         let report = read_segment_until(
             &path,
             MAX_RECORD_BYTES,
@@ -475,21 +537,47 @@ fn read_segments(
                 }
             },
             |rec| {
-                if want(rec.instance_key) {
-                    wanted.push((index, rec));
-                }
                 index += 1;
+                if want(rec.instance_key) {
+                    retained = retained.saturating_add(retained_size(&rec));
+                    if retained > budget.max_retained_bytes {
+                        over_retained = true;
+                        return ControlFlow::Break(());
+                    }
+                    wanted.push((index.saturating_sub(1), rec));
+                }
                 ControlFlow::Continue(())
             },
         );
+        if over_retained {
+            stop = Some(Truncation::Bytes);
+        }
         match report {
             Ok(report) => {
                 coverage.corrupt_records = coverage.corrupt_records.saturating_add(report.corrupt);
+                let torn = report.torn_tail.is_some();
                 if let Some(torn) = report.torn_tail {
                     coverage.unavailable.push(Unavailable {
                         file: seg.file.clone(),
                         reason: format!("torn tail: {torn}"),
                     });
+                }
+                // A clean gzip EOF does not prove every acknowledged batch is
+                // there: a segment cut at a member boundary is valid gzip.
+                // Check the read against the manifest's record counts.
+                if stop.is_none()
+                    && !torn
+                    && let Some(expected) = seg.expected_records()
+                {
+                    let read = index.saturating_add(report.corrupt);
+                    if read < expected {
+                        coverage.unavailable.push(Unavailable {
+                            file: seg.file.clone(),
+                            reason: format!(
+                                "short segment: {read} of {expected} acknowledged records present"
+                            ),
+                        });
+                    }
                 }
             }
             Err(e) => {
@@ -517,12 +605,14 @@ fn read_segments(
                 break;
             }
         }
+        // A budget stop truncates even when the caller was satisfied by the
+        // prefix: a newer copy of a delivered key may sit past the stop.
         match stop {
-            Some(t) if !satisfied => {
+            Some(t) => {
                 coverage.truncated = Some(t);
                 break;
             }
-            _ => mark_scanned(&mut per_partition, seg),
+            None => mark_scanned(&mut per_partition, seg),
         }
         if satisfied {
             break;
@@ -542,8 +632,9 @@ fn mark_scanned(per_partition: &mut BTreeMap<u64, PartitionCoverage>, seg: &Segm
 
 /// Get by key: finds `key` in the archive under `dir` through the manifests'
 /// key ranges. `Some` carries the newest archived copy and where it was
-/// archived; the [`Coverage`] says whether a `None` is a definitive miss
-/// (`complete()`).
+/// archived; the [`Coverage`] says whether the answer — a miss *or* a hit —
+/// is definitive (`complete()`): a hit with incomplete coverage may be stale,
+/// because a newer copy could sit in an unread newer segment.
 pub fn find_instance(
     dir: &Path,
     key: u64,
@@ -931,5 +1022,99 @@ mod tests {
         assert!(found.is_none());
         assert_eq!(cov.truncated, Some(Truncation::Timeout));
         assert!(cov.partitions.is_empty(), "no segment was read: {cov:?}");
+    }
+
+    #[test]
+    fn segments_without_their_manifest_are_reported_not_an_empty_archive() {
+        let d = tmp();
+        seeded(d.path());
+        std::fs::remove_file(d.path().join("manifest-p1.ndjson")).unwrap();
+        let (found, cov) = find_instance(d.path(), 21, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(cov.unavailable[0].file.contains("manifest-p1"));
+        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+    }
+
+    #[test]
+    fn a_segment_cut_at_a_member_boundary_is_reported_short() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let first_member = std::fs::metadata(&seg).unwrap().len();
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        drop(a);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(first_member)
+            .unwrap();
+        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(cov.unavailable[0].reason.contains("short segment"));
+    }
+
+    #[test]
+    fn a_budget_stop_between_two_copies_makes_the_hit_inconclusive() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1), record(8)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + 5)
+            .unwrap();
+        drop(a);
+        let budget = ColdBudget {
+            max_records: 2,
+            ..ColdBudget::default()
+        };
+        let (found, cov) = find_instance(d.path(), 7, &budget);
+        // The stale prefix copy may surface, but never as a complete read.
+        if let Some((rec, _)) = &found {
+            assert_eq!(state_of(rec), 1);
+        }
+        assert_eq!(cov.truncated, Some(Truncation::Records));
+        assert!(!cov.complete());
+    }
+
+    #[test]
+    fn an_unavailable_newer_segment_makes_an_older_hit_inconclusive() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + DAY)
+            .unwrap();
+        drop(a);
+        let (newest, _) = find_instance(d.path(), 7, &ColdBudget::default());
+        std::fs::remove_file(d.path().join(newest.unwrap().1.segment)).unwrap();
+        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        assert_eq!(state_of(&found.unwrap().0), 1);
+        assert!(!cov.complete(), "{cov:?}");
+    }
+
+    #[test]
+    fn decoded_bytes_buffered_are_bounded() {
+        let d = tmp();
+        seeded(d.path());
+        let budget = ColdBudget {
+            max_retained_bytes: 1,
+            ..ColdBudget::default()
+        };
+        let mut n = 0;
+        let cov = scan(d.path(), &budget, |_, _| {
+            n += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!((n, cov.truncated), (0, Some(Truncation::Bytes)));
     }
 }

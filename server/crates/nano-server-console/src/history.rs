@@ -248,7 +248,7 @@ pub(crate) async fn archived_instance_detail(
     server: &dyn ConsoleServer,
     key: u64,
 ) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
-    let ColdSource::Dir(dir) = server.history_cold() else {
+    let Some(dir) = lookup_dir(server.history_cold())? else {
         return Ok(None);
     };
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
@@ -256,12 +256,11 @@ pub(crate) async fn archived_instance_detail(
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
-    let Some((rec, at)) = found else {
-        if coverage.complete() {
-            return Ok(None);
-        }
+    if !coverage.complete() {
         tracing::warn!(key, ?coverage, "archive lookup incomplete");
-        return Err(ArchiveLookupIncomplete(incomplete_reason(&coverage)));
+    }
+    let Some((rec, at)) = lookup_verdict(found, &coverage)? else {
+        return Ok(None);
     };
     let Some(row) = rec.process_instance_row() else {
         return Err(ArchiveLookupIncomplete(format!(
@@ -294,6 +293,41 @@ pub(crate) async fn archived_instance_detail(
         active_elements: Vec::new(),
         called_instances: Vec::new(),
     }))
+}
+
+/// Where a get-by-key fallback reads: `Ok(None)` when no archive is
+/// configured (a definitive 404); `Err` when an archive exists but this node
+/// cannot read it — a hot miss then says nothing about the archive. Pure.
+fn lookup_dir(source: ColdSource) -> Result<Option<std::path::PathBuf>, ArchiveLookupIncomplete> {
+    match source {
+        ColdSource::Off => Ok(None),
+        ColdSource::Unreadable(reason) => Err(ArchiveLookupIncomplete(reason)),
+        ColdSource::Dir(dir) => Ok(Some(dir)),
+    }
+}
+
+/// A point lookup's answer is authoritative only on complete coverage — a
+/// hit as much as a miss: with a newer segment unread or a budget stop inside
+/// a segment, the copy found may be stale. Pure.
+fn lookup_verdict<T>(
+    found: Option<T>,
+    coverage: &Coverage,
+) -> Result<Option<T>, ArchiveLookupIncomplete> {
+    if coverage.complete() {
+        Ok(found)
+    } else {
+        Err(ArchiveLookupIncomplete(incomplete_reason(coverage)))
+    }
+}
+
+/// Deferred cold rows (hot-held at scan time) that rejoin the cold side
+/// because the hot side no longer holds them: pruned between the scan and
+/// the hot fetch, they would otherwise be in neither. Pure.
+fn rejoin_pruned<T>(
+    deferred: Vec<(ProcessInstanceRow, T)>,
+    hot_holds: impl Fn(u64) -> bool,
+) -> impl Iterator<Item = (ProcessInstanceRow, T)> {
+    deferred.into_iter().filter(move |(r, _)| !hot_holds(r.key))
 }
 
 /// One line for a 503 body: why an archive lookup could not decide.
@@ -401,29 +435,37 @@ pub async fn instances_with_archive(
     let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
     let limit = usize::try_from(page_size).unwrap_or(0);
     // Cold first: its (budget-bounded) size bounds the hot window.
-    let (cold, notice) = match server.history_cold() {
+    let cold = match server.history_cold() {
         ColdSource::Off => (
+            Vec::new(),
             Vec::new(),
             ArchiveCompletenessDto::not_available(
                 "no history archive is configured (NANOBPMN_HISTORY_ARCHIVE_DIR)".to_string(),
             ),
         ),
-        ColdSource::Unreadable(reason) => {
-            (Vec::new(), ArchiveCompletenessDto::not_available(reason))
-        }
+        ColdSource::Unreadable(reason) => (
+            Vec::new(),
+            Vec::new(),
+            ArchiveCompletenessDto::not_available(reason),
+        ),
         ColdSource::Dir(dir) => {
             let store = server.store().clone();
             let read = run_cold(ColdBudget::default(), move |b| {
                 let mut rows = Vec::new();
+                let mut deferred = Vec::new();
                 let mut undecodable = 0u64;
                 let mut coverage = history_cold::scan(&dir, b, |rec, at| {
                     match rec.process_instance_row() {
                         Some(row) => {
-                            if cold_row_matches(&row, state.as_deref(), has_incident)
+                            if cold_row_matches(&row, state.as_deref(), has_incident) {
                                 // Hot wins: the two overlap until pruning commits.
-                                && store.process_instance(row.key).is_none()
-                            {
-                                rows.push((row, at));
+                                // A hot-held row is deferred, not dropped: pruning
+                                // can delete it before the hot fetch below.
+                                if store.process_instance(row.key).is_none() {
+                                    rows.push((row, at));
+                                } else {
+                                    deferred.push((row, at));
+                                }
                             }
                         }
                         None => undecodable += 1,
@@ -431,15 +473,29 @@ pub async fn instances_with_archive(
                     ControlFlow::Continue(())
                 });
                 coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
-                (rows, coverage)
+                (rows, deferred, coverage)
             })
             .await;
-            let (rows, coverage) = read.unwrap_or_else(|f| (Vec::new(), f.coverage()));
-            (rows, ArchiveCompletenessDto::from_coverage(&coverage))
+            let (rows, deferred, coverage) =
+                read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage()));
+            (
+                rows,
+                deferred,
+                ArchiveCompletenessDto::from_coverage(&coverage),
+            )
         }
     };
-    let (hot_start, hot_len) = hot_window(offset, limit, cold.len());
+    let (mut cold, deferred, notice) = cold;
+    // The window is sized for every cold row that may join the page (deferred
+    // ones included); a wider window is safe, merge positions are exact.
+    let (hot_start, hot_len) = hot_window(offset, limit, cold.len().saturating_add(deferred.len()));
     let (hot, hot_total) = fetch(hot_start, hot_len);
+    // Re-check deferred rows after the hot read: one pruned in between is in
+    // neither the scan's rows nor `hot_total`, so it rejoins the cold side.
+    let store = server.store();
+    cold.extend(rejoin_pruned(deferred, |k| {
+        store.process_instance(k).is_some()
+    }));
     // Hot wins: a captured hot row may have been evicted (and archived) before
     // the cold scan checked hot membership.
     let hot_keys: std::collections::BTreeSet<u64> = hot.iter().map(|r| r.key).collect();
@@ -520,6 +576,50 @@ mod tests {
                 .get("archived")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_unreadable_archive_makes_a_hot_miss_inconclusive_not_404() {
+        assert_eq!(lookup_dir(ColdSource::Off), Ok(None));
+        assert_eq!(
+            lookup_dir(ColdSource::Unreadable("held by exporter".into())),
+            Err(ArchiveLookupIncomplete("held by exporter".into()))
+        );
+    }
+
+    #[test]
+    fn a_hit_on_incomplete_coverage_is_inconclusive_like_a_miss() {
+        let complete = Coverage::default();
+        assert_eq!(lookup_verdict(Some(1), &complete), Ok(Some(1)));
+        assert_eq!(lookup_verdict::<u8>(None, &complete), Ok(None));
+        let budget_stop = Coverage {
+            truncated: Some(Truncation::Records),
+            ..Coverage::default()
+        };
+        let newer_gone = Coverage {
+            unavailable: vec![nano_server_storage::history_cold::Unavailable {
+                file: "history-p1-x.ndjson.gz".into(),
+                reason: "gone".into(),
+            }],
+            ..Coverage::default()
+        };
+        for c in [&budget_stop, &newer_gone] {
+            assert!(lookup_verdict(Some(1), c).is_err());
+            assert!(lookup_verdict::<u8>(None, c).is_err());
+        }
+    }
+
+    #[test]
+    fn a_row_pruned_between_scan_and_hot_fetch_rejoins_the_cold_side() {
+        let deferred = vec![
+            (row(1, ProcessInstanceState::Completed, false), ()),
+            (row(2, ProcessInstanceState::Completed, false), ()),
+        ];
+        // Key 1 was pruned after the scan; key 2 is still hot.
+        let back: Vec<u64> = rejoin_pruned(deferred, |k| k == 2)
+            .map(|(r, _)| r.key)
+            .collect();
+        assert_eq!(back, vec![1]);
     }
 
     #[test]
