@@ -654,3 +654,34 @@ test("classify: a composite action reached only through another action ties the 
   assert.equal(harnessSource(wf, () => null), undefined);
   assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: harnessSource(wf, () => null) }).intermittent, false);
 });
+
+test("parseLog: a same-named cargo failure outside nextest's block stays visible (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+    "--- STDOUT: crate-a::bin tests::round_trip ---",
+    "test tests::round_trip ... FAILED",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+    "test tests::round_trip ... FAILED",
+  ].join("\n");
+  assert.deepEqual(parseLog(log).map((t) => t.framework), ["nextest", "cargo"]);
+  assert.deepEqual(parseLog(log.split("\n").slice(0, 4).join("\n")).map((t) => t.framework), ["nextest"]);
+});
+
+test("failureExcerpt: nextest panics are not cross-attributed between binaries (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::x tests::checks_state",
+    "thread 'tests::checks_state' panicked at crate-a/src/a.rs:1:1",
+    "FAIL [ 1.0s] crate-b::y tests::checks_state",
+    "thread 'tests::checks_state' panicked at crate-b/src/changed.rs:1:1",
+    "PASS [ 0.1s] crate-b::y tests::z",
+  ].join("\n");
+  const [a, b] = parseNextestLog(log);
+  assert.doesNotMatch(failureExcerpt(log, a, [a, b]), /changed\.rs/);
+  assert.match(failureExcerpt(log, b, [a, b]), /changed\.rs/);
+});
+
+test("classify: a package-lock bump ties a Playwright test reported relative to e2e/ (#2680)", () => {
+  const t = { name: "rail.spec.ts > x", framework: "playwright", file: "rail.spec.ts" };
+  assert.equal(classify(t, ["console/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, false);
+  assert.equal(classify(t, ["website/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, true);
+});

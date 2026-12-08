@@ -22,7 +22,7 @@
 #   jobs:
 #     track:
 #       if: github.event.workflow_run.conclusion == 'failure'
-#       permissions: { actions: read, contents: read, issues: write }
+#       permissions: { actions: read, contents: read, issues: write, pull-requests: read }
 #       uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main
 #       with:
 #         run-id: ${{ github.event.workflow_run.id }}
@@ -86,6 +86,9 @@ jobs:
       actions: read
       contents: read
       issues: write
+      # commits/{sha}/pulls recovers the PR diff of a run with an empty
+      # pull_requests array (fork / closed PR).
+      pull-requests: read
     concurrency:
       # Serialise per repository: two failed runs of the same test must not
       # both create an issue for it. Only one pending job survives a burst, so

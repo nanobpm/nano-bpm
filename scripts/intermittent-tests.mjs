@@ -295,13 +295,32 @@ export function parseVitestLog(log) {
   return [...out.values()];
 }
 
+const NEXTEST_START = /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[/;
+const NEXTEST_END = (l) => /^\s*(?:PASS|FAIL|SKIP|SIG[A-Z]+|TIMEOUT|ABORT|LEAK|START|SLOW|Cancelling|Summary)\b/.test(l) || /^\s*\u2500+\s*$/.test(l);
+
+/** The log with every nextest failure block (its echoed test output) removed. */
+export function withoutNextestBlocks(log) {
+  const lines = log.split("\n");
+  const keep = [];
+  let inBlock = false;
+  for (const raw of lines) {
+    const l = stripAnsi(stripLogPrefix(raw));
+    if (NEXTEST_START.test(l)) inBlock = true;
+    else if (inBlock && NEXTEST_END(l)) inBlock = false;
+    if (!inBlock) keep.push(raw);
+  }
+  return keep.join("\n");
+}
+
 /** Every failing test found in a log (nextest, cargo test, node:test TAP/spec, Vitest). */
 export function parseLog(log, opts) {
   const nextest = parseNextestLog(log);
   // nextest echoes each failing test's libtest output (`test x ... FAILED`):
   // that is the same failure, not a second test (#2680 filed both).
-  const seen = new Set(nextest.map((t) => t.test));
-  const cargo = parseCargoTestLog(log).filter((t) => !seen.has(t.test));
+  // Drop only the echoes inside nextest's own failure blocks: a same-named
+  // cargo-test failure elsewhere (another job's plain `cargo test`) is a
+  // separate failure and stays visible.
+  const cargo = parseCargoTestLog(withoutNextestBlocks(log));
   return [...nextest, ...cargo, ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
 }
 
@@ -391,18 +410,20 @@ export function failureExcerpt(log, t, others = []) {
   const leaf = String(t.name).split(" > ").pop();
   const isStart =
     t.framework === "nextest"
-      ? (l) => /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[/.test(l) && l.trimEnd().endsWith(` ${t.binary} ${t.test}`)
+      ? (l) => NEXTEST_START.test(l) && l.trimEnd().endsWith(` ${t.binary} ${t.test}`)
       : t.framework === "cargo"
         ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. FAILED)\s*$/.test(l) && l.includes(` ${t.test} `)
         : (l) => /^\s*(?:\u2716|not ok \d+ -) /.test(l) && l.includes(leaf);
   const isEnd =
     t.framework === "nextest"
-      ? (l) => /^\s*(?:PASS|FAIL|SKIP|SIG[A-Z]+|TIMEOUT|ABORT|LEAK|START|SLOW|Cancelling|Summary)\b/.test(l) || /^\s*\u2500+\s*$/.test(l)
+      ? NEXTEST_END
       : t.framework === "cargo"
         ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. (?:ok|FAILED)|failures:|test result:)/.test(l)
         : (l) => /^\s*(?:\u2714|\u2716|\u25b6|\u2139|test at |(?:not )?ok \d+ -|# Subtest:)/.test(l);
   // libtest under --nocapture prints the panic inline, before the result line.
-  const fn = t.test ? t.test.split("::").pop() : null;
+  // cargo only: nextest's blocks are binary-aware, and a name-only panic
+  // match would cross-attribute same-named tests of different binaries.
+  const fn = t.framework === "cargo" && t.test ? t.test.split("::").pop() : null;
   for (let i = 0; i < lines.length; i++) {
     if (fn && lines[i].includes(`thread '${fn}'`) && lines[i].includes("panicked at")) {
       out.push(...lines.slice(i, i + 4));
@@ -522,7 +543,7 @@ function classifyByContext(t, changedFiles, { workflowPath, workflowSource, exce
     if (MANIFESTS.has(base)) {
       const d = dirOf(f);
       const crate = t.binary ? t.binary.split("::")[0] : null;
-      if (t.file && (d === "" || t.file.startsWith(`${d}/`) || (repoFiles ?? []).includes(`${d}/${t.file}`)))
+      if (t.file && (d === "" || t.file.startsWith(`${d}/`) || (repoFiles ?? []).some((g) => g.startsWith(`${d}/`) && (g === `${d}/${t.file}` || g.endsWith(`/${t.file}`)))))
         return `change touches ${f}, a dependency manifest of the test's package`;
       if (crate && d !== "" && crateDirMatches(d, crate)) return `change touches ${f}, a dependency manifest of the test's crate`;
       // A workspace manifest/lockfile covers every member crate under it.
