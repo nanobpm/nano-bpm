@@ -65791,6 +65791,31 @@ mod subscription_placement_tests {
         e2e_complete(&server, &a[0], serde_json::json!({"result": "A2"}), None).await;
         let agents = e2e_activate(&server, "e2e-agent").await;
         assert_eq!(agents.len(), 1, "a third agent turn is emitted");
+        // Flag-sensitive: fulfilment plus an activation is rejected, which only
+        // happens if REST forwards `isCompletionConditionFulfilled`.
+        let body = models::JobCompletionRequest {
+            business_id: None,
+            job_lease_token: None,
+            lease_token: None,
+            variables: None,
+            result: Some(models::JobResult::JobResultAdHocSubProcess(
+                e2e_adhoc_result(&["toolA"], true, false),
+            )),
+        };
+        let path = models::CompleteJobPathParams {
+            job_key: agents[0].job_key.0.clone(),
+        };
+        let resp = server
+            .complete_job_impl(&path, &Some(body))
+            .await
+            .expect("complete_job_impl returns Ok");
+        assert!(
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status400_TheProvidedDataIsNotValid(_)
+            ),
+            "fulfilled + activation must be 400, got {resp:?}"
+        );
         e2e_complete(
             &server,
             &agents[0],
