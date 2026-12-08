@@ -1304,12 +1304,7 @@ impl Engine {
                 );
                 let mut due_starts: Vec<Key> =
                     if start_decision == start_admission::StartDecision::Start {
-                        self.state
-                            .start_timers
-                            .values()
-                            .filter(|t| t.due_at.is_some_and(|d| d <= now))
-                            .map(|t| t.timer_key)
-                            .collect()
+                        self.state.due_start_timers(now)
                     } else {
                         Vec::new()
                     };
@@ -5169,11 +5164,16 @@ impl Engine {
                 // admitted this start, so it is refused retryably (nothing
                 // recorded) and re-driven until this partition has room. A
                 // duplicate above is still answered, so shedding never
-                // re-opens an exactly-once delivery.
-                if start_admission::decide(
-                    self.start_admission_shed,
-                    start_admission::StartTrigger::Dispatched,
-                ) == start_admission::StartDecision::RejectRetryable
+                // re-opens an exactly-once delivery. A legacy unkeyed
+                // dispatch (`delivery_key == 0`) has no durable re-drive, so
+                // the kernel admits it rather than lose it.
+                let trigger = if delivery_key == 0 {
+                    start_admission::StartTrigger::DispatchedUnkeyed
+                } else {
+                    start_admission::StartTrigger::Dispatched
+                };
+                if start_admission::decide(self.start_admission_shed, trigger)
+                    == start_admission::StartDecision::RejectRetryable
                 {
                     return Err(EngineError::StartAdmissionShed { delivery_key });
                 }

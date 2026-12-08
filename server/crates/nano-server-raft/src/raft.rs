@@ -271,7 +271,11 @@ impl Serialize for ReplicatedCommand {
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
             start_admission_shed: self.start_admission_shed,
-            cluster_version: cluster_version_for(self.start_dispatch_ack, self.stored_value_bounds),
+            cluster_version: cluster_version_for(
+                self.start_dispatch_ack,
+                self.stored_value_bounds,
+                self.start_admission_shed,
+            ),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -390,6 +394,18 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS: u32 = 2;
 /// Serialized size of `,"cluster_version":2` when the bounds mark is the
 /// only latch that stamps a version (#2390).
 const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+/// The cluster version of an entry stamped with the #2277 disk-pressure
+/// start admission. A binary supporting at most
+/// [`CLUSTER_VERSION_STORED_VALUE_BOUNDS`] ignores the unknown
+/// `start_admission_shed` flag, so without this stamp it could reload a
+/// committed-but-unapplied stamped entry from its own log and start the
+/// instances every upgraded replica withholds. Stamping it past that
+/// release makes the old decoder fail closed instead (the outbound
+/// capability gate protects only replication, not local log recovery).
+pub const CLUSTER_VERSION_START_ADMISSION_SHED: u32 = 3;
+/// Serialized size of `,"cluster_version":3` when the start-admission stamp
+/// is the only latch that stamps a version (#2277).
+const START_ADMISSION_SHED_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// The newest committed cluster version this build can apply (#2404).
 ///
 /// Once a cluster-version transition commits, rolling back to an older binary
@@ -399,7 +415,7 @@ const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_ADMISSION_SHED;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -408,8 +424,14 @@ fn is_base_cluster_version(version: &u32) -> bool {
 /// The cluster version an entry with these one-way latch flags is stamped
 /// with (#2404): the single derivation used when encoding an entry and when
 /// validating a decoded one, so the stamp cannot drift from the flags.
-pub fn cluster_version_for(start_dispatch_ack: bool, stored_value_bounds: bool) -> u32 {
-    if stored_value_bounds {
+pub fn cluster_version_for(
+    start_dispatch_ack: bool,
+    stored_value_bounds: bool,
+    start_admission_shed: bool,
+) -> u32 {
+    if start_admission_shed {
+        CLUSTER_VERSION_START_ADMISSION_SHED
+    } else if stored_value_bounds {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS
     } else if start_dispatch_ack {
         CLUSTER_VERSION_START_DISPATCH_ACK
@@ -467,11 +489,15 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let shed = if self.start_admission_shed {
-            START_ADMISSION_SHED_FIELD_BYTES
-        } else {
-            0
-        };
+        let shed =
+            if self.start_admission_shed && (self.start_dispatch_ack || self.stored_value_bounds) {
+                // An earlier latch already charged a one-digit version.
+                START_ADMISSION_SHED_FIELD_BYTES
+            } else if self.start_admission_shed {
+                START_ADMISSION_SHED_FIELD_BYTES + START_ADMISSION_SHED_CLUSTER_VERSION_FIELD_BYTES
+            } else {
+                0
+            };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -676,8 +702,11 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
-        let expected_cluster_version =
-            cluster_version_for(wire.start_dispatch_ack, wire.stored_value_bounds);
+        let expected_cluster_version = cluster_version_for(
+            wire.start_dispatch_ack,
+            wire.stored_value_bounds,
+            wire.start_admission_shed,
+        );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
@@ -7779,13 +7808,18 @@ mod tests {
                 .contains("cluster_version")
         );
 
-        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":3,"some_future_latch":true}"#;
-        let err = serde_json::from_str::<ReplicatedCommand>(future)
+        // Derived from `SUPPORTED_CLUSTER_VERSION`, so a later latch bump
+        // keeps this probing "one past this build".
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = format!(
+            r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"start_dispatch_ack":true,"cluster_version":{future_version},"some_future_latch":true}}"#
+        );
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains("committed cluster version 3")
+            err.contains(&format!("committed cluster version {future_version}"))
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
@@ -11625,14 +11659,31 @@ mod tests {
         );
         let back: ReplicatedCommand = serde_json::from_str(&stamped_json).unwrap();
         assert!(back.start_admission_shed);
+        assert!(
+            stamped_json.contains(r#""cluster_version":3"#),
+            "{stamped_json}"
+        );
         assert_eq!(
             stamped.approx_bytes() - plain.approx_bytes(),
-            r#","start_admission_shed":true"#.len() as u64
+            (stamped_json.len() - plain_json.len()) as u64
         );
-        assert_eq!(
-            stamped_json.len() - plain_json.len(),
-            r#","start_admission_shed":true"#.len()
-        );
+        // Combined with earlier latches the version digit is charged once.
+        for (ack, bounds) in [(true, false), (false, true), (true, true)] {
+            let mut base = plain.clone();
+            base.start_dispatch_ack = ack;
+            base.stored_value_bounds = bounds;
+            let mut both = base.clone();
+            both.shed_engine_starts();
+            let base_json = serde_json::to_string(&base).unwrap();
+            let both_json = serde_json::to_string(&both).unwrap();
+            assert!(both_json.contains(r#""cluster_version":3"#), "{both_json}");
+            assert_eq!(
+                both.approx_bytes() - base.approx_bytes(),
+                (both_json.len() - base_json.len()) as u64,
+                "{both_json}"
+            );
+            assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
+        }
 
         // A command that cannot start an instance keeps its legacy entry.
         let mut job = ReplicatedCommand::new(Command::complete_job(7), 1);
@@ -11694,6 +11745,42 @@ mod tests {
     /// must carry a cluster version past it — the old decoder then refuses the
     /// entry (downgrade error) instead of replaying it under legacy semantics.
     /// Unmarked entries keep the previous release's wire shape.
+    /// #2277 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_STORED_VALUE_BOUNDS` ignores the unknown
+    /// `start_admission_shed` flag, so a stamped entry must carry a cluster
+    /// version past it — the old decoder then refuses it on local log
+    /// reload instead of starting the withheld instances.
+    #[test]
+    fn shed_stamped_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = 2;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for (ack, bounds) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = ack;
+            entry.stored_value_bounds = bounds;
+            let unstamped = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&unstamped) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            entry.shed_engine_starts();
+            let stamped = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&stamped) > PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{stamped}"
+            );
+        }
+        // A stamped entry whose version does not match its flags fails closed.
+        let err = serde_json::from_str::<ReplicatedCommand>(
+            r#"{"command":{"TriggerTimers":{"now":1}},"now":1,"start_admission_shed":true,"cluster_version":2,"stored_value_bounds":true}"#,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(err.contains("does not match its latch flags"), "{err}");
+    }
+
     #[test]
     fn bounds_marked_entry_is_rejected_by_previous_release_decoder() {
         const V0_17_0_SUPPORTED_CLUSTER_VERSION: u32 = 1;

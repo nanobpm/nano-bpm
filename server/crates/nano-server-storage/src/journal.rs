@@ -5306,6 +5306,10 @@ impl Journal {
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.
             || self.engine.state().has_expired_deferred_start(now)
+            // A due process-level start timer (#2277): one held by a shed
+            // tick must still get a tick once pressure clears, even when no
+            // other timer is armed on this partition.
+            || self.engine.state().has_due_start_timer(now)
             || self
                 .cold
                 .as_ref()
@@ -15463,5 +15467,47 @@ mod start_admission_tests {
             .unwrap();
         assert_eq!(created(&events), 0, "the envelope stamp sheds: {events:?}");
         journal.abort_raft_entry();
+    }
+
+    // #2277: a shed tick holds a due process-level start timer armed. The
+    // Raft tick pre-check (`has_due_timers`) must still see it as due, or an
+    // idle partition never proposes the tick that fires it once pressure
+    // clears.
+    #[test]
+    fn has_due_timers_covers_held_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("delayed-start")
+            .timer_start_event_once("start", 10)
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(def), 0)
+            .unwrap();
+        assert!(!journal.has_due_timers(9), "not yet due");
+        assert!(journal.has_due_timers(10), "start timer due");
+
+        journal.set_disk_pressure(degraded());
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 10 }, 10)
+            .unwrap();
+        assert_eq!(created(&events), 0, "shed tick holds it: {events:?}");
+        assert!(
+            journal.has_due_timers(10),
+            "a held start timer stays visible to the tick pre-check"
+        );
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 11 }, 11)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "fires once pressure clears: {events:?}"
+        );
+        assert!(!journal.has_due_timers(u64::MAX), "one-shot fired");
     }
 }

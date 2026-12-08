@@ -4372,6 +4372,24 @@ impl State {
     /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
     /// expires on. Hosts that gate `TriggerTimers` on due work must include
     /// this, or expired payloads accumulate behind a long-running holder.
+    /// Process-level start timers due at `now` (#1712), ascending by key: the
+    /// single due filter `TriggerTimers` fires and the host's tick precheck
+    /// gates on (#2277), so a start held under shedding is never stranded.
+    pub fn due_start_timers(&self, now: u64) -> Vec<Key> {
+        self.start_timers
+            .values()
+            .filter(|t| t.due_at.is_some_and(|d| d <= now))
+            .map(|t| t.timer_key)
+            .collect()
+    }
+
+    /// Whether any process-level start timer is due at `now`.
+    pub fn has_due_start_timer(&self, now: u64) -> bool {
+        self.start_timers
+            .values()
+            .any(|t| t.due_at.is_some_and(|d| d <= now))
+    }
+
     pub fn has_expired_deferred_start(&self, now: u64) -> bool {
         self.deferred_starts_by_deadline
             .first_key_value()

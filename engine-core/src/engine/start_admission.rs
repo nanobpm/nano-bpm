@@ -23,7 +23,11 @@
 //!   lost and a cycle collapses its missed fires as usual;
 //! - a **dispatched start** (already admitted by the sending partition) is
 //!   rejected retryably on the target, so the sender's re-drive delivers it
-//!   once the target has room again — never dropped.
+//!   once the target has room again — never dropped;
+//! - a **legacy unkeyed dispatched start** (`delivery_key == 0`) is started
+//!   anyway: it has no durable re-drive (one attempt, never background
+//!   re-driven) and its source already consumed the trigger, so refusing it
+//!   would lose an admitted start.
 //!
 //! Kept dependency-free and in the subset Aeneas extracts (AGENTS.md, "Write
 //! Provable Code"): a `bool` and a fieldless enum in, a fieldless enum out.
@@ -37,6 +41,9 @@ pub enum StartTrigger {
     Timer,
     /// A start routed from another partition (`DispatchStartInstance`).
     Dispatched,
+    /// A legacy routed start with no `delivery_key`: not re-driven, so it
+    /// cannot be refused without losing it.
+    DispatchedUnkeyed,
 }
 
 /// What the engine does with one engine-internal start.
@@ -61,6 +68,7 @@ pub fn decide(shed: bool, trigger: StartTrigger) -> StartDecision {
         StartTrigger::Message => StartDecision::Drop,
         StartTrigger::Timer => StartDecision::Hold,
         StartTrigger::Dispatched => StartDecision::RejectRetryable,
+        StartTrigger::DispatchedUnkeyed => StartDecision::Start,
     }
 }
 
@@ -68,10 +76,11 @@ pub fn decide(shed: bool, trigger: StartTrigger) -> StartDecision {
 mod tests {
     use super::*;
 
-    const TRIGGERS: [StartTrigger; 3] = [
+    const TRIGGERS: [StartTrigger; 4] = [
         StartTrigger::Message,
         StartTrigger::Timer,
         StartTrigger::Dispatched,
+        StartTrigger::DispatchedUnkeyed,
     ];
 
     #[test]
@@ -85,7 +94,12 @@ mod tests {
     fn shedding_never_starts_and_never_loses_an_admitted_start() {
         for t in TRIGGERS {
             let d = decide(true, t);
-            assert_ne!(d, StartDecision::Start, "{t:?}");
+            if t == StartTrigger::DispatchedUnkeyed {
+                // Not retryable: refusing it would lose an admitted start.
+                assert_eq!(d, StartDecision::Start);
+            } else {
+                assert_ne!(d, StartDecision::Start, "{t:?}");
+            }
         }
         // A dispatched start was admitted by its sender: it must be retried,
         // never dropped. A timer start must stay armed.
@@ -103,15 +117,16 @@ mod kani_proofs {
     use super::*;
 
     fn any_trigger() -> StartTrigger {
-        match kani::any::<u8>() % 3 {
+        match kani::any::<u8>() % 4 {
             0 => StartTrigger::Message,
             1 => StartTrigger::Timer,
-            _ => StartTrigger::Dispatched,
+            2 => StartTrigger::Dispatched,
+            _ => StartTrigger::DispatchedUnkeyed,
         }
     }
 
-    /// #2277: shedding never starts an instance, never drops an admitted
-    /// (dispatched) start, and no shedding never withholds one.
+    /// #2277: shedding never starts a retryable/droppable start, never drops
+    /// an admitted (dispatched) start, and no shedding never withholds one.
     #[kani::proof]
     fn start_admission_shed_never_starts_nor_loses_dispatch() {
         let shed: bool = kani::any();
@@ -119,9 +134,17 @@ mod kani_proofs {
         let d = decide(shed, trigger);
         kani::cover!(shed && d == StartDecision::Hold);
         kani::cover!(!shed && d == StartDecision::Start);
-        assert_eq!(d == StartDecision::Start, !shed);
+        kani::cover!(shed && trigger == StartTrigger::DispatchedUnkeyed);
+        assert_eq!(
+            d == StartDecision::Start,
+            !shed || trigger == StartTrigger::DispatchedUnkeyed
+        );
         if trigger == StartTrigger::Dispatched && shed {
             assert!(d == StartDecision::RejectRetryable);
+        }
+        // An admitted dispatch is never dropped nor held unretried.
+        if trigger == StartTrigger::Dispatched || trigger == StartTrigger::DispatchedUnkeyed {
+            assert!(d != StartDecision::Drop && d != StartDecision::Hold);
         }
     }
 }

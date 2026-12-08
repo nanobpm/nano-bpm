@@ -155,6 +155,33 @@ fn shed_dispatch_is_refused_retryably_and_starts_once_redelivered() {
     assert_eq!(created(&again), 0, "{again:?}");
 }
 
+/// #2277: a legacy unkeyed dispatch (`delivery_key == 0`) has no durable
+/// re-drive and its source already consumed the trigger, so shedding must
+/// not refuse it — that would lose an admitted start.
+#[test]
+fn shed_unkeyed_dispatch_is_still_started() {
+    let mut target = Engine::with_partition(2);
+    target.set_num_partitions(4);
+    target
+        .apply_command(Command::DeployProcess(process_with_message_start()))
+        .unwrap();
+    target.set_start_admission_shed(true);
+    let fired = target
+        .apply_command(Command::DispatchStartInstance {
+            process_id: "order-flow".into(),
+            start_element_id: "start".into(),
+            variables: BTreeMap::new(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 0,
+            source_definition_key: 0,
+            ack_protocol: false,
+        })
+        .unwrap();
+    assert_eq!(created(&fired), 1, "{fired:?}");
+}
+
 #[test]
 fn only_start_triggering_commands_are_stamped() {
     assert!(Engine::command_may_start_instances(
