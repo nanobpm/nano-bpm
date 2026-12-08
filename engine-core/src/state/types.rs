@@ -4423,7 +4423,16 @@ impl State {
         // outlives its deadline until the ack settles it. Reserved keys are
         // skipped *inside* the capped walk, so the cap counts only messages
         // that really expire: otherwise `cap` reserved oldest messages would
-        // starve every later expiry (#2578).
+        // starve every later expiry (#2578). No due entry → no
+        // subscription scan on an ordinary tick.
+        if self
+            .buffered_by_deadline
+            .range(..=(now, Key::MAX))
+            .next()
+            .is_none()
+        {
+            return Vec::new();
+        }
         let reserved: BTreeSet<Key> = self
             .message_subscriptions
             .values()

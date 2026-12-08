@@ -91,6 +91,14 @@ impl Engine {
                 .map(|_| EngineError::ScopeNotFound {
                     scope_key: *scope_key,
                 }),
+            C::ResolveIncident { incident_key } => self
+                .state
+                .incidents
+                .get(incident_key)
+                .filter(|i| self.cancel_is_pending(i.instance_key))
+                .map(|_| EngineError::IncidentNotFound {
+                    incident_key: *incident_key,
+                }),
             C::ModifyInstance { instance_key, .. } | C::MigrateInstance { instance_key, .. }
                 if self.cancel_is_pending(*instance_key) =>
             {
@@ -332,6 +340,18 @@ impl Engine {
                 Some(cursor),
             ),
             Some(state::FanoutContinuation::CancelInstance { instance_key }) => {
+                // A teardown that finished outside this chain (e.g. a parent
+                // cancel cascading into this terminating child) leaves the
+                // continuation stale: clear it, never terminate twice.
+                let terminating = self
+                    .state
+                    .instances
+                    .get(&instance_key)
+                    .is_some_and(|i| i.state == ProcessInstanceState::Terminating);
+                if !terminating {
+                    self.clear_fanout(log, key);
+                    return;
+                }
                 self.cancel_instance_chunk(log, instance_key);
             }
         }

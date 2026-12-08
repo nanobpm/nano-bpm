@@ -662,6 +662,9 @@ impl TestEngine {
         let events: Vec<_> = records.iter().map(|record| record.event.clone()).collect();
         let mut restored = Self::new();
         restored.engine = Engine::replay(events);
+        // Replay restores the default cap; the simulator has no tick to drive
+        // continuations, so keep it unbounded like `new` (#2578).
+        restored.engine.set_fanout_cap(usize::MAX);
         for record in records {
             restored.now = record.now;
             restored.seq = record.seq;

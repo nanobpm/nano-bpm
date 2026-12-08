@@ -1586,6 +1586,7 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::CancelInstance { .. }
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }

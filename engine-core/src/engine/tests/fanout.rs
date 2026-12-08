@@ -314,3 +314,29 @@ fn cancel_below_the_cap_is_one_command() {
         Some(Event::ProcessInstanceTerminated { .. })
     ));
 }
+
+#[test]
+fn cancel_continuation_is_cleared_not_rerun_once_the_instance_left_terminating() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert_eq!(engine.pending_fanout_keys(), vec![inst]);
+    // Simulate a teardown finished outside the chain (a parent cascade).
+    engine.state.instances.get_mut(&inst).unwrap().state = ProcessInstanceState::Terminated;
+    let events = engine
+        .apply_command(Command::ContinueFanout { key: inst })
+        .unwrap();
+    assert_eq!(cleared(&events), 1);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
+    assert!(engine.pending_fanout_keys().is_empty());
+}
+
+#[test]
+fn repeated_cancel_restates_the_earlier_write() {
+    assert!(Command::cancel_instance(1).eventless_success_restates_earlier_write());
+}
