@@ -223,6 +223,25 @@ fn single_node_never_upgrades_cluster_channel() {
     }
 }
 
+/// #2575: with peers and a secret, auto mTLS is the default and `/cluster` is
+/// never served to a plaintext connection on the public port.
+#[test]
+fn auto_mode_default_never_serves_cluster_in_plaintext() {
+    let scratch = ScratchDir::new();
+    let port = reserve_port();
+    let nodes = two_node_env(port);
+    let _gw = boot(
+        &scratch,
+        port,
+        &[
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+        ],
+    );
+    assert_eq!(cluster_upgrade(port, Some(SECRET)), Some(404));
+}
+
 #[test]
 fn public_listener_rejects_missing_or_wrong_secret() {
     let scratch = ScratchDir::new();
@@ -235,6 +254,8 @@ fn public_listener_rejects_missing_or_wrong_secret() {
             ("NANOBPMN_NODES", &nodes),
             ("NANOBPMN_NODE_ID", "0"),
             ("NANOBPMN_CLUSTER_SECRET", SECRET),
+            // The plaintext secret gate (#2575: auto mTLS is the default).
+            ("NANOBPMN_CLUSTER_TLS", "off"),
         ],
     );
     assert_eq!(cluster_upgrade(port, None), Some(401));
@@ -256,6 +277,7 @@ fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() 
             ("NANOBPMN_NODE_ID", "0"),
             ("NANOBPMN_CLUSTER_SECRET", SECRET),
             ("NANOBPMN_INTERNAL_ADDR", &internal_addr),
+            ("NANOBPMN_CLUSTER_TLS", "off"),
         ],
     );
     let deadline = Instant::now() + Duration::from_secs(30);

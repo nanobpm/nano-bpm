@@ -37,6 +37,14 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tracing = "0.1"
 # Parses the hot-reloaded provider files (tokens, users, cluster secrets).
 toml = "0.8"
+# Cluster mTLS auto mode + `cluster-tls` tooling (issue #2575): the P-384 CA is
+# derived from the cluster secret (HKDF via aws-lc-rs), certificates are minted
+# with rcgen, and file-mode material is inspected (curve, expiry) with
+# x509-parser.
+aws-lc-rs = "1.19"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+x509-parser = "0.16"
+time = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }

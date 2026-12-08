@@ -3912,6 +3912,23 @@ impl ReadStore {
         page_stats(&conn)
     }
 
+    /// On-disk footprint in bytes of this shard's co-located terminal-audit
+    /// archive (#831) — its main file plus any `-wal` sidecar — or 0 when the
+    /// store has no archive or it does not exist yet. The archive is never
+    /// pruned by retention, so storage accounting reports it separately and the
+    /// history budget deducts it (#2274). An O(1) `stat`.
+    pub fn terminal_archive_bytes(&self) -> u64 {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return 0;
+        };
+        let mut wal = archive.as_os_str().to_owned();
+        wal.push("-wal");
+        [archive.to_path_buf(), PathBuf::from(wal)]
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Opens a second connection to this shard's database file for the decoupled
     /// adaptive pruner (see [`prune_oldest_terminal`]). Returns `Ok(None)` for an
     /// in-memory store (a second connection would be a distinct empty database),
@@ -10449,6 +10466,29 @@ mod writability_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn terminal_archive_bytes_reports_the_archive_footprint() {
+        // #2274: the never-pruned archive must be visible to storage
+        // accounting; in-memory stores (no archive) report 0.
+        assert_eq!(ReadStore::open(None).unwrap().terminal_archive_bytes(), 0);
+        let path = scratch_db();
+        let store = ReadStore::open(Some(&path)).expect("open file-backed db");
+        let archive = ReadStore::terminal_archive_path(&path);
+        let on_disk = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let bytes = store.terminal_archive_bytes();
+        assert!(bytes >= on_disk, "{bytes} < {on_disk}");
+        // Pin the exact accounting: main file + `-wal` sidecar, so omitting
+        // either half (the WAL in particular) fails this test.
+        let mut wal = archive.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        std::fs::write(&archive, vec![0u8; 8192]).unwrap();
+        std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192 + 4096);
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192);
     }
 
     #[test]
