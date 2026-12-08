@@ -159,6 +159,8 @@ pub const DEFAULT_HANDSHAKE_BURST: u64 = 100;
 /// How long resolved peer host names are trusted before an unknown source
 /// triggers a re-resolve.
 const RESOLVE_TTL: Duration = Duration::from_secs(10);
+/// Per-host DNS lookup deadline during admission; well under the handshake deadline.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound on tracked source addresses; idle (full) buckets are pruned past it.
 const MAX_TRACKED_SOURCES: usize = 4096;
 
@@ -233,7 +235,7 @@ impl Admission {
         Self {
             peers: Some(PeerSet {
                 hosts,
-                extra,
+                extra: extra.into_iter().map(canonical).collect(),
                 resolved: RwLock::new((Vec::new(), None)),
             }),
             rate,
@@ -346,7 +348,17 @@ impl Admission {
         let elapsed =
             u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
         let (admit, after) = kernel::admit_handshake(tokens, elapsed, self.rate, self.burst);
-        buckets.insert(source, (after, now));
+        // Advance the timestamp only by the whole milliseconds credited, so
+        // sub-millisecond remainders accumulate across rapid attempts instead
+        // of being discarded (which would stop refill under sustained load).
+        // A full bucket credits nothing more, so it restarts from `now`.
+        let next_at = if kernel::refill(tokens, elapsed, self.rate, self.burst) >= full {
+            now
+        } else {
+            at.checked_add(Duration::from_millis(elapsed))
+                .unwrap_or(now)
+        };
+        buckets.insert(source, (after, next_at));
         admit
     }
 }
@@ -368,14 +380,36 @@ impl PeerSet {
         if fresh {
             return known;
         }
-        let mut fresh_ips = Vec::with_capacity(self.hosts.len());
-        for (host, port) in &self.hosts {
-            fresh_ips.push(
-                tokio::net::lookup_host((host.as_str(), *port))
-                    .await
-                    .ok()
-                    .map(|addrs| addrs.map(|a| canonical(a.ip())).collect::<Vec<_>>()),
-            );
+        // A literal-IP peer needs no lookup: decide it without waiting on DNS.
+        if self
+            .hosts
+            .iter()
+            .any(|(h, _)| h.parse::<IpAddr>().is_ok_and(|a| canonical(a) == ip))
+        {
+            return true;
+        }
+        // Resolve every host concurrently, each under its own deadline, so one
+        // stalled lookup cannot hold admission past the handshake deadline.
+        let mut set = tokio::task::JoinSet::new();
+        for (i, (host, port)) in self.hosts.iter().enumerate() {
+            let (host, port) = (host.clone(), *port);
+            set.spawn(async move {
+                let addrs =
+                    tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port)))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|a| a.map(|a| canonical(a.ip())).collect::<Vec<_>>());
+                (i, addrs)
+            });
+        }
+        let mut fresh_ips = vec![None; self.hosts.len()];
+        while let Some(res) = set.join_next().await {
+            if let Ok((i, addrs)) = res
+                && let Some(slot) = fresh_ips.get_mut(i)
+            {
+                *slot = addrs;
+            }
         }
         let mut r = self.resolved.write().unwrap_or_else(|e| e.into_inner());
         let ips = merge_resolved(std::mem::take(&mut r.0), fresh_ips);
@@ -491,6 +525,54 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .len();
         assert!(len <= MAX_TRACKED_SOURCES, "tracked {len} sources");
+    }
+
+    #[test]
+    fn sub_millisecond_attempts_still_refill() {
+        // 1 token/s, burst 1: drain, then hammer every 500 µs for 1.5 s.
+        let filter = Admission::rate_limit_only(1, 1);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let t0 = Instant::now();
+        assert!(filter.take_token(ip, t0));
+        let admitted = (1..=3000u64)
+            .filter(|k| filter.take_token(ip, t0 + Duration::from_micros(500 * k)))
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "the bucket must refill under sustained sub-ms traffic"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_allowed_source_matches() {
+        let filter =
+            Admission::peers_only(&[], vec!["::ffff:192.0.2.7".parse().unwrap()], 1000, 1000);
+        assert!(filter.admit("192.0.2.7".parse().unwrap()).await.is_ok());
+        assert!(
+            filter
+                .admit("::ffff:192.0.2.7".parse().unwrap())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_ip_peer_is_admitted_without_waiting_on_dns() {
+        let filter = Admission::peers_only(
+            &[
+                "http://stalled.invalid:8080".to_string(),
+                "http://192.0.2.9:8080".to_string(),
+            ],
+            vec![],
+            1000,
+            1000,
+        );
+        let admitted = tokio::time::timeout(
+            Duration::from_millis(50),
+            filter.admit("192.0.2.9".parse().unwrap()),
+        )
+        .await;
+        assert!(matches!(admitted, Ok(Ok(()))));
     }
 
     #[test]

@@ -76,8 +76,9 @@ The derivation label is versioned (`v1`). Implemented in #2454: a separate label
 (aws-lc-rs `PqdsaKeyPair::from_seed`), so every node derives the same ML-DSA-65 CA. Rather than
 a two-release transition, every node trusts the CAs of **both** algorithms for every accepted
 secret and presents a leaf in the configured algorithm (`NANOBPMN_CLUSTER_TLS_SIG`, default
-`mldsa65`; `ecdsa-p384` is the classical escape hatch), so an upgraded node links with an
-ECDSA node without a coordinated roll. The upgrade boundary of this ADR (plaintext vs TLS) is
+`mldsa65`; `ecdsa-p384` is the classical escape hatch). A node from the earlier ECDSA-only
+release trusts only the P-384 CA, so when rolling from it, upgraded nodes must temporarily select
+`ecdsa-p384` and drop it once every node is upgraded (see `docs/security/cluster.md`). The upgrade boundary of this ADR (plaintext vs TLS) is
 unchanged.
 
 Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA certificate has

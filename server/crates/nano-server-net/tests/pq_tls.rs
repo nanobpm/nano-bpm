@@ -433,7 +433,7 @@ async fn handshakes_beyond_the_source_rate_are_refused_unsigned() {
     let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
     let (addr, mut listener) = cluster_listener(
         server.server_config(PqMode::Prefer).unwrap(),
-        Admission::rate_limit_only(1, 2),
+        Admission::rate_limit_only(0, 2), // no refill: the burst alone decides
     )
     .await;
     for _ in 0..2 {
