@@ -114,6 +114,22 @@ impl Engine {
                 .map(|_| EngineError::AdHocSubProcessNotFound {
                     ad_hoc_instance_key: *ad_hoc_instance_key,
                 }),
+            // An agent element of a terminating instance is gone to the
+            // caller: registering or updating its agent would mutate state
+            // between cancel chunks (jobless requests bypass the job guard).
+            C::CreateAgentInstance {
+                element_instance_key,
+                ..
+            }
+            | C::UpdateAgentInstance {
+                element_instance_key,
+                ..
+            } => self
+                .resolve_active_element_instance(*element_instance_key)
+                .filter(|(instance_key, _)| self.cancel_is_pending(*instance_key))
+                .map(|_| EngineError::AgentInstanceElementInstanceInactive {
+                    element_instance_key: *element_instance_key,
+                }),
             C::ModifyInstance { instance_key, .. } | C::MigrateInstance { instance_key, .. }
                 if self.cancel_is_pending(*instance_key) =>
             {

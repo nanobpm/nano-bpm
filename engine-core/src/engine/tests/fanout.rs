@@ -507,3 +507,72 @@ fn signal_continuation_exposes_its_recipient_window() {
     assert_eq!(watermark, *subs.last().unwrap());
     assert!(subs.iter().filter(|k| **k > cursor).count() == 2);
 }
+
+/// Between cancel chunks, agent registration (CREATE) and UPDATE against an
+/// element of the terminating instance are rejected — including jobless,
+/// history-free requests that the job guard cannot see.
+#[test]
+fn agent_create_and_update_are_rejected_while_cancel_is_pending() {
+    // UPDATE: register first, then mark the cancel pending.
+    let (mut engine, pi, eik) = external_agent_instance();
+    let created = engine
+        .apply_command(Command::CreateAgentInstance {
+            element_instance_key: eik,
+            job_key: 0,
+            job_lease: String::new(),
+            definition: crate::agent::AgentDefinition::default(),
+            limits: None,
+            history: vec![],
+        })
+        .unwrap();
+    let aik = created
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentInstanceCreated { agent_instance, .. } => {
+                Some(agent_instance.agent_instance_key)
+            }
+            _ => None,
+        })
+        .unwrap();
+    mark_cancel_pending(&mut engine, pi);
+    let err = engine
+        .apply_command(update_agent(
+            &engine,
+            aik,
+            eik,
+            pi,
+            crate::agent::AgentInstanceStatus::Thinking,
+            crate::agent::AgentInstanceMetricsDelta::default(),
+            vec![],
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::AgentInstanceElementInstanceInactive { .. }
+        ),
+        "got {err:?}"
+    );
+
+    // CREATE: a fresh instance whose agent is not yet registered.
+    let (mut engine, pi, eik) = external_agent_instance();
+    mark_cancel_pending(&mut engine, pi);
+    let err = engine
+        .apply_command(Command::CreateAgentInstance {
+            element_instance_key: eik,
+            job_key: 0,
+            job_lease: String::new(),
+            definition: crate::agent::AgentDefinition::default(),
+            limits: None,
+            history: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::AgentInstanceElementInstanceInactive { .. }
+        ),
+        "got {err:?}"
+    );
+    assert!(engine.state().instances[&pi].agent_instances.is_empty());
+}
