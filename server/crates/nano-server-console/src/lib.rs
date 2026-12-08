@@ -4676,6 +4676,8 @@ pub async fn project_delete(name: &str) -> ApiResult {
             // project reusing this name re-creates its table on a fresh
             // datasource rather than trusting a stale memo.
             triggers::forget_inbox(name);
+            // Release the project's log sink thread and file (#962).
+            projects::supervisor().forget(name).await;
             Ok(serde_json::Value::Null)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4711,6 +4713,8 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             // `ensure_inbox` skip the `CREATE`, so enqueue/drain fail on the
             // missing `trigger_inbox` table.
             triggers::forget_inbox(name);
+            // The old name's supervisor entry and log sink are dead (#962).
+            projects::supervisor().forget(name).await;
             json_response(cfg)
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),

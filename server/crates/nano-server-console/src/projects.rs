@@ -7962,6 +7962,10 @@ struct ProjectInner {
     /// from read-only paths with unvalidated names, so opening eagerly would
     /// spawn a writer thread per looked-up name.
     file_sink: std::sync::OnceLock<super::app_log::AppLogSink>,
+    /// The current run's stdout/stderr reader tasks. Reaching a terminal
+    /// phase does not mean the pipes are drained, so shutdown awaits these
+    /// (bounded) before flushing the on-disk log.
+    readers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// One NDJSON record in a project's on-disk app log.
@@ -8006,7 +8010,28 @@ impl ProjectInner {
             project,
             file_sink_path,
             file_sink: std::sync::OnceLock::new(),
+            readers: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Tracks a run's pipe reader so shutdown can await it. Finished handles
+    /// from earlier runs are pruned so the list stays bounded.
+    fn track_reader(&self, h: tokio::task::JoinHandle<()>) {
+        let mut v = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|h| !h.is_finished());
+        v.push(h);
+    }
+
+    /// Awaits every tracked reader until `deadline`; aborts any still running.
+    async fn drain_readers(&self, deadline: std::time::Instant) {
+        let handles: Vec<_> =
+            std::mem::take(&mut *self.readers.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut h in handles {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if tokio::time::timeout(left, &mut h).await.is_err() {
+                h.abort();
+            }
+        }
     }
 
     async fn push_log(&self, stream: &str, text: String) {
@@ -8383,6 +8408,31 @@ impl ProjectSupervisor {
     /// Looks up an existing supervisor entry without creating one. Unlike
     /// [`entry`], this never inserts, so read-only callers (e.g. `app_ui`)
     /// can't grow the map with arbitrary/untracked names.
+    /// Drops a stopped project's supervisor entry and closes its on-disk log
+    /// sink (bounded), so deleting or renaming projects never accumulates
+    /// writer threads or open files. A later run under the same name starts a
+    /// fresh entry and sink. Returns whether an entry was evicted.
+    pub async fn forget(&self, name: &str) -> bool {
+        let removed = {
+            let mut map = self.projects.lock().await;
+            match map.get(name) {
+                Some(inner) if inner.phase.lock().await.is_terminal() => map.remove(name),
+                _ => None,
+            }
+        };
+        let Some(inner) = removed else {
+            return false;
+        };
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        inner.drain_readers(deadline).await;
+        if let Some(sink) = inner.file_sink.get().cloned() {
+            let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = tokio::task::spawn_blocking(move || sink.close(timeout)).await;
+        }
+        true
+    }
+
     async fn existing_entry(&self, name: &str) -> Option<Arc<ProjectInner>> {
         self.projects.lock().await.get(name).cloned()
     }
@@ -8871,22 +8921,24 @@ impl ProjectSupervisor {
             .await;
 
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
 
         let inner = inner.clone();
@@ -8996,22 +9048,24 @@ impl ProjectSupervisor {
             )
             .await;
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
         let inner = inner.clone();
         tokio::spawn(async move {
@@ -9142,6 +9196,11 @@ impl ProjectSupervisor {
         // graceful restart. `push_log` never waits on this.
         let flush_deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        // The pipe readers are detached from the reap task, so wait (within
+        // the same budget) for them to enqueue the final lines first.
+        for (_, inner) in &entries {
+            inner.drain_readers(flush_deadline).await;
+        }
         for (_, inner) in &entries {
             if let Some(sink) = inner.file_sink.get().cloned() {
                 let timeout = flush_deadline.saturating_duration_since(std::time::Instant::now());
@@ -17149,6 +17208,80 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         // `kill(pid, 0)` returns ESRCH once it's reaped.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "child process {pid} should have been reaped");
+    }
+
+    fn app_log_test_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nbpm-applog-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    /// #962 review: `forget` evicts a stopped project's entry and closes its
+    /// sink (the writer thread exits, so later lines are dropped, not
+    /// written), but never evicts a running project.
+    #[tokio::test]
+    async fn forget_evicts_stopped_entry_and_closes_its_sink() {
+        let dir = app_log_test_dir("forget");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("out", "hello".into()).await;
+
+        *inner.phase.lock().await = Phase::Running;
+        assert!(!sup.forget("p").await, "a running project is never evicted");
+        assert!(sup.projects.lock().await.contains_key("p"));
+
+        *inner.phase.lock().await = Phase::Stopped;
+        assert!(sup.forget("p").await);
+        assert!(sup.projects.lock().await.is_empty());
+        assert!(!sup.forget("p").await, "idempotent");
+        let sink = inner.file_sink.get().cloned().expect("sink opened");
+        let before = sink.dropped();
+        sink.write_line("{}");
+        assert_eq!(sink.dropped(), before + 1, "writer thread has exited");
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(text.lines().count(), 1, "queued line drained on close");
+
+        // A later run under the same name gets a fresh entry with a fresh sink.
+        let fresh = sup.entry("p").await;
+        assert!(!Arc::ptr_eq(&fresh, &inner));
+        assert!(fresh.file_sink.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #962 review: `stop_all` must await the detached pipe readers before
+    /// flushing, so a final line enqueued after the phase went terminal is on
+    /// disk when it returns.
+    #[tokio::test]
+    async fn stop_all_awaits_readers_before_flushing() {
+        let dir = app_log_test_dir("readers");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("sys", "start".into()).await;
+        let reader = inner.clone();
+        inner.track_reader(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            reader.push_log("err", "final warning".into()).await;
+        }));
+        // Phase is already terminal (Stopped), as after a reap.
+        sup.stop_all().await;
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert!(
+            text.contains("final warning"),
+            "late reader line lost: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// When the run task is stuck or was dropped without reaping (so the stop

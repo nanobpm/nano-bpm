@@ -100,6 +100,8 @@ enum Msg {
     Line(Vec<u8>),
     /// Acknowledged once every earlier line has been written.
     Flush(SyncSender<()>),
+    /// Flush, acknowledge, then stop the writer thread and close the file.
+    Close(SyncSender<()>),
 }
 
 /// Handle to a project's app log writer. Cloning shares the writer.
@@ -135,6 +137,13 @@ impl AppLogSink {
                             }
                             let _ = ack.try_send(());
                         }
+                        Msg::Close(ack) => {
+                            if let Some(f) = w.file.as_mut() {
+                                let _ = f.flush();
+                            }
+                            let _ = ack.try_send(());
+                            break;
+                        }
                     }
                 }
             });
@@ -161,9 +170,20 @@ impl AppLogSink {
     /// written. Returns whether the drain completed. Never blocks longer than
     /// `timeout`, even when the queue is full or the writer is stuck.
     pub fn flush(&self, timeout: Duration) -> bool {
+        self.send_and_wait(Msg::Flush, timeout)
+    }
+
+    /// Drains queued lines, then stops the writer thread and closes the file,
+    /// waiting at most `timeout`. Later `write_line` calls count as dropped.
+    /// Returns whether the writer acknowledged the close in time.
+    pub fn close(&self, timeout: Duration) -> bool {
+        self.send_and_wait(Msg::Close, timeout)
+    }
+
+    fn send_and_wait(&self, make: fn(SyncSender<()>) -> Msg, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (ack_tx, ack_rx) = sync_channel::<()>(1);
-        let mut msg = Msg::Flush(ack_tx);
+        let mut msg = make(ack_tx);
         loop {
             match self.tx.try_send(msg) {
                 Ok(()) => break,
@@ -510,6 +530,27 @@ mod tests {
         }
         assert!(s.flush(Duration::from_secs(10)));
         assert_eq!(lines(&path).len(), 500);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_drains_then_stops_the_writer() {
+        let dir = temp_dir("close");
+        let path = dir.join("app-p.log");
+        let s = AppLogSink::open(path.clone(), Rotation::default());
+        for i in 0..100 {
+            s.write_line(&format!(r#"{{"i":{i}}}"#));
+        }
+        assert!(s.close(Duration::from_secs(10)));
+        assert_eq!(lines(&path).len(), 100);
+        // The writer thread has exited: the channel is disconnected, so later
+        // lines are counted as dropped and a second flush fails fast.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = s.dropped();
+        s.write_line(r#"{"late":true}"#);
+        assert_eq!(s.dropped(), before + 1);
+        assert!(!s.flush(Duration::from_secs(1)));
+        assert_eq!(lines(&path).len(), 100);
         let _ = fs::remove_dir_all(&dir);
     }
 }
