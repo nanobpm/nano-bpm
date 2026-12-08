@@ -6167,6 +6167,17 @@ impl Journal {
                         .map(|s| s.instance.key),
                 ),
             ),
+            // Lean mode (#1893): the var store's capture-bound read view over
+            // the variable-spilled instances, so a re-spill after capture
+            // never leaks a newer payload into the snapshot.
+            varstore_pin: self.varstore.as_ref().map(|vs| {
+                vs.pin_view(
+                    resident
+                        .iter()
+                        .filter(|s| s.instance.variables_spilled)
+                        .map(|s| s.instance.key),
+                )
+            }),
         };
         Some((
             crate::snapstream::StreamingCapture { control, resident },

@@ -32,6 +32,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::server::TlsStream;
 
+use crate::{cluster_ca, cluster_tls_kernel as kernel};
+
 /// PEM certificate chain of this node (server certificate on the internal
 /// listener, client certificate on the peer uplink).
 pub const CLUSTER_TLS_CERT_ENV: &str = "NANOBPMN_CLUSTER_TLS_CERT";
@@ -56,6 +58,9 @@ pub enum ClusterTlsError {
     Pem { path: PathBuf, detail: String },
     /// rustls rejected the material (e.g. key does not match the certificate).
     Rustls(String),
+    /// The material breaks the cluster TLS policy (P-256 CA, expired
+    /// certificate; issue #2575).
+    Policy(String),
 }
 
 impl std::fmt::Display for ClusterTlsError {
@@ -65,7 +70,7 @@ impl std::fmt::Display for ClusterTlsError {
             Self::Pem { path, detail } => {
                 write!(f, "cluster TLS: cannot load {}: {detail}", path.display())
             }
-            Self::Rustls(detail) => write!(f, "cluster TLS: {detail}"),
+            Self::Rustls(detail) | Self::Policy(detail) => write!(f, "cluster TLS: {detail}"),
         }
     }
 }
@@ -80,67 +85,823 @@ pub struct ClusterTlsPaths {
     pub ca: Option<PathBuf>,
 }
 
-static INSTALLED_PATHS: std::sync::OnceLock<ClusterTlsPaths> = std::sync::OnceLock::new();
+/// Selects the cluster transport mode (issue #2575): `auto`, `files` or `off`.
+/// `[cluster.mtls] mode` in the config file takes precedence.
+pub const CLUSTER_TLS_MODE_ENV: &str = "NANOBPMN_CLUSTER_TLS";
 
-/// THE PLUG-IN SEAM for `[cluster.mtls]` (epic #2533). `enabled = false`
-/// (the default) = `Ok(None)`: today's transport, configured by the
-/// `NANOBPMN_CLUSTER_TLS_*` environment variables.
+/// The documentation every cluster-TLS startup error points at.
+pub const CLUSTER_TLS_DOCS: &str = "docs/security/cluster.md";
+
+/// The resolved cluster transport: what the internal listener serves, what the
+/// peer uplink dials, and what the console probes trust.
+#[derive(Clone, Default)]
+pub enum ClusterTls {
+    /// No cluster TLS: a single node with nothing configured.
+    #[default]
+    Plaintext,
+    /// `mode = off`: plaintext peer links by explicit operator choice.
+    Off,
+    /// Option A: operator-supplied PEM files.
+    Files(ClusterTlsPaths),
+    /// Option B: a CA derived from the cluster secret, leaves minted in memory.
+    Auto(Arc<AutoTls>),
+}
+
+impl std::fmt::Debug for ClusterTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plaintext => f.write_str("Plaintext"),
+            Self::Off => f.write_str("Off"),
+            Self::Files(p) => f.debug_tuple("Files").field(p).finish(),
+            Self::Auto(_) => f.write_str("Auto"),
+        }
+    }
+}
+
+static INSTALLED: std::sync::OnceLock<ClusterTls> = std::sync::OnceLock::new();
+
+/// Installs the cluster transport the config loader resolved, so the internal
+/// listener, the peer dialler and the console agree. First install wins.
+pub fn install(tls: ClusterTls) -> bool {
+    INSTALLED.set(tls).is_ok()
+}
+
+impl ClusterTls {
+    /// The effective transport: the installed one (the gateway binary always
+    /// installs at boot), else files mode from the `NANOBPMN_CLUSTER_TLS_*`
+    /// variables when set, else plaintext.
+    pub fn effective() -> Self {
+        if let Some(t) = INSTALLED.get() {
+            return t.clone();
+        }
+        let paths = ClusterTlsPaths::from_env();
+        if paths.is_configured() {
+            Self::Files(paths)
+        } else {
+            Self::Plaintext
+        }
+    }
+
+    /// Whether peer links run under TLS (plaintext peer URLs are refused).
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Files(_) | Self::Auto(_))
+    }
+
+    /// Whether the listener requires client certificates.
+    pub fn is_mutual(&self) -> bool {
+        match self {
+            Self::Files(p) => p.is_mutual(),
+            Self::Auto(_) => true,
+            Self::Plaintext | Self::Off => false,
+        }
+    }
+
+    /// Whether peer links use TLS whatever the scheme of the peer URL (auto
+    /// mode: existing `http://` peer configs keep working, over TLS).
+    pub fn upgrades_plaintext_urls(&self) -> bool {
+        matches!(self, Self::Auto(_))
+    }
+
+    /// A short label for logs.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Plaintext => "plaintext",
+            Self::Off => "off",
+            Self::Files(_) => "files",
+            Self::Auto(_) => "auto",
+        }
+    }
+
+    /// The internal listener's TLS configuration, `None` for plaintext.
+    pub fn server_config(&self) -> Result<Option<Arc<rustls::ServerConfig>>, ClusterTlsError> {
+        match self {
+            Self::Plaintext | Self::Off => Ok(None),
+            Self::Files(p) => server_config(p),
+            Self::Auto(a) => a.server_config(nano_tls::mode()).map(Some),
+        }
+    }
+
+    /// The peer uplink's TLS client configuration, `None` for plaintext.
+    pub fn client_config(&self) -> Result<Option<Arc<rustls::ClientConfig>>, ClusterTlsError> {
+        match self {
+            Self::Plaintext | Self::Off => Ok(None),
+            Self::Files(p) => client_config(p).map(Some),
+            Self::Auto(a) => a.client_config(nano_tls::mode()).map(Some),
+        }
+    }
+}
+
+/// How often the auto-mode rotation task re-checks the secret set. It matches
+/// the secret file's reload poll, so removing a secret from the file revokes
+/// its CA at the TLS layer within about two poll periods, with no restart. A
+/// check is a hash of the secret set when nothing changed.
+pub const AUTO_ROTATION_CHECK_PERIOD: Duration = crate::security::reload::DEFAULT_POLL_PERIOD;
+
+/// Spawns the auto-mode leaf rotation task (no-op in any other mode). Must be
+/// called inside a tokio runtime. Rotation swaps the identity used for *new*
+/// handshakes only, so established peer links are never dropped.
+pub fn spawn_rotation() {
+    let ClusterTls::Auto(auto) = ClusterTls::effective() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(AUTO_ROTATION_CHECK_PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = auto.maybe_rotate(time::OffsetDateTime::now_utc()) {
+                tracing::error!(
+                    "cluster TLS: auto-mode leaf rotation failed, keeping the current leaf: {e}"
+                );
+            }
+        }
+    });
+}
+
+/// What [`from_config`] needs besides the `[cluster.mtls]` section.
+#[derive(Clone, Default)]
+pub struct ClusterTlsContext {
+    /// `NANOBPMN_CLUSTER_TLS` (blank = unset).
+    pub env_mode: Option<String>,
+    /// The `NANOBPMN_CLUSTER_TLS_CERT/KEY/CA` variables.
+    pub env_paths: ClusterTlsPaths,
+    /// The topology names more than one node.
+    pub has_peers: bool,
+    /// A standalone console probes peers (`--console-peer` /
+    /// `NANOBPMN_CONSOLE_STANDALONE`). Its probes carry the cluster secret
+    /// when one is configured, so with a secret it counts as having peers.
+    pub has_probe_peers: bool,
+    /// The cluster secret set (auto mode derives its CA from it).
+    pub secrets: Option<Arc<crate::secret::SharedClusterSecrets>>,
+    /// This node's label in auto-mode leaf subjects (e.g. its node id).
+    pub node_label: String,
+}
+
+impl ClusterTlsContext {
+    /// The context from the process environment.
+    pub fn from_env(
+        has_peers: bool,
+        secrets: Option<Arc<crate::secret::SharedClusterSecrets>>,
+        node_label: String,
+    ) -> Self {
+        Self {
+            env_mode: std::env::var(CLUSTER_TLS_MODE_ENV).ok(),
+            env_paths: ClusterTlsPaths::from_env(),
+            has_peers,
+            has_probe_peers: false,
+            secrets,
+            node_label,
+        }
+    }
+}
+
+fn parse_env_mode(
+    v: Option<&str>,
+) -> Result<Option<crate::security::config::ClusterMtlsMode>, crate::security::ConfigError> {
+    use crate::security::config::ClusterMtlsMode as M;
+    match v.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Some(M::Auto)),
+            "files" => Ok(Some(M::Files)),
+            "off" => Ok(Some(M::Off)),
+            _ => Err(crate::security::ConfigError::Invalid(format!(
+                "{CLUSTER_TLS_MODE_ENV} must be `auto`, `files` or `off`"
+            ))),
+        },
+    }
+}
+
+/// Rewrites a plaintext URL to its TLS scheme for auto-mode cluster TLS
+/// (#2575), keeping the effective port: `http://h` means port 80, so the TLS
+/// URL becomes `https://h:80` (not 443), because auto mode serves TLS on the
+/// very port the peer advertised. `http`→`https` and `ws`→`wss`; any other
+/// URL is returned unchanged. The single implementation shared by the raft
+/// dialler and the console probes.
+pub fn upgrade_plaintext_url(url: &str) -> Option<String> {
+    // Schemes are case-insensitive (RFC 3986 §3.1): `HTTP://` is upgraded too.
+    let strip = |prefix: &str| {
+        url.get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| url.get(prefix.len()..))
+    };
+    let (rest, scheme, default_port) = if let Some(r) = strip("http://") {
+        (r, "https", 80u16)
+    } else {
+        (strip("ws://")?, "wss", 80u16)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    let has_port = match host_part.rfind(']') {
+        Some(close) => host_part[close..].contains(':'),
+        None => host_part.contains(':'),
+    };
+    Some(if has_port {
+        format!("{scheme}://{rest}")
+    } else {
+        format!("{scheme}://{authority}:{default_port}{tail}")
+    })
+}
+
+fn mode_error_message(e: kernel::ModeError) -> String {
+    use kernel::ModeError as E;
+    match e {
+        E::IncompleteIdentity => {
+            "cluster TLS: a certificate is set without its key, or a key without its certificate (NANOBPMN_CLUSTER_TLS_CERT/KEY or `[cluster.mtls] cert/key`)".into()
+        }
+        E::CaWithoutIdentity => {
+            "cluster TLS: a CA is set without a node certificate and key (NANOBPMN_CLUSTER_TLS_CERT/KEY or `[cluster.mtls] cert/key`)".into()
+        }
+        E::FilesWithoutMaterial => {
+            "cluster TLS: mode `files` needs a node certificate, key and CA (NANOBPMN_CLUSTER_TLS_CERT/KEY/CA or `[cluster.mtls] cert/key/ca`)".into()
+        }
+        E::AutoWithFiles => {
+            "cluster TLS: mode `auto` derives its certificates from the cluster secret, but certificate files are also set; use mode `files` for your own CA, or remove the files".into()
+        }
+        E::AutoWithoutSecret => {
+            "cluster TLS: mode `auto` (the default with peers) derives the cluster CA from NANOBPMN_CLUSTER_SECRET (or `[cluster.secret] file`), which is not set".into()
+        }
+    }
+}
+
+/// THE PLUG-IN SEAM for `[cluster.mtls]` (epic #2533, extended by #2575).
+/// Resolves the cluster transport from the section, the env shorthands and
+/// the topology; the decision itself is [`kernel::select_mode`].
 ///
-/// `enabled = true` turns on mutual TLS for the `/cluster` channel: `cert`,
-/// `key` and `ca` are all required, and the material is loaded once here so a
-/// bad file fails startup rather than the first peer handshake. The internal
-/// listener then requires a client certificate signed by `ca`, and the peer
-/// uplink trusts only `ca` and presents `cert`.
+/// * `mode = "off"` (or `NANOBPMN_CLUSTER_TLS=off`): plaintext, with a loud
+///   warning on a multi-node cluster.
+/// * `mode = "files"` / `enabled = true` / certificate files set: option A.
+///   With `[cluster.mtls]` paths, `cert`, `key` and `ca` are all required.
+///   The material is loaded once here, so a bad file fails startup; a P-256
+///   CA refuses to start, a P-256 node key warns, an expired certificate
+///   refuses and one within 30 days of expiry warns.
+/// * Otherwise, with peers: auto mode (option B), the default.
+/// * A single node with nothing configured is unchanged (plaintext).
 pub fn from_config(
     section: &crate::security::config::ClusterMtlsSection,
     _files: &crate::security::WatchedFileFactory,
-) -> Result<Option<Arc<ClusterTlsPaths>>, crate::security::ConfigError> {
+    ctx: &ClusterTlsContext,
+) -> Result<ClusterTls, crate::security::ConfigError> {
     use crate::security::ConfigError;
-    if !section.enabled {
-        if section.cert.is_some() || section.key.is_some() || section.ca.is_some() {
-            tracing::warn!(
-                "`[cluster.mtls]` lists certificate paths but `enabled` is false; those paths are ignored and the cluster transport is configured by the NANOBPMN_CLUSTER_TLS_* environment variables only"
-            );
-        }
-        return Ok(None);
+    use crate::security::config::ClusterMtlsMode as M;
+    if section.enabled && matches!(section.mode, Some(M::Auto | M::Off)) {
+        return Err(ConfigError::Invalid(
+            "`[cluster.mtls] enabled = true` means mode `files`; it conflicts with the `mode` set"
+                .into(),
+        ));
     }
-    let require = |v: &Option<PathBuf>, key: &str| {
-        v.clone().ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "`[cluster.mtls] enabled = true` requires `cluster.mtls.{key}`"
-            ))
-        })
+    let requested = match (section.enabled, section.mode) {
+        (true, _) => Some(M::Files),
+        (false, Some(m)) => Some(m),
+        (false, None) => parse_env_mode(ctx.env_mode.as_deref())?,
     };
-    let paths = ClusterTlsPaths {
-        cert: Some(require(&section.cert, "cert")?),
-        key: Some(require(&section.key, "key")?),
-        ca: Some(require(&section.ca, "ca")?),
+    let section_has_paths = section.cert.is_some() || section.key.is_some() || section.ca.is_some();
+    let section_paths_apply = section.enabled || section.mode == Some(M::Files);
+    // An explicit `mode = "auto"` next to certificate paths in the same
+    // section is contradictory: refuse it rather than silently dropping the
+    // paths (the legacy "ignored paths" warning covers only an unset mode).
+    if section_has_paths && section.mode == Some(M::Auto) {
+        return Err(ConfigError::Invalid(mode_error_message(
+            kernel::ModeError::AutoWithFiles,
+        )));
+    }
+    if section_has_paths && !section_paths_apply {
+        tracing::warn!(
+            "`[cluster.mtls]` lists certificate paths but neither `mode = \"files\"` nor `enabled = true` is set; those paths are ignored"
+        );
+    }
+    let paths = if section_paths_apply && (section_has_paths || section.enabled) {
+        let require = |v: &Option<PathBuf>, key: &str| {
+            v.clone().ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "`[cluster.mtls]` mode `files` requires `cluster.mtls.{key}`"
+                ))
+            })
+        };
+        ClusterTlsPaths {
+            cert: Some(require(&section.cert, "cert")?),
+            key: Some(require(&section.key, "key")?),
+            ca: Some(require(&section.ca, "ca")?),
+        }
+    } else if requested == Some(M::Off) {
+        ClusterTlsPaths::default()
+    } else {
+        ctx.env_paths.clone()
     };
+    let decision = kernel::select_mode(kernel::ModeInputs {
+        requested: match requested {
+            None => kernel::RequestedMode::Unset,
+            Some(M::Auto) => kernel::RequestedMode::Auto,
+            Some(M::Files) => kernel::RequestedMode::Files,
+            Some(M::Off) => kernel::RequestedMode::Off,
+        },
+        cert: paths.cert.is_some(),
+        key: paths.key.is_some(),
+        ca: paths.ca.is_some(),
+        has_peers: ctx.has_peers,
+        has_secret: ctx.secrets.is_some(),
+    });
     let to_config_error = |e: ClusterTlsError| match e {
         ClusterTlsError::Pem { path, detail } => ConfigError::File { path, detail },
-        other => ConfigError::Invalid(format!("`[cluster.mtls]`: {other}")),
+        other => ConfigError::Invalid(format!("cluster TLS: {other}")),
     };
-    server_config(&paths).map_err(to_config_error)?;
-    client_config(&paths).map_err(to_config_error)?;
-    Ok(Some(Arc::new(paths)))
+    match decision {
+        kernel::ModeDecision::Plaintext => Ok(ClusterTls::Plaintext),
+        kernel::ModeDecision::Off => {
+            if ctx.has_peers {
+                tracing::warn!(
+                    "CLUSTER TLS IS OFF: peer links on /cluster are PLAINTEXT and the cluster secret travels in the clear, where anyone who can observe the network can read and replay it. Use this only during a rolling upgrade or on a fully trusted network; see {CLUSTER_TLS_DOCS}"
+                );
+            }
+            Ok(ClusterTls::Off)
+        }
+        kernel::ModeDecision::Refuse(e) => Err(ConfigError::Invalid(format!(
+            "{} (see {CLUSTER_TLS_DOCS})",
+            mode_error_message(e)
+        ))),
+        kernel::ModeDecision::Files => {
+            check_file_material(&paths, time::OffsetDateTime::now_utc().unix_timestamp())
+                .map_err(to_config_error)?;
+            server_config(&paths).map_err(to_config_error)?;
+            client_config(&paths).map_err(to_config_error)?;
+            Ok(ClusterTls::Files(paths))
+        }
+        kernel::ModeDecision::Auto => {
+            let Some(secrets) = ctx.secrets.clone() else {
+                return Err(ConfigError::Invalid(mode_error_message(
+                    kernel::ModeError::AutoWithoutSecret,
+                )));
+            };
+            let auto = AutoTls::new(
+                secrets,
+                ctx.node_label.clone(),
+                time::OffsetDateTime::now_utc(),
+            )
+            .map_err(to_config_error)?;
+            Ok(ClusterTls::Auto(Arc::new(auto)))
+        }
+    }
 }
 
-/// Installs the cluster TLS paths the config loader resolved, so the internal
-/// listener, the peer dialler and the console agree. First install wins.
-pub fn install_paths(paths: ClusterTlsPaths) -> bool {
-    INSTALLED_PATHS.set(paths).is_ok()
+/// Files-mode policy checks (issue #2575): the curve of the CA and the node
+/// key, and the validity of the node certificate, decided by the kernel.
+pub fn check_file_material(paths: &ClusterTlsPaths, now: i64) -> Result<(), ClusterTlsError> {
+    if let Some(ca) = &paths.ca {
+        for cert in load_certs(ca)? {
+            let curve = cluster_ca::cert_curve(&cert).map_err(|e| ClusterTlsError::Pem {
+                path: ca.clone(),
+                detail: e.to_string(),
+            })?;
+            if kernel::ca_curve_policy(curve) == kernel::CurvePolicy::Refuse {
+                return Err(ClusterTlsError::Policy(format!(
+                    "the cluster CA in {} has an ECDSA P-256 key, which is not accepted for the cluster channel; issue a P-384 CA (`cluster-tls init`), see {CLUSTER_TLS_DOCS}",
+                    ca.display()
+                )));
+            }
+        }
+    }
+    if let Some(cert_path) = &paths.cert {
+        let certs = load_certs(cert_path)?;
+        let Some(leaf) = certs.first() else {
+            return Ok(());
+        };
+        let pem_err = |e: cluster_ca::CaError| ClusterTlsError::Pem {
+            path: cert_path.clone(),
+            detail: e.to_string(),
+        };
+        let curve = cluster_ca::cert_curve(leaf).map_err(pem_err)?;
+        if kernel::leaf_curve_policy(curve) == kernel::CurvePolicy::Warn {
+            tracing::warn!(
+                "cluster TLS: the node certificate {} has an ECDSA P-256 key. Peers on this version reject P-256 handshake signatures, so this node cannot join them; reissue it as P-384 (`cluster-tls issue`), see {CLUSTER_TLS_DOCS}",
+                cert_path.display()
+            );
+        }
+        let (not_before, not_after) = cluster_ca::cert_validity(leaf).map_err(pem_err)?;
+        match kernel::classify_expiry(now, not_before, not_after, kernel::EXPIRY_WARN_SECS) {
+            kernel::ExpiryClass::Valid => {}
+            kernel::ExpiryClass::ExpiresSoon => tracing::warn!(
+                "cluster TLS: the node certificate {} expires within 30 days (notAfter {not_after} Unix); reissue it with `cluster-tls issue`, see {CLUSTER_TLS_DOCS}",
+                cert_path.display()
+            ),
+            kernel::ExpiryClass::Expired => {
+                return Err(ClusterTlsError::Policy(format!(
+                    "the node certificate {} is expired or not yet valid; reissue it with `cluster-tls issue`, see {CLUSTER_TLS_DOCS}",
+                    cert_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The auto-mode transport (option B): the CA for every accepted cluster
+/// secret is trusted, this node's leaf is signed by the CA of the current
+/// secret, and both are swapped in place on rotation.
+pub struct AutoTls {
+    secrets: Arc<crate::secret::SharedClusterSecrets>,
+    node_label: String,
+    identity: Arc<RotatingIdentity>,
+    trust: Arc<AutoTrust>,
+    state: std::sync::Mutex<AutoState>,
+}
+
+struct AutoState {
+    fingerprint: Vec<u8>,
+    issued_at: i64,
+}
+
+fn secrets_fingerprint(set: &crate::secret::ClusterSecretSet) -> Vec<u8> {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha384::new();
+    for s in set.accepted() {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s);
+    }
+    h.finalize().to_vec()
+}
+
+struct AutoMaterial {
+    key: Arc<rustls::sign::CertifiedKey>,
+    roots: Arc<rustls::RootCertStore>,
+}
+
+impl AutoTls {
+    /// Auto-mode material for a single `secret`, issued now (tests, tooling).
+    pub fn from_secret(secret: &[u8], node_label: &str) -> Result<Self, ClusterTlsError> {
+        Self::from_set(
+            crate::secret::ClusterSecretSet::single(secret.to_vec()),
+            node_label,
+        )
+    }
+
+    /// Auto-mode material for a fixed secret `set` (leaf from its `current`,
+    /// trust in every accepted secret's CA), issued now (tests, tooling).
+    pub fn from_set(
+        set: crate::secret::ClusterSecretSet,
+        node_label: &str,
+    ) -> Result<Self, ClusterTlsError> {
+        let shared = Arc::new(crate::secret::SharedClusterSecrets::new(set));
+        Self::new(
+            shared,
+            node_label.to_string(),
+            time::OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Derives the CA(s) and issues the first leaf at `now`.
+    pub fn new(
+        secrets: Arc<crate::secret::SharedClusterSecrets>,
+        node_label: String,
+        now: time::OffsetDateTime,
+    ) -> Result<Self, ClusterTlsError> {
+        let set = secrets.load();
+        let m = Self::material(&set, &node_label, now)?;
+        Ok(Self {
+            identity: Arc::new(RotatingIdentity(std::sync::RwLock::new(m.key))),
+            trust: Arc::new(AutoTrust(std::sync::RwLock::new(m.roots))),
+            state: std::sync::Mutex::new(AutoState {
+                fingerprint: secrets_fingerprint(&set),
+                issued_at: now.unix_timestamp(),
+            }),
+            secrets,
+            node_label,
+        })
+    }
+
+    fn material(
+        set: &crate::secret::ClusterSecretSet,
+        node_label: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<AutoMaterial, ClusterTlsError> {
+        let ca_err = |e: cluster_ca::CaError| ClusterTlsError::Rustls(e.to_string());
+        let issuer = cluster_ca::derive_ca(set.current()).map_err(ca_err)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for secret in set.accepted() {
+            let ca = cluster_ca::derive_ca(secret).map_err(ca_err)?;
+            roots
+                .add(ca.cert_der())
+                .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+        }
+        let (leaf, key) = cluster_ca::auto_leaf(&issuer, node_label, now).map_err(ca_err)?;
+        let signing = nano_tls::provider_for(nano_tls::mode())
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+        Ok(AutoMaterial {
+            key: Arc::new(rustls::sign::CertifiedKey::new(
+                vec![leaf, issuer.cert_der()],
+                signing,
+            )),
+            roots: Arc::new(roots),
+        })
+    }
+
+    /// Re-issues the leaf (and re-derives the trusted CAs) when
+    /// [`kernel::should_rotate`] says so. Only new handshakes see the change.
+    /// Returns whether a rotation happened.
+    pub fn maybe_rotate(&self, now: time::OffsetDateTime) -> Result<bool, ClusterTlsError> {
+        let set = self.secrets.load();
+        let fingerprint = secrets_fingerprint(&set);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let age = now.unix_timestamp().saturating_sub(state.issued_at).max(0) as u64;
+        if !kernel::should_rotate(
+            state.fingerprint != fingerprint,
+            age,
+            cluster_ca::AUTO_LEAF_LIFETIME.as_secs(),
+        ) {
+            return Ok(false);
+        }
+        self.rotate_locked(&mut state, &set, fingerprint, now)?;
+        Ok(true)
+    }
+
+    /// Forces a rotation now (tests and operators' SIGHUP-style hooks).
+    pub fn rotate_now(&self, now: time::OffsetDateTime) -> Result<(), ClusterTlsError> {
+        let set = self.secrets.load();
+        let fingerprint = secrets_fingerprint(&set);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.rotate_locked(&mut state, &set, fingerprint, now)
+    }
+
+    fn rotate_locked(
+        &self,
+        state: &mut AutoState,
+        set: &crate::secret::ClusterSecretSet,
+        fingerprint: Vec<u8>,
+        now: time::OffsetDateTime,
+    ) -> Result<(), ClusterTlsError> {
+        let m = Self::material(set, &self.node_label, now)?;
+        *self.identity.0.write().unwrap_or_else(|e| e.into_inner()) = m.key;
+        *self.trust.0.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
+        state.fingerprint = fingerprint;
+        state.issued_at = now.unix_timestamp();
+        tracing::info!("cluster TLS: issued a new auto-mode node certificate");
+        Ok(())
+    }
+
+    /// The current leaf certificate (DER), for tests and diagnostics.
+    pub fn current_leaf(&self) -> CertificateDer<'static> {
+        let key = self.identity.current();
+        key.cert
+            .first()
+            .cloned()
+            .unwrap_or_else(|| CertificateDer::from(Vec::new()))
+    }
+
+    /// The internal listener's configuration: mutual TLS against the derived CAs.
+    pub fn server_config(
+        &self,
+        mode: nano_tls::PqMode,
+    ) -> Result<Arc<rustls::ServerConfig>, ClusterTlsError> {
+        let verifier = Arc::new(AutoClientVerifier {
+            trust: Arc::clone(&self.trust),
+            provider: provider(mode),
+        });
+        let config = rustls::ServerConfig::builder_with_provider(provider(mode))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(
+                Arc::clone(&self.identity) as Arc<dyn rustls::server::ResolvesServerCert>
+            );
+        Ok(Arc::new(without_server_resumption(config)))
+    }
+
+    /// The peer uplink's configuration: trusts only the derived CAs, verifies
+    /// the [`cluster_ca::AUTO_SERVER_NAME`] identity, presents this node's leaf.
+    pub fn client_config(
+        &self,
+        mode: nano_tls::PqMode,
+    ) -> Result<Arc<rustls::ClientConfig>, ClusterTlsError> {
+        let verifier = Arc::new(AutoServerVerifier {
+            trust: Arc::clone(&self.trust),
+            provider: provider(mode),
+        });
+        let config = rustls::ClientConfig::builder_with_provider(provider(mode))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(
+                Arc::clone(&self.identity) as Arc<dyn rustls::client::ResolvesClientCert>
+            );
+        Ok(Arc::new(without_client_resumption(config)))
+    }
+}
+
+/// Auto-mode trust rotates under long-lived cached configs, so a resumed
+/// session would skip certificate verification against the *current* roots:
+/// a peer whose CA was retired could resume, and an outbound link could send
+/// the new cluster secret to it. Every handshake must therefore be a full one.
+fn without_server_resumption(mut config: rustls::ServerConfig) -> rustls::ServerConfig {
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+    config
+}
+
+/// Client side of [`without_server_resumption`].
+fn without_client_resumption(mut config: rustls::ClientConfig) -> rustls::ClientConfig {
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+/// A ticketer that never issues tickets (rustls's default server config has none,
+/// set explicitly so a future builder default cannot re-enable resumption).
+#[derive(Debug)]
+struct NoTickets;
+
+impl rustls::server::ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// This node's swappable auto-mode identity.
+#[derive(Debug)]
+struct RotatingIdentity(std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>);
+
+impl RotatingIdentity {
+    fn current(&self) -> Arc<rustls::sign::CertifiedKey> {
+        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl rustls::server::ResolvesServerCert for RotatingIdentity {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.current())
+    }
+}
+
+impl rustls::client::ResolvesClientCert for RotatingIdentity {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.current())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// The swappable set of trusted auto-mode CAs.
+#[derive(Debug)]
+struct AutoTrust(std::sync::RwLock<Arc<rustls::RootCertStore>>);
+
+impl AutoTrust {
+    fn roots(&self) -> Arc<rustls::RootCertStore> {
+        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Verifies a peer server's chain against the derived CAs and the fixed
+/// [`cluster_ca::AUTO_SERVER_NAME`], whatever host the peer URL named.
+#[derive(Debug)]
+struct AutoServerVerifier {
+    trust: Arc<AutoTrust>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl AutoServerVerifier {
+    fn inner(&self) -> Result<Arc<rustls::client::WebPkiServerVerifier>, rustls::Error> {
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            self.trust.roots(),
+            Arc::clone(&self.provider),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for AutoServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let name = rustls::pki_types::ServerName::try_from(cluster_ca::AUTO_SERVER_NAME)
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        self.inner()?
+            .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Requires a client certificate chaining to a derived CA.
+#[derive(Debug)]
+struct AutoClientVerifier {
+    trust: Arc<AutoTrust>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AutoClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            self.trust.roots(),
+            Arc::clone(&self.provider),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))?
+        .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 impl ClusterTlsPaths {
-    /// The effective configuration: the installed paths (from the config
-    /// loader), else [`Self::from_env`].
-    pub fn effective() -> Self {
-        INSTALLED_PATHS
-            .get()
-            .cloned()
-            .unwrap_or_else(Self::from_env)
-    }
-
     /// Reads the three `NANOBPMN_CLUSTER_TLS_*` variables from the environment.
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -203,9 +964,40 @@ impl ClusterTlsPaths {
 }
 
 /// The canonical provider (issue #2451) restricted to `mode`'s key exchange
-/// groups.
-fn provider(mode: nano_tls::PqMode) -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(nano_tls::provider_for(mode))
+/// groups, with the cluster channel's signature policy: no ECDSA P-256
+/// (issue #2575). Used for every cluster verifier, client and server side.
+pub fn provider(mode: nano_tls::PqMode) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut p = nano_tls::provider_for(mode);
+    p.signature_verification_algorithms = no_p256_algorithms(p.signature_verification_algorithms);
+    Arc::new(p)
+}
+
+/// `base` without ECDSA P-256: no `ECDSA_NISTP256_SHA256` handshake
+/// signatures, and no certificate signature by a P-256 key. Computed once
+/// (the algorithm tables are `'static`).
+pub fn no_p256_algorithms(
+    base: rustls::crypto::WebPkiSupportedAlgorithms,
+) -> rustls::crypto::WebPkiSupportedAlgorithms {
+    type Alg = &'static dyn rustls::pki_types::SignatureVerificationAlgorithm;
+    static FILTERED: std::sync::OnceLock<rustls::crypto::WebPkiSupportedAlgorithms> =
+        std::sync::OnceLock::new();
+    *FILTERED.get_or_init(|| {
+        let keep = |a: &Alg| a.public_key_alg_id() != rustls::pki_types::alg_id::ECDSA_P256;
+        let all: Vec<Alg> = base.all.iter().copied().filter(keep).collect();
+        let mapping: Vec<(rustls::SignatureScheme, &'static [Alg])> = base
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| *scheme != rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .filter_map(|(scheme, algs)| {
+                let kept: Vec<Alg> = algs.iter().copied().filter(keep).collect();
+                (!kept.is_empty()).then(|| (*scheme, &*Vec::leak(kept)))
+            })
+            .collect();
+        rustls::crypto::WebPkiSupportedAlgorithms {
+            all: Vec::leak(all),
+            mapping: Vec::leak(mapping),
+        }
+    })
 }
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
@@ -333,7 +1125,18 @@ pub fn client_config_with_mode(
 pub struct TlsListener {
     rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     local_addr: SocketAddr,
-    acceptor_task: tokio::task::AbortHandle,
+    _acceptor_task: Arc<AcceptorGuard>,
+}
+
+/// Aborts the accept loop once every listener fed by it is dropped. Shared
+/// by both halves of [`split_public_listener`], so one half ending (e.g. the
+/// TLS side's `serve` returning) never stops the other half accepting.
+struct AcceptorGuard(tokio::task::AbortHandle);
+
+impl Drop for AcceptorGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl TlsListener {
@@ -376,14 +1179,132 @@ impl TlsListener {
         Ok(Self {
             rx,
             local_addr,
-            acceptor_task,
+            _acceptor_task: Arc::new(AcceptorGuard(acceptor_task)),
         })
     }
 }
 
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.acceptor_task.abort();
+/// The first byte of a TLS record carrying a handshake (RFC 8446 §5.1).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// Whether a connection whose first byte is `first` speaks TLS. Plaintext
+/// HTTP starts with an ASCII method letter, never `0x16`.
+pub fn is_tls_client_hello(first: u8) -> bool {
+    first == TLS_HANDSHAKE_RECORD
+}
+
+/// The plaintext half of [`split_public_listener`]: every connection that did
+/// not open with a TLS handshake, unchanged (nothing is consumed).
+pub struct SniffedPlainListener {
+    rx: mpsc::Receiver<(TcpStream, SocketAddr)>,
+    local_addr: SocketAddr,
+    _acceptor_task: Arc<AcceptorGuard>,
+}
+
+impl axum::serve::Listener for SniffedPlainListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, SniffedPlainListener>>
+    for crate::PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, SniffedPlainListener>) -> Self {
+        crate::PeerAddr(*stream.remote_addr())
+    }
+}
+
+/// Splits the public listener by its first byte (auto-mode cluster TLS,
+/// #2575): connections that open with a TLS handshake are terminated with
+/// the cluster's mutual-TLS `config` and yielded by the returned
+/// [`TlsListener`] (`/cluster` plus the public app, for authenticated peers'
+/// console probes); every other connection is
+/// yielded untouched by the [`SniffedPlainListener`] (the public HTTP app).
+/// Peers keep dialling the same `NANOBPMN_NODES` address, now over TLS.
+///
+/// The first-byte peek takes no handshake slot, and a TLS handshake that finds
+/// every slot busy is dropped rather than waited for, so idle or slow clients
+/// can never block the accept loop and starve the public plaintext API.
+pub fn split_public_listener(
+    listener: TcpListener,
+    config: Arc<rustls::ServerConfig>,
+) -> std::io::Result<(SniffedPlainListener, TlsListener)> {
+    let local_addr = listener.local_addr()?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let (plain_tx, plain_rx) = mpsc::channel(64);
+    let (tls_tx, tls_rx) = mpsc::channel(64);
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let acceptor_task = tokio::spawn(async move {
+        loop {
+            let (stream, addr) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let acceptor = acceptor.clone();
+            let conn_plain = plain_tx.clone();
+            let conn_tls = tls_tx.clone();
+            let slots = Arc::clone(&slots);
+            tokio::spawn(async move {
+                let mut first = [0u8; 1];
+                let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
+                if !matches!(peeked, Ok(Ok(1))) {
+                    return;
+                }
+                if !is_tls_client_hello(first[0]) {
+                    let _ = conn_plain.send((stream, addr)).await;
+                    return;
+                }
+                let Ok(_permit) = slots.try_acquire_owned() else {
+                    return;
+                };
+                if let Ok(Ok(tls)) =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                {
+                    let _ = conn_tls.send((tls, addr)).await;
+                }
+            });
+            if plain_tx.is_closed() && tls_tx.is_closed() {
+                return;
+            }
+        }
+    })
+    .abort_handle();
+    let guard = Arc::new(AcceptorGuard(acceptor_task));
+    let tls = TlsListener {
+        rx: tls_rx,
+        local_addr,
+        _acceptor_task: Arc::clone(&guard),
+    };
+    Ok((
+        SniffedPlainListener {
+            rx: plain_rx,
+            local_addr,
+            _acceptor_task: guard,
+        },
+        tls,
+    ))
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
+    for crate::PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        crate::PeerAddr(*stream.remote_addr())
     }
 }
 
@@ -407,6 +1328,31 @@ impl axum::serve::Listener for TlsListener {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upgrade_plaintext_url_preserves_effective_port() {
+        let u = |s: &str| super::upgrade_plaintext_url(s);
+        assert_eq!(u("http://node-a").as_deref(), Some("https://node-a:80"));
+        assert_eq!(u("HTTP://node-a").as_deref(), Some("https://node-a:80"));
+        assert_eq!(u("Ws://n:8080/c").as_deref(), Some("wss://n:8080/c"));
+        assert_eq!(
+            u("http://node-a/x?y").as_deref(),
+            Some("https://node-a:80/x?y")
+        );
+        assert_eq!(
+            u("ws://node-a/cluster").as_deref(),
+            Some("wss://node-a:80/cluster")
+        );
+        assert_eq!(
+            u("ws://n:8080/cluster").as_deref(),
+            Some("wss://n:8080/cluster")
+        );
+        assert_eq!(u("http://[::1]").as_deref(), Some("https://[::1]:80"));
+        assert_eq!(u("http://[::1]:9/p").as_deref(), Some("https://[::1]:9/p"));
+        assert_eq!(u("http://u:p@h/p").as_deref(), Some("https://u:p@h:80/p"));
+        assert_eq!(u("https://h"), None);
+        assert_eq!(u("wss://h"), None);
+    }
+
     #[test]
     fn refuse_plaintext_peer_only_when_tls_configured() {
         assert!(super::refuse_plaintext_peer(false, true).is_err());
@@ -517,7 +1463,28 @@ mod tests {
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        use super::super::{ClusterTlsPaths, client_config, from_config, server_config};
+        use super::super::{
+            ClusterTls, ClusterTlsContext, ClusterTlsPaths, client_config, server_config,
+        };
+        use crate::security::config::ClusterMtlsMode;
+
+        fn ctx() -> ClusterTlsContext {
+            ClusterTlsContext {
+                has_peers: true,
+                ..Default::default()
+            }
+        }
+
+        fn from_config(
+            s: &ClusterMtlsSection,
+            files: &WatchedFileFactory,
+        ) -> Result<Option<ClusterTlsPaths>, ConfigError> {
+            Ok(match super::super::from_config(s, files, &ctx())? {
+                ClusterTls::Files(p) => Some(p),
+                ClusterTls::Off | ClusterTls::Plaintext => None,
+                ClusterTls::Auto(_) => panic!("unexpected auto mode"),
+            })
+        }
         use crate::security::config::ClusterMtlsSection;
         use crate::security::{ConfigError, WatchedFileFactory};
 
@@ -532,19 +1499,40 @@ mod tests {
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
-            let key = KeyPair::generate().unwrap();
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Ca { cert, key }
+        }
+
+        /// A CA with an ECDSA P-256 key (must be refused, #2575).
+        fn ca_p256(name: &str) -> Ca {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let cert = params.self_signed(&key).unwrap();
             Ca { cert, key }
         }
 
         /// Writes `<name>.pem`/`<name>.key` for a leaf signed by `ca`.
         fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf) {
+            leaf_with(dir, name, ca, &rcgen::PKCS_ECDSA_P384_SHA384)
+        }
+
+        fn leaf_with(
+            dir: &Path,
+            name: &str,
+            ca: &Ca,
+            alg: &'static rcgen::SignatureAlgorithm,
+        ) -> (PathBuf, PathBuf) {
             let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
             params.extended_key_usages = vec![
                 ExtendedKeyUsagePurpose::ServerAuth,
                 ExtendedKeyUsagePurpose::ClientAuth,
             ];
-            let key = KeyPair::generate().unwrap();
+            let key = KeyPair::generate_for(alg).unwrap();
             let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
             let (c, k) = (
                 dir.join(format!("{name}.pem")),
@@ -563,6 +1551,7 @@ mod tests {
 
         fn section(cert: &Path, key: &Path, ca: &Path) -> ClusterMtlsSection {
             ClusterMtlsSection {
+                mode: None,
                 enabled: true,
                 cert: Some(cert.to_path_buf()),
                 key: Some(key.to_path_buf()),
@@ -648,20 +1637,453 @@ mod tests {
         }
 
         #[test]
-        fn default_off_is_unchanged() {
+        fn single_node_default_is_unchanged_and_paths_without_mode_are_ignored() {
             let files = WatchedFileFactory::default();
-            assert!(
-                from_config(&ClusterMtlsSection::default(), &files)
-                    .unwrap()
-                    .is_none()
-            );
-            let off = ClusterMtlsSection {
+            let single = ClusterTlsContext::default();
+            assert!(matches!(
+                super::super::from_config(&ClusterMtlsSection::default(), &files, &single),
+                Ok(ClusterTls::Plaintext)
+            ));
+            let ignored = ClusterMtlsSection {
+                mode: None,
                 enabled: false,
                 cert: Some("/absent.pem".into()),
                 key: None,
                 ca: None,
             };
+            assert!(matches!(
+                super::super::from_config(&ignored, &files, &single),
+                Ok(ClusterTls::Plaintext)
+            ));
+            let off = ClusterMtlsSection {
+                mode: Some(ClusterMtlsMode::Off),
+                ..ignored
+            };
             assert!(from_config(&off, &files).unwrap().is_none());
+        }
+
+        #[test]
+        fn mode_selection_from_section_and_env() {
+            let files = WatchedFileFactory::default();
+            let secrets = Some(std::sync::Arc::new(
+                crate::secret::SharedClusterSecrets::new(crate::secret::ClusterSecretSet::single(
+                    b"s".to_vec(),
+                )),
+            ));
+            let peers = ClusterTlsContext {
+                has_peers: true,
+                secrets: secrets.clone(),
+                node_label: "0".into(),
+                ..Default::default()
+            };
+            let none = ClusterMtlsSection::default();
+            let got = super::super::from_config(&none, &files, &peers).unwrap();
+            assert!(
+                matches!(got, ClusterTls::Auto(_)),
+                "auto is the default with peers"
+            );
+            assert!(got.is_mutual() && got.upgrades_plaintext_urls());
+            let env_off = ClusterTlsContext {
+                env_mode: Some("off".into()),
+                ..peers.clone()
+            };
+            assert!(matches!(
+                super::super::from_config(&none, &files, &env_off).unwrap(),
+                ClusterTls::Off
+            ));
+            let bogus = ClusterTlsContext {
+                env_mode: Some("p256".into()),
+                ..peers.clone()
+            };
+            assert!(super::super::from_config(&none, &files, &bogus).is_err());
+            // The file's mode wins over the env shorthand.
+            let file_auto = ClusterMtlsSection {
+                mode: Some(ClusterMtlsMode::Auto),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::super::from_config(&file_auto, &files, &env_off).unwrap(),
+                ClusterTls::Auto(_)
+            ));
+            // `enabled = true` conflicts with another mode.
+            let conflict = ClusterMtlsSection {
+                mode: Some(ClusterMtlsMode::Auto),
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(super::super::from_config(&conflict, &files, &peers).is_err());
+            // Auto without a secret fails closed.
+            let no_secret = ClusterTlsContext {
+                secrets: None,
+                ..peers.clone()
+            };
+            let err = super::super::from_config(&none, &files, &no_secret).unwrap_err();
+            assert!(err.to_string().contains("NANOBPMN_CLUSTER_SECRET"), "{err}");
+            // Env files select files mode; auto + files refuses.
+            let env_files = ClusterTlsContext {
+                env_paths: ClusterTlsPaths {
+                    cert: Some(fixture("node.pem")),
+                    key: Some(fixture("node.key")),
+                    ca: Some(fixture("ca.pem")),
+                },
+                ..peers.clone()
+            };
+            assert!(matches!(
+                super::super::from_config(&none, &files, &env_files).unwrap(),
+                ClusterTls::Files(_)
+            ));
+            assert!(super::super::from_config(&file_auto, &files, &env_files).is_err());
+            // Explicit auto + paths in the SAME section refuses too (each path).
+            for which in 0..3 {
+                let mut s = ClusterMtlsSection {
+                    mode: Some(ClusterMtlsMode::Auto),
+                    ..Default::default()
+                };
+                match which {
+                    0 => s.cert = Some(fixture("node.pem")),
+                    1 => s.key = Some(fixture("node.key")),
+                    _ => s.ca = Some(fixture("ca.pem")),
+                }
+                let err = super::super::from_config(&s, &files, &peers).unwrap_err();
+                assert!(err.to_string().contains("mode `auto`"), "{err}");
+            }
+            // A partial env identity fails closed.
+            let partial = ClusterTlsContext {
+                env_paths: ClusterTlsPaths {
+                    cert: Some(fixture("node.pem")),
+                    ..Default::default()
+                },
+                ..peers
+            };
+            assert!(super::super::from_config(&none, &files, &partial).is_err());
+        }
+
+        fn fixture(name: &str) -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/cluster-tls")
+                .join(name)
+        }
+
+        #[test]
+        fn p256_ca_refuses_to_start_and_p256_leaf_cannot_handshake() {
+            let dir = tempfile::tempdir().unwrap();
+            let weak = ca_p256("weak-ca");
+            let weak_path = write_ca(dir.path(), "weak", &weak);
+            let (c, k) = leaf(dir.path(), "node", &weak);
+            let files = WatchedFileFactory::default();
+            let err = from_config(&section(&c, &k, &weak_path), &files).unwrap_err();
+            assert!(err.to_string().contains("P-256"), "{err}");
+            assert!(
+                err.to_string().contains("docs/security/cluster.md"),
+                "{err}"
+            );
+
+            // A P-256 leaf under a P-384 CA starts (with a warning) but no
+            // peer accepts its handshake signature.
+            let cluster = ca("cluster-ca");
+            let ca_path = write_ca(dir.path(), "cluster", &cluster);
+            let (good_c, good_k) = leaf(dir.path(), "good", &cluster);
+            let (p256_c, p256_k) =
+                leaf_with(dir.path(), "p256", &cluster, &rcgen::PKCS_ECDSA_P256_SHA256);
+            let good = from_config(&section(&good_c, &good_k, &ca_path), &files)
+                .unwrap()
+                .unwrap();
+            let p256 = from_config(&section(&p256_c, &p256_k, &ca_path), &files)
+                .unwrap()
+                .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                assert!(handshake(&good, &good).await, "P-384 peers connect");
+                assert!(
+                    !handshake(&good, &p256).await,
+                    "P-256 client rejected on /cluster"
+                );
+                assert!(
+                    !handshake(&p256, &good).await,
+                    "P-256 server rejected by the uplink"
+                );
+            });
+        }
+
+        fn auto(
+            secret: &[u8],
+            current_and_more: &[&[u8]],
+            label: &str,
+        ) -> std::sync::Arc<super::super::AutoTls> {
+            let set = crate::secret::ClusterSecretSet::with_accepted(
+                secret.to_vec(),
+                current_and_more.iter().map(|s| s.to_vec()).collect(),
+            );
+            let shared = std::sync::Arc::new(crate::secret::SharedClusterSecrets::new(set));
+            std::sync::Arc::new(
+                super::super::AutoTls::new(shared, label.into(), time::OffsetDateTime::now_utc())
+                    .unwrap(),
+            )
+        }
+
+        /// One handshake + echo between two auto-mode configs, the client
+        /// dialling a host name the leaf does not carry (auto mode verifies
+        /// cluster membership, not the URL host).
+        async fn auto_handshake(
+            server: std::sync::Arc<rustls::ServerConfig>,
+            client: std::sync::Arc<rustls::ClientConfig>,
+        ) -> bool {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server);
+            let connector = tokio_rustls::TlsConnector::from(client);
+            let srv = tokio::spawn(async move {
+                let mut tls = acceptor.accept(a).await.ok()?;
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.ok()?;
+                tls.write_all(&buf).await.ok()?;
+                tls.flush().await.ok()
+            });
+            let name = rustls::pki_types::ServerName::try_from("10.0.0.7").unwrap();
+            let client_ok = async {
+                let mut tls = connector.connect(name, b).await.ok()?;
+                tls.write_all(b"x").await.ok()?;
+                tls.flush().await.ok()?;
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.ok()?;
+                (buf == *b"x").then_some(())
+            }
+            .await
+            .is_some();
+            let server_ok = srv.await.unwrap().is_some();
+            client_ok && server_ok
+        }
+
+        fn pq() -> nano_tls::PqMode {
+            nano_tls::mode()
+        }
+
+        #[tokio::test]
+        async fn auto_mode_admits_same_secret_and_rejects_other_secret() {
+            let a = auto(b"shared-secret", &[], "0");
+            let b = auto(b"shared-secret", &[], "1");
+            let other = auto(b"another-secret", &[], "2");
+            assert!(
+                auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    b.client_config(pq()).unwrap()
+                )
+                .await,
+                "nodes with the same secret connect"
+            );
+            assert!(
+                auto_handshake(
+                    b.server_config(pq()).unwrap(),
+                    a.client_config(pq()).unwrap()
+                )
+                .await
+            );
+            assert!(
+                !auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    other.client_config(pq()).unwrap()
+                )
+                .await,
+                "a peer with another secret is refused by the listener"
+            );
+            assert!(
+                !auto_handshake(
+                    other.server_config(pq()).unwrap(),
+                    a.client_config(pq()).unwrap()
+                )
+                .await,
+                "a server with another secret is refused by the uplink"
+            );
+            let leaf = a.current_leaf();
+            assert_eq!(
+                crate::cluster_ca::cert_curve(&leaf).unwrap(),
+                crate::cluster_tls_kernel::KeyCurve::P384
+            );
+        }
+
+        #[tokio::test]
+        async fn auto_mode_rejects_a_client_certificate_not_signed_by_the_cluster_ca() {
+            let node = auto(b"shared-secret", &[], "0");
+            // A self-made P-384 CA and leaf, trusting our derived CA so only
+            // the listener's check can stop it.
+            let dir = tempfile::tempdir().unwrap();
+            let rogue = ca("rogue");
+            let (c, k) = leaf(dir.path(), "rogue", &rogue);
+            let derived = crate::cluster_ca::derive_ca(b"shared-secret").unwrap();
+            let ca_path = dir.path().join("derived.pem");
+            std::fs::write(&ca_path, derived.cert_pem()).unwrap();
+            let intruder = client_config(&ClusterTlsPaths {
+                cert: Some(c),
+                key: Some(k),
+                ca: Some(ca_path),
+            })
+            .unwrap();
+            assert!(!auto_handshake(node.server_config(pq()).unwrap(), intruder).await);
+            // No client certificate at all.
+            let anonymous =
+                rustls::ClientConfig::builder_with_provider(super::super::provider(pq()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(
+                        super::super::AutoServerVerifier {
+                            trust: std::sync::Arc::clone(&node.trust),
+                            provider: super::super::provider(pq()),
+                        },
+                    ))
+                    .with_no_client_auth();
+            assert!(
+                !auto_handshake(
+                    node.server_config(pq()).unwrap(),
+                    std::sync::Arc::new(anonymous)
+                )
+                .await
+            );
+        }
+
+        /// Reconnects through the same configs and reports both sides' handshake kind.
+        async fn second_handshake_kinds(
+            server: std::sync::Arc<rustls::ServerConfig>,
+            client: std::sync::Arc<rustls::ClientConfig>,
+        ) -> (Option<rustls::HandshakeKind>, Option<rustls::HandshakeKind>) {
+            let mut kinds = (None, None);
+            for _ in 0..2 {
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&server));
+                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(&client));
+                let srv = tokio::spawn(async move {
+                    let mut tls = acceptor.accept(a).await.unwrap();
+                    let mut buf = [0u8; 1];
+                    tls.read_exact(&mut buf).await.unwrap();
+                    tls.write_all(&buf).await.unwrap();
+                    tls.flush().await.unwrap();
+                    tls.get_ref().1.handshake_kind()
+                });
+                let name = rustls::pki_types::ServerName::try_from("10.0.0.7").unwrap();
+                let mut tls = connector.connect(name, b).await.unwrap();
+                tls.write_all(b"x").await.unwrap();
+                tls.flush().await.unwrap();
+                let mut buf = [0u8; 1];
+                tls.read_exact(&mut buf).await.unwrap();
+                let client_kind = tls.get_ref().1.handshake_kind();
+                kinds = (client_kind, srv.await.unwrap());
+            }
+            kinds
+        }
+
+        /// Trust rotates under cached configs, so a resumed session would skip
+        /// verification against the current roots (a retired-CA peer could
+        /// resume, or receive the new secret). Every handshake must be full.
+        #[tokio::test]
+        async fn auto_mode_never_resumes_a_session() {
+            let a = auto(b"shared-secret", &[], "0");
+            let b = auto(b"shared-secret", &[], "1");
+            let (client, server) = second_handshake_kinds(
+                a.server_config(pq()).unwrap(),
+                b.client_config(pq()).unwrap(),
+            )
+            .await;
+            assert_eq!(client, Some(rustls::HandshakeKind::Full));
+            assert_eq!(server, Some(rustls::HandshakeKind::Full));
+        }
+
+        #[tokio::test]
+        async fn rotation_keeps_established_links_and_new_handshakes_use_the_new_leaf() {
+            let a = auto(b"shared-secret", &[], "0");
+            let b = auto(b"shared-secret", &[], "1");
+            let (x, y) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(a.server_config(pq()).unwrap());
+            let connector = tokio_rustls::TlsConnector::from(b.client_config(pq()).unwrap());
+            let srv = tokio::spawn(async move {
+                let mut tls = acceptor.accept(x).await.unwrap();
+                let mut buf = [0u8; 2];
+                tls.read_exact(&mut buf).await.unwrap();
+                tls.write_all(&buf).await.unwrap();
+                tls.flush().await.unwrap();
+            });
+            let name = rustls::pki_types::ServerName::try_from("node-a").unwrap();
+            let mut link = connector.connect(name, y).await.unwrap();
+            link.write_all(b"h").await.unwrap();
+            link.flush().await.unwrap();
+            let before = a.current_leaf();
+            // Rotate both nodes while the link is open.
+            let later = time::OffsetDateTime::now_utc() + time::Duration::days(4);
+            assert!(a.maybe_rotate(later).unwrap(), "half-life reached");
+            assert_ne!(before, a.current_leaf(), "a new leaf was issued");
+            assert!(
+                !a.maybe_rotate(later).unwrap(),
+                "no rotation right after one"
+            );
+            // Reissue at the real clock so the new leaves are valid now.
+            let now = time::OffsetDateTime::now_utc();
+            a.rotate_now(now).unwrap();
+            b.rotate_now(now).unwrap();
+            link.write_all(b"i").await.unwrap();
+            link.flush().await.unwrap();
+            let mut buf = [0u8; 2];
+            link.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hi", "the established link survived rotation");
+            srv.await.unwrap();
+            assert!(
+                auto_handshake(
+                    a.server_config(pq()).unwrap(),
+                    b.client_config(pq()).unwrap()
+                )
+                .await,
+                "new handshakes work with the rotated leaves"
+            );
+        }
+
+        #[tokio::test]
+        async fn secret_rotation_does_not_split_the_cluster() {
+            let link = |x: &std::sync::Arc<super::super::AutoTls>,
+                        y: &std::sync::Arc<super::super::AutoTls>| {
+                (
+                    x.server_config(pq()).unwrap(),
+                    y.client_config(pq()).unwrap(),
+                )
+            };
+            // Phase 1 of the runbook: every node accepts `next` while still
+            // presenting `current`. A half-rolled cluster stays connected.
+            let a = auto(b"old-secret", &[b"new-secret"], "0");
+            let b = auto(b"old-secret", &[], "1");
+            let (s, c) = link(&a, &b);
+            assert!(auto_handshake(s, c).await, "phase 1, mixed");
+            // Phase 2: nodes switch `current` to the new secret one by one,
+            // still accepting the old one.
+            let a = auto(b"new-secret", &[b"old-secret"], "0");
+            let b = auto(b"old-secret", &[b"new-secret"], "1");
+            let (s, c) = link(&a, &b);
+            assert!(auto_handshake(s, c).await, "phase 2, a serves");
+            let (s, c) = link(&b, &a);
+            assert!(auto_handshake(s, c).await, "phase 2, b serves");
+            // Skipping phase 1 splits the cluster: mutual TLS needs trust both ways.
+            let stale = auto(b"old-secret", &[], "2");
+            let (s, c) = link(&a, &stale);
+            assert!(
+                !auto_handshake(s, c).await,
+                "a peer that never accepted `next`"
+            );
+        }
+
+        #[test]
+        fn expired_node_certificate_refuses_to_start() {
+            let dir = tempfile::tempdir().unwrap();
+            let cluster = ca("cluster-ca");
+            let ca_path = write_ca(dir.path(), "cluster", &cluster);
+            let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = time::macros::datetime!(2020-01-01 0:00 UTC);
+            params.not_after = time::macros::datetime!(2021-01-01 0:00 UTC);
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let cert = params.signed_by(&key, &cluster.cert, &cluster.key).unwrap();
+            let (c, k) = (dir.path().join("old.pem"), dir.path().join("old.key"));
+            std::fs::write(&c, cert.pem()).unwrap();
+            std::fs::write(&k, key.serialize_pem()).unwrap();
+            let err = from_config(&section(&c, &k, &ca_path), &WatchedFileFactory::default())
+                .unwrap_err();
+            assert!(err.to_string().contains("expired"), "{err}");
         }
 
         #[test]
@@ -713,5 +2135,60 @@ mod tests {
                 "no key material in the error"
             );
         }
+    }
+
+    fn sniff_fixture_config() -> Arc<rustls::ServerConfig> {
+        let paths = ClusterTlsPaths {
+            cert: Some(fixture("node.pem")),
+            key: Some(fixture("node.key")),
+            ca: Some(fixture("ca.pem")),
+        };
+        server_config(&paths).unwrap().unwrap()
+    }
+
+    async fn plain_roundtrip(addr: SocketAddr, plain: &mut SniffedPlainListener) {
+        use axum::serve::Listener as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (mut served, _) = tokio::time::timeout(Duration::from_secs(5), plain.accept())
+            .await
+            .expect("plaintext connection must be yielded");
+        let mut buf = [0u8; 3];
+        served.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET");
+    }
+
+    /// Idle connections that never send a byte (preconnects, slowloris) and
+    /// stalled TLS handshakes must not starve the public plaintext API.
+    #[tokio::test]
+    async fn sniffed_listener_survives_idle_and_stalled_tls_floods() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut plain, _tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        plain_roundtrip(addr, &mut plain).await;
+        // Fill every handshake slot with a TLS record header that never completes.
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[TLS_HANDSHAKE_RECORD]).await.unwrap();
+            held.push(s);
+        }
+        plain_roundtrip(addr, &mut plain).await;
+    }
+
+    /// Dropping the TLS half (its `serve` ending) must not stop the plain half.
+    #[tokio::test]
+    async fn sniffed_plain_half_outlives_tls_half() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut plain, tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
+        drop(tls);
+        tokio::task::yield_now().await;
+        plain_roundtrip(addr, &mut plain).await;
     }
 }

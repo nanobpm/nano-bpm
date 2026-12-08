@@ -6823,7 +6823,13 @@ fn build_server(
         .iter()
         .map(|(_, shard, _, _)| shard.db_page_stats().0)
         .sum();
-    let disk_inputs = history_disk_inputs(read_model_bytes);
+    // #2274: the terminal-audit archive is never pruned, so it is accounted
+    // separately — in the budget (deducted from the share) and the gauges.
+    let terminal_archive_bytes: u64 = pending
+        .iter()
+        .map(|(_, shard, _, _)| shard.terminal_archive_bytes())
+        .sum();
+    let disk_inputs = history_disk_inputs(read_model_bytes, terminal_archive_bytes);
     let history_reserve = history_reserve_bytes(&disk_inputs);
     let retention = retention_from_env(adaptive_history_high_bytes_from_env(
         &disk_inputs,
@@ -6835,11 +6841,16 @@ fn build_server(
         capacity_mib = disk_inputs.capacity.map(mib),
         free_mib = disk_inputs.free.map(mib),
         read_model_mib = mib(read_model_bytes),
+        terminal_archive_mib = mib(terminal_archive_bytes),
         reserve_mib = mib(history_reserve),
         "read-model retention inputs"
     );
     nano_server_storage::metrics::set_history_retention_mode(retention.mode_label());
     nano_server_storage::metrics::set_history_storage_bytes("read_model", read_model_bytes);
+    nano_server_storage::metrics::set_history_storage_bytes(
+        "terminal_archive",
+        terminal_archive_bytes,
+    );
     let disk_pressure = nano_server_storage::disk_pressure::global();
     disk_pressure.set_reserve(if disk_pressure_shed_enabled() {
         history_reserve
@@ -9099,8 +9110,18 @@ fn default_history_reserve_bytes(capacity: u64) -> u64 {
 /// free, so ENOSPC came before retention. Counting only the free space above
 /// the reserve (plus what the read model already occupies, which eviction can
 /// reuse) keeps the budget reachable. Pure, saturating.
-fn history_budget_bytes(capacity: u64, free: u64, read_model_bytes: u64, reserve: u64) -> u64 {
-    let share = capacity / 100 * HISTORY_DISK_FRACTION_PCT;
+fn history_budget_bytes(
+    capacity: u64,
+    free: u64,
+    read_model_bytes: u64,
+    terminal_archive_bytes: u64,
+    reserve: u64,
+) -> u64 {
+    // The co-located terminal-audit archive (#831) is durable history that
+    // eviction never shrinks (#2274): it occupies the history share without
+    // being reclaimable, so it is deducted from the share the evictable read
+    // model may fill. It is not added to `reachable` (pruning frees none of it).
+    let share = (capacity / 100 * HISTORY_DISK_FRACTION_PCT).saturating_sub(terminal_archive_bytes);
     let reachable = read_model_bytes.saturating_add(free.saturating_sub(reserve));
     share.min(reachable)
 }
@@ -9178,7 +9199,7 @@ mod history_budget_tests {
         let cap = 25 * GB;
         let reserve = default_history_reserve_bytes(cap);
         assert_eq!(reserve, cap / 100 * 10);
-        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, reserve);
+        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, 0, reserve);
         assert!(budget < 10 * GB, "budget {budget} must fit in free space");
         assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
     }
@@ -9186,19 +9207,35 @@ mod history_budget_tests {
     #[test]
     fn capacity_share_caps_a_mostly_empty_disk() {
         let cap = 1000 * GB;
-        let budget = history_budget_bytes(cap, 990 * GB, 0, 100 * GB);
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 0, 100 * GB);
         assert_eq!(budget, cap / 100 * 60);
     }
 
     #[test]
     fn free_below_reserve_leaves_only_the_current_store() {
-        assert_eq!(history_budget_bytes(100 * GB, GB, 3 * GB, 10 * GB), 3 * GB);
+        assert_eq!(
+            history_budget_bytes(100 * GB, GB, 3 * GB, 0, 10 * GB),
+            3 * GB
+        );
+    }
+
+    #[test]
+    fn terminal_archive_footprint_is_deducted_from_the_share() {
+        // #2274: the never-pruned terminal archive counts against the history
+        // share, so a mostly empty disk caps the evictable read model at
+        // share - archive rather than letting both grow to the full share.
+        let cap = 1000 * GB;
+        let share = cap / 100 * 60;
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 50 * GB, 100 * GB);
+        assert_eq!(budget, share - 50 * GB);
+        // An archive larger than the share leaves no evictable budget.
+        assert_eq!(history_budget_bytes(cap, 990 * GB, 0, cap, 100 * GB), 0);
     }
 
     #[test]
     fn saturates_instead_of_overflowing() {
         assert_eq!(
-            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0),
+            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0, 0),
             u64::MAX / 100 * 60
         );
     }
@@ -9258,10 +9295,13 @@ struct HistoryDiskInputs {
     free: Option<u64>,
     /// On-disk size of the read model already (reusable by eviction).
     read_model_bytes: u64,
+    /// On-disk size of the co-located terminal-audit archives (#831/#2274):
+    /// history that eviction never reclaims.
+    terminal_archive_bytes: u64,
 }
 
 /// Measures [`HistoryDiskInputs`] for the read-model data dir.
-fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
+fn history_disk_inputs(read_model_bytes: u64, terminal_archive_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
     let space = db
         .as_deref()
@@ -9271,6 +9311,7 @@ fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
         capacity: space.map(|(_, total)| total),
         free: space.map(|(free, _)| free),
         read_model_bytes,
+        terminal_archive_bytes,
     }
 }
 
@@ -9297,9 +9338,14 @@ fn history_reserve_bytes(inputs: &HistoryDiskInputs) -> u64 {
 /// can't be measured.
 fn default_history_high_bytes(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
     match (inputs.capacity, inputs.free) {
-        (Some(cap), Some(free)) => {
-            history_budget_bytes(cap, free, inputs.read_model_bytes, reserve).max(1)
-        }
+        (Some(cap), Some(free)) => history_budget_bytes(
+            cap,
+            free,
+            inputs.read_model_bytes,
+            inputs.terminal_archive_bytes,
+            reserve,
+        )
+        .max(1),
         _ => DEFAULT_HISTORY_MB * 1024 * 1024,
     }
 }
@@ -38019,6 +38065,19 @@ const GATEWAY_NAME: &str = "nanobpm-gateway-rest-server";
 /// environment variables, not positional CLI arguments.
 fn handle_cli_flags() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("cluster-tls") {
+        // Explicit private cluster CA tooling (#2575): P-384 only.
+        match nano_server_net::cluster_ca::run_cli_now(&args[1..]) {
+            Ok(out) => {
+                println!("{}", out.trim_end());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("security") {
         // Validate (and answer --help) before blocking on stdin.
         let kind = match crate::security_gate::parse_hash_args(&args[1..]) {
@@ -38174,7 +38233,8 @@ fn gateway_usage() -> String {
          Nano BPM gateway — a BPMN orchestration engine with a REST API.\n\
          Advanced Research Prototype.\n\n\
          USAGE:\n  \
-         {name} [OPTIONS]\n\n\
+         {name} [OPTIONS]\n  \
+         {name} cluster-tls <init|issue> ...  Private cluster CA tooling (P-384)\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -38264,6 +38324,10 @@ async fn main() {
     // HTTP and serves the observability subset of the console. It never starts
     // the engine, journal, or Raft, so branch out here — before any of that
     // setup — and serve until shutdown.
+    // Auto-mode leaf rotation and secret-change trust refresh (#2575). Started
+    // before the standalone-console branch, whose peer probes present the same
+    // rotating identity (a no-op outside auto mode).
+    nano_server_net::cluster_tls::spawn_rotation();
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
         // A security config file applies here too: build (and validate) the
@@ -39124,9 +39188,10 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = nano_falcon_protocol::cluster_secrets();
     let internal_addr = falcon::internal_addr_from_env();
-    // Peer TLS (#2302 item 4): optional (mutual) TLS on the internal listener.
-    let cluster_tls_paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-    let cluster_tls = match nano_server_net::cluster_tls::server_config(&cluster_tls_paths) {
+    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
+    // auto (secret-derived CA, the default with peers), files, off or plaintext.
+    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let cluster_tls = match cluster_transport.server_config() {
         Ok(config) => config,
         Err(e) => {
             tracing::error!("{e}");
@@ -39134,11 +39199,16 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let planned_transport = match (&cluster_transport, cluster_tls.is_some()) {
+        (nano_server_net::cluster_tls::ClusterTls::Auto(_), true) => falcon::ClusterTransport::Auto,
+        (_, true) => falcon::ClusterTransport::Files,
+        (_, false) => falcon::ClusterTransport::Plaintext,
+    };
     let cluster_mount = match falcon::plan_cluster_channel(
         server.engine.topology().is_single_node(),
         cluster_secret.is_some(),
         internal_addr.is_some(),
-        cluster_tls.is_some(),
+        planned_transport,
     ) {
         Ok(mount) => mount,
         Err(e) => {
@@ -39160,10 +39230,17 @@ async fn main() {
     // listener, the public app, or nowhere (single node).
     let cluster_router =
         || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+    // `PublicTls` (#2575): the cluster router is served only on TLS-sniffed
+    // connections of the public port, set up where that listener is bound.
+    let mut sniffed_cluster_router = None;
     let (public_cluster_router, internal_cluster_router) = match cluster_mount {
         falcon::ClusterMount::None => (None, None),
         falcon::ClusterMount::Internal => (None, Some(cluster_router())),
         falcon::ClusterMount::Public => (Some(cluster_router()), None),
+        falcon::ClusterMount::PublicTls => {
+            sniffed_cluster_router = Some(cluster_router());
+            (None, None)
+        }
     };
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
@@ -40401,9 +40478,10 @@ async fn main() {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| internal_addr.to_string());
-        if let Some(tls) = cluster_tls {
+        if let Some(tls) = cluster_tls.clone() {
             tracing::info!(
-                mutual = cluster_tls_paths.is_mutual(),
+                mutual = cluster_transport.is_mutual(),
+                mode = cluster_transport.label(),
                 "intra-cluster /cluster channel on dedicated internal TLS listener {bound}"
             );
             #[allow(
@@ -40488,20 +40566,65 @@ async fn main() {
                 Ok(Ok(_))
             ),
         };
+    // One shutdown notification drains every listener (#2575): the companion
+    // serves the same app as the primary, so its in-flight requests must drain
+    // gracefully and be awaited before `main` returns, like the primary's.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut companion_task = None;
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
                 let companion_app = app.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = axum::serve(
-                        NoDelayListener(companion),
-                        companion_app.into_make_service_with_connect_info::<PeerAddr>(),
-                    )
-                    .await
-                    {
+                // Auto mode without an internal listener (#2575): peers
+                // advertised on 127.0.0.1 dial this companion over TLS, so it
+                // gets the same TLS/plaintext split and peer router as the
+                // primary listener.
+                let sniffed = sniffed_cluster_router.clone().zip(cluster_tls.clone());
+                let companion_rx = shutdown_rx.clone();
+                companion_task = Some(tokio::spawn(async move {
+                    let served = match sniffed {
+                        Some((cluster_router, tls)) => {
+                            match nano_server_net::cluster_tls::split_public_listener(
+                                companion, tls,
+                            ) {
+                                Ok((plain, tls_listener)) => {
+                                    let tls_side = tokio::spawn(serve_cluster_tls_side(
+                                        tls_listener,
+                                        cluster_router,
+                                        companion_app.clone(),
+                                        loopback,
+                                        shutdown_wait(companion_rx.clone()),
+                                    ));
+                                    let served = axum::serve(
+                                        plain,
+                                        companion_app
+                                            .into_make_service_with_connect_info::<PeerAddr>(),
+                                    )
+                                    .with_graceful_shutdown(shutdown_wait(companion_rx))
+                                    .await;
+                                    if let Err(e) = tls_side.await {
+                                        tracing::error!(
+                                            "loopback companion TLS task on {loopback} failed: {e}"
+                                        );
+                                    }
+                                    served
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        None => {
+                            axum::serve(
+                                NoDelayListener(companion),
+                                companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                            )
+                            .with_graceful_shutdown(shutdown_wait(companion_rx))
+                            .await
+                        }
+                    };
+                    if let Err(e) = served {
                         tracing::error!("loopback companion listener {loopback} failed: {e}");
                     }
-                });
+                }));
                 tracing::info!("internal clients reach the gateway on {loopback}");
             }
             Err(e) => tracing::warn!(
@@ -40511,6 +40634,50 @@ async fn main() {
         }
     }
 
+    if let (Some(cluster_router), Some(tls)) = (sniffed_cluster_router, cluster_tls) {
+        // Auto-mode cluster mTLS without an internal listener (#2575): peers
+        // dial this same port over TLS; plaintext connections reach the app.
+        // The TLS side also serves the public app, so peers' console health
+        // and metrics probes travel over the same mutual TLS (never the secret
+        // in the clear); its auth gate applies as on the plain side.
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+        )]
+        let (plain, tls_listener) =
+            nano_server_net::cluster_tls::split_public_listener(listener, tls)
+                .expect("public listener TLS split");
+        tracing::info!(
+            "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
+        );
+        // One shutdown notification drives both halves (#2575): the TLS side
+        // also serves public routes (e.g. activate-jobs long polls), so it must
+        // drain gracefully and be awaited before `main` returns, or runtime
+        // shutdown would abort its in-flight requests.
+        let tls_side = tokio::spawn(serve_cluster_tls_side(
+            tls_listener,
+            cluster_router,
+            app.clone(),
+            addr,
+            shutdown_wait(shutdown_rx),
+        ));
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+        )]
+        axum::serve(plain, app.into_make_service_with_connect_info::<PeerAddr>())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            })
+            .await
+            .expect("server error");
+        if let Err(e) = tls_side.await {
+            tracing::error!("cluster TLS listener task on {addr} failed: {e}");
+        }
+        await_companion(companion_task).await;
+        return;
+    }
     #[allow(
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
@@ -40519,9 +40686,44 @@ async fn main() {
         NoDelayListener(listener),
         app.into_make_service_with_connect_info::<PeerAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
     .await
     .expect("server error");
+    await_companion(companion_task).await;
+}
+
+/// Awaits the loopback companion's drain (#2575) so `main` never returns, and
+/// the runtime never aborts, while it still has in-flight requests.
+async fn await_companion(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task
+        && let Err(e) = task.await
+    {
+        tracing::error!("loopback companion listener task failed: {e}");
+    }
+}
+
+/// Serves the TLS side of a sniffed public listener (#2575): the `/cluster`
+/// router plus the public app, so peers' console probes travel over the same
+/// mutual TLS. Shared by the primary listener and the loopback companion.
+async fn serve_cluster_tls_side(
+    tls_listener: nano_server_net::cluster_tls::TlsListener,
+    cluster_router: axum::Router,
+    app: axum::Router,
+    addr: SocketAddr,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let peer_app = cluster_router
+        .merge(app)
+        .into_make_service_with_connect_info::<PeerAddr>();
+    if let Err(e) = axum::serve(tls_listener, peer_app)
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
+        tracing::error!("cluster TLS listener on {addr} failed: {e}");
+    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,
@@ -40555,6 +40757,12 @@ fn install_panic_hook() {
         );
         default(info);
     }));
+}
+
+/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
+/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
+async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|down| *down).await;
 }
 
 async fn shutdown_signal() {
@@ -65595,6 +65803,425 @@ mod subscription_placement_tests {
         assert_eq!(err.0, 404);
     }
 
+    /// #150 (adhoc-e2e): an agentic ad-hoc process with an `outputCollection`,
+    /// a downstream service task `after` (so the instance parks after the
+    /// container completes and the collected output is observable through the
+    /// ordinary job-worker REST surface), and `cancelRemainingInstances`
+    /// and an optional `<completionCondition>` spliced in by the caller
+    /// (`{CANCEL}` / `{COND}`).
+    const ADHOC_E2E_BPMN: &str = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="agent-e2e" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent"{CANCEL}>
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="e2e-agent" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="toolA">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="e2e-toolA" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="toolB">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="e2e-toolB" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            {COND}
+          </bpmn:adHocSubProcess>
+          <bpmn:serviceTask id="after">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="e2e-after" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="after" />
+          <bpmn:sequenceFlow id="f3" sourceRef="after" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+
+    /// Activate up to 10 jobs of `job_type` through the REST job-worker path.
+    async fn e2e_activate(server: &ServerImpl, job_type: &str) -> Vec<models::ActivatedJobResult> {
+        use apis::job::ActivateJobsResponse as JobResp;
+        let mut req = models::JobActivationRequest::new(job_type.into(), 60_000, 10);
+        req.request_timeout = Some(-1);
+        match server
+            .activate_jobs_impl(&req)
+            .await
+            .expect("activate jobs")
+        {
+            JobResp::Status200_TheListOfActivatedJobs(r) => r.jobs,
+            other => panic!("expected a job list for {job_type}, got {other:?}"),
+        }
+    }
+
+    /// Complete a job through the REST `completeJob` path, asserting 204.
+    async fn e2e_complete(
+        server: &ServerImpl,
+        job: &models::ActivatedJobResult,
+        variables: serde_json::Value,
+        result: Option<models::JobResultAdHocSubProcess>,
+    ) {
+        let body = models::JobCompletionRequest {
+            business_id: None,
+            job_lease_token: None,
+            lease_token: None,
+            variables: Some(types::Nullable::Present(
+                serde_json::from_value(variables).expect("variables object"),
+            )),
+            result: result.map(models::JobResult::JobResultAdHocSubProcess),
+        };
+        let path = models::CompleteJobPathParams {
+            job_key: job.job_key.0.clone(),
+        };
+        let resp = server
+            .complete_job_impl(&path, &Some(body))
+            .await
+            .expect("complete_job_impl returns Ok");
+        assert!(
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
+            ),
+            "completing {} is 204, got {resp:?}",
+            job.element_id
+        );
+    }
+
+    /// An `adHocSubProcess` job result activating `ids`, with the given flags.
+    fn e2e_adhoc_result(
+        ids: &[&str],
+        completion_condition_fulfilled: bool,
+        cancel_remaining_instances: bool,
+    ) -> models::JobResultAdHocSubProcess {
+        models::JobResultAdHocSubProcess {
+            activate_elements: Some(
+                ids.iter()
+                    .map(|id| models::JobResultActivateElement {
+                        element_id: Some((*id).to_string()),
+                        variables: None,
+                    })
+                    .collect(),
+            ),
+            is_completion_condition_fulfilled: Some(completion_condition_fulfilled),
+            is_cancel_remaining_instances: Some(cancel_remaining_instances),
+            r_type: Some("adHocSubProcess".to_string()),
+        }
+    }
+
+    fn e2e_var(job: &models::ActivatedJobResult, name: &str) -> Option<serde_json::Value> {
+        job.variables
+            .get(name)
+            .map(|v| serde_json::to_value(v).expect("variable serializes"))
+    }
+
+    async fn e2e_deploy_and_start(server: &ServerImpl, cancel_attr: &str, cond: &str) {
+        let xml = ADHOC_E2E_BPMN
+            .replace("{CANCEL}", cancel_attr)
+            .replace("{COND}", cond);
+        server
+            .deploy_centralized(vec![("agent-e2e.bpmn".into(), xml)], "<default>".into())
+            .await
+            .expect("the ad-hoc e2e process deploys");
+        server
+            .create_for_stream(Some("agent-e2e".into()), None, Default::default())
+            .await
+            .expect("the instance is created and parks on the agent container");
+    }
+
+    /// #150: the full agentic loop through the REST job-worker surface — the
+    /// agent's `activateElements` result activates tools, the tools drain, the
+    /// agent job is re-emitted per turn carrying the collected output, and the
+    /// final turn completes the container, writing `outputCollection` to the
+    /// parent scope where the downstream task sees it.
+    #[tokio::test]
+    async fn adhoc_e2e_agent_loop_activates_drains_reemits_and_completes_with_output() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", "").await;
+
+        // Turn 1: the agent asks for both tools.
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "one agent job for the container");
+        assert_eq!(
+            e2e_var(&agents[0], "results"),
+            Some(serde_json::json!([])),
+            "the outputCollection is seeded empty"
+        );
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "no agent job while tools are in flight"
+        );
+
+        // Both tools activated as real jobs; drain them.
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1), "both tools minted a job");
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A"}), None).await;
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "the agent waits until every activated tool has drained"
+        );
+        e2e_complete(&server, &b[0], serde_json::json!({"result": "B"}), None).await;
+
+        // Turn 2: the agent job is re-emitted with both tool outputs collected.
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(
+            agents.len(),
+            1,
+            "the agent job re-emits after the tools drain"
+        );
+        let mut collected: Vec<String> = e2e_var(&agents[0], "results")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .expect("results is a list of strings");
+        collected.sort();
+        assert_eq!(collected, vec!["A".to_string(), "B".to_string()]);
+
+        // Turn 2 activates toolA once more, turn 3 then finishes the loop.
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        assert_eq!(a.len(), 1);
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A2"}), None).await;
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "a third agent turn is emitted");
+        // Flag-sensitive: fulfilment plus an activation is rejected, which only
+        // happens if REST forwards `isCompletionConditionFulfilled`.
+        let body = models::JobCompletionRequest {
+            business_id: None,
+            job_lease_token: None,
+            lease_token: None,
+            variables: None,
+            result: Some(models::JobResult::JobResultAdHocSubProcess(
+                e2e_adhoc_result(&["toolA"], true, false),
+            )),
+        };
+        let path = models::CompleteJobPathParams {
+            job_key: agents[0].job_key.0.clone(),
+        };
+        let resp = server
+            .complete_job_impl(&path, &Some(body))
+            .await
+            .expect("complete_job_impl returns Ok");
+        assert!(
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status400_TheProvidedDataIsNotValid(_)
+            ),
+            "fulfilled + activation must be 400, got {resp:?}"
+        );
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&[], true, false)),
+        )
+        .await;
+
+        // The container completed: the flow moved on to `after`, which sees the
+        // outputCollection written to the process scope.
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the container completed and the flow continued"
+        );
+        let mut collected: Vec<String> = e2e_var(&after[0], "results")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .expect("the outputCollection is visible downstream");
+        collected.sort();
+        assert_eq!(collected, vec!["A", "A2", "B"]);
+    }
+
+    /// Complete a job through REST and return the raw response.
+    async fn e2e_try_complete(
+        server: &ServerImpl,
+        job: &models::ActivatedJobResult,
+    ) -> apis::job::CompleteJobResponse {
+        let path = models::CompleteJobPathParams {
+            job_key: job.job_key.0.clone(),
+        };
+        server
+            .complete_job_impl(&path, &None)
+            .await
+            .expect("complete_job_impl returns Ok")
+    }
+
+    /// #150: an agent result with `isCancelRemainingInstances` completes the
+    /// container at the turn boundary through the REST path, and the flow moves
+    /// on downstream carrying the (already collected) outputCollection.
+    #[tokio::test]
+    async fn adhoc_e2e_agent_cancel_remaining_instances_completes_the_container() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", "").await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        e2e_complete(&server, &a[0], serde_json::json!({"result": "A"}), None).await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        assert_eq!(agents.len(), 1, "the agent turn re-emits");
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolB"], false, true)),
+        )
+        .await;
+
+        // toolB was requested in the cancelling turn: if the flag were dropped,
+        // toolB would activate and the container would not complete.
+        assert!(
+            e2e_activate(&server, "e2e-toolB").await.is_empty(),
+            "isCancelRemainingInstances suppresses the turn's requested activations"
+        );
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "cancelRemainingInstances completed the container"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A"]))
+        );
+    }
+
+    const E2E_DONE_CONDITION: &str =
+        "<bpmn:completionCondition>=done = true</bpmn:completionCondition>";
+
+    /// #150: a declared `<completionCondition>` with the default
+    /// `cancelRemainingInstances` (true) cancels the still-running tool at the
+    /// integration boundary: its job can no longer be completed, and the
+    /// container completes without another agent turn.
+    #[tokio::test]
+    async fn adhoc_e2e_completion_condition_cancels_remaining_in_flight_tools() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(&server, "", E2E_DONE_CONDITION).await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1));
+        e2e_complete(
+            &server,
+            &a[0],
+            serde_json::json!({"result": "A", "done": true}),
+            None,
+        )
+        .await;
+
+        let resp = e2e_try_complete(&server, &b[0]).await;
+        assert!(
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status404_TheJobWithTheGivenKeyWasNotFound(_)
+            ),
+            "the in-flight toolB job was cancelled with the container (expected 404), got {resp:?}"
+        );
+        assert!(
+            e2e_activate(&server, "e2e-agent").await.is_empty(),
+            "no further agent turn after the condition is fulfilled"
+        );
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the container completed and the flow continued"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A"]))
+        );
+    }
+
+    /// #150: with `cancelRemainingInstances="false"` the fulfilled condition is
+    /// latched and the container defers: the in-flight tool still completes,
+    /// and both outputs are collected once it drains.
+    #[tokio::test]
+    async fn adhoc_e2e_completion_condition_defers_when_cancel_remaining_is_false() {
+        let server = single_node_multi_partition();
+        e2e_deploy_and_start(
+            &server,
+            r#" cancelRemainingInstances="false""#,
+            E2E_DONE_CONDITION,
+        )
+        .await;
+
+        let agents = e2e_activate(&server, "e2e-agent").await;
+        e2e_complete(
+            &server,
+            &agents[0],
+            serde_json::json!({}),
+            Some(e2e_adhoc_result(&["toolA", "toolB"], false, false)),
+        )
+        .await;
+        let a = e2e_activate(&server, "e2e-toolA").await;
+        let b = e2e_activate(&server, "e2e-toolB").await;
+        assert_eq!((a.len(), b.len()), (1, 1));
+        e2e_complete(
+            &server,
+            &a[0],
+            serde_json::json!({"result": "A", "done": true}),
+            None,
+        )
+        .await;
+        assert!(
+            e2e_activate(&server, "e2e-after").await.is_empty(),
+            "the container defers while toolB is still running"
+        );
+        // toolB reports `done: false`: the earlier fulfillment stays latched.
+        e2e_complete(
+            &server,
+            &b[0],
+            serde_json::json!({"result": "B", "done": false}),
+            None,
+        )
+        .await;
+
+        assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
+        let after = e2e_activate(&server, "e2e-after").await;
+        assert_eq!(
+            after.len(),
+            1,
+            "the deferred container completed once toolB drained"
+        );
+        assert_eq!(
+            e2e_var(&after[0], "results"),
+            Some(serde_json::json!(["A", "B"]))
+        );
+    }
+
     /// Minimal agentic ad-hoc process for the gap-#3 server tests: an `agent`
     /// container (JOB_WORKER variant, job type `agent-worker`) holding two
     /// service-task tools `toolA`/`toolB`. Mirrors engine-core's
@@ -80246,5 +80873,41 @@ mod install_commit_outcome_tests {
         assert!(
             install_commit_outcome(InstallStage::MarkedContinue { unit: 5, seq: 1 }, &[]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_shutdown_tests {
+    use super::shutdown_wait;
+
+    /// #2575: the TLS half of a sniffed public listener must drain on the same
+    /// shutdown notification as the plaintext half, so `main` can await both.
+    #[tokio::test]
+    async fn one_shutdown_notification_releases_every_waiter() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let a = tokio::spawn(shutdown_wait(rx.clone()));
+        let b = tokio::spawn(shutdown_wait(rx));
+        tokio::task::yield_now().await;
+        assert!(
+            !a.is_finished() && !b.is_finished(),
+            "must wait for the signal"
+        );
+        tx.send(true).expect("receivers alive");
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            a.await.expect("a");
+            b.await.expect("b");
+        });
+        assert!(both.await.is_ok(), "both halves drain on one notification");
+    }
+
+    /// A dropped sender (the plaintext server panicked/returned) still
+    /// releases the TLS half instead of wedging shutdown forever.
+    #[tokio::test]
+    async fn dropped_sender_releases_waiter() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_wait(rx))
+            .await
+            .expect("released");
     }
 }

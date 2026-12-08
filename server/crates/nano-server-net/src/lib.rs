@@ -12,7 +12,9 @@
 //!
 //! [`Connected`]: axum::extract::connect_info::Connected
 
+pub mod cluster_ca;
 pub mod cluster_tls;
+pub mod cluster_tls_kernel;
 pub mod remote_auth;
 pub mod secret;
 pub mod security;
