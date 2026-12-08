@@ -601,10 +601,6 @@ jobs:
         run: node --test scripts/ci-needs-gate.test.mjs
       - name: Dependabot auto-queue decision (#2483)
         run: node --test scripts/dependabot-auto-queue.test.mjs
-      - name: Dependabot covers every lockfile and action directory (#2686)
-        # A lockfile Dependabot does not watch goes stale with open advisories
-        # and nobody notices; new lockfiles must be added to dependabot.yml.
-        run: node --test scripts/dependabot-coverage.test.mjs
       - name: Intermittent-test watcher parsing, classification and upsert (#2528)
         # Every test failure on any branch is tracked as an `intermittent-test`
         # issue unless the change touches the test or its subject.
@@ -1064,6 +1060,11 @@ jobs:
           # website/build.mjs imports the .ts moddle descriptor directly, so it
           # needs a Node with TypeScript type-stripping on by default (>= 23.6).
           node-version: '24'
+      - name: Dependabot covers every lockfile and action directory (#2686)
+        # A lockfile Dependabot does not watch goes stale with open advisories
+        # and nobody notices; new lockfiles must be added to dependabot.yml.
+        # Runs in this unconditional job so website-only PRs are checked too.
+        run: node --test scripts/dependabot-coverage.test.mjs
       - name: Build publish site and test install copy controls
         # Near-zero-dep build (only markdown-it, for /nano-coder/docs/): fails if any tracked file still references the legacy
         # schema domain, or if a published $id/uri no longer resolves to

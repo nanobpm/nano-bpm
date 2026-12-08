@@ -39,7 +39,7 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^18.19.130",
     "@types/ws": "^8.18.2",
     "tsup": "^9.0.0",
     "typescript": "^7.0.2",
