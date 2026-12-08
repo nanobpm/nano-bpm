@@ -1243,11 +1243,18 @@ impl tokio::io::AsyncWrite for ServedStream {
 pub fn classify_first_byte(first: u8, peer: SocketAddr, loopback_plaintext: bool) -> Option<bool> {
     if first == TLS_HANDSHAKE_RECORD {
         Some(true)
-    } else if loopback_plaintext && peer.ip().to_canonical().is_loopback() {
+    } else if plaintext_eligible(peer, loopback_plaintext) {
         Some(false)
     } else {
         None
     }
+}
+
+/// Whether `peer` may ever be served plaintext by a [`TlsListener`]: only a
+/// loopback peer (IPv4-mapped included) on a listener that opted in. The
+/// single source for both admission (slot before spawn) and classification.
+fn plaintext_eligible(peer: SocketAddr, loopback_plaintext: bool) -> bool {
+    loopback_plaintext && peer.ip().to_canonical().is_loopback()
 }
 
 /// An [`axum::serve::Listener`] that terminates TLS on every accepted
@@ -1315,9 +1322,20 @@ impl TlsListener {
                 let acceptor = acceptor.clone();
                 let conn_tx = tx.clone();
                 let slots = Arc::clone(&slots);
-                // Classify before taking a handshake slot (like
-                // `split_public_listener`): idle or stalled remote clients
-                // holding every slot must not delay loopback plaintext.
+                // A peer that can never be served plaintext takes its handshake
+                // slot before a task is spawned, so the cap bounds its socket
+                // and task (a silent remote flood cannot pile up behind the
+                // peek). A loopback-plaintext-eligible peer is classified first
+                // and only takes a slot for TLS, so idle or stalled remote
+                // clients holding every slot never delay loopback plaintext.
+                let early_permit = if plaintext_eligible(addr, loopback_plaintext) {
+                    None
+                } else {
+                    match Arc::clone(&slots).try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => continue,
+                    }
+                };
                 tokio::spawn(async move {
                     let mut first = [0u8; 1];
                     let peeked =
@@ -1329,8 +1347,12 @@ impl TlsListener {
                         None => return,
                         Some(false) => ServedStream::Plain(stream),
                         Some(true) => {
-                            let Ok(_permit) = slots.try_acquire_owned() else {
-                                return;
+                            let _permit = match early_permit {
+                                Some(permit) => permit,
+                                None => match slots.try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => return,
+                                },
                             };
                             match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                                 .await
@@ -2383,6 +2405,39 @@ mod tests {
         let mut buf = [0u8; 3];
         served.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"GET");
+    }
+
+    /// Issue #2627 review: a peer that can never be served plaintext must take
+    /// its handshake slot before a task is spawned, so a silent flood beyond
+    /// the cap is dropped at once instead of holding a socket and task for the
+    /// whole handshake timeout.
+    #[tokio::test]
+    async fn tls_only_listener_drops_silent_flood_beyond_the_cap_immediately() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _tls = TlsListener::new(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf))
+            .await
+            .expect("a connection beyond the cap must be dropped, not parked");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+
+    #[test]
+    fn plaintext_eligibility_is_loopback_and_opt_in_only() {
+        let lo: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:1".parse().unwrap();
+        let remote: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        assert!(plaintext_eligible(lo, true));
+        assert!(plaintext_eligible(mapped, true));
+        assert!(!plaintext_eligible(lo, false));
+        assert!(!plaintext_eligible(remote, true));
     }
 
     /// Dropping the TLS half (its `serve` ending) must not stop the plain half.
