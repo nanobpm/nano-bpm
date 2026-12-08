@@ -1399,13 +1399,26 @@ fn app_view_rewrite_location(value: &str, name: &str, port: u16) -> String {
     ] {
         if let Some(rest) = value.strip_prefix(&origin) {
             let rest = if rest.is_empty() { "/" } else { rest };
-            return format!("{prefix}{rest}");
+            return app_view_prefix_path(&prefix, rest);
         }
     }
     if value.starts_with('/') && !value.starts_with("//") {
-        return format!("{prefix}{value}");
+        return app_view_prefix_path(&prefix, value);
     }
     value.to_string()
+}
+
+/// Prepend the mount `prefix` to a root-relative `path`, unless the path is
+/// already under the mount (a prefix-aware app honouring `X-Forwarded-Prefix`).
+/// The check is on a path boundary, so `/console/app-view/acme2` is not treated
+/// as being under `/console/app-view/acme`.
+fn app_view_prefix_path(prefix: &str, path: &str) -> String {
+    if let Some(after) = path.strip_prefix(prefix)
+        && (after.is_empty() || after.starts_with(['/', '?', '#']))
+    {
+        return path.to_string();
+    }
+    format!("{prefix}{path}")
 }
 
 /// Base path (`/console/app-view/{name}`) → redirect to the trailing-slash form
@@ -5361,6 +5374,39 @@ mod app_view_proxy_tests {
             app_view_rewrite_location("http://127.0.0.1:3000", "acme", 3000),
             "/console/app-view/acme/"
         );
+    }
+
+    #[test]
+    fn does_not_double_prefix_locations_already_under_the_mount() {
+        // Root-relative, already prefixed (prefix-aware app honouring X-Forwarded-Prefix).
+        for (input, want) in [
+            (
+                "/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            ("/console/app-view/acme", "/console/app-view/acme"),
+            ("/console/app-view/acme?x=1", "/console/app-view/acme?x=1"),
+            // Loopback-absolute, already prefixed.
+            (
+                "http://127.0.0.1:3000/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            (
+                "http://localhost:3000/console/app-view/acme/",
+                "/console/app-view/acme/",
+            ),
+            // Path-boundary: a sibling mount is NOT under ours, so it is prefixed.
+            (
+                "/console/app-view/acme2/x",
+                "/console/app-view/acme/console/app-view/acme2/x",
+            ),
+        ] {
+            assert_eq!(
+                app_view_rewrite_location(input, "acme", 3000),
+                want,
+                "{input}"
+            );
+        }
     }
 
     #[test]
