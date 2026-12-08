@@ -2208,7 +2208,15 @@ pub async fn connect_cluster_ws(
     ),
     tokio_tungstenite::tungstenite::Error,
 > {
-    let peer = request.uri().to_string();
+    // Host and port only: the full URI may carry userinfo or credentials.
+    let peer = {
+        let uri = request.uri();
+        let host = uri.host().unwrap_or("?");
+        match uri.port_u16() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        }
+    };
     let connected = tokio_tungstenite::connect_async_tls_with_config(
         request,
         Some(

@@ -324,7 +324,7 @@ impl Admission {
             buckets.retain(|_, (tokens, at)| {
                 let elapsed = now.saturating_duration_since(*at).as_millis();
                 let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
-                kernel::admit_handshake(*tokens, elapsed, rate, burst).1 < full
+                kernel::refill(*tokens, elapsed, rate, burst) < full
             });
             // Refilled buckets may be few: a client cycling sources faster than the
             // refill window keeps every bucket partly drained. Evict the least
@@ -361,11 +361,10 @@ impl PeerSet {
                 r.0.contains(&ip),
             )
         };
-        if known {
-            return true;
-        }
+        // A stale cache decides nothing: a peer's old address must not stay
+        // admitted after its DNS record moves.
         if fresh {
-            return false;
+            return known;
         }
         let mut ips = Vec::new();
         for (host, port) in &self.hosts {
@@ -389,7 +388,8 @@ fn canonical(ip: IpAddr) -> IpAddr {
 
 /// `(host, port)` of a peer base URL (`http://h:p`, `https://[::1]:p`, …).
 fn host_port(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
+    // Bare `host:port` peers are accepted too, as the dialler does.
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;
     let default = if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
@@ -406,6 +406,7 @@ fn host_port(url: &str) -> Option<(String, u16)> {
     }
     match authority.rsplit_once(':') {
         Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None if authority.is_empty() => None,
         None => Some((authority.to_string(), default)),
     }
 }
@@ -432,6 +433,25 @@ mod tests {
     }
 
     #[test]
+    fn refilled_buckets_are_pruned_wholesale() {
+        let filter = Admission::rate_limit_only(20, 100);
+        let t0 = Instant::now();
+        for i in 0..MAX_TRACKED_SOURCES as u32 {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1));
+            assert!(filter.take_token(ip, t0));
+        }
+        // Long after every bucket refilled, one new source prunes them all.
+        let later = t0 + Duration::from_secs(3600);
+        assert!(filter.take_token(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), later));
+        let len = filter
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(len, 1, "idle refilled buckets must be pruned");
+    }
+
+    #[test]
     fn host_port_parsing() {
         assert_eq!(
             host_port("http://10.0.0.1:8080"),
@@ -442,7 +462,11 @@ mod tests {
             Some(("node-a.example".into(), 443))
         );
         assert_eq!(host_port("http://[::1]:9"), Some(("::1".into(), 9)));
-        assert_eq!(host_port("nonsense"), None);
+        assert_eq!(host_port("10.0.0.2:8080"), Some(("10.0.0.2".into(), 8080)));
+        assert_eq!(host_port("node-b"), Some(("node-b".into(), 80)));
+        assert_eq!(host_port("[::1]:7"), Some(("::1".into(), 7)));
+        assert_eq!(host_port("http://"), None);
+        assert_eq!(host_port("10.0.0.1:notaport"), None);
     }
 
     #[tokio::test]

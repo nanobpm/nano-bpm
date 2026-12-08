@@ -1464,11 +1464,14 @@ async fn admit_and_accept(
     stream: TcpStream,
     addr: SocketAddr,
 ) -> Option<TlsStream<TcpStream>> {
-    admission.admit(addr.ip()).await.ok()?;
-    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
-        .await
-        .ok()?
-        .ok()?;
+    // One deadline covers admission (which may resolve peer DNS) and the TLS
+    // handshake, so a slow resolver cannot hold a handshake permit past it.
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        admission.admit(addr.ip()).await.ok()?;
+        acceptor.accept(stream).await.ok()
+    })
+    .await
+    .ok()??;
     crate::cluster_link::record_link(LinkDirection::Inbound, tls.get_ref().1, &addr.to_string());
     Some(tls)
 }
