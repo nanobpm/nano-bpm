@@ -2364,9 +2364,22 @@ fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-        nano_server_net::cluster_tls::client_config(&paths)
-            .map_err(|e| format!("cluster TLS config: {e}"))
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective();
+        let config = match &tls {
+            // Probes target the peers' public listener (health, metrics), not
+            // the auto-mode cluster identity: trust the public WebPKI roots.
+            nano_server_net::cluster_tls::ClusterTls::Auto(_) => None,
+            _ => tls
+                .client_config()
+                .map_err(|e| format!("cluster TLS config: {e}"))?,
+        };
+        match config {
+            Some(c) => Ok(c),
+            None => nano_server_net::cluster_tls::client_config(
+                &nano_server_net::cluster_tls::ClusterTlsPaths::default(),
+            )
+            .map_err(|e| format!("cluster TLS config: {e}")),
+        }
     })
     .clone()
 }
@@ -2424,6 +2437,63 @@ fn select_peer_probe_credential(
     cluster_secret.or_else(|| api_bearer.map(|b| ("authorization", b)))
 }
 
+/// A peer base URL to probe, after the auto-mode upgrade.
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeBase {
+    url: String,
+    /// The probe uses the cluster's auto-mode mutual TLS identity and trust:
+    /// an `http://` URL upgraded to TLS, or an `https://` URL, which in auto
+    /// mode is the same secret-derived listener.
+    auto_tls: bool,
+}
+
+/// In auto cluster-TLS mode (#2575) an `http://` peer URL is probed over
+/// TLS on the same host and port, exactly as the `/cluster` uplink dials it,
+/// so the cluster secret the probe presents never crosses the wire in the
+/// clear. An `https://` peer in auto mode presents the same secret-derived
+/// certificate and requires a client certificate, so it gets the same auto
+/// client configuration. Outside auto mode every URL is probed as given.
+fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
+    if !auto_mode {
+        return ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: false,
+        };
+    }
+    let has_scheme = |scheme: &str| {
+        base_url
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    };
+    match has_scheme("http://")
+        .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
+        .flatten()
+    {
+        Some(url) => ProbeBase {
+            url,
+            auto_tls: true,
+        },
+        None => ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: has_scheme("https://"),
+        },
+    }
+}
+
+/// The auto-mode probe client: the node's own rotating cluster identity and
+/// trust in the derived cluster CAs (the `/cluster` uplink's configuration).
+fn auto_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        nano_server_net::cluster_tls::ClusterTls::effective()
+            .client_config()
+            .map_err(|e| format!("cluster TLS config: {e}"))?
+            .ok_or_else(|| "cluster TLS: auto mode has no client configuration".to_string())
+    })
+    .clone()
+}
+
 /// [`peer_http_get`] with an explicit peer credential `(header, value)`.
 async fn peer_http_get_as(
     base_url: &str,
@@ -2434,19 +2504,25 @@ async fn peer_http_get_as(
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
 
-    let uri: hyper::Uri = format!("{}{}", base_url.trim_end_matches('/'), path)
-        .parse()
-        .map_err(|e| format!("bad peer url: {e}"))?;
-
     // `https://` peers (cluster TLS, #2302) are probed with the same trust and
     // client identity as the `/cluster` uplink; `http://` stays plain only when
     // cluster TLS is not configured, so the cluster secret never leaves in the clear.
-    nano_server_net::cluster_tls::refuse_plaintext_peer(
-        uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
-        nano_server_net::cluster_tls::ClusterTlsPaths::effective().is_configured(),
-    )?;
+    // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
+    // TLS on the same port, as the `/cluster` uplink dials it.
+    let transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let base = probe_base_url(base_url, transport.upgrades_plaintext_urls());
+    let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
+        .parse()
+        .map_err(|e| format!("bad peer url: {e}"))?;
+    let secure = uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
+    let tls_config = if base.auto_tls {
+        auto_probe_tls()?
+    } else {
+        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, transport.is_enabled())?;
+        peer_probe_tls()?
+    };
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config((*peer_probe_tls()?).clone())
+        .with_tls_config((*tls_config).clone())
         .https_or_http()
         .enable_http1()
         .build();
@@ -7666,5 +7742,33 @@ mod peer_probe_credential_tests {
             ))
         );
         assert_eq!(super::select_peer_probe_credential(None, None), None);
+    }
+
+    /// #2575: in auto mode an `http://` peer is probed over the cluster TLS,
+    /// so the secret the probe carries never leaves in the clear; an
+    /// `https://` peer in auto mode presents the same secret-derived listener,
+    /// so it gets the auto client identity too (not WebPKI with no identity).
+    #[test]
+    fn auto_mode_upgrades_plaintext_probe_urls() {
+        for (url, auto, want_url, want_auto) in [
+            ("http://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("http://node-a", true, "https://node-a:80", true),
+            ("http://node-a/base", true, "https://node-a:80/base", true),
+            ("https://n1:8443", true, "https://n1:8443", true),
+            ("HTTPS://n1:8443", true, "HTTPS://n1:8443", true),
+            ("HTTP://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("Https://n1:8443", true, "Https://n1:8443", true),
+            ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
+            ("https://n1:8443", false, "https://n1:8443", false),
+        ] {
+            assert_eq!(
+                super::probe_base_url(url, auto),
+                super::ProbeBase {
+                    url: want_url.to_string(),
+                    auto_tls: want_auto
+                },
+                "{url} auto={auto}"
+            );
+        }
     }
 }

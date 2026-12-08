@@ -111,7 +111,9 @@ fn write_config(dir: &std::path::Path, secret_file: &std::path::Path) -> std::pa
     std::fs::write(
         &config,
         format!(
-            "[cluster.secret]\nfile = {:?}\n",
+            // The plaintext secret gate; auto mTLS (#2575) is covered by
+            // security_cluster_mtls.rs.
+            "[cluster.secret]\nfile = {:?}\n\n[cluster.mtls]\nmode = \"off\"\n",
             secret_file.display().to_string()
         ),
     )
