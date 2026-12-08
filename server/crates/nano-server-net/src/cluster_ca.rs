@@ -3,8 +3,9 @@
 //! operator supplied files (key type, validity), and the `cluster-tls init` /
 //! `cluster-tls issue` tooling of option A.
 //!
-//! Every key this module generates is **ML-DSA-65** (FIPS 204, the default,
-//! issue #2454) or **ECDSA P-384** (CNSA 1.0, the classical escape hatch).
+//! Every key this module generates is **ECDSA P-384** (CNSA 1.0, the default
+//! in this release, which the previous release verifies) or **ML-DSA-65**
+//! (FIPS 204, opt-in, issue #2454).
 //! There is no P-256 option anywhere (see the "No P-256" scope of #2575). The
 //! decisions (scalar validity, expiry, curve policy, algorithm parsing,
 //! signature cap) live in the pure [`crate::cluster_tls_kernel`]; this module
@@ -12,7 +13,7 @@
 //!
 //! ## Auto-mode derivation
 //!
-//! **ML-DSA-65 (`nanobpm/cluster-ca/mldsa65/v1`, the default).**
+//! **ML-DSA-65 (`nanobpm/cluster-ca/mldsa65/v1`, opt-in).**
 //! `prk = HKDF-Extract(SHA-384, salt = "nanobpm/cluster-ca/mldsa65/v1", ikm = secret)`,
 //! `seed = HKDF-Expand(prk, "ca-key", 32)`, and the CA key pair is FIPS 204
 //! `ML-DSA.KeyGen_internal(seed)` (aws-lc-rs `PqdsaKeyPair::from_seed`). Every
@@ -458,8 +459,8 @@ usage:
       writes <dir>/<name>.pem and <dir>/<name>-key.pem signed by <dir>/ca.pem, then prints
       the NANOBPMN_CLUSTER_TLS_CERT/KEY/CA lines for the node
 
---alg defaults to mldsa65 (ML-DSA-65, FIPS 204, post-quantum). ecdsa-p384 (CNSA 1.0)
-is the classical fallback for a peer that cannot verify ML-DSA. There is no P-256 option.
+--alg defaults to ecdsa-p384 (CNSA 1.0), which the previous release can verify.
+mldsa65 (ML-DSA-65, FIPS 204, post-quantum) is opt-in. There is no P-256 option.
 See docs/security/cluster.md.";
 
 /// Default validity of a `cluster-tls issue` certificate, in days.
@@ -853,11 +854,11 @@ mod tests {
         let leaf = CertificateDer::from_pem_file(out.join("node-a.pem")).unwrap();
         assert_eq!(
             cert_sig_alg(&leaf).unwrap(),
-            Some(SigAlg::MlDsa65),
-            "ML-DSA by default"
+            Some(SigAlg::EcdsaP384),
+            "ECDSA P-384 by default"
         );
         let ca_der = CertificateDer::from_pem_file(ca_dir.join("ca.pem")).unwrap();
-        assert_eq!(cert_sig_alg(&ca_der).unwrap(), Some(SigAlg::MlDsa65));
+        assert_eq!(cert_sig_alg(&ca_der).unwrap(), Some(SigAlg::EcdsaP384));
         let (_, na) = cert_validity(&leaf).unwrap();
         assert!(na <= now.unix_timestamp() + 30 * 86_400);
         // The issued pair loads as a files-mode cluster identity.

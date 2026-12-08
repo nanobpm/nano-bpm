@@ -558,8 +558,8 @@ impl Default for AutoOptions {
     }
 }
 
-/// Selects the auto-mode signature algorithm (issue #2454): `mldsa65`
-/// (default) or `ecdsa-p384`.
+/// Selects the auto-mode signature algorithm (issue #2454): `ecdsa-p384`
+/// (default) or `mldsa65` (opt-in).
 pub const CLUSTER_TLS_SIG_ENV: &str = "NANOBPMN_CLUSTER_TLS_SIG";
 /// Caps the handshake signatures of one auto-mode leaf key (default 1000).
 pub const CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV: &str = "NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES";
@@ -2462,8 +2462,8 @@ mod tests {
             let leaf = a.current_leaf();
             assert_eq!(
                 crate::cluster_ca::cert_sig_alg(&leaf).unwrap(),
-                Some(crate::cluster_ca::SigAlg::MlDsa65),
-                "auto mode signs with ML-DSA-65 by default (#2454)"
+                Some(crate::cluster_ca::SigAlg::EcdsaP384),
+                "auto mode signs with ECDSA P-384 by default; ML-DSA-65 is opt-in (#2454)"
             );
         }
 
@@ -2475,9 +2475,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let rogue = ca("rogue");
             let (c, k) = leaf(dir.path(), "rogue", &rogue);
-            let derived =
-                crate::cluster_ca::derive_ca(b"shared-secret", crate::cluster_ca::SigAlg::MlDsa65)
-                    .unwrap();
+            let derived = crate::cluster_ca::derive_ca(
+                b"shared-secret",
+                crate::cluster_ca::SigAlg::EcdsaP384,
+            )
+            .unwrap();
             let ca_path = dir.path().join("derived.pem");
             std::fs::write(&ca_path, derived.cert_pem()).unwrap();
             let intruder = client_config(&ClusterTlsPaths {
@@ -2834,7 +2836,15 @@ mod pq_signing_tests {
     /// message identically twice and is more exposed to fault attacks.
     #[test]
     fn ml_dsa_handshake_signing_is_hedged() {
-        let auto = AutoTls::from_secret(b"s", "0").unwrap();
+        let auto = AutoTls::from_secret_with(
+            b"s",
+            "0",
+            AutoOptions {
+                alg: cluster_ca::SigAlg::MlDsa65,
+                ..AutoOptions::default()
+            },
+        )
+        .unwrap();
         let slot = auto.identity.slot();
         let signer = slot
             .key

@@ -3,9 +3,10 @@
 //! * Key exchange (issue #2451): two cluster nodes negotiate the hybrid
 //!   `X25519MLKEM768`; `require` refuses a classical-only peer; a
 //!   classical-only peer still connects to a `prefer` node.
-//! * Signatures (issue #2454): auto mode authenticates with ML-DSA-65 by
-//!   default, end to end over the `/cluster` listener; ECDSA P-384 is the
-//!   fallback; files mode loads rcgen-issued ML-DSA material; the
+//! * Signatures (issue #2454): auto mode authenticates with ECDSA P-384 by
+//!   default (so a rolling upgrade from the previous release needs no
+//!   configuration) and with ML-DSA-65 when opted in, end to end over the
+//!   `/cluster` listener; files mode loads rcgen-issued ML-DSA material; the
 //!   side-channel hardening (signature cap, pre-handshake admission, hedged
 //!   signing, CA key never signing handshakes) holds.
 #![allow(
@@ -195,15 +196,15 @@ async fn echo(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) 
     tls.write_all(b"x").await.is_ok() && tls.read_exact(&mut b).await.is_ok() && b == *b"x"
 }
 
-/// The guard: with no configuration auto mode signs with ML-DSA-65 and
-/// exchanges keys with the hybrid ML-KEM group, end to end over the
-/// `/cluster` listener, in both directions of mutual TLS. A dependency or
+/// The guard: with `NANOBPMN_CLUSTER_TLS_SIG=mldsa65` auto mode signs with
+/// ML-DSA-65 and exchanges keys with the hybrid ML-KEM group, end to end over
+/// the `/cluster` listener, in both directions of mutual TLS. A dependency or
 /// refactor that silently downgrades either fails here.
 #[tokio::test]
 async fn auto_mode_mutual_handshake_is_ml_dsa_65_end_to_end() {
-    let a = AutoTls::from_secret(b"pq-secret", "0").unwrap();
-    let b = AutoTls::from_secret(b"pq-secret", "1").unwrap();
-    assert_eq!(a.alg(), SigAlg::MlDsa65, "default signature algorithm");
+    let a = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
+    let b = node(b"pq-secret", "1", SigAlg::MlDsa65, 1000);
+    assert_eq!(a.alg(), SigAlg::MlDsa65, "opted-in signature algorithm");
     let (addr, mut listener) = cluster_listener(
         a.server_config(PqMode::Prefer).unwrap(),
         Admission::default(),
@@ -235,8 +236,8 @@ async fn derivation_is_shared_across_nodes_and_other_secret_is_refused() {
     let a = cluster_ca::derive_ca(b"pq-secret", SigAlg::MlDsa65).unwrap();
     let b = cluster_ca::derive_ca(b"pq-secret", SigAlg::MlDsa65).unwrap();
     assert_eq!(a.spki_der(), b.spki_der());
-    let node_a = AutoTls::from_secret(b"pq-secret", "0").unwrap();
-    let stranger = AutoTls::from_secret(b"other-secret", "9").unwrap();
+    let node_a = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
+    let stranger = node(b"other-secret", "9", SigAlg::MlDsa65, 1000);
     let (addr, mut listener) = cluster_listener(
         node_a.server_config(PqMode::Prefer).unwrap(),
         Admission::default(),
@@ -406,7 +407,7 @@ fn time_now() -> i64 {
 #[tokio::test]
 async fn the_signature_cap_never_triggers_issuance_and_links_survive() {
     let server = node(b"pq-secret", "0", SigAlg::MlDsa65, 3);
-    let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    let client = node(b"pq-secret", "1", SigAlg::MlDsa65, 1000);
     let first_leaf = server.current_leaf();
     let (addr, mut listener) = cluster_listener(
         server.server_config(PqMode::Prefer).unwrap(),
@@ -642,13 +643,15 @@ async fn dial_auto_name(
     .ok()
 }
 
-/// A node of this version with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` and a
-/// node of the previous ECDSA-only release form a cluster: each dials the
-/// other and both directions authenticate with ECDSA P-384.
+/// A node of this version with **no configuration** (the default
+/// `ecdsa-p384`) and a node of the previous ECDSA-only release form a
+/// cluster: each dials the other and both directions authenticate with ECDSA
+/// P-384. A rolling upgrade needs no configuration.
 #[tokio::test]
-async fn ecdsa_p384_node_links_with_the_previous_release_both_ways() {
+async fn default_node_links_with_the_previous_release_both_ways() {
     let old = previous_release(b"pq-secret");
-    let new = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    let new = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    assert_eq!(new.alg(), SigAlg::EcdsaP384, "default signature algorithm");
     // previous release -> this version
     let (addr, mut listener) = cluster_listener(
         new.server_config(PqMode::Prefer).unwrap(),

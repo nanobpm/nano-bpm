@@ -46,6 +46,7 @@ test("the callout's ML-DSA claim is backed by the README (#2454)", () => {
   const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0].replace(/\s+/g, " ");
   assert.match(callout, /ML-DSA-65/, "the callout names the signature algorithm");
   assert.match(callout, /public API listener stays classical/, "and scopes it to cluster peers");
+  assert.match(callout, /opt in/, "ML-DSA is opt-in: the default is ecdsa-p384 for rolling upgrades");
   assert.ok(readme.includes("ML-DSA-65"), "README documents ML-DSA-65");
   assert.doesNotMatch(readme, /ML-DSA\) are not in use/, "README no longer says ML-DSA is unused");
 });

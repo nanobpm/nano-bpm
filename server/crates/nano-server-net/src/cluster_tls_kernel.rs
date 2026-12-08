@@ -213,14 +213,17 @@ pub fn should_rotate(secrets_changed: bool, age_secs: u64, lifetime_secs: u64) -
 /// the classical escape hatch for a peer that cannot verify ML-DSA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SigAlg {
-    #[default]
     MlDsa65,
+    #[default]
     EcdsaP384,
 }
 
-/// The default signature algorithm. A guard test pins it to ML-DSA-65 so a
-/// refactor or dependency change cannot silently downgrade it.
-pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::MlDsa65;
+/// The default signature algorithm. ECDSA P-384 in this release, so a rolling
+/// upgrade from the previous, ECDSA-only release links with no configuration;
+/// ML-DSA-65 is opt-in (`NANOBPMN_CLUSTER_TLS_SIG=mldsa65`). A later release
+/// switches the default to ML-DSA-65 once a release that understands it has
+/// shipped. A guard test pins the value so it cannot change silently.
+pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::EcdsaP384;
 
 /// Parses `NANOBPMN_CLUSTER_TLS_SIG` / `cluster-tls --alg` (ASCII
 /// case-insensitive, surrounding blanks ignored). `None` for anything else:
@@ -470,9 +473,9 @@ mod tests {
     }
 
     #[test]
-    fn default_signature_algorithm_is_ml_dsa_65() {
-        assert_eq!(DEFAULT_SIG_ALG, SigAlg::MlDsa65);
-        assert_eq!(SigAlg::default(), SigAlg::MlDsa65);
+    fn default_signature_algorithm_is_ecdsa_p384_for_rolling_upgrades() {
+        assert_eq!(DEFAULT_SIG_ALG, SigAlg::EcdsaP384);
+        assert_eq!(SigAlg::default(), DEFAULT_SIG_ALG);
     }
 
     #[test]

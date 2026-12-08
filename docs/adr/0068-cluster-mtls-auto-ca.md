@@ -75,13 +75,16 @@ The derivation label is versioned (`v1`). Implemented in #2454: a separate label
 `nanobpm/cluster-ca/mldsa65/v1`, derives a 32-byte seed for FIPS 204 `ML-DSA.KeyGen_internal`
 (aws-lc-rs `PqdsaKeyPair::from_seed`), so every node derives the same ML-DSA-65 CA. Rather than
 a two-release transition, each node presents a leaf in the configured algorithm
-(`NANOBPMN_CLUSTER_TLS_SIG`, default `mldsa65`; `ecdsa-p384` is the classical escape hatch). An
+(`NANOBPMN_CLUSTER_TLS_SIG`, default `ecdsa-p384` in this release so a rolling upgrade from the
+ECDSA-only release needs no configuration; `mldsa65` is opt-in, and a later release switches the
+default to it once a release that understands it has shipped). An
 `ecdsa-p384` node trusts the CAs of both algorithms. An `mldsa65` node trusts **only** the ML-DSA
 CA, because also trusting the P-384 CA would keep a classical authentication path and cancel the
 post-quantum claim; `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` adds the P-384 CA for a rolling
 upgrade only (startup warning while set, and a refused P-384 peer logs an error naming the flag).
-A node from the earlier ECDSA-only release trusts only the P-384 CA, so when rolling from it,
-upgraded nodes must temporarily select `ecdsa-p384` (see `docs/security/cluster.md`). The upgrade boundary of this ADR (plaintext vs TLS) is
+A node from the earlier ECDSA-only release trusts only the P-384 CA; the `ecdsa-p384` default
+links with it, and operators opt in to `mldsa65` only after every node runs this release (see
+`docs/security/cluster.md`). The upgrade boundary of this ADR (plaintext vs TLS) is
 unchanged.
 
 Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA certificate has
