@@ -2186,6 +2186,102 @@ mod tests {
         assert!(!degraded.unavailable.is_empty());
     }
 
+    /// #1783: history deleted (#1948) after it was archived stays deleted on
+    /// every cold read path. The NDJSON archive is append-only, so the read
+    /// model's instance-deletion tombstone hides it from get-by-key (404) and
+    /// from `include=archive` (items and total).
+    #[tokio::test]
+    async fn deleted_history_is_not_served_from_the_history_archive() {
+        use nano_server_storage::history_archive::DirArchive;
+        use nano_server_storage::history_cold::ColdSource;
+
+        let dir = std::env::temp_dir().join(format!("nano-1783-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |key: u64| {
+            serde_json::json!({
+                "format": 1,
+                "instanceKey": key,
+                "tables": {"process_instances": [{
+                    "key": key, "process_id": "order", "process_definition_id": "order",
+                    "process_definition_key": "4", "version": 2, "state": 1,
+                    "start_date_ms": 1_700_000_000_000u64, "has_incident": 0, "tags": "",
+                    "business_id": null, "parent_process_instance_key": null,
+                    "parent_element_instance_key": null, "suspended_date_ms": null
+                }]}
+            })
+            .to_string()
+        };
+        let mut srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let (pid, shard) = srv.store.shards().remove(0);
+        let deleted: u64 = (pid << 52) | 77;
+        let kept: u64 = (pid << 52) | 78;
+        DirArchive::open(&dir, pid, 1 << 20)
+            .unwrap()
+            .append(&[record(deleted), record(kept)], 1_700_000_100_000)
+            .unwrap();
+        srv.history_cold = ColdSource::Dir(dir.clone());
+        shard
+            .export(&[
+                &nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted {
+                    instance_key: deleted,
+                },
+            ])
+            .unwrap();
+
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let get = |key: u64| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            async move {
+                apis::instances::Instances::get_instance(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            get(deleted).await.unwrap(),
+            apis::instances::GetInstanceResponse::Status404_NotFound(_)
+        ));
+        assert!(matches!(
+            get(kept).await.unwrap(),
+            apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+        ));
+
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &srv,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, vec![kept.to_string()]);
+        assert_eq!(page.total, 1);
+        assert!(page.archive.unwrap().complete);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #1837: gateway back-pressure must reach HTTP clients as `503` with a
     /// `Retry-After`, not collapse to `400`; other errors keep their mapping.
     #[test]

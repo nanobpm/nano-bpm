@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 31;
+const SCHEMA_VERSION: i64 = 32;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,7 +131,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3091560925879207309;
+const SCHEMA_FINGERPRINT: i64 = 4759161338689319909;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -406,6 +406,17 @@ CREATE TABLE decision_requirements_versions (
 -- the engine's `state.deleted_resources`. Survives every schema rebuild.
 CREATE TABLE deleted_resources (
     resource_key INTEGER PRIMARY KEY
+);
+-- Instance-history deletion tombstones (#1783): every instance key a
+-- ProcessInstanceHistoryDeleted removed (the root and each resolved
+-- descendant), written in the deletion's own transaction. The NDJSON history
+-- archive is append-only, so its cold read paths consult this table to keep
+-- deleted history deleted. Survives every schema rebuild; a tombstone is
+-- dropped only once no archive segment can still hold its key, and never
+-- before a grace period after `deleted_at_ms` (an archive append in flight).
+CREATE TABLE deleted_process_instances (
+    key           INTEGER PRIMARY KEY,
+    deleted_at_ms INTEGER NOT NULL DEFAULT 0
 );
 -- Marker-published staged install records (#2423): a
 -- DeploymentInstallStaged{marked} unit's records are invisible until its
@@ -1263,9 +1274,21 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
+        // #1783: instance-history tombstones are ALWAYS kept. Instance keys
+        // are never reissued, and the NDJSON archive they guard is not part of
+        // any rebuild, so no replay can make a kept tombstone wrong — while
+        // dropping one would resurrect deleted history from the archive.
+        let instance_tombstones = instance_history_tombstones(conn).unwrap_or_default();
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
+        for (key, at) in &instance_tombstones {
+            conn.execute(
+                "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
+                 VALUES (?1, ?2)",
+                params![key, at],
+            )?;
+        }
         for key in &tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
@@ -1292,6 +1315,14 @@ fn rebuild_schema_preserving_retractions(
 fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT resource_key FROM deleted_resources")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Every instance-history deletion tombstone on `conn` (#1783), read so a
+/// schema rebuild can carry them over.
+fn instance_history_tombstones(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT key, deleted_at_ms FROM deleted_process_instances")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
 }
 
@@ -1404,6 +1435,11 @@ fn retract_history_tree(
         }
     }
     for &k in &tree {
+        conn.execute(
+            "INSERT OR IGNORE INTO main.deleted_process_instances (key, deleted_at_ms) \
+             VALUES (?1, ?2)",
+            params![k as i64, now_ms() as i64],
+        )?;
         for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
             conn.execute(
                 &format!("DELETE FROM main.{table} WHERE {column} = ?1"),
@@ -4436,6 +4472,46 @@ impl ReadStore {
     /// corruption signal, but a file-backed page read can still fail at runtime
     /// with `SQLITE_IOERR` — this fallible path lets a caller propagate that
     /// instead of taking the infallible wrapper's fail-fast panic (#1357).
+    /// Whether `key`'s history was explicitly deleted (#1783): a
+    /// `ProcessInstanceHistoryDeleted` removed it (as the root or a resolved
+    /// descendant). Read paths over the append-only NDJSON history archive
+    /// must treat such a key as absent.
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT 1 FROM deleted_process_instances WHERE key = ?1",
+            params![key as i64],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|r| r.is_some())
+    }
+
+    /// Drops every instance-history tombstone at least `min_age_ms` old whose
+    /// key `retained` says no archive segment can still hold (#1783),
+    /// bounding the table by the archive's own retention. The age floor
+    /// covers an archive append that read the rows before the deletion and
+    /// acknowledges after it. Returns how many were dropped.
+    pub fn prune_instance_history_tombstones(
+        &self,
+        min_age_ms: u64,
+        retained: impl Fn(Key) -> bool,
+    ) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now_ms().saturating_sub(min_age_ms);
+        let keys = instance_history_tombstones(&conn)?;
+        let mut dropped = 0usize;
+        for (key, at) in keys {
+            if u64::try_from(at).is_ok_and(|at| at <= cutoff) && !retained(key as Key) {
+                dropped += conn.execute(
+                    "DELETE FROM deleted_process_instances WHERE key = ?1",
+                    params![key],
+                )?;
+            }
+        }
+        Ok(dropped)
+    }
+
     pub fn try_process_instance(&self, key: Key) -> rusqlite::Result<Option<ProcessInstanceRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
@@ -22594,9 +22670,69 @@ mod history_deletion_tests {
         assert!(store.process_instance(doomed).is_none());
         assert!(store.process_instance(child).is_none());
         assert_eq!(total_rows(&store, kept), kept_before);
+        // #1783: the root and its resolved descendant are tombstoned, so the
+        // append-only NDJSON archive's read paths keep them deleted.
+        assert!(store.try_is_instance_history_deleted(doomed).unwrap());
+        assert!(store.try_is_instance_history_deleted(child).unwrap());
+        assert!(!store.try_is_instance_history_deleted(kept).unwrap());
         // Idempotent replay.
         store.export(&del.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(total_rows(&store, kept), kept_before);
+    }
+
+    /// #1783: an instance-history tombstone is durable — it survives a
+    /// restart, a replay-from-journal `reset` and a below-floor reseed — and
+    /// is dropped only for keys no archive segment can still hold.
+    #[test]
+    fn instance_history_tombstones_persist_and_are_bounded_by_archive_retention() {
+        let path = super::writability_tests::scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&created(41, None), &created(42, Some(41))])
+                .unwrap();
+            store.export(&[&created(77, None)]).unwrap();
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 41 }])
+                .unwrap();
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 77 }])
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in [41, 42, 77] {
+            assert!(
+                store.try_is_instance_history_deleted(k).unwrap(),
+                "{k} after restart"
+            );
+        }
+        store.reset().unwrap();
+        assert!(
+            store.try_is_instance_history_deleted(42).unwrap(),
+            "after reset"
+        );
+        store.reset_for_reseed().unwrap();
+        assert!(
+            store.try_is_instance_history_deleted(42).unwrap(),
+            "after reseed"
+        );
+        // Only 41..=42 is still covered by a retained archive segment.
+        let dropped = store
+            .prune_instance_history_tombstones(0, |k| (41..=42).contains(&k))
+            .unwrap();
+        assert_eq!(dropped, 1);
+        // Too recent: an in-flight archive append may still land it.
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(3_600_000, |_| false)
+                .unwrap(),
+            0
+        );
+        assert!(store.try_is_instance_history_deleted(41).unwrap());
+        assert!(store.try_is_instance_history_deleted(42).unwrap());
+        assert!(!store.try_is_instance_history_deleted(77).unwrap());
+        drop(store);
+        std::fs::remove_file(&path).ok();
     }
 
     fn created(key: u64, parent: Option<u64>) -> Event {

@@ -750,6 +750,63 @@ pub fn scan(
     coverage
 }
 
+/// How long a deletion tombstone is kept even when no retained segment covers
+/// its key: an archive append that read the instance before its deletion can
+/// still acknowledge it afterwards, within its own timeout.
+pub const TOMBSTONE_GRACE_MS: u64 = 3_600_000;
+
+/// Key ranges of every manifest batch whose segment file still exists in the
+/// archive under `dir` (#1783): a key outside all of them cannot be served by
+/// any cold read, because cold reads only open manifest-listed segments.
+/// `None` when that cannot be decided completely (an unreadable directory,
+/// manifest or manifest line, a partition with segments but no manifest, or a
+/// budget stop): callers must then assume every key may still be archived.
+pub fn retained_key_ranges(dir: &Path) -> Option<Vec<(u64, u64)>> {
+    let budget = ColdBudget {
+        max_manifest_entries: usize::MAX,
+        timeout: Duration::from_secs(60),
+        ..ColdBudget::default()
+    };
+    let mut coverage = Coverage::default();
+    let segments = load_segments(dir, &budget, Instant::now(), &mut coverage);
+    if coverage.truncated.is_some() || !coverage.unavailable.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for seg in segments {
+        match std::fs::symlink_metadata(dir.join(&seg.file)) {
+            Ok(_) => ranges.extend(seg.batches.iter().map(|b| (b.lo, b.hi))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // Existence unknown: it may still hold the key.
+            Err(_) => return None,
+        }
+    }
+    Some(ranges)
+}
+
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the archive's retention: drops every tombstone whose key no retained
+/// segment under `dir` can hold. Returns how many were dropped; `Ok(0)` and
+/// nothing dropped when the retained ranges cannot be decided. A tombstone
+/// younger than `min_age_ms` is kept regardless (see
+/// [`TOMBSTONE_GRACE_MS`]).
+pub fn sweep_instance_history_tombstones(
+    model: &crate::readstore::ReadModel,
+    dir: &Path,
+    min_age_ms: u64,
+) -> rusqlite::Result<usize> {
+    let Some(ranges) = retained_key_ranges(dir) else {
+        return Ok(0);
+    };
+    let retained = |k: u64| ranges.iter().any(|&(lo, hi)| lo <= k && k <= hi);
+    let mut dropped = 0usize;
+    for (_, shard) in model.shards() {
+        dropped =
+            dropped.saturating_add(shard.prune_instance_history_tombstones(min_age_ms, retained)?);
+    }
+    Ok(dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,5 +1324,58 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert_eq!((n, cov.truncated), (0, Some(Truncation::Bytes)));
+    }
+
+    /// #1783: a tombstone is dropped only once no retained segment's key
+    /// range holds its key; an undecidable archive drops nothing.
+    #[test]
+    fn tombstone_sweep_follows_segment_retention() {
+        use nanobpmn_engine_core::Event;
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        for k in [10u64, 20, 99] {
+            shard
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: k }])
+                .unwrap();
+        }
+        let deleted = |k| shard.try_is_instance_history_deleted(k).unwrap();
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            1
+        );
+        assert!(deleted(10) && deleted(20) && !deleted(99));
+        // Within the grace period nothing is dropped.
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), TOMBSTONE_GRACE_MS).unwrap(),
+            0
+        );
+        // Retention removes the segment holding 20..=21.
+        let seg20 = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                std::fs::read_to_string(d.path().join("manifest-p1.ndjson"))
+                    .unwrap()
+                    .lines()
+                    .filter(|l| l.contains("\"minKey\":20"))
+                    .any(|l| l.contains(&*p.file_name().unwrap().to_string_lossy()))
+            })
+            .unwrap();
+        std::fs::remove_file(seg20).unwrap();
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            1
+        );
+        assert!(deleted(10) && !deleted(20));
+        // A partition whose manifest is gone: undecidable, nothing dropped.
+        std::fs::remove_file(d.path().join("manifest-p1.ndjson")).unwrap();
+        assert_eq!(retained_key_ranges(d.path()), None);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            0
+        );
+        assert!(deleted(10));
     }
 }

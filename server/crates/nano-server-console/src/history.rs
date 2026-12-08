@@ -251,6 +251,15 @@ pub(crate) async fn archived_instance_detail(
     let Some(dir) = lookup_dir(server.history_cold())? else {
         return Ok(None);
     };
+    // The archive is append-only: explicitly deleted history (#1948) stays in
+    // its segments, so the read model's deletion tombstone decides (#1783).
+    if instance_history_deleted(server.store(), key).map_err(|e| {
+        ArchiveLookupIncomplete(format!(
+            "deletion tombstone lookup for instance {key} failed: {e}"
+        ))
+    })? {
+        return Ok(None);
+    }
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         history_cold::find_instance(&dir, key, b)
     })
@@ -301,6 +310,18 @@ pub(crate) async fn archived_instance_detail(
         active_elements: Vec::new(),
         called_instances: Vec::new(),
     }))
+}
+
+/// Whether `key`'s history was explicitly deleted (#1783). Every cold read
+/// path goes through this one check, so deleted history cannot reappear from
+/// the append-only archive on any of them.
+fn instance_history_deleted(
+    store: &nano_server_storage::readstore::ReadModel,
+    key: u64,
+) -> Result<bool, String> {
+    store
+        .try_is_instance_history_deleted(key)
+        .map_err(|e| e.to_string())
 }
 
 /// Where a get-by-key fallback reads: `Ok(None)` when no archive is
@@ -510,18 +531,25 @@ pub async fn instances_with_archive(
                 let mut undecodable = 0u64;
                 let mut coverage = history_cold::scan(&dir, b, |rec, at| {
                     match rec.process_instance_row() {
-                        Some(row) => {
-                            if cold_row_matches(&row, state.as_deref(), has_incident) {
-                                // Hot wins: the two overlap until pruning commits.
-                                // A hot-held row is deferred, not dropped: pruning
-                                // can delete it before the hot fetch below.
-                                if store.process_instance(row.key).is_none() {
-                                    rows.push((row, at));
-                                } else {
-                                    deferred.push((row, at));
+                        Some(row) => match instance_history_deleted(&store, row.key) {
+                            // Deleted history (#1948) is not archive history.
+                            Ok(true) => {}
+                            // Unknown: never show it; count it as unreadable so
+                            // the notice reports the page as incomplete.
+                            Err(_) => undecodable += 1,
+                            Ok(false) => {
+                                if cold_row_matches(&row, state.as_deref(), has_incident) {
+                                    // Hot wins: the two overlap until pruning commits.
+                                    // A hot-held row is deferred, not dropped: pruning
+                                    // can delete it before the hot fetch below.
+                                    if store.process_instance(row.key).is_none() {
+                                        rows.push((row, at));
+                                    } else {
+                                        deferred.push((row, at));
+                                    }
                                 }
                             }
-                        }
+                        },
                         None => undecodable += 1,
                     }
                     ControlFlow::Continue(())
@@ -556,7 +584,12 @@ pub async fn instances_with_archive(
         hot_start,
         hot_len,
     );
-    cold.extend(back);
+    // A deferred row's history may have been deleted after the scan: it then
+    // left the hot store, but must not rejoin from the archive (#1783).
+    cold.extend(
+        back.into_iter()
+            .filter(|(r, _)| matches!(instance_history_deleted(store, r.key), Ok(false))),
+    );
     let mut notice = notice;
     if ambiguous > 0 {
         notice.complete = false;

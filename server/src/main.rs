@@ -6934,6 +6934,9 @@ fn build_server(
     // with retention turned off, an archive written earlier must stay
     // visible (#1783).
     server.history_cold = cold_source(archive_target_from_env().as_ref());
+    if let nano_server_storage::history_cold::ColdSource::Dir(dir) = &server.history_cold {
+        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+    }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
@@ -9559,6 +9562,34 @@ fn resolve_archive_target(
 
 /// Where this node reads archived history (#1783): derived from the archive
 /// target alone, never from the retention mode.
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the history archive's retention: at boot and then hourly, drops every
+/// tombstone whose key no retained archive segment can still hold.
+fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("history-tombstone-sweep".to_string())
+        .spawn(move || {
+            loop {
+                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store,
+                    &dir,
+                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+                ) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        dropped = n,
+                        "dropped instance-history tombstones no archive segment still covers"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the instance-history tombstone sweeper");
+    }
+}
+
 fn cold_source(target: Option<&ArchiveTarget>) -> nano_server_storage::history_cold::ColdSource {
     use nano_server_storage::history_cold::ColdSource;
     match target {

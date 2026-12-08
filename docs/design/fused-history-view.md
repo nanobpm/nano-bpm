@@ -55,6 +55,20 @@ its archived copy decode identically (pinned by
   read is never presented as complete. Without `include=archive` the archive is
   never touched.
 
+## Deleted history stays deleted
+
+The NDJSON archive is append-only, so explicitly deleted history (#1948) is
+still in its segments. Every deletion also writes an instance-deletion
+tombstone (the root and each resolved call-activity descendant) to the read
+model's `deleted_process_instances` table, in the same transaction that
+removes the live rows. Both cold paths consult it: get-by-key answers 404 for
+a tombstoned key, and `include=archive` skips tombstoned rows (items and
+total). Tombstones survive restarts and every schema rebuild. A sweeper (at
+boot, then hourly) drops a tombstone only once no retained segment's manifest
+key range can hold its key, and never within an hour of the deletion (an
+archive append in flight); when the archive cannot be fully read it drops
+nothing. The archive format is unchanged.
+
 ## Follow-ups
 
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675

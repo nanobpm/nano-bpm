@@ -259,6 +259,15 @@ impl ReadModel {
         self.shard_for(key)?.process_instance(key)
     }
 
+    /// Routes [`ReadStore::try_is_instance_history_deleted`] (#1783) to the
+    /// key's owning shard; a key no local shard owns is not tombstoned here.
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+        match self.shard_for(key) {
+            Some(shard) => shard.try_is_instance_history_deleted(key),
+            None => Ok(false),
+        }
+    }
+
     /// Fallible twin of [`Self::process_instance`]: routes to the key's owning
     /// shard and propagates a query error (e.g. a runtime `SQLITE_IOERR` on a
     /// file-backed read) instead of taking the infallible wrapper's fail-fast
