@@ -6289,8 +6289,9 @@ impl ServerImpl {
 /// shard ahead of the surviving tail (truncated/corrupt) is rebuilt from what
 /// survives; a shard *below* the compacted prefix is refused, not silently
 /// resumed (issue #600).
-fn catch_up_read_model(shards: &[(u64, Arc<ReadStore>)], recovery: &seglog::MultiSegRecovery) {
-    for (pid, shard) in shards {
+fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecovery) {
+    let route = ReadExporterCfg::from_env().tail_route();
+    for (pid, shard) in &read_model.shards() {
         let base_p = recovery.pp_base.get(*pid as usize).copied().unwrap_or(0);
         let p_events: Vec<&Event> = recovery
             .tagged
@@ -6308,8 +6309,11 @@ fn catch_up_read_model(shards: &[(u64, Arc<ReadStore>)], recovery: &seglog::Mult
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
-        if let Err(e) = seglog::catch_up_shard(shard, base_p, &p_events, reseed_state) {
-            panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}");
+        match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
+            Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
+            Err(e) => {
+                panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
+            }
         }
     }
 }
@@ -6772,6 +6776,17 @@ impl ReadExporterCfg {
         }
     }
 
+    /// Where boot catch-up routes the unexported journal tail (#2634): in
+    /// `remote` mode the local shard is only the compaction watermark, so the
+    /// unacknowledged tail is redelivered through the [`remote_sink::RemoteSink`]
+    /// (at-least-once); `sqlite`/`tee` project it into the authoritative shard.
+    fn tail_route(&self) -> seglog::TailRoute {
+        match self {
+            ReadExporterCfg::Remote { .. } => seglog::TailRoute::Redeliver,
+            ReadExporterCfg::Sqlite | ReadExporterCfg::Tee { .. } => seglog::TailRoute::Local,
+        }
+    }
+
     /// Wraps the concrete shard into the configured projection sink.
     fn build_sink(&self, pid: u64, shard: Arc<ReadStore>) -> Arc<dyn ProjectionSink> {
         match self {
@@ -6796,6 +6811,8 @@ fn build_server(
     topology: cluster::Topology,
 ) -> ServerImpl {
     let shards = store.shards();
+    let mut boot_tails: std::collections::HashMap<u64, Vec<Event>> =
+        std::collections::HashMap::with_capacity(shards.len());
     let mut senders: std::collections::HashMap<u64, (mpsc::Sender<ExportBatch>, Arc<AtomicU64>)> =
         std::collections::HashMap::with_capacity(shards.len());
     let mut pending: Vec<ShardChannel> = Vec::with_capacity(shards.len());
@@ -6811,6 +6828,7 @@ fn build_server(
         let queued = Arc::new(AtomicU64::new(0));
         gauges.insert(pid, queued.clone());
         senders.insert(pid, (tx, queued.clone()));
+        boot_tails.insert(pid, store.take_boot_redelivery(pid));
         pending.push((pid, shard, rx, queued));
     }
     for journal in journals.iter_mut() {
@@ -6962,6 +6980,11 @@ fn build_server(
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
+        redeliver_boot_tail(
+            pid,
+            boot_tails.remove(&pid).unwrap_or_default(),
+            sink.as_ref(),
+        );
         spawn_exporter(
             pid,
             rx,
@@ -7041,6 +7064,24 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
         });
     if let Err(e) = spawned {
         tracing::warn!("archived-correlation orphan GC not started: {e}");
+    }
+}
+
+/// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
+/// projection `sink` BEFORE the exporter thread starts, so it precedes every
+/// new batch in log order. Boot-fatal on failure, like catch-up itself.
+fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) {
+    if tail.is_empty() {
+        return;
+    }
+    tracing::info!(
+        partition = pid,
+        events = tail.len(),
+        "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
+    );
+    let refs: Vec<&Event> = tail.iter().collect();
+    if let Err(e) = sink.export(&refs) {
+        panic!("failed to redeliver the boot tail of read-model shard {pid}: {e}");
     }
 }
 
@@ -38654,13 +38695,17 @@ async fn main() {
                     // boot loudly rather than serve a stale read model. Written as
                     // `if let Err .. panic!` (not `.expect`) to satisfy the
                     // workspace `expect_used = "deny"` lint.
-                    if let Err(e) = seglog::catch_up_shard(
+                    match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
                         &surviving,
                         Some(journal.engine_state()),
+                        ReadExporterCfg::from_env().tail_route(),
                     ) {
-                        panic!("failed to catch up the read model from the segmented journal: {e}");
+                        Ok(tail) => read_model.stage_boot_redelivery(0, tail),
+                        Err(e) => panic!(
+                            "failed to catch up the read model from the segmented journal: {e}"
+                        ),
                     }
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
@@ -38676,10 +38721,16 @@ async fn main() {
                     let journal = Journal::open(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to open journal {}: {e}", journal_path.display())
                     });
-                    if let Err(e) =
-                        seglog::catch_up_shard_legacy(&shard, &events, journal.engine_state())
-                    {
-                        panic!("failed to catch up the read model from the legacy journal: {e}");
+                    match seglog::catch_up_shard_legacy(
+                        &shard,
+                        &events,
+                        journal.engine_state(),
+                        ReadExporterCfg::from_env().tail_route(),
+                    ) {
+                        Ok(out) => read_model.stage_boot_redelivery(0, out.redeliver),
+                        Err(e) => {
+                            panic!("failed to catch up the read model from the legacy journal: {e}")
+                        }
                     }
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
@@ -38725,9 +38776,9 @@ async fn main() {
                         )
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
-                    let (read_model, shards) =
+                    let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false);
-                    catch_up_read_model(&shards, &recovery);
+                    catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
                         recovery.engines.into_iter().collect();
@@ -38837,9 +38888,9 @@ async fn main() {
                         )
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
-                    let (read_model, shards) =
+                    let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false);
-                    catch_up_read_model(&shards, &recovery);
+                    catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
                         recovery.engines.into_iter().collect();
