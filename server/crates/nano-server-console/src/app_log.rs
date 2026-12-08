@@ -283,6 +283,10 @@ struct Writer {
     rotation: Rotation,
     file: Option<File>,
     size: u64,
+    /// Sidecar `<path>.lock`, never rotated: an OS file lock on it serializes
+    /// every write, repair and rotation across gateway processes sharing the
+    /// workspace (`path_lock` only covers threads of one process).
+    lock_file: Option<File>,
 }
 
 impl Writer {
@@ -292,7 +296,35 @@ impl Writer {
             rotation,
             file: None,
             size: 0,
+            lock_file: None,
         }
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        let mut s = self.path.clone().into_os_string();
+        s.push(".lock");
+        PathBuf::from(s)
+    }
+
+    /// Takes the cross-process lock. Returns the locked handle; the lock is
+    /// released by `unlock` (or when the handle drops).
+    fn lock_shared_file(&mut self) -> std::io::Result<File> {
+        let f = match self.lock_file.take() {
+            Some(f) => f,
+            None => {
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(self.lock_path())?
+            }
+        };
+        f.lock()?;
+        Ok(f)
     }
 
     fn ensure_open(&mut self) -> std::io::Result<&mut File> {
@@ -303,7 +335,7 @@ impl Writer {
             // Plain write (not `append`): on Windows an append handle lacks
             // the write-data right `set_len` needs, so tail repair and
             // partial-write rollback would fail. Writes stay at the end
-            // because this writer is the path's only writer (per-path lock)
+            // because every write holds the per-path and cross-process locks
             // and every truncation re-seeks to the new end.
             let mut f = OpenOptions::new()
                 .create(true)
@@ -328,6 +360,18 @@ impl Writer {
             // A record that cannot fit in one file would break the size bound.
             return Err(std::io::Error::other("app log record exceeds max_bytes"));
         }
+        let lock = self.lock_shared_file()?;
+        // Another process may have appended to or rotated the file since our
+        // last record: drop the cached handle so the reopen below re-reads
+        // the real end (and repairs a tail a crashed writer left).
+        self.file = None;
+        let res = self.write_locked(bytes);
+        let _ = lock.unlock();
+        self.lock_file = Some(lock);
+        res
+    }
+
+    fn write_locked(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.ensure_open()?;
         if self.size.saturating_add(bytes.len() as u64) > self.rotation.max_bytes {
             // On failure the record is dropped (counted by the caller) rather
@@ -538,7 +582,11 @@ mod tests {
             })
             .unwrap_or_default();
         names.sort();
-        assert_eq!(names, vec!["app-p.log", "app-p.log.1", "app-p.log.2"]);
+        assert_eq!(
+            names,
+            vec!["app-p.log", "app-p.log.1", "app-p.log.2", "app-p.log.lock"]
+        );
+        names.retain(|n| !n.ends_with(".lock"));
         for n in &names {
             let len = fs::metadata(dir.join(n)).map(|m| m.len()).unwrap_or(0);
             assert!(len <= rot.max_bytes, "{n} is {len} bytes");
@@ -705,6 +753,37 @@ mod tests {
             b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_vec()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two writers with independent handles (as two gateway processes have)
+    /// must neither overwrite each other's records nor lose any across rotation.
+    #[test]
+    fn independent_writers_on_one_path_do_not_clobber() {
+        let dir = temp_dir("xproc");
+        let path = dir.join("app-p.log");
+        let rotation = Rotation {
+            max_bytes: 200,
+            keep: 50,
+        };
+        let mut a = Writer::new(path.clone(), rotation);
+        let mut b = Writer::new(path.clone(), rotation);
+        for i in 0..40 {
+            a.write(format!("a{i:03}\n").as_bytes()).unwrap();
+            b.write(format!("b{i:03}\n").as_bytes()).unwrap();
+        }
+        let mut all = Vec::new();
+        for n in 0..=50 {
+            let p = if n == 0 { path.clone() } else { a.rotated(n) };
+            if p.exists() {
+                all.extend(lines(&p));
+            }
+        }
+        all.sort();
+        let mut want: Vec<String> = (0..40)
+            .flat_map(|i| [format!("a{i:03}"), format!("b{i:03}")])
+            .collect();
+        want.sort();
+        assert_eq!(all, want);
     }
 
     #[test]
