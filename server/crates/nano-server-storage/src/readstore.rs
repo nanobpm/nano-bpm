@@ -232,42 +232,65 @@ impl ReadModel {
     /// as needed) and deletes the archived rows whose instance its OWNING shard
     /// reports provably absent ([`ReadStore::instances_provably_absent`]). A key
     /// owned by a partition this node does not host is never provable here, so
-    /// its row is kept. Returns the rows deleted; a shard error is logged and
-    /// that shard is retried from its cursor on the next pass.
+    /// its row is kept. Each shard reads up to `max_pages` pages per pass and
+    /// stops early once its sweep wraps (cursor back to the start), so a pass
+    /// keeps pace with archive growth of up to `limit * max_pages` instances
+    /// per interval and older rows are revisited every sweep (#2291 review).
+    /// Locks are taken per page, never across pages. Returns the rows
+    /// deleted; a shard error is logged and that shard is retried from its
+    /// cursor on the next pass.
     pub fn gc_orphaned_archived_correlations(
         &self,
         cursors: &mut Vec<Option<CorrelationGcCursor>>,
         limit: usize,
+        max_pages: usize,
     ) -> usize {
         cursors.resize(self.shards.len(), None);
         let mut deleted = 0;
         for (shard, cursor) in self.shards.iter().zip(cursors.iter_mut()) {
-            let page = shard.gc_orphaned_archived_correlations(*cursor, limit, |keys| {
-                let mut out = Vec::with_capacity(keys.len());
-                for &k in keys {
-                    out.push(match self.shard_for(k) {
-                        Some(owner) => owner
-                            .instances_provably_absent(&[k])?
-                            .first()
-                            .copied()
-                            .unwrap_or(false),
-                        None => false,
-                    });
+            for _ in 0..max_pages {
+                let page = self.gc_shard_page(shard, *cursor, limit);
+                match page {
+                    Ok(page) => {
+                        deleted += page.deleted;
+                        *cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "archived-correlation orphan GC failed on a shard (#2291); retrying next pass"
+                        );
+                        break;
+                    }
                 }
-                Ok(out)
-            });
-            match page {
-                Ok(page) => {
-                    deleted += page.deleted;
-                    *cursor = page.next;
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "archived-correlation orphan GC failed on a shard (#2291); retrying next pass"
-                ),
             }
         }
         deleted
+    }
+
+    fn gc_shard_page(
+        &self,
+        shard: &ReadStore,
+        cursor: Option<CorrelationGcCursor>,
+        limit: usize,
+    ) -> rusqlite::Result<CorrelationGcPage> {
+        shard.gc_orphaned_archived_correlations(cursor, limit, |keys| {
+            let mut out = Vec::with_capacity(keys.len());
+            for &k in keys {
+                out.push(match self.shard_for(k) {
+                    Some(owner) => owner
+                        .instances_provably_absent(&[k])?
+                        .first()
+                        .copied()
+                        .unwrap_or(false),
+                    None => false,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
@@ -1131,8 +1154,14 @@ mod tests {
             .export(&[&created(owned), &created(compose_key(1, 200))])
             .unwrap();
         let mut cursors = Vec::new();
-        assert_eq!(model.gc_orphaned_archived_correlations(&mut cursors, 1), 0);
-        assert_eq!(model.gc_orphaned_archived_correlations(&mut cursors, 1), 0);
+        assert_eq!(
+            model.gc_orphaned_archived_correlations(&mut cursors, 1, 1),
+            0
+        );
+        assert_eq!(
+            model.gc_orphaned_archived_correlations(&mut cursors, 1, 1),
+            0
+        );
         owner
             .export(&[&Event::ProcessInstanceHistoryDeleted {
                 instance_key: owned,
@@ -1140,9 +1169,18 @@ mod tests {
             .unwrap();
         let mut deleted = 0;
         for _ in 0..4 {
-            deleted += model.gc_orphaned_archived_correlations(&mut cursors, 1);
+            deleted += model.gc_orphaned_archived_correlations(&mut cursors, 1, 1);
         }
         assert_eq!(deleted, 1);
+        // #2291 review: one multi-page pass completes a whole sweep (cursor
+        // wraps), so archive growth beyond one page per interval cannot
+        // strand older rows unrevisited.
+        let mut fresh = Vec::new();
+        model.gc_orphaned_archived_correlations(&mut fresh, 1, 8);
+        assert!(
+            fresh.iter().all(Option::is_none),
+            "sweep wrapped in one pass"
+        );
         let left: Vec<Key> = msg
             .archived_correlated_message_subscriptions()
             .unwrap()

@@ -6965,8 +6965,13 @@ fn build_server(
     server
 }
 
-/// Archived instances examined per shard per GC pass (#2291).
+/// Archived instances examined per shard per GC page (#2291).
 const CORRELATION_GC_BATCH: usize = 512;
+
+/// Pages read per shard per GC pass (#2291 review): a pass stops early once
+/// the shard's sweep wraps, and otherwise keeps pace with archive growth of up
+/// to `CORRELATION_GC_BATCH * CORRELATION_GC_MAX_PAGES` instances per interval.
+const CORRELATION_GC_MAX_PAGES: usize = 64;
 
 /// How often the archived-correlation orphan GC runs (#2291):
 /// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
@@ -6979,8 +6984,8 @@ fn correlation_gc_interval() -> Option<std::time::Duration> {
 }
 
 /// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
-/// one page of at most [`CORRELATION_GC_BATCH`] archived instances per shard
-/// is checked against its owning shard and provably orphaned rows are deleted
+/// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
+/// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
 /// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
 /// weak reference and exits once the read model is dropped.
 fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
@@ -7001,8 +7006,11 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
             loop {
                 std::thread::sleep(interval);
                 let Some(store) = store.upgrade() else { break };
-                let deleted =
-                    store.gc_orphaned_archived_correlations(&mut cursors, CORRELATION_GC_BATCH);
+                let deleted = store.gc_orphaned_archived_correlations(
+                    &mut cursors,
+                    CORRELATION_GC_BATCH,
+                    CORRELATION_GC_MAX_PAGES,
+                );
                 if deleted > 0 {
                     tracing::info!(
                         deleted,

@@ -1031,6 +1031,16 @@ fn establish_correlation_gc_floor(archive: &Path, pending: &[i64]) -> rusqlite::
     tx.commit()
 }
 
+/// Whether the archive at `archive` already records its correlation-GC floor
+/// (#2291). A missing archive file has no floor.
+fn correlation_gc_floor_is_set(archive: &Path) -> rusqlite::Result<bool> {
+    if !archive.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(read_correlation_gc_floors(&conn)?.is_some())
+}
+
 /// Reads the correlation-GC floors from an archive connection; `None` when the
 /// floor was never established (the GC then deletes nothing: fail closed).
 fn read_correlation_gc_floors(
@@ -3368,6 +3378,12 @@ impl ReadStore {
         // archive capture racing the floor transaction would fail it with
         // `database is locked`, leaving GC disabled until the next boot.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The floor is fixed once and never moved: on every later boot skip the
+        // full-history reconcile copy below, which open already performed
+        // (#2291 review: avoid a second whole-table archive rewrite per boot).
+        if correlation_gc_floor_is_set(archive)? {
+            return Ok(());
+        }
         let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             copy_correlations_to_archive(&conn, archive, false)?;
@@ -17833,6 +17849,30 @@ mod element_instance_tests {
         assert_eq!(gc_all(&shard, &shard, 16), 0, "replay has not caught up");
         shard.export(&[&deploy(), &created_key(INST + 9)]).unwrap();
         assert_eq!(gc_all(&shard, &shard, 16), 1);
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn re_establishing_the_gc_floor_skips_the_full_reconcile_copy() {
+        // #2291 review: the floor is fixed once; later boots must not rewrite
+        // the whole correlation history into the archive a second time (open
+        // already reconciled it). Observable: a row removed from the archive
+        // after the floor was set is not re-copied by a repeat call.
+        let base = temp_base("2291-floor-once");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_005, 65);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_005]);
+        let archive = shard.archive_path.clone().unwrap();
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM correlated_message_subscriptions", [])
+            .unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
         assert!(archived_sub_keys(&shard).is_empty());
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
