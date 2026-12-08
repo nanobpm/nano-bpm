@@ -281,6 +281,10 @@ const STOP_ALL_TIMEOUT_MS: u64 = 5_000;
 #[cfg(test)]
 const STOP_ALL_TIMEOUT_MS: u64 = 250;
 
+/// Total budget for draining every project's on-disk app log in `stop_all`.
+/// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
+const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
+
 /// The config file name at the root of every project.
 pub const CONFIG_FILE: &str = "nanobpm.project.json";
 
@@ -9131,6 +9135,17 @@ impl ProjectSupervisor {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        // Children are reaped, so no new lines arrive: drain each on-disk app
+        // log (#962) with a bounded wait so accepted records survive a
+        // graceful restart. `push_log` never waits on this.
+        let flush_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        for (_, inner) in &entries {
+            if let Some(sink) = inner.file_sink.get().cloned() {
+                let timeout = flush_deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = tokio::task::spawn_blocking(move || sink.flush(timeout)).await;
             }
         }
     }

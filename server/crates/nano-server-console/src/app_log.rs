@@ -9,8 +9,12 @@
 //! bounded channel with `try_send` to a dedicated writer thread. A full
 //! channel drops the line and counts it, and a failed write is counted and
 //! ignored. The file rotates by size: `app-x.log` → `app-x.log.1` → … →
-//! `app-x.log.<keep>`, with the oldest removed, so disk use is bounded by
-//! roughly `(keep + 1) * max_bytes`.
+//! `app-x.log.<keep>`, with the oldest removed. A record larger than
+//! `max_bytes` is dropped and counted, a failed rotation drops and counts the
+//! record instead of growing the active file, and a partial write is truncated
+//! back to the last record boundary, so every file stays valid NDJSON and disk
+//! use is bounded by `(keep + 1) * max_bytes`. [`AppLogSink::flush`] lets
+//! shutdown drain queued records with a bounded wait.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 /// Default size at which the active file rotates.
 pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -90,10 +95,17 @@ impl Default for Rotation {
     }
 }
 
+/// A message to the writer thread.
+enum Msg {
+    Line(Vec<u8>),
+    /// Acknowledged once every earlier line has been written.
+    Flush(SyncSender<()>),
+}
+
 /// Handle to a project's app log writer. Cloning shares the writer.
 #[derive(Clone)]
 pub struct AppLogSink {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<Msg>,
     dropped: Arc<AtomicU64>,
     path: PathBuf,
 }
@@ -102,7 +114,7 @@ impl AppLogSink {
     /// Starts a writer thread appending to `path`. Never fails: if the file
     /// cannot be opened, the writer retries on the next line and counts drops.
     pub fn open(path: PathBuf, rotation: Rotation) -> Self {
-        let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_CAP);
+        let (tx, rx) = sync_channel::<Msg>(CHANNEL_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = dropped.clone();
         let writer_path = path.clone();
@@ -110,9 +122,19 @@ impl AppLogSink {
             .name("app-log-sink".to_string())
             .spawn(move || {
                 let mut w = Writer::new(writer_path, rotation);
-                while let Ok(bytes) = rx.recv() {
-                    if w.write(&bytes).is_err() {
-                        writer_dropped.fetch_add(1, Ordering::Relaxed);
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        Msg::Line(bytes) => {
+                            if w.write(&bytes).is_err() {
+                                writer_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Msg::Flush(ack) => {
+                            if let Some(f) = w.file.as_mut() {
+                                let _ = f.flush();
+                            }
+                            let _ = ack.try_send(());
+                        }
                     }
                 }
             });
@@ -127,12 +149,36 @@ impl AppLogSink {
         let mut bytes = Vec::with_capacity(json.len() + 1);
         bytes.extend_from_slice(json.as_bytes());
         bytes.push(b'\n');
-        match self.tx.try_send(bytes) {
+        match self.tx.try_send(Msg::Line(bytes)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Waits, at most `timeout`, until every line queued before this call is
+    /// written. Returns whether the drain completed. Never blocks longer than
+    /// `timeout`, even when the queue is full or the writer is stuck.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = sync_channel::<()>(1);
+        let mut msg = Msg::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(m)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    msg = m;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(left).is_ok()
     }
 
     /// Lines lost to a full channel or a failed write.
@@ -182,13 +228,20 @@ impl Writer {
     }
 
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.len() as u64 > self.rotation.max_bytes {
+            // A record that cannot fit in one file would break the size bound.
+            return Err(std::io::Error::other("app log record exceeds max_bytes"));
+        }
         self.ensure_open()?;
-        if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.rotation.max_bytes {
-            self.rotate();
+        if self.size.saturating_add(bytes.len() as u64) > self.rotation.max_bytes {
+            // On failure the record is dropped (counted by the caller) rather
+            // than appended to an already-full file.
+            self.rotate()?;
             self.ensure_open()?;
         }
+        let before = self.size;
         let res = match self.file.as_mut() {
-            Some(f) => f.write_all(bytes),
+            Some(f) => append_record(f, bytes, before),
             None => Err(std::io::Error::other("app log file not open")),
         };
         match res {
@@ -197,7 +250,8 @@ impl Writer {
                 Ok(())
             }
             Err(e) => {
-                // Reopen on the next line (the file may have been removed).
+                // Reopen on the next line (the file may have been removed);
+                // the reopen re-reads the real size.
                 self.file = None;
                 Err(e)
             }
@@ -210,27 +264,58 @@ impl Writer {
         PathBuf::from(s)
     }
 
-    fn rotate(&mut self) {
+    /// Shifts the archives and moves the active file to `.1`. Missing
+    /// archives are fine; any other failure is returned so the record is
+    /// dropped instead of growing the active file past `max_bytes`.
+    fn rotate(&mut self) -> std::io::Result<()> {
         self.file = None;
         self.size = 0;
         if self.rotation.keep == 0 {
-            let _ = fs::remove_file(&self.path);
-            return;
+            return ignore_missing(fs::remove_file(&self.path));
         }
-        let _ = fs::remove_file(self.rotated(self.rotation.keep));
+        ignore_missing(fs::remove_file(self.rotated(self.rotation.keep)))?;
         let mut n = self.rotation.keep;
         while n > 1 {
-            let _ = fs::rename(self.rotated(n - 1), self.rotated(n));
+            ignore_missing(fs::rename(self.rotated(n - 1), self.rotated(n)))?;
             n -= 1;
         }
-        let _ = fs::rename(&self.path, self.rotated(1));
+        fs::rename(&self.path, self.rotated(1))
+    }
+}
+
+/// A file a record can be appended to and cut back to a length.
+trait RecordFile: Write {
+    fn truncate_to(&self, len: u64) -> std::io::Result<()>;
+}
+
+impl RecordFile for File {
+    fn truncate_to(&self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// Appends `bytes`. `write_all` may append a prefix before failing, so on
+/// error the file is cut back to `before` (the last record boundary) and the
+/// next record starts on a fresh line.
+fn append_record<F: RecordFile>(f: &mut F, bytes: &[u8], before: u64) -> std::io::Result<()> {
+    match f.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = f.truncate_to(before);
+            Err(e)
+        }
+    }
+}
+
+fn ignore_missing(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -337,6 +422,94 @@ mod tests {
         let active = lines(&path);
         assert!(one.last() < active.first());
         assert_eq!(s.dropped(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_record_is_dropped_and_counted() {
+        let dir = temp_dir("oversize");
+        let path = dir.join("app-p.log");
+        let rot = Rotation {
+            max_bytes: 50,
+            keep: 1,
+        };
+        let s = AppLogSink::open(path.clone(), rot);
+        s.write_line(&"x".repeat(200)); // into an empty file
+        s.write_line(r#"{"a":1}"#);
+        s.write_line(&"y".repeat(200)); // into a non-empty file
+        s.write_line(r#"{"a":2}"#);
+        assert!(s.flush(Duration::from_secs(10)));
+        assert_eq!(lines(&path), vec![r#"{"a":1}"#, r#"{"a":2}"#]);
+        assert!(!dir.join("app-p.log.1").exists());
+        assert_eq!(s.dropped(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_drops_instead_of_growing() {
+        let dir = temp_dir("rotfail");
+        let path = dir.join("app-p.log");
+        let rot = Rotation {
+            max_bytes: 20,
+            keep: 1,
+        };
+        // A directory where `.1` should go makes the final rename fail.
+        fs::create_dir_all(dir.join("app-p.log.1").join("blocker")).unwrap();
+        let mut w = Writer::new(path.clone(), rot);
+        w.write(b"0123456789\n").unwrap();
+        assert!(w.write(b"0123456789\n").is_err());
+        assert!(fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= rot.max_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes half of each buffer, then fails, like a disk filling up.
+    struct HalfThenFail<'a>(&'a mut File);
+
+    impl Write for HalfThenFail<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len() / 2;
+            self.0.write_all(&buf[..n])?;
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl RecordFile for HalfThenFail<'_> {
+        fn truncate_to(&self, len: u64) -> std::io::Result<()> {
+            self.0.set_len(len)
+        }
+    }
+
+    #[test]
+    fn partial_write_is_cut_back_to_the_record_boundary() {
+        let dir = temp_dir("partial");
+        let path = dir.join("app-p.log");
+        let mut w = Writer::new(path.clone(), Rotation::default());
+        w.write(b"{\"a\":1}\n").unwrap();
+        let before = w.size;
+        {
+            let f = w.file.as_mut().unwrap();
+            let mut failing = HalfThenFail(f);
+            assert!(append_record(&mut failing, b"{\"lost\":true}\n", before).is_err());
+        }
+        w.file = None;
+        w.write(b"{\"a\":2}\n").unwrap();
+        assert_eq!(lines(&path), vec![r#"{"a":1}"#, r#"{"a":2}"#]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_drains_queued_lines() {
+        let dir = temp_dir("flush");
+        let path = dir.join("app-p.log");
+        let s = AppLogSink::open(path.clone(), Rotation::default());
+        for i in 0..500 {
+            s.write_line(&format!(r#"{{"i":{i}}}"#));
+        }
+        assert!(s.flush(Duration::from_secs(10)));
+        assert_eq!(lines(&path).len(), 500);
         let _ = fs::remove_dir_all(&dir);
     }
 }
