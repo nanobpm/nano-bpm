@@ -619,6 +619,15 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       && !movedPast(all, sha, [...new Set([...coverage.present, ...analysisCoverage(all, sha, ancestorShas).present])]).unresolved.length,
     overBudget,
   );
+  // An analysis of the commit that completed between the wait and the recheck
+  // may have changed the alerts after they were listed: fail closed. Applied to
+  // complete and partial (pre-error) recheck pages alike.
+  const staleAlerts = (data) => {
+    const changed = analysesChanged(collected, data ?? [], sha);
+    return changed.length
+      ? fail(`code scanning finished a new analysis of ${sha.slice(0, 12)} (${changed.join(", ")}) while its alerts were being read, so they may be stale. Re-run this release.`)
+      : null;
+  };
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   if (!after.ok) {
     // What the pages read before the error prove still counts.
@@ -627,6 +636,8 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
     const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
     if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+    const stale = staleAlerts(after.data);
+    if (stale) return stale;
     // Only an outage fails open; a permission or validation error
     // (401/403/404/422) is a misconfiguration and fails closed.
     if (!isOutage(after)) return apiError(after, `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed: ${after.message}`);
@@ -654,12 +665,8 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       message = message ? `${message} ${text}` : text;
     }
   }
-  // An analysis of the commit that completed between the wait and the recheck
-  // may have changed the alerts after they were listed: fail closed.
-  const changed = analysesChanged(collected, after.data, sha);
-  if (changed.length) {
-    return fail(`code scanning finished a new analysis of ${sha.slice(0, 12)} (${changed.join(", ")}) while its alerts were being read, so they may be stale. Re-run this release.`);
-  }
+  const stale = staleAlerts(after.data);
+  if (stale) return stale;
   return { status: "ok", ...(message ? { message } : {}), alerts };
 }
 

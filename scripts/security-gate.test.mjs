@@ -545,6 +545,25 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /moved on to c{12}/);
   });
 
+  it("fails closed on a new analysis of the commit seen on a recheck page read before an outage", async () => {
+    let poll = 0;
+    // The recheck's first page holds an analysis of the commit that completed
+    // after the alerts were listed; the next page then fails with a 502.
+    const page1 = [analysis(SHA, "js", 45), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 44 - i * 0.1))];
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: [[]] };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: done };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /new analysis of/);
+  });
+
   for (const status of [401, 403, 404, 422]) {
     it(`fails closed when the freshness recheck returns ${status}`, async () => {
       const { api } = fakeApi([done, { ok: false, status, message: "forbidden" }]);
