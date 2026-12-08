@@ -977,6 +977,12 @@ const CORRELATION_GC_ROWS_PER_LOCK: usize = 256;
 const CORRELATION_GC_FLOOR_SET: &str = "correlation_gc_floor_set";
 /// Archive `meta` key prefix of the per-partition correlation-GC floors.
 const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
+/// Archive `meta` key marking the correlation GC permanently disabled because
+/// the read model was rebuilt from an incomplete (compacted) journal tail with
+/// no engine snapshot to reseed from (#2291 review): live instances created
+/// below the compaction floor may then be absent from every store, so absence
+/// proves nothing. Sticky: [`read_correlation_gc_floors`] reports `None`.
+const CORRELATION_GC_DISABLED: &str = "correlation_gc_disabled";
 
 /// Records, once per archive, the per-partition GC floor (see
 /// [`above_correlation_gc_floor`]): every correlation row already archived
@@ -1058,6 +1064,17 @@ fn read_correlation_gc_floors(
         .optional()?
         .is_some();
     if !set {
+        return Ok(None);
+    }
+    let disabled = conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_DISABLED],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if disabled {
         return Ok(None);
     }
     let mut stmt = conn.prepare("SELECT k, v FROM meta WHERE k LIKE ?1")?;
@@ -3404,6 +3421,42 @@ impl ReadStore {
             // and the GC deletes nothing until then (fail closed).
         }
         Ok(store)
+    }
+
+    /// Permanently disables the archived-correlation GC on this shard (#2291
+    /// review). Call it whenever the read model was rebuilt from an incomplete
+    /// journal (a compacted prefix it could not replay or reseed): the GC's
+    /// absence proof assumes every instance was projected, which no longer
+    /// holds. Fail closed: retaining orphans is safe, deleting a live
+    /// instance's sole correlation history is not.
+    pub fn disable_correlation_gc(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = Connection::open(archive)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+            params![CORRELATION_GC_DISABLED],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the archived-correlation GC may delete anything on this shard
+    /// (#2291): an archive exists, its floor is established, and the GC was
+    /// not disabled by an incomplete rebuild.
+    pub fn correlation_gc_enabled(&self) -> rusqlite::Result<bool> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(false);
+        };
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(read_correlation_gc_floors(&conn)?.is_some())
     }
 
     /// Fixes this shard's archived-correlation GC floor (#2291) — the durable
