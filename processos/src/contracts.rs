@@ -335,6 +335,19 @@ pub struct Broker {
 /// HTTP client for Nano's public read contract. One-way: it only ever issues GETs
 /// against the gateway's `/console/api` surface — never the journal, read DB, or
 /// engine internals.
+/// Validate an engine key (a decimal `i64` rendered as a string) before it is
+/// spliced into a request path, so an engine/user-supplied value can never add
+/// path segments, a query, a fragment or userinfo to the outbound URL.
+pub fn engine_key_segment(key: &str) -> Result<&str, String> {
+    if !key.is_empty() && key.len() <= 20 && key.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(key)
+    } else {
+        Err(format!(
+            "invalid engine key {key:?}: expected a numeric key"
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct NanoClient {
     base_url: String,
@@ -501,6 +514,31 @@ impl NanoClient {
 
 #[cfg(test)]
 mod tests {
+    // CodeQL rust/request-forgery (nanobpm/nano-bpm#2679): an engine key spliced
+    // into a request path must be a plain numeric key, never a path fragment.
+    #[test]
+    fn engine_key_segment_accepts_only_numeric_keys() {
+        assert_eq!(
+            super::engine_key_segment("2251799813685249"),
+            Ok("2251799813685249")
+        );
+        for bad in [
+            "",
+            "../admin",
+            "1/../../x",
+            "1?x=y",
+            "1#f",
+            "a",
+            " 1",
+            "1@evil",
+        ] {
+            assert!(
+                super::engine_key_segment(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

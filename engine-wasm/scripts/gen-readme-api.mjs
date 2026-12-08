@@ -250,7 +250,7 @@ export function render(methods, ops) {
         m.kind === "constructor" ? `new TestEngine(${args})` : m.kind === "getter" ? `${m.jsName}` : `${m.jsName}(${args})`;
       const link = (f) => `[\`${op.operationId}\`](../spec/${f}) (\`${op.method} ${op.path}\`)`;
       const schemaCell = (x) => (!x ? "—" : x.ref ? `\`${x.ref}\`` : `inline \`${x.inline}\` schema`);
-      const cell = (s) => s.replace(/\|/g, "\\|");
+      const cell = (s) => s.replace(/[\\|]/g, "\\$&");
       out.push(
         `| \`${cell(call)}\` | ${m.kind === "getter" ? "property: " : ""}${cell(m.returns)} | ${op ? link(op.file) : "—"} | ${schemaCell(op?.request)} | ${schemaCell(op?.response)} | ${cell(m.summary)} |`,
       );
