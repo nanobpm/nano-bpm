@@ -204,9 +204,11 @@ export function analysisCoverage(analyses, sha, ancestors) {
  * Whether a newest-first window of analyses provably holds everything needed.
  * No analysis of a commit predates the commit, so a window reaching back past
  * `notBefore` holds every analysis of `sha`, and one reaching back past the
- * committer date of each ancestor up to the baseline holds all of the
- * baseline's analyses and proves the nearer ancestors have none. `ancestors`
- * is sha's history, newest first, as `{ sha, date }` (epoch ms).
+ * committer date of every ancestor holds all of their analyses. That is the
+ * whole supplied history, not just up to the nearest analysed ancestor:
+ * `analysisCoverage` requires every category any ancestor had, so a category
+ * only an older ancestor ran must be read too. `ancestors` is sha's history,
+ * newest first, as `{ sha, date }` (epoch ms).
  */
 export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
   if (!analyses.length) return false;
@@ -215,7 +217,7 @@ export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
   const analysed = new Set(analyses.map((a) => a.commit_sha));
   const baseline = ancestors.findIndex((c) => analysed.has(c.sha));
   if (baseline < 0) return false;
-  const bound = Math.min(...ancestors.slice(0, baseline + 1).map((c) => c.date)) - CLOCK_SKEW_MS;
+  const bound = Math.min(...ancestors.map((c) => c.date)) - CLOCK_SKEW_MS;
   // A missing date makes the bound NaN: keep paging, and fail closed at the cap.
   return oldest < bound;
 }

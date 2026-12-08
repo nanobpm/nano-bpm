@@ -358,6 +358,17 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /has not been analysed by CodeQL\|actions/);
   });
 
+  it("pages back across the whole history to find a category only an older ancestor had", async () => {
+    // PREV (the nearest analysed ancestor) has only js; OLDER's rust scan is on page 2.
+    const filler = Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "js", 189 - 2 * i));
+    const page1 = [analysis(SHA, "js", 200), analysis(PREV, "js", 190), ...filler];
+    const page2 = [analysis(OLDER, "rust", -250), analysis(OLDER, "js", -260)];
+    const { api, calls } = fakeApi([[...page1, ...page2]], { ...DATES, [SHA]: 150, [PREV]: 90, [OLDER]: -300 });
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api });
+    assert.ok(calls.some((c) => c.includes("&page=2")));
+    assert.match(r.message, /has not been analysed by CodeQL\|rust/);
+  });
+
   it("fails closed when the page cap stops it proving which categories are required", async () => {
     const flood = Array.from({ length: 1000 }, (_, i) => analysis(NEXT, "js", 5000 - i));
     const { api } = fakeApi([[analysis(SHA, "js", 6000), ...flood]]);
