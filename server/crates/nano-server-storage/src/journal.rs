@@ -5356,6 +5356,15 @@ impl Journal {
             // their deadline after the last due timer fired; keep ticking
             // until that backlog is swept.
             || self.engine.state().has_expired_buffered_message(now)
+            // Process-level start timers fire through `TriggerTimers` too,
+            // capped per tick (#2578): a due backlog must keep the tick
+            // proposing after the last ordinary timer fired.
+            || self
+                .engine
+                .state()
+                .start_timers
+                .values()
+                .any(|t| t.due_at.is_some_and(|d| d <= now))
             || self
                 .cold
                 .as_ref()
@@ -13317,6 +13326,34 @@ mod tests {
             .apply_synced(Command::TriggerTimers { now })
             .unwrap();
         assert!(!journal.has_due_timers(now), "backlog swept");
+    }
+
+    // #2578 review: process-level start timers are capped per tick too; the
+    // tick gate must see a due start-timer backlog with no ordinary timer.
+    #[test]
+    fn has_due_timers_covers_due_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        for i in 0..2 {
+            let def = ProcessBuilder::new(format!("delayed-{i}"))
+                .timer_start_event_once("start", 10)
+                .end_event("end")
+                .connect("start", "end")
+                .build()
+                .unwrap();
+            journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(journal.has_due_timers(now), "due start timers await a tick");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped tick left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog fired");
     }
 
     // #1470: the same shape for a due cold timer under Raft apply.
