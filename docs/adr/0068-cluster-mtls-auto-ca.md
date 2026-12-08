@@ -91,8 +91,11 @@ Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA 
 a different signature over identical contents; trust anchors are subject plus key, so this does
 not matter for verification.
 
-Side-channel hardening (eprint 2026/472): a cap on handshake signatures per leaf key (default
-1000, then the leaf is re-issued in memory), refusal of non-peer source addresses before the
+Side-channel hardening (eprint 2026/472): an alerting threshold on handshake signatures per
+leaf key (default 1000). It is not a hard cap: past it the leaf keeps serving, and the node logs
+a warning and counts the excess (`nanobpm_cluster_tls_leaf_over_cap_signatures_total`). Refusing
+would let any reachable host deny cluster links, and issuing on demand would let it make the CA
+sign; leaves are issued only at startup and by the scheduled rotation. Then: refusal of non-peer source addresses before the
 handshake, a per-source handshake token bucket (`admit_handshake` kernel, Kani harness), hedged
 signing with a guard test, and a structural guarantee that the CA key is never a handshake key
 (`cluster_ca::Issuer` exposes no key; startup refuses a leaf whose SPKI is a CA SPKI). See
