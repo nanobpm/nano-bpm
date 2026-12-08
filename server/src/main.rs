@@ -29709,7 +29709,7 @@ impl ServerImpl {
         path: TickPath,
         now: u64,
         multi_partition: bool,
-    ) -> Vec<(bool, Vec<Event>)> {
+    ) -> Vec<(bool, Vec<RoutableBatch>)> {
         if path == TickPath::Raft {
             let led = self.led_partitions();
             // Reclaim hot RAM on the partitions this node FOLLOWS (hosts a
@@ -29770,8 +29770,8 @@ impl ServerImpl {
             .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
-            futures_util::future::join_all(self.engine.all().iter().map(|handle| {
-                handle.with(move |journal| {
+            futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
+                let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
                     // until rebuilt from disk — the tick skips it whole.
                     if journal.is_fenced() {
@@ -29831,8 +29831,6 @@ impl ServerImpl {
                         None => Vec::new(),
                     };
                     let expired = journal.expire_jobs(now);
-                    // #2578: the next chunk of every pending fan-out.
-                    let continued = journal.continue_fanouts(now);
                     // Shed to disk if hot RAM is over the high-water mark
                     // (cheap no-op below it / when unset): active-backlog
                     // variables first, then whole dormant instances.
@@ -29844,7 +29842,6 @@ impl ServerImpl {
                         fired
                             .iter()
                             .chain(recovered.iter())
-                            .chain(continued.iter())
                             .filter(|e| {
                                 e.is_routable()
                             })
@@ -29860,12 +29857,45 @@ impl ServerImpl {
                     (
                         !fired.is_empty()
                             || !recovered.is_empty()
-                            || !continued.is_empty()
                             || !expired.is_empty()
                             || !leased_expired.is_empty(),
                         routable,
                     )
                 })
+                .await;
+                let mut batches = Vec::new();
+                push_routable_batch(&mut batches, &routable, None);
+                // #2578: the next chunk of every pending fan-out, each in its
+                // OWN actor turn so queued client reads/writes interleave
+                // between chunks (one turn is bounded by the per-command
+                // cap, not by the number of overlapping fan-outs). Each
+                // chunk's follow-ups route under its originating command's
+                // `operationReference`.
+                let keys = handle
+                    .with(|journal| {
+                        if journal.is_fenced() {
+                            Vec::new()
+                        } else {
+                            journal.pending_fanout_keys()
+                        }
+                    })
+                    .await;
+                for key in keys {
+                    let (events, operation_reference) = handle
+                        .with(move |journal| {
+                            if journal.is_fenced() {
+                                (Vec::new(), None)
+                            } else {
+                                journal.continue_fanout(key, now)
+                            }
+                        })
+                        .await;
+                    produced |= !events.is_empty();
+                    if multi_partition {
+                        push_routable_batch(&mut batches, &events, operation_reference);
+                    }
+                }
+                (produced, batches)
             }))
             .await
         }
@@ -29884,7 +29914,7 @@ impl ServerImpl {
         p: u64,
         now: u64,
         multi_partition: bool,
-    ) -> (bool, Vec<Event>) {
+    ) -> (bool, Vec<RoutableBatch>) {
         let Some(part) = self.raft.get(p) else {
             return (false, Vec::new());
         };
@@ -29946,7 +29976,15 @@ impl ServerImpl {
                 let stranded = journal.stranded_completions_due(now);
                 // #2578: every chunked fan-out still pending (a signal
                 // broadcast or instance cancel past the per-command cap).
-                let fanouts = journal.engine().pending_fanout_keys();
+                // Each with the originating command's `operationReference`,
+                // read before the chunk (the final one clears it), so the
+                // chunk's follow-ups route under the same reference.
+                let fanouts: Vec<(nanobpmn_engine_core::Key, Option<i64>)> = journal
+                    .engine()
+                    .pending_fanout_keys()
+                    .into_iter()
+                    .map(|key| (key, journal.engine().fanout_operation_reference(key)))
+                    .collect();
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -30016,7 +30054,8 @@ impl ServerImpl {
         // up where the old one left it; a duplicate proposal of a chunk the
         // log already applied finds the key cleared or advanced (no-op or
         // the next chunk — never a repeat).
-        for key in fanouts {
+        let mut continued: Vec<RoutableBatch> = Vec::new();
+        for (key, operation_reference) in fanouts {
             if let Ok(resp) = part
                 .propose_result(Command::ContinueFanout { key }, now)
                 .await
@@ -30025,7 +30064,7 @@ impl ServerImpl {
             {
                 produced = true;
                 if multi_partition {
-                    routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                    push_routable_batch(&mut continued, &resp.events, operation_reference);
                 }
             }
         }
@@ -30073,7 +30112,28 @@ impl ServerImpl {
                 }
             }
         }
-        (produced, routable)
+        let mut batches = Vec::new();
+        push_routable_batch(&mut batches, &routable, None);
+        batches.append(&mut continued);
+        (produced, batches)
+    }
+}
+
+/// Cross-partition follow-ups of one tick, grouped by the `operationReference`
+/// they route under (#2578 review): a fan-out continuation chunk inherits its
+/// originating command's reference; every other tick follow-up has none.
+type RoutableBatch = (Vec<Event>, Option<i64>);
+
+/// Appends the routable subset of `events` as one batch under
+/// `operation_reference`, skipping an empty batch.
+fn push_routable_batch(
+    batches: &mut Vec<RoutableBatch>,
+    events: &[Event],
+    operation_reference: Option<i64>,
+) {
+    let routable: Vec<Event> = events.iter().filter(|e| e.is_routable()).cloned().collect();
+    if !routable.is_empty() {
+        batches.push((routable, operation_reference));
     }
 }
 
@@ -39707,15 +39767,28 @@ async fn main() {
                 let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
                 crate::raft::mark_first_tick();
                 let mut produced = false;
-                let mut routable: Vec<Event> = Vec::new();
-                for (p, mut r) in outcomes {
+                let mut untagged: Vec<Event> = Vec::new();
+                let mut tagged: Vec<RoutableBatch> = Vec::new();
+                for (p, batches) in outcomes {
                     produced |= p;
-                    routable.append(&mut r);
+                    for (mut events, operation_reference) in batches {
+                        match operation_reference {
+                            None => untagged.append(&mut events),
+                            Some(_) => tagged.push((events, operation_reference)),
+                        }
+                    }
                 }
-                if !routable.is_empty() {
+                if !untagged.is_empty() {
                     // Clock-tick follow-ups originate from no caller request, so
                     // there is no `operationReference` to carry (#1600) — `None`.
-                    tick_server.drive_subscription_routing(routable, None).await;
+                    tick_server.drive_subscription_routing(untagged, None).await;
+                }
+                // #2578 review: a fan-out continuation chunk's follow-ups
+                // inherit the originating command's reference.
+                for (events, operation_reference) in tagged {
+                    tick_server
+                        .drive_subscription_routing(events, operation_reference)
+                        .await;
                 }
                 if produced {
                     jobs_available.notify_waiters();

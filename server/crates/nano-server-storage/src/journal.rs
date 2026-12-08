@@ -5441,23 +5441,36 @@ impl Journal {
         self.engine.set_fanout_cap(cap);
     }
 
-    /// Applies one chunk of every pending chunked fan-out (#2578): the
+    /// The keys of every pending chunked fan-out (#2578), for the standalone
+    /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
+    /// each in its OWN engine-actor turn, so queued client work interleaves
+    /// between chunks instead of waiting out every overlapping fan-out.
+    pub fn pending_fanout_keys(&self) -> Vec<nanobpmn_engine_core::Key> {
+        self.engine.pending_fanout_keys()
+    }
+
+    /// Applies the next chunk of the pending fan-out at `key` (#2578): the
     /// standalone tick's counterpart of the Raft leader proposing
-    /// `ContinueFanout` through the log. Returns the chunks' events.
-    pub fn continue_fanouts(&mut self, now: u64) -> Vec<Event> {
-        let mut events = Vec::new();
-        for key in self.engine.pending_fanout_keys() {
-            match self.apply_command_at(Command::ContinueFanout { key }, now) {
-                Ok((applied, commit)) => {
-                    commit.detach();
-                    events.extend(applied.iter().cloned());
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, key, "fan-out continuation deferred");
-                }
+    /// `ContinueFanout` through the log. Returns the chunk's events and the
+    /// originating command's `operationReference` (read BEFORE the chunk, as
+    /// the final chunk clears the continuation), so the caller routes the
+    /// chunk's cross-partition follow-ups under that reference.
+    pub fn continue_fanout(
+        &mut self,
+        key: nanobpmn_engine_core::Key,
+        now: u64,
+    ) -> (Vec<Event>, Option<i64>) {
+        let operation_reference = self.engine.fanout_operation_reference(key);
+        match self.apply_command_at(Command::ContinueFanout { key }, now) {
+            Ok((applied, commit)) => {
+                commit.detach();
+                (applied.iter().cloned().collect(), operation_reference)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, key, "fan-out continuation deferred");
+                (Vec::new(), operation_reference)
             }
         }
-        events
     }
 
     /// Sets, for the NEXT applied command, the input bounds marked into its
@@ -14416,6 +14429,59 @@ mod tests {
         assert_eq!(j.engine().cluster_variables(), &before);
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2578 review: the standalone tick routes each chunk's cross-partition
+    /// follow-ups under the originating command's `operationReference`, so
+    /// `continue_fanout` must report it for EVERY chunk — including the final
+    /// one, which clears the continuation the reference is recorded on.
+    #[test]
+    fn continue_fanout_reports_the_originating_reference_for_every_chunk() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        let (_, c) = journal
+            .apply_command_at(
+                Command::DeployProcess(
+                    ProcessBuilder::new("sigwait")
+                        .start_event("s")
+                        .signal_intermediate_catch_event("sig", "go")
+                        .end_event("e")
+                        .connect("s", "sig")
+                        .connect("sig", "e")
+                        .build()
+                        .unwrap(),
+                ),
+                1,
+            )
+            .unwrap();
+        c.detach();
+        for t in 0..3 {
+            let (_, c) = journal
+                .apply_command_at(Command::create_instance("sigwait"), 2 + t)
+                .unwrap();
+            c.detach();
+        }
+        let (_, c) = journal
+            .apply_command_ref_at(
+                Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                10,
+                Some(42),
+            )
+            .unwrap();
+        c.detach();
+        let mut chunks = 0;
+        while let Some(key) = journal.pending_fanout_keys().first().copied() {
+            let (events, reference) = journal.continue_fanout(key, 11);
+            assert!(!events.is_empty(), "each chunk delivers");
+            assert_eq!(reference, Some(42), "chunk {chunks} keeps the reference");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two recipients left after chunk 1");
+        assert_eq!(journal.continue_fanout(1, 12).1, None, "nothing pending");
     }
 
     /// #2578 review: a tick-proposed `ContinueFanout` chunk carries no caller

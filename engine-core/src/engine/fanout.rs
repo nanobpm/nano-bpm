@@ -432,6 +432,16 @@ impl Engine {
         }
     }
 
+    /// The `operationReference` the next `ContinueFanout { key }` chunk runs
+    /// under (#2578 review): the originating command's, recorded on the
+    /// continuation. The host's tick reads it BEFORE applying the chunk (the
+    /// final chunk clears the continuation) so the chunk's cross-partition
+    /// follow-ups are routed under the same reference. `None` when nothing is
+    /// pending at `key` or the originating command carried none.
+    pub fn fanout_operation_reference(&self, key: Key) -> Option<i64> {
+        self.effective_operation_reference(&crate::Command::ContinueFanout { key }, None)
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the host's tick
     /// to propose a [`crate::Command::ContinueFanout`] for each.
     pub fn pending_fanout_keys(&self) -> Vec<Key> {
