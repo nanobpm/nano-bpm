@@ -141,8 +141,12 @@ zstd-compressed NDJSON object per key, holding the same versioned records as a
 directory segment:
 
 ```
-<prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<archivedAtMs>-<seq>-<n>.ndjson.zst
+<prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<digest>.ndjson.zst
 ```
+
+`<digest>` is the first 128 bits of the SHA-256 of the object's content, so
+independent writers sharing a bucket, prefix and partition never overwrite each
+other's different batches, and re-uploading identical content reuses the key.
 
 `date` is the UTC day the instance **started**, so a record's location does not
 depend on when it was evicted. Characters of the process definition id outside
@@ -161,8 +165,10 @@ WHERE date = '2026-12-01' AND processDefinitionId = 'order';
 - Transport errors, `429` and `5xx` are retried with exponential backoff
   (200 ms, doubling, capped at 5 s) up to the attempt limit, reusing the same
   key so a retry overwrites. Other statuses (a wrong bucket or credential) fail
-  at once. A failed batch is rolled back and retried on a later pass, so
-  objects written before the failure may be written again: deduplicate on
+  at once. A failed or timed-out batch is rolled back and retried on a later
+  pass; objects the node already saw acknowledged are skipped, so a large
+  batch makes progress across passes instead of restarting. A group whose
+  records changed gets a new key, so duplicates remain possible: deduplicate on
   `instanceKey`.
 - The timeout and stall behaviour below applies unchanged; keep
   `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` above the total retry time.

@@ -17,8 +17,15 @@
 //! record format):
 //!
 //! ```text
-//! <prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<archivedAtMs>-<seq>-<n>.ndjson.zst
+//! <prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<digest>.ndjson.zst
 //! ```
+//!
+//! `<digest>` is the first 128 bits (hex) of the SHA-256 of the object's
+//! NDJSON content, so a key is content-addressed: two writers sharing a
+//! bucket, prefix and partition can never overwrite each other's *different*
+//! batches, and re-uploading the same group (a retry, or a rolled-back
+//! eviction re-offered later) rewrites the same object instead of adding a
+//! duplicate.
 //!
 //! `date` is the UTC day the instance **started** (`start_date_ms` of its
 //! `process_instances` row), so a record always lands in the same partition no
@@ -33,9 +40,12 @@
 //! backoff on transport errors, `429` and `5xx`; other statuses fail at once
 //! (a wrong credential or bucket is configuration, not a transient fault).
 //! Retries reuse the same object key, so a retried PUT overwrites rather than
-//! duplicates. A batch whose later object fails is retried whole on the next
-//! pass: objects already written are written again under new keys, so
-//! duplicates are possible and loss is not. Consumers dedupe on `instanceKey`,
+//! duplicates. The archive remembers (bounded) which keys were already
+//! acknowledged, so when a batch is re-offered after a failure or a
+//! `BoundedArchive` timeout, the objects it already wrote are skipped and only
+//! the remainder is uploaded: progress is kept across calls. A group whose
+//! membership changed gets a new key, so duplicates are possible and loss is
+//! not. Consumers dedupe on `instanceKey`,
 //! as with the directory target.
 
 use std::collections::BTreeMap;
@@ -216,6 +226,18 @@ impl S3Config {
     }
 }
 
+/// The `Host` value reqwest will actually transmit for `url`: the parsed
+/// host plus the port only when it is not the scheme's default (an explicit
+/// `:443` on `https` is normalised away, so signing it would break SigV4).
+fn signed_host(url: &str) -> Result<String, String> {
+    let u = reqwest::Url::parse(url).map_err(|e| format!("invalid S3 URL: {e}"))?;
+    let host = u.host_str().ok_or("S3 URL has no host")?;
+    Ok(match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    })
+}
+
 /// One object of a batch: its key and the NDJSON lines it holds.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PartitionedObject<'a> {
@@ -231,7 +253,6 @@ pub fn partition_batch<'a>(
     prefix: &str,
     partition: u64,
     now_ms: u64,
-    seq: u64,
 ) -> Vec<PartitionedObject<'a>> {
     let mut groups: BTreeMap<(String, String), Vec<&'a String>> = BTreeMap::new();
     for line in lines {
@@ -243,11 +264,10 @@ pub fn partition_batch<'a>(
     }
     groups
         .into_iter()
-        .enumerate()
-        .map(|(i, ((date, def), lines))| {
-            let leaf = format!(
-                "date={date}/processDefinitionId={def}/p{partition}-{now_ms}-{seq}-{i}.ndjson.zst"
-            );
+        .map(|((date, def), lines)| {
+            let digest = content_digest(&lines);
+            let leaf =
+                format!("date={date}/processDefinitionId={def}/p{partition}-{digest}.ndjson.zst");
             let key = if prefix.is_empty() {
                 leaf
             } else {
@@ -257,6 +277,21 @@ pub fn partition_batch<'a>(
         })
         .collect()
 }
+
+/// First 128 bits (hex) of the SHA-256 of the object's lines, each
+/// newline-terminated: a content address for the object key.
+fn content_digest(lines: &[&String]) -> String {
+    let mut h = Sha256::new();
+    for l in lines {
+        h.update(l.as_bytes());
+        h.update(b"\n");
+    }
+    hex(&h.finalize()[..16])
+}
+
+/// Upper bound on remembered acknowledged keys; the set is cleared when full
+/// (forgetting only costs an idempotent re-PUT of identical content).
+const ACKED_KEYS_CAP: usize = 16_384;
 
 /// The partition fields of one archived record: its instance's start time and
 /// process definition id, from `tables.process_instances[0]`.
@@ -341,7 +376,9 @@ pub struct S3Archive {
     cfg: S3Config,
     partition: u64,
     timeout: Duration,
-    seq: u64,
+    /// Keys already acknowledged by the bucket, kept across calls so a
+    /// re-offered batch resumes instead of restarting (bounded).
+    acked: std::collections::BTreeSet<String>,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
     sleep: fn(Duration),
@@ -364,7 +401,7 @@ impl S3Archive {
             cfg,
             partition,
             timeout,
-            seq: 0,
+            acked: std::collections::BTreeSet::new(),
             client,
             rt,
             sleep: std::thread::sleep,
@@ -376,10 +413,16 @@ impl S3Archive {
         if lines.is_empty() {
             return Ok(());
         }
-        self.seq = self.seq.wrapping_add(1);
-        for obj in partition_batch(lines, &self.cfg.prefix, self.partition, now_ms, self.seq) {
+        for obj in partition_batch(lines, &self.cfg.prefix, self.partition, now_ms) {
+            if self.acked.contains(&obj.key) {
+                continue;
+            }
             let body = encode_object(&obj.lines)?;
             self.put_with_retry(&obj.key, body)?;
+            if self.acked.len() >= ACKED_KEYS_CAP {
+                self.acked.clear();
+            }
+            self.acked.insert(obj.key);
         }
         Ok(())
     }
@@ -415,7 +458,11 @@ impl S3Archive {
     }
 
     fn put_once(&self, key: &str, body: Vec<u8>) -> Attempt {
-        let (url, host, path) = self.cfg.locate(key);
+        let (url, _, path) = self.cfg.locate(key);
+        let host = match signed_host(&url) {
+            Ok(h) => h,
+            Err(e) => return Attempt::Fatal(e),
+        };
         let payload_hash = hex(&Sha256::digest(&body));
         // Sign with the wall clock at send time, not the batch stamp: a
         // retried request must stay inside S3's 15-minute skew window.
@@ -655,16 +702,27 @@ mod tests {
             "{\"format\":1,\"instanceKey\":5}".to_string(),
             rec(6, "a/b=c", day1),
         ];
-        let objs = partition_batch(&lines, "pre", 2, day2 + 5, 7);
-        let keys: Vec<&str> = objs.iter().map(|o| o.key.as_str()).collect();
+        let objs = partition_batch(&lines, "pre", 2, day2 + 5);
+        let keys: Vec<String> = objs
+            .iter()
+            .map(|o| {
+                let (dir, leaf) = o.key.rsplit_once('/').unwrap();
+                assert!(
+                    leaf.starts_with("p2-") && leaf.ends_with(".ndjson.zst"),
+                    "{leaf}"
+                );
+                assert_eq!(leaf.len(), "p2-".len() + 32 + ".ndjson.zst".len());
+                dir.to_string()
+            })
+            .collect();
         assert_eq!(
             keys,
             vec![
-                "pre/date=2026-11-21/processDefinitionId=a_b_c/p2-1795348800005-7-0.ndjson.zst",
-                "pre/date=2026-11-21/processDefinitionId=invoice/p2-1795348800005-7-1.ndjson.zst",
-                "pre/date=2026-11-21/processDefinitionId=order/p2-1795348800005-7-2.ndjson.zst",
-                "pre/date=2026-11-22/processDefinitionId=_unknown/p2-1795348800005-7-3.ndjson.zst",
-                "pre/date=2026-11-22/processDefinitionId=order/p2-1795348800005-7-4.ndjson.zst",
+                "pre/date=2026-11-21/processDefinitionId=a_b_c",
+                "pre/date=2026-11-21/processDefinitionId=invoice",
+                "pre/date=2026-11-21/processDefinitionId=order",
+                "pre/date=2026-11-22/processDefinitionId=_unknown",
+                "pre/date=2026-11-22/processDefinitionId=order",
             ]
         );
         assert_eq!(objs[2].lines, vec![&lines[0], &lines[2]]);
@@ -673,6 +731,50 @@ mod tests {
             objs.iter().map(|o| o.lines.len()).sum::<usize>(),
             lines.len()
         );
+    }
+
+    #[test]
+    fn keys_are_content_addressed() {
+        // Independent writers (same prefix + partition, same millisecond) with
+        // different batches must never share a key; identical content must.
+        let a = vec![rec(1, "order", 0)];
+        let b = vec![rec(2, "order", 0)];
+        let ka = &partition_batch(&a, "pre", 0, 5)[0].key;
+        let kb = &partition_batch(&b, "pre", 0, 5)[0].key;
+        assert_ne!(ka, kb);
+        assert_eq!(ka, &partition_batch(&a, "pre", 0, 999)[0].key);
+    }
+
+    #[test]
+    fn signed_host_drops_default_ports() {
+        for (url, host) in [
+            (
+                "https://s3.us-east-1.amazonaws.com:443/b/k",
+                "s3.us-east-1.amazonaws.com",
+            ),
+            ("http://minio:80/b/k", "minio"),
+            ("http://minio:9000/b/k", "minio:9000"),
+            ("https://h:8443/k", "h:8443"),
+            ("https://bkt.h/k", "bkt.h"),
+        ] {
+            assert_eq!(signed_host(url).unwrap(), host, "{url}");
+        }
+        assert!(signed_host("not a url").is_err());
+    }
+
+    #[test]
+    fn re_offered_batch_skips_already_acknowledged_objects() {
+        // First object acked, second rejected; the re-offered batch (later
+        // clock) must PUT only the missing object.
+        let (ep, seen) = mock_s3(vec![200, 403]);
+        let mut a = archive(&ep);
+        let lines = vec![rec(1, "a", 0), rec(2, "b", 0)];
+        assert!(a.append(&lines, 0).is_err());
+        a.append(&lines, 60_000).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].1, seen[2].1);
+        assert_ne!(seen[0].1, seen[2].1);
     }
 
     #[test]
