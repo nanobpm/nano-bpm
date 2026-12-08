@@ -665,7 +665,9 @@ mod tests {
 
     #[tokio::test]
     async fn per_source_rate_limit() {
-        let gate = Admission::rate_limit_only(1, 3);
+        // rate 0: no refill is possible, so the burst alone decides and the
+        // outcome cannot depend on wall-clock time elapsed between admits.
+        let gate = Admission::rate_limit_only(0, 3);
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
         for _ in 0..3 {

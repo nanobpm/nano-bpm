@@ -522,6 +522,26 @@ mod tests {
     }
 
     #[test]
+    fn burst_exhaustion_and_refill_are_time_explicit() {
+        // With no elapsed time, a full bucket admits exactly `burst`, then refuses.
+        let (rate, burst) = (4, 5);
+        let mut tokens = burst * 1000;
+        for _ in 0..burst {
+            let (admit, after) = admit_handshake(tokens, 0, rate, burst);
+            assert!(admit);
+            tokens = after;
+        }
+        assert_eq!(tokens, 0);
+        assert_eq!(admit_handshake(tokens, 0, rate, burst), (false, 0));
+        // 500 ms at 4 tokens/s refills exactly 2 tokens: two admits, then refusal.
+        assert_eq!(refill(tokens, 500, rate, burst), 2000);
+        let (a1, t) = admit_handshake(tokens, 500, rate, burst);
+        let (a2, t) = admit_handshake(t, 0, rate, burst);
+        assert!(a1 && a2);
+        assert_eq!(admit_handshake(t, 0, rate, burst), (false, 0));
+    }
+
+    #[test]
     fn curve_policies() {
         assert_eq!(ca_curve_policy(KeyCurve::P256), CurvePolicy::Refuse);
         assert_eq!(ca_curve_policy(KeyCurve::P384), CurvePolicy::Accept);
