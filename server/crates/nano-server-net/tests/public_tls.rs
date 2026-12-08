@@ -353,3 +353,55 @@ async fn rotated_certificate_is_served_without_a_restart() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// A non-atomic rotation (new certificate written, matching key not yet) must
+/// keep serving the last good pair — every handshake succeeds with the OLD
+/// certificate — and switch to the new pair only once the matching key lands.
+#[tokio::test]
+async fn half_written_rotation_keeps_serving_the_last_good_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let (ca, ca_path) = make_ca(dir.path(), "ca");
+    let (cert, key, first_der) = leaf(dir.path(), "server", &ca);
+    let files = WatchedFileFactory::new(Duration::from_millis(20));
+    let addr = serve(
+        server_config(&section(&cert, &key), &files)
+            .unwrap()
+            .unwrap(),
+    )
+    .await;
+    let client = client_config(&ca_path, None, PqMode::Prefer);
+
+    // Write only the new certificate; the live key no longer matches it.
+    let (new_cert, new_key, second_der) = leaf(staging.path(), "server", &ca);
+    assert_ne!(first_der, second_der);
+    std::fs::copy(&new_cert, &cert).unwrap();
+
+    // Across many watcher intervals, every handshake succeeds and serves the
+    // last good (old) certificate — never the mismatched pair, never a failure.
+    for _ in 0..10 {
+        let (_, served) = tls_request(addr, client.clone(), GET_TOPOLOGY)
+            .await
+            .expect("handshake must succeed during a half-written rotation");
+        assert_eq!(served.as_deref(), Some(first_der.as_slice()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The matching key lands: the new pair is served.
+    std::fs::copy(&new_key, &key).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, served) = tls_request(addr, client.clone(), GET_TOPOLOGY)
+            .await
+            .unwrap();
+        if served.as_deref() == Some(second_der.as_slice()) {
+            break;
+        }
+        assert_eq!(served.as_deref(), Some(first_der.as_slice()));
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completed rotation not picked up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
