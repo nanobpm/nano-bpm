@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -249,4 +249,49 @@ test("HEAD counts boundaries recorded ahead of the release bump (#2224)", () => 
 test("harness derives HEAD's version through the ledger, not Cargo.toml alone", () => {
   const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
   assert.match(sh, /upgrade-boundary\.mjs" head-version/);
+});
+
+test("a tag carrying the feature is never misread as lacking it (SIGPIPE under pipefail, #2691)", () => {
+  // `git show REF:FILE | grep -qF NAME` under `set -o pipefail`: grep -q exits
+  // on the first match, git show dies of SIGPIPE (exit 141) while still
+  // writing, the pipeline fails and `!` reads the tag as LACKING the feature.
+  // The harness then picked a build that already ships the latch as the "old"
+  // binary, and both latch scenarios failed together, intermittently. A large
+  // file with the name on line 1 makes the SIGPIPE deterministic.
+  const f = harnessFixture();
+  try {
+    const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+    const feat = resolve(f.dir, "server/crates/nano-falcon-protocol/src/cluster_join.rs");
+    writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + "// filler\n".repeat(400_000));
+    git("commit", "-qam", "big");
+    git("tag", "v0.2.1");
+    for (let i = 0; i < 5; i++) {
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "", `a feature-carrying tag was chosen: ${r.stdout}`);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("no `producer | grep -q` in a pipefail shell script (SIGPIPE reads a match as failure, #2691)", () => {
+  // Defect class guard: under `set -o pipefail`, an early-exiting `grep -q`
+  // makes a still-writing producer die of SIGPIPE, so a MATCH can turn the
+  // pipeline's status into a failure. Use `grep -q PAT <<<"$(producer)"` (or
+  // a captured variable) instead.
+  const offenders = [];
+  for (const dir of ["scripts", ".githooks"]) {
+    const abs = resolve(root, dir);
+    if (!existsSync(abs)) continue;
+    for (const name of readdirSync(abs)) {
+      const path = resolve(abs, name);
+      if (!statSync(path).isFile()) continue;
+      const src = readFileSync(path, "utf8");
+      if (!/^#!.*\b(ba)?sh\b/.test(src) || !/pipefail/.test(src)) continue;
+      src.split("\n").forEach((line, i) => {
+        if (/^\s*#/.test(line)) return;
+        if (/\|\s*grep\s+(-[A-Za-z]*q|--quiet|--silent)/.test(line)) offenders.push(`${dir}/${name}:${i + 1}: ${line.trim()}`);
+      });
+    }
+  }
+  assert.deepEqual(offenders, []);
 });

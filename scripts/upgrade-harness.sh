@@ -91,12 +91,27 @@ check_straddle() {
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
+# Whether REF's capability list names FEATURE. A ref without the file lacks
+# it; an unreadable file fails closed. Never `git show | grep -q` here: under
+# pipefail grep's early exit SIGPIPEs git show, so a MATCH read as "lacking"
+# and the harness picked a build that already ships the latch as the old
+# binary (#2691).
+ref_has_feature() {
+  local ref="$1" feature="$2" src
+  git -C "$ROOT" cat-file -e "$ref:$FEATURES_SRC" 2>/dev/null || return 1
+  if ! src="$(git -C "$ROOT" show "$ref:$FEATURES_SRC")"; then
+    echo "::error::could not read $FEATURES_SRC at $ref" >&2
+    exit 1
+  fi
+  grep -qF "\"$feature\"" <<<"$src"
+}
+
 cmd_old_ref() {
   local feature="$1" tag
   git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$tag:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$tag" "$feature"; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
       local boundary rc=0
@@ -150,7 +165,7 @@ unreleased_old_ref() {
   git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
   for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
     git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
-    if ! git -C "$ROOT" show "$commit:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+    if ! ref_has_feature "$commit" "$feature"; then
       version=$(ref_version "$commit") || return 1
       rc=0
       check_straddle "$version" >/dev/null || rc=$?
