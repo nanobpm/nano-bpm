@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import {
   analysisCoverage,
   checkOverride,
+  COLLECT_GRACE_MINUTES,
   collectCodeScanning,
   evaluate,
   isOutage,
@@ -124,6 +125,21 @@ describe("analysisCoverage", () => {
     const c = analysisCoverage(analyses, SHA, HISTORY);
     assert.equal(c.complete, false);
     assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
+  });
+
+  it("blocks on a failed rerun even after an earlier success of the same category", () => {
+    const analyses = [analysis(SHA, "js", 40, "extraction failed"), analysis(SHA, "js", 30), analysis(PREV, "js", 10)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.failed, ["CodeQL|js: extraction failed"]);
+    assert.deepEqual(c.missing, ["CodeQL|js"]);
+  });
+
+  it("counts a successful rerun after a failure as coverage, in any input order", () => {
+    const analyses = [analysis(SHA, "js", 30, "extraction failed"), analysis(PREV, "js", 10), analysis(SHA, "js", 40)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.complete, true);
+    assert.deepEqual(c.failed, []);
   });
 
   it("is incomplete when sha has not been analysed at all", () => {
@@ -357,6 +373,27 @@ describe("collectCodeScanning", () => {
     assert.equal(r.status, "ok");
     assert.equal(r.alerts.length, 1);
     assert.match(r.message, /did not finish analysing[\s\S]*not checked/);
+  });
+
+  it("errors when a failed rerun follows an earlier successful analysis of the commit", async () => {
+    const { api } = fakeApi([[analysis(SHA, "js", 40, "extraction failed"), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /extraction failed/);
+  });
+
+  it("stops starting requests once the wait plus grace budget is spent, as an outage", async () => {
+    // Slow requests (20 minutes each, each within its own timeout) carry the
+    // last poll past the wait and the grace: no further request may start.
+    let t = 0;
+    const { api: inner, calls } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)]]);
+    const api = (args) => { t += 20 * 60_000; return inner(args); };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 45, api, now: () => t });
+    assert.ok(t <= (45 + COLLECT_GRACE_MINUTES + 20) * 60_000, `collection ran for ${t / 60_000} minutes`);
+    assert.equal(r.status, "error");
+    assert.equal(r.infra, true);
+    assert.match(r.message, /budget/);
+    assert.ok(!calls.some((c) => c.includes("/alerts")));
   });
 
   it("on a timeout, still fails closed when a category the commit did analyse has moved on", async () => {

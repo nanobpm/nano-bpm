@@ -41,6 +41,18 @@ test('a publish job that does not need the gate is flagged', () => {
   assert.match(v[0], /x\.yml:publish publishes without/);
 });
 
+test('publishing jobs are found in any valid YAML spelling of the jobs map', () => {
+  const quoted = wf(build(), publish('build')).replace('\njobs:\n', '\n"jobs":\n');
+  assert.equal(violations('x.yml', quoted).length, 1);
+  const deep = ['on: push', "'jobs':", '    "publish":', '        runs-on: ubuntu-24.04', '        steps:', '            - run: npm publish # ship'].join('\n');
+  assert.deepEqual(jobsOf(deep).map((j) => j.id), ['publish']);
+  assert.equal(violations('x.yml', deep).length, 1);
+  const flow = 'on: push\njobs: { publish: { runs-on: ubuntu-24.04, steps: [ { run: cargo publish } ] } }';
+  assert.equal(violations('x.yml', flow).length, 1);
+  // A commented-out publish is not a publish.
+  assert.equal(jobsOf('on: push\njobs:\n  b:\n    steps:\n      - run: make # npm publish').filter(publishes).length, 0);
+});
+
 test('a publish job without any gate in the workflow is flagged', () => {
   assert.equal(violations('x.yml', wf(build(), publish('build'))).length, 1);
 });

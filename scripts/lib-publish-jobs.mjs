@@ -7,6 +7,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse, stringify } from 'yaml';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKFLOWS = join(ROOT, '.github', 'workflows');
@@ -29,20 +30,24 @@ export const NON_RELEASE_PUBLISHERS = {
     'deploys the website from main (push to main / schedule); the github-pages environment, not a release tag, gates it, and it ships no versioned artifact',
 };
 
-/** Split a workflow into its jobs: { id, lines } with comments stripped. */
+/**
+ * Split a workflow into its jobs: { id, lines }. The workflow is decoded with
+ * the YAML parser, not scanned as text, so any valid spelling of the `jobs`
+ * map (a quoted key, any indentation, flow style) is seen; each job is then
+ * re-emitted canonically (two-space indent, no comments, no folding) so the
+ * line-based checks above see one stable shape. Invalid YAML throws: a guard
+ * must not pass a workflow it cannot read.
+ */
 export function jobsOf(text) {
-  const lines = text.split('\n');
-  const start = lines.findIndex((l) => /^jobs:\s*$/.test(l));
-  if (start < 0) return [];
-  const jobs = [];
-  for (const raw of lines.slice(start + 1)) {
-    if (/^\S/.test(raw)) break; // next top-level key
-    const line = raw.replace(/(^|\s)#.*$/, '');
-    const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (head) jobs.push({ id: head[1], lines: [] });
-    else if (jobs.length) jobs[jobs.length - 1].lines.push(line);
-  }
-  return jobs;
+  const jobs = parse(text)?.jobs;
+  if (!jobs || typeof jobs !== 'object' || Array.isArray(jobs)) return [];
+  return Object.entries(jobs).map(([id, job]) => ({
+    id,
+    // Drop the `jobs:` and `<id>:` header lines; job keys stay at 4 spaces.
+    lines: stringify({ jobs: { [id]: job } }, { indent: 2, lineWidth: 0, minContentWidth: 0 })
+      .split('\n')
+      .slice(2),
+  }));
 }
 
 /** Whether a job (from jobsOf) publishes. */

@@ -56,6 +56,11 @@ export const MAX_OVERRIDE_DAYS = 30;
 // Stays under the gate job's fixed timeout-minutes; expressions cannot do
 // arithmetic, so the timeout cannot be derived from the input.
 export const MAX_WAIT_MINUTES = 45;
+// Extra time collection may spend past the wait on the remaining requests
+// (alerts, the recheck). Past `waitMinutes + COLLECT_GRACE_MINUTES` no new
+// request starts, so even with one request in flight (GH_CALL_TIMEOUT_MS) the
+// collect step ends well inside the job's 60 minutes and Evaluate still runs.
+export const COLLECT_GRACE_MINUTES = 8;
 
 const TYPE_LABELS = {
   "code-scanning": "Code scanning",
@@ -149,17 +154,31 @@ const CLOCK_SKEW_MS = 60 * 60_000;
  * commit whose scan happened to finish first cannot stand in for it. With no
  * analysed ancestor, every category seen is required (fails closed).
  * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
- * Analyses with an `error` never count as coverage.
+ * Only the newest analysis of each tool/category on `sha` counts; one with
+ * an `error` is a failure, never coverage.
  */
 export function analysisCoverage(analyses, sha, ancestors) {
   const mine = analyses.filter((a) => a.commit_sha === sha);
   const analysed = new Set(analyses.map((a) => a.commit_sha));
   const baselineSha = ancestors.find((c) => c !== sha && analysed.has(c));
 
-  const present = new Set(mine.filter((a) => !a.error).map(analysisKey));
-  const failures = new Map();
+  // Only the newest analysis of each tool/category counts: a rerun that
+  // failed after an earlier success is a failure, and a successful rerun
+  // after a failure is coverage. Ties on created_at fall back to the id.
+  const newest = new Map();
   for (const a of mine) {
-    if (a.error && !present.has(analysisKey(a))) failures.set(analysisKey(a), a.error);
+    const k = analysisKey(a);
+    const prev = newest.get(k);
+    const later = !prev
+      || createdAt(a) > createdAt(prev)
+      || (createdAt(a) === createdAt(prev) && (a.id ?? 0) > (prev.id ?? 0));
+    if (later) newest.set(k, a);
+  }
+  const present = new Set();
+  const failures = new Map();
+  for (const [k, a] of newest) {
+    if (a.error) failures.set(k, a.error);
+    else present.add(k);
   }
   const expected = new Set(
     (baselineSha ? analyses.filter((a) => a.commit_sha === baselineSha) : analyses).map(analysisKey),
@@ -449,6 +468,13 @@ function isMissing(res) {
   );
 }
 
+/** No request may start once collection has used its whole budget; an outage. */
+const budgetExhausted = () => ({
+  ok: false,
+  status: null,
+  message: `collection timed out: its budget of the wait plus ${COLLECT_GRACE_MINUTES} minutes is used up`,
+});
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export const MAX_ANALYSIS_PAGES = 10;
@@ -459,9 +485,10 @@ const ANALYSES_ORDER = "sort=created&direction=desc&per_page=100";
  * Pages newest-first through the ref's analyses until `enough(all)` holds or
  * the pages run out. `truncated` means the page cap was hit first.
  */
-function fetchAnalyses(api, repo, query, enough) {
+function fetchAnalyses(api, repo, query, enough, overBudget = () => false) {
   const all = [];
   for (let page = 1; page <= MAX_ANALYSIS_PAGES; page++) {
+    if (overBudget()) return { ...budgetExhausted(), data: all };
     const res = api([`repos/${repo}/code-scanning/analyses?${query}&${ANALYSES_ORDER}&page=${page}`]);
     // Keep the pages already read, so a failure they show still counts.
     if (!res.ok) return { ...res, data: all };
@@ -481,6 +508,8 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // missing token) is our configuration and blocks.
   const apiError = (res, message) => ({ status: "error", ...(isOutage(res) ? { infra: true } : {}), message, alerts: [] });
   const deadline = now() + waitMinutes * 60_000;
+  const hardDeadline = deadline + COLLECT_GRACE_MINUTES * 60_000;
+  const overBudget = () => now() >= hardDeadline;
   const query = `ref=${encodeURIComponent(ref)}`;
 
   // The commit's history, newest first: its ancestors pick the baseline, and
@@ -501,7 +530,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
 
   let coverage;
   for (;;) {
-    const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors));
+    const res = fetchAnalyses(api, repo, query, (all) => windowIsSufficient(all, sha, notBefore, ancestors), overBudget);
     if (!res.ok) {
       if (isMissing(res)) return { status: "missing", message: `no code scanning analyses for ${ref} (${res.message}).${tagHint}`, alerts: [] };
       const seen = failedIn(res.data);
@@ -531,7 +560,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       : `waiting is disabled and ${sha.slice(0, 12)} has not been analysed by ${outstanding}; alerts reflect the latest analysis of ${ref}.`;
   }
 
-  const res = api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
+  const res = overBudget() ? budgetExhausted() : api(["--paginate", "--slurp", `repos/${repo}/code-scanning/alerts?${query}&state=open&per_page=100`]);
   if (!res.ok) {
     if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
     return apiError(res, `listing alerts failed: ${res.message}`);
@@ -555,6 +584,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     api, repo, query,
     (all) => windowIsSufficient(all, sha, notBefore, ancestors)
       && !movedPast(all, sha, [...new Set([...coverage.present, ...analysisCoverage(all, sha, ancestorShas).present])]).unresolved.length,
+    overBudget,
   );
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   if (!after.ok) {

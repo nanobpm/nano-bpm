@@ -382,6 +382,10 @@ jobs:
 
       - name: Wait for code scanning and list its alerts
         if: contains(inputs.alert-types, 'code-scanning')
+        # Backstop under the job's 60 minutes so Evaluate always runs: the
+        # script stops starting requests after the wait (max 45) plus
+        # COLLECT_GRACE_MINUTES (8), and each request is bounded to 60 s.
+        timeout-minutes: 55
         # A crash leaves no result file, which the evaluate step treats as an error.
         continue-on-error: true
         env:
