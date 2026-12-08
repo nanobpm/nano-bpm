@@ -970,6 +970,9 @@ pub(crate) const fn above_correlation_gc_floor(key: i64, floor: Option<i64>) -> 
     }
 }
 
+/// Maximum archived correlation rows the orphan GC deletes per write-lock
+/// hold (#2291), so a GC page never blocks projection for an unbounded time.
+const CORRELATION_GC_ROWS_PER_LOCK: usize = 256;
 /// Archive `meta` key marking that the correlation-GC floor was established.
 const CORRELATION_GC_FLOOR_SET: &str = "correlation_gc_floor_set";
 /// Archive `meta` key prefix of the per-partition correlation-GC floors.
@@ -4806,38 +4809,51 @@ impl ReadStore {
             .map(|(_, &k)| k)
             .collect();
         let mut deleted = 0usize;
-        if !orphans.is_empty() {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            attach_archive(&conn, archive)?;
-            // One transaction per page: autocommit would fsync (synchronous=FULL)
-            // once per key while holding write_lock + conn.
-            let result = (|| -> rusqlite::Result<usize> {
-                conn.execute_batch("BEGIN IMMEDIATE")?;
-                let r = (|| -> rusqlite::Result<usize> {
-                    let mut n = 0usize;
-                    for k in &orphans {
-                        n += conn.execute(
-                            "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
-                         WHERE a.instance_key = ?1 AND NOT EXISTS ( \
-                           SELECT 1 FROM main.correlated_message_subscriptions m \
-                           WHERE m.message_key = a.message_key \
-                             AND m.subscription_key = a.subscription_key)",
-                            params![k],
-                        )?;
-                    }
-                    Ok(n)
-                })();
-                commit_or_rollback(&conn, r)
-            })();
-            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
-            deleted = result?;
+        // Bounded lock holds (#2291 review): `limit` bounds instance KEYS, not
+        // rows, and one instance can own arbitrarily many correlation rows. So
+        // each critical section deletes at most
+        // `CORRELATION_GC_ROWS_PER_LOCK` rows and then releases write_lock +
+        // conn, letting projection and queries interleave between chunks.
+        for k in &orphans {
+            loop {
+                let n = self.gc_correlation_chunk(archive, *k)?;
+                deleted = deleted.saturating_add(n);
+                if n < CORRELATION_GC_ROWS_PER_LOCK {
+                    break;
+                }
+            }
         }
         Ok(CorrelationGcPage {
             scanned: raw.len(),
             deleted,
             next,
         })
+    }
+
+    /// Deletes at most [`CORRELATION_GC_ROWS_PER_LOCK`] orphaned archived
+    /// correlation rows of instance `key` in one short write-locked
+    /// transaction; returns how many it deleted (#2291).
+    fn gc_correlation_chunk(&self, archive: &Path, key: i64) -> rusqlite::Result<usize> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        attach_archive(&conn, archive)?;
+        let result = (|| -> rusqlite::Result<usize> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let r = conn.execute(
+                "DELETE FROM terminal_archive.correlated_message_subscriptions \
+                 WHERE rowid IN ( \
+                   SELECT a.rowid FROM terminal_archive.correlated_message_subscriptions AS a \
+                   WHERE a.instance_key = ?1 AND NOT EXISTS ( \
+                     SELECT 1 FROM main.correlated_message_subscriptions m \
+                     WHERE m.message_key = a.message_key \
+                       AND m.subscription_key = a.subscription_key) \
+                   LIMIT ?2)",
+                params![key, CORRELATION_GC_ROWS_PER_LOCK as i64],
+            );
+            commit_or_rollback(&conn, r)
+        })();
+        let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+        result
     }
 
     /// Every correlation history row in this shard's durable terminal archive
@@ -17935,6 +17951,41 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!((page.scanned, page.deleted), (1, 0));
         assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_deletes_an_orphan_with_more_rows_than_one_lock_hold() {
+        // #2291 review: `limit` bounds instance keys, not rows, so the delete
+        // is chunked per lock hold; an instance owning more rows than one
+        // chunk must still be fully collected within the page.
+        let base = temp_base("2291-chunked");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_006, 66);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let extra = (super::CORRELATION_GC_ROWS_PER_LOCK * 2 + 3) as i64;
+        let archive = shard.archive_path.clone().unwrap();
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                 INSERT INTO correlated_message_subscriptions \
+                 SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
+                   c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+                   c.correlation_key, c.correlation_time_ms, c.partition_id \
+                 FROM correlated_message_subscriptions c, n",
+                rusqlite::params![extra],
+            )
+            .unwrap();
+        assert_eq!(archived_sub_keys(&shard).len() as i64, extra + 1);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted as i64), (1, extra + 1));
+        assert!(archived_sub_keys(&shard).is_empty());
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
