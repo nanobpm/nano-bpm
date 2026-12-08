@@ -724,6 +724,14 @@ ${videosSectionHtml(loadVideos(join(here, "data", "videos.json")))}
     if (tab && tab.getAttribute("role") === "tab") { tab.click(); tab.scrollIntoView({ block: "center" }); }
   }
   window.addEventListener("hashchange", openHashTab);
+  // Following the same tab link twice leaves the hash unchanged, so no
+  // hashchange fires; handle every in-page tab-link click directly.
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest('a[href^="#"]');
+    if (!a || a.getAttribute("href").slice(1) !== location.hash.slice(1)) return;
+    e.preventDefault();
+    openHashTab();
+  });
   openHashTab();
 })();
 </script>
