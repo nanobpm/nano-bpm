@@ -1136,6 +1136,70 @@ fn copy_correlations_to_archive(
 /// [`TERMINAL_ARCHIVE_DEP_TABLES`]).
 const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 3;
 
+/// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
+/// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
+/// archive), which otherwise leaves the shared connection inside an open
+/// transaction holding the write lock, so later writes silently join it.
+fn commit_or_rollback<T>(conn: &Connection, body: rusqlite::Result<T>) -> rusqlite::Result<T> {
+    match body.and_then(|v| conn.execute_batch("COMMIT").map(|()| v)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod commit_or_rollback_tests {
+    use rusqlite::Connection;
+
+    use super::commit_or_rollback;
+
+    /// A COMMIT that fails (here a deferred FK violation) must not leave the
+    /// connection inside the open transaction.
+    #[test]
+    fn failed_commit_rolls_back_and_leaves_autocommit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY); \
+             CREATE TABLE c(pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let body = conn.execute("INSERT INTO c(pid) VALUES (42)", []);
+        assert!(commit_or_rollback(&conn, body).is_err());
+        assert!(
+            conn.is_autocommit(),
+            "transaction left open after failed COMMIT"
+        );
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM c", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn body_error_rolls_back_and_ok_commits() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(x)").unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        let r: rusqlite::Result<()> = Err(rusqlite::Error::InvalidQuery);
+        assert!(commit_or_rollback(&conn, r).is_err());
+        assert!(conn.is_autocommit());
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let body = conn.execute("INSERT INTO t VALUES (2)", []);
+        assert_eq!(commit_or_rollback(&conn, body).unwrap(), 1);
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
 /// path escaping is needed.
@@ -1305,13 +1369,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
                 }
                 Ok(())
             })();
-            match body {
-                Ok(()) => conn.execute_batch("COMMIT"),
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            }
+            commit_or_rollback(conn, body)
         })();
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         result?;
@@ -1402,13 +1460,7 @@ fn rebuild_schema_preserving_retractions(
         }
         enqueue_archive_retractions(conn, &pending)
     })();
-    match body {
-        Ok(()) => conn.execute_batch("COMMIT"),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    commit_or_rollback(conn, body)
 }
 
 /// Every persisted deletion tombstone on `conn` (#2278), read so a schema
@@ -1568,13 +1620,7 @@ fn delete_history_from_archive(
         let body = deletions
             .iter()
             .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key));
-        match body {
-            Ok(()) => conn.execute_batch("COMMIT"),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        commit_or_rollback(conn, body)
     })();
     if archived {
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
@@ -4662,16 +4708,7 @@ impl ReadStore {
                     }
                     Ok(n)
                 })();
-                match r {
-                    Ok(n) => {
-                        conn.execute_batch("COMMIT")?;
-                        Ok(n)
-                    }
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        Err(e)
-                    }
-                }
+                commit_or_rollback(&conn, r)
             })();
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
             deleted = result?;
