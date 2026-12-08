@@ -163,6 +163,11 @@ const RESOLVE_TTL: Duration = Duration::from_secs(10);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound on tracked source addresses; idle (full) buckets are pruned past it.
 const MAX_TRACKED_SOURCES: usize = 4096;
+/// Sustained handshakes per second shared by every source that arrives while
+/// the per-source table is full of partly drained buckets.
+pub const OVERFLOW_HANDSHAKE_RATE: u64 = 20;
+/// Burst of the shared overflow bucket.
+pub const OVERFLOW_HANDSHAKE_BURST: u64 = 100;
 
 /// Why a connection was refused before its handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +197,9 @@ pub struct Admission {
     peers: Option<PeerSet>,
     rate: u64,
     burst: u64,
-    buckets: Mutex<HashMap<IpAddr, (u64, Instant)>>,
+    buckets: Mutex<Buckets>,
+    overflow_rate: u64,
+    overflow_burst: u64,
     warned: Mutex<std::collections::HashSet<IpAddr>>,
 }
 
@@ -204,6 +211,34 @@ impl Default for Admission {
 
 /// Bound on non-peer sources warned about individually.
 const MAX_WARNED_SOURCES: usize = 1024;
+
+/// Token buckets (milli-tokens, last refill time) per source address, plus
+/// one shared bucket for sources that cannot be tracked individually.
+#[derive(Debug, Default)]
+struct Buckets {
+    per_source: HashMap<IpAddr, (u64, Instant)>,
+    overflow: Option<(u64, Instant)>,
+}
+
+/// Takes one token from `slot` (a missing slot starts full) at `now`.
+fn take_from(slot: &mut Option<(u64, Instant)>, now: Instant, rate: u64, burst: u64) -> bool {
+    let full = burst.saturating_mul(1000);
+    let (tokens, at) = slot.unwrap_or((full, now));
+    let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+    let (admit, after) = kernel::admit_handshake(tokens, elapsed, rate, burst);
+    // Advance the timestamp only by the whole milliseconds credited, so
+    // sub-millisecond remainders accumulate across rapid attempts instead
+    // of being discarded (which would stop refill under sustained load).
+    // A full bucket credits nothing more, so it restarts from `now`.
+    let next_at = if kernel::refill(tokens, elapsed, rate, burst) >= full {
+        now
+    } else {
+        at.checked_add(Duration::from_millis(elapsed))
+            .unwrap_or(now)
+    };
+    *slot = Some((after, next_at));
+    admit
+}
 
 static INSTALLED: OnceLock<Arc<Admission>> = OnceLock::new();
 
@@ -224,7 +259,9 @@ impl Admission {
             peers: None,
             rate,
             burst,
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(Buckets::default()),
+            overflow_rate: OVERFLOW_HANDSHAKE_RATE,
+            overflow_burst: OVERFLOW_HANDSHAKE_BURST,
             warned: Mutex::new(Default::default()),
         }
     }
@@ -245,7 +282,9 @@ impl Admission {
             }),
             rate,
             burst,
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(Buckets::default()),
+            overflow_rate: OVERFLOW_HANDSHAKE_RATE,
+            overflow_burst: OVERFLOW_HANDSHAKE_BURST,
             warned: Mutex::new(Default::default()),
         }
     }
@@ -326,44 +365,38 @@ impl Admission {
     }
 
     fn take_token(&self, source: IpAddr, now: Instant) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let full = self.burst.saturating_mul(1000);
-        if buckets.len() >= MAX_TRACKED_SOURCES && !buckets.contains_key(&source) {
-            let (rate, burst) = (self.rate, self.burst);
-            buckets.retain(|_, (tokens, at)| {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let buckets = &mut *guard;
+        let (rate, burst) = (self.rate, self.burst);
+        let full = burst.saturating_mul(1000);
+        if buckets.per_source.len() >= MAX_TRACKED_SOURCES
+            && !buckets.per_source.contains_key(&source)
+        {
+            // Only buckets refilled to `burst` may go: they are equivalent to a
+            // fresh one. An exhausted or partly drained bucket must survive, or a
+            // client cycling source addresses would earn fresh bursts.
+            buckets.per_source.retain(|_, (tokens, at)| {
                 let elapsed = now.saturating_duration_since(*at).as_millis();
                 let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
                 kernel::refill(*tokens, elapsed, rate, burst) < full
             });
-            // Refilled buckets may be few: a client cycling sources faster than the
-            // refill window keeps every bucket partly drained. Evict the least
-            // recently seen source so `len() <= MAX_TRACKED_SOURCES` always holds.
-            while buckets.len() >= MAX_TRACKED_SOURCES {
-                let Some(oldest) = buckets
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(k, _)| *k)
-                else {
-                    break;
-                };
-                buckets.remove(&oldest);
+            if buckets.per_source.len() >= MAX_TRACKED_SOURCES {
+                // Nothing evictable: account the source in the shared overflow
+                // bucket, so the total unauthenticated signing rate stays
+                // bounded however many addresses there are.
+                return take_from(
+                    &mut buckets.overflow,
+                    now,
+                    self.overflow_rate,
+                    self.overflow_burst,
+                );
             }
         }
-        let (tokens, at) = buckets.get(&source).copied().unwrap_or((full, now));
-        let elapsed =
-            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
-        let (admit, after) = kernel::admit_handshake(tokens, elapsed, self.rate, self.burst);
-        // Advance the timestamp only by the whole milliseconds credited, so
-        // sub-millisecond remainders accumulate across rapid attempts instead
-        // of being discarded (which would stop refill under sustained load).
-        // A full bucket credits nothing more, so it restarts from `now`.
-        let next_at = if kernel::refill(tokens, elapsed, self.rate, self.burst) >= full {
-            now
-        } else {
-            at.checked_add(Duration::from_millis(elapsed))
-                .unwrap_or(now)
-        };
-        buckets.insert(source, (after, next_at));
+        let mut slot = buckets.per_source.get(&source).copied();
+        let admit = take_from(&mut slot, now, rate, burst);
+        if let Some(entry) = slot {
+            buckets.per_source.insert(source, entry);
+        }
         admit
     }
 }
@@ -550,15 +583,65 @@ mod tests {
         let now = Instant::now();
         for i in 0..(MAX_TRACKED_SOURCES as u32 + 500) {
             let ip = IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1));
-            // Drain each bucket a little so none is refilled to `burst`.
-            assert!(filter.take_token(ip, now));
+            // Drain each bucket a little so none is refilled to `burst`;
+            // past the bound, sources share the overflow bucket.
+            filter.take_token(ip, now);
         }
         let len = filter
             .buckets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .per_source
             .len();
         assert!(len <= MAX_TRACKED_SOURCES, "tracked {len} sources");
+    }
+
+    fn nth_ip(i: u32) -> IpAddr {
+        IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1))
+    }
+
+    #[test]
+    fn cycling_sources_cannot_exceed_burst_plus_overflow() {
+        // Rate 0: no refill, so the bound is exact and clock-independent.
+        let mut filter = Admission::rate_limit_only(0, 3);
+        filter.overflow_rate = 0;
+        filter.overflow_burst = 7;
+        let now = Instant::now();
+        let mut admitted = 0u64;
+        for _ in 0..3 {
+            for i in 0..5000 {
+                for _ in 0..5 {
+                    admitted += u64::from(filter.take_token(nth_ip(i), now));
+                }
+            }
+        }
+        assert_eq!(admitted, MAX_TRACKED_SOURCES as u64 * 3 + 7);
+    }
+
+    #[test]
+    fn exhausted_source_stays_limited_after_table_fills() {
+        let mut filter = Admission::rate_limit_only(0, 2);
+        filter.overflow_rate = 0;
+        filter.overflow_burst = 1;
+        let now = Instant::now();
+        let victim = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(filter.take_token(victim, now));
+        assert!(filter.take_token(victim, now));
+        assert!(!filter.take_token(victim, now));
+        for i in 0..(MAX_TRACKED_SOURCES as u32 + 100) {
+            filter.take_token(nth_ip(i), now);
+        }
+        assert!(
+            !filter.take_token(victim, now),
+            "exhausted bucket was evicted"
+        );
+        let len = filter
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .per_source
+            .len();
+        assert_eq!(len, MAX_TRACKED_SOURCES);
     }
 
     #[test]
@@ -624,6 +707,7 @@ mod tests {
             .buckets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .per_source
             .len();
         assert_eq!(len, 1, "idle refilled buckets must be pruned");
     }
