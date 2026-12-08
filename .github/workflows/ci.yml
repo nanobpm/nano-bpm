@@ -529,7 +529,7 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: determinism-digest-*
           path: ${{ runner.temp }}/digests
@@ -922,7 +922,7 @@ jobs:
         with:
           node-version: '24'
       - name: Download engine-wasm-ffi artifact
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -996,7 +996,7 @@ jobs:
             m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
             m2-${{ runner.os }}-nano-bernd-
       - name: Download engine-wasm-ffi artifact
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -1191,7 +1191,7 @@ jobs:
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -1454,7 +1454,7 @@ jobs:
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -1852,11 +1852,11 @@ jobs:
           for d in console/dist console/dist-observe; do
             mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
           done
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server-tests-archive
           path: ${{ runner.temp }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server-tests-build-spec
           path: build/spec
@@ -1978,7 +1978,7 @@ jobs:
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -2050,7 +2050,7 @@ jobs:
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -2110,7 +2110,7 @@ jobs:
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
