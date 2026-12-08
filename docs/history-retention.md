@@ -17,7 +17,7 @@ Set the mode with `NANOBPMN_HISTORY_RETENTION`.
 | Mode | When it applies | What happens to old terminal instances |
 |---|---|---|
 | `off` | **The default when no archive directory is set** | Kept. Disk use is bounded by disk-pressure degradation (see below). |
-| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR`, `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, acked by every object-storage PUT, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
+| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR`, `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, acked by every object-storage PUT and read back intact, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
 | `drop` (`adaptive`, `auto` and `dynamic` are legacy aliases) | Opt-in | Deleted without an archive. Each batch is logged at WARN and counted. |
 | fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive. Each batch is logged and counted. |
 
@@ -160,8 +160,12 @@ SELECT * FROM read_json('s3://bucket/nanobpm-history/**/*.ndjson.zst',
 WHERE date = '2026-12-01' AND processDefinitionId = 'order';
 ```
 
-- Every request is signed with AWS Signature V4. The node deletes a batch only
-  once **every** object of it was acknowledged with a `2xx`.
+- Every request is signed with AWS Signature V4. An object counts as
+  acknowledged only after its `PUT` returned a `2xx` **and** a signed read-back
+  `GET` returned the same bytes (SHA-256) and, when the store sends one, the
+  same `ETag`. The node deletes a batch only once **every** object of it was
+  acknowledged; a failed or mismatched read-back is retried like a failed
+  `PUT`. The node needs `s3:GetObject` as well as `s3:PutObject` on the prefix.
 - Transport errors, `429` and `5xx` are retried with exponential backoff
   (200 ms, doubling, capped at 5 s) up to the attempt limit, reusing the same
   key so a retry overwrites. Other statuses (a wrong bucket or credential) fail

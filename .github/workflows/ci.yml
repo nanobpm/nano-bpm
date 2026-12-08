@@ -1839,6 +1839,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
     if: *code_gate
+    env:
+      # Pinned MinIO module version for the S3 archive end-to-end tests.
+      MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -1861,6 +1864,35 @@ jobs:
         with:
           name: server-tests-build-spec
           path: build/spec
+      # A real S3-compatible store for the S3 history-archive end-to-end tests
+      # (nano-server-storage/tests/s3_archive_minio.rs, #2270): archive
+      # acknowledgements authorise irreversible deletes, so signed PUT +
+      # read-back + prune is verified against MinIO (which checks every SigV4
+      # signature), not only a mock. Built from a pinned module version with
+      # `go install` (no container registry pull, cached by version); the
+      # tests fail under CI if NANOBPMN_TEST_S3_ENDPOINT is missing.
+      - name: Cache MinIO
+        id: minio-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/minio-bin
+          key: minio-${{ runner.os }}-${{ env.MINIO_VERSION }}
+      - name: Build MinIO
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        run: GOBIN="$HOME/.cache/minio-bin" GOTOOLCHAIN=auto go install "github.com/minio/minio@${MINIO_VERSION}"
+      - name: Start MinIO
+        run: |
+          mkdir -p "$RUNNER_TEMP/minio-data"
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+            nohup "$HOME/.cache/minio-bin/minio" server --address 127.0.0.1:9000 \
+            --console-address 127.0.0.1:9001 "$RUNNER_TEMP/minio-data" \
+            > "$RUNNER_TEMP/minio.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:9000/minio/health/live && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/minio.log"
+          exit 1
       # Host state before Test (#2567): when the runner is lost mid-Test the
       # job log blob and the resource-monitor upload are lost with it, but a
       # step that already completed keeps its log. Record the baseline here.
@@ -1873,6 +1905,8 @@ jobs:
           ps -eo pid,ppid,pgid,rss,pcpu,etimes,args --sort=-rss | head -n 25
       - name: Test
         working-directory: server
+        env:
+          NANOBPMN_TEST_S3_ENDPOINT: http://127.0.0.1:9000
         # Run with nextest so the heavy, timing-sensitive integration tests
         # (`clustered_startup_tests` spin up multi-node Raft clusters on a
         # worker_threads=4 runtime; `seglog::tests` — now in the

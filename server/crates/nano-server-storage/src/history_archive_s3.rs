@@ -5,8 +5,10 @@
 //! MinIO, Ceph RGW). It plugs into the same acknowledged-before-delete hook as
 //! the directory and nano-exporter targets (`nanobpmn_read_model::ArchiveHook`):
 //! [`S3Archive::append`] returns `Ok` only once **every** object of the batch
-//! was acknowledged by a 2xx `PUT`, so the read model deletes nothing the
-//! bucket has not durably stored. Any failure rolls the eviction back and it is
+//! was acknowledged: a 2xx `PUT` **and** a signed read-back `GET` whose bytes
+//! hash to what was sent (and whose `ETag` matches the `PUT`'s, when the store
+//! returns one), so the read model deletes nothing the bucket has not
+//! durably stored and served back intact. Any failure rolls the eviction back and it is
 //! retried on a later pass.
 //!
 //! # Layout
@@ -510,12 +512,47 @@ impl S3Archive {
         }
     }
 
+    /// One store attempt: a signed `PUT`, then a signed `GET` of the same key
+    /// whose bytes (and `ETag`, when the store returns one) must match what was
+    /// sent. A `2xx` on the `PUT` alone is **not** an acknowledgement: the
+    /// eviction it authorises is irreversible, so the object must be read back
+    /// intact first ([`verify_readback`]).
     fn put_once(&self, key: &str, body: Vec<u8>) -> Attempt {
-        let (url, _, path) = self.cfg.locate(key);
-        let host = match signed_host(&url) {
-            Ok(h) => h,
-            Err(e) => return Attempt::Fatal(e),
+        let payload_hash = hex(&Sha256::digest(&body));
+        let put = match self.send("PUT", key, body) {
+            Ok(r) => r,
+            Err(a) => return a,
         };
+        match classify_status(put.status) {
+            Attempt::Ok => {}
+            other => return other,
+        }
+        let get = match self.send("GET", key, Vec::new()) {
+            Ok(r) => r,
+            Err(a) => return a,
+        };
+        verify_readback(&payload_hash, put.etag.as_deref(), &get)
+    }
+
+    /// Reads back the object stored under `key` (a signed `GET`): its raw
+    /// stored bytes (the zstd frame written by [`Self::append`]).
+    pub fn read_object(&self, key: &str) -> io::Result<Vec<u8>> {
+        match self.send("GET", key, Vec::new()) {
+            Ok(r) if (200..300).contains(&r.status) => Ok(r.body),
+            Ok(r) => Err(io::Error::other(format!(
+                "object storage returned {} reading back an object",
+                r.status
+            ))),
+            Err(Attempt::Retryable(e) | Attempt::Fatal(e)) => Err(io::Error::other(e)),
+            Err(Attempt::Ok) => Err(io::Error::other("unreachable read-back outcome")),
+        }
+    }
+
+    /// Sends one SigV4-signed request for `key`. `Err` carries the attempt
+    /// outcome of a request that never produced a response.
+    fn send(&self, method: &str, key: &str, body: Vec<u8>) -> Result<Response, Attempt> {
+        let (url, _, path) = self.cfg.locate(key);
+        let host = signed_host(&url).map_err(Attempt::Fatal)?;
         let payload_hash = hex(&Sha256::digest(&body));
         // Sign with the wall clock at send time, not the batch stamp: a
         // retried request must stay inside S3's 15-minute skew window.
@@ -529,7 +566,7 @@ impl S3Archive {
             headers.push(("x-amz-security-token".into(), t.clone()));
         }
         let auth = sign_v4(
-            "PUT",
+            method,
             &path,
             "",
             &headers,
@@ -539,24 +576,83 @@ impl S3Archive {
             &self.cfg.access_key_id,
             &self.cfg.secret_access_key,
         );
-        let mut req = self
-            .client
-            .put(&url)
-            .timeout(self.timeout)
-            .header(reqwest::header::AUTHORIZATION, auth)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
-            .header("content-encoding", "zstd");
+        let mut req = if method == "PUT" {
+            self.client
+                .put(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+                .header("content-encoding", "zstd")
+                .body(body)
+        } else {
+            self.client.get(&url)
+        }
+        .timeout(self.timeout)
+        .header(reqwest::header::AUTHORIZATION, auth);
         for (k, v) in &headers {
             if k != "host" {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
-        match self.rt.block_on(async move { req.body(body).send().await }) {
-            Ok(resp) => classify_status(resp.status().as_u16()),
+        self.rt
+            .block_on(async move {
+                let resp = req.send().await?;
+                let status = resp.status().as_u16();
+                let etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = resp.bytes().await?.to_vec();
+                Ok::<_, reqwest::Error>(Response { status, etag, body })
+            })
             // Strip the URL from the error: callers log it.
-            Err(e) => Attempt::Retryable(e.without_url().to_string()),
+            .map_err(|e| Attempt::Retryable(e.without_url().to_string()))
+    }
+}
+
+/// The parts of an object-storage response the archive inspects.
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Decides whether a `PUT` is acknowledged from its read-back `GET`: the
+/// `GET` must succeed, its bytes must hash to `sent_sha256` (hex), and when
+/// both the `PUT` and the `GET` carried an `ETag` they must be equal. Anything
+/// else is retryable (a store that is not yet read-after-write consistent, or
+/// a corrupted write, is re-PUT under the same key); a `4xx` other than `404`
+/// is configuration and fatal. Pure, so the acknowledgement rule is
+/// unit-testable without a bucket.
+fn verify_readback(sent_sha256: &str, put_etag: Option<&str>, get: &Response) -> Attempt {
+    match get.status {
+        200..=299 => {}
+        404 => {
+            return Attempt::Retryable(
+                "object storage acknowledged the PUT but the object is not readable yet (404)"
+                    .into(),
+            );
+        }
+        s => {
+            return match classify_status(s) {
+                Attempt::Ok => Attempt::Ok,
+                Attempt::Retryable(e) => Attempt::Retryable(format!("read-back: {e}")),
+                Attempt::Fatal(e) => Attempt::Fatal(format!("read-back: {e}")),
+            };
         }
     }
+    let got = hex(&Sha256::digest(&get.body));
+    if got != sent_sha256 {
+        return Attempt::Retryable(format!(
+            "read-back content mismatch (sent sha256 {sent_sha256}, stored {got})"
+        ));
+    }
+    if let (Some(p), Some(g)) = (put_etag, get.etag.as_deref())
+        && p != g
+    {
+        return Attempt::Retryable(format!("read-back ETag mismatch (PUT {p}, GET {g})"));
+    }
+    Attempt::Ok
 }
 
 fn unix_now_ms() -> u64 {
@@ -725,6 +821,56 @@ mod tests {
         );
     }
 
+    /// The AWS-documented SigV4 example for S3 `PUT Object` with a signed
+    /// payload ("Example: PUT Object", Signature Calculations for the
+    /// Authorization Header: Transferring Payload in a Single Chunk): the
+    /// payload hash, the URI encoding of the key and the signature of the
+    /// write path are all pinned to AWS's published values.
+    #[test]
+    fn sigv4_matches_aws_documented_put_example() {
+        let payload = b"Welcome to Amazon S3.";
+        let payload_hash = hex(&Sha256::digest(payload));
+        assert_eq!(
+            payload_hash,
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        );
+        let uri = format!("/{}", uri_encode("test$file.text", false));
+        assert_eq!(uri, "/test%24file.text");
+        let headers = vec![
+            (
+                "date".to_string(),
+                "Fri, 24 May 2013 00:00:00 GMT".to_string(),
+            ),
+            (
+                "host".to_string(),
+                "examplebucket.s3.amazonaws.com".to_string(),
+            ),
+            ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+            ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
+            (
+                "x-amz-storage-class".to_string(),
+                "REDUCED_REDUNDANCY".to_string(),
+            ),
+        ];
+        let auth = sign_v4(
+            "PUT",
+            &uri,
+            "",
+            &headers,
+            &payload_hash,
+            "20130524T000000Z",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, \
+             Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        );
+    }
+
     #[test]
     fn amz_date_formats_utc() {
         // 2026-11-21T12:34:56Z
@@ -825,9 +971,10 @@ mod tests {
         assert!(a.append(&lines, 0).is_err());
         a.append(&lines, 60_000).unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[1].1, seen[2].1);
-        assert_ne!(seen[0].1, seen[2].1);
+        let puts: Vec<&Captured> = seen.iter().filter(|r| r.0 == "PUT").collect();
+        assert_eq!(puts.len(), 3);
+        assert_eq!(puts[1].1, puts[2].1);
+        assert_ne!(puts[0].1, puts[2].1);
     }
 
     #[test]
@@ -966,15 +1113,26 @@ mod tests {
     /// One captured request: (method, path, headers, body).
     type Captured = (String, String, Vec<(String, String)>, Vec<u8>);
 
-    /// A tiny HTTP/1.1 server answering each request with the next status in
-    /// `statuses` (then 200), capturing every request.
+    /// A tiny in-memory S3: each `PUT` is answered with the next status in
+    /// `statuses` (then 200) and, on a 2xx, stored; a `GET` serves the stored
+    /// object (with the `PUT`'s `ETag`) or 404. Captures every request.
     fn mock_s3(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+        mock_s3_with(statuses, |b| b)
+    }
+
+    /// [`mock_s3`] whose `GET` serves `read(stored)` instead of the stored
+    /// bytes, to model a store that does not hand back what it acknowledged.
+    fn mock_s3_with(
+        statuses: Vec<u16>,
+        read: fn(Vec<u8>) -> Vec<u8>,
+    ) -> (String, Arc<Mutex<Vec<Captured>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = Arc::clone(&seen);
         std::thread::spawn(move || {
             let mut statuses = statuses.into_iter();
+            let mut objects: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1004,12 +1162,25 @@ mod tests {
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
+                let (status, out) = if method == "PUT" {
+                    let status = statuses.next().unwrap_or(200);
+                    if (200..300).contains(&status) {
+                        objects.insert(path.clone(), body.clone());
+                    }
+                    (status, Vec::new())
+                } else {
+                    match objects.get(&path) {
+                        Some(b) => (200, read(b.clone())),
+                        None => (404, Vec::new()),
+                    }
+                };
                 seen2.lock().unwrap().push((method, path, headers, body));
-                let status = statuses.next().unwrap_or(200);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\netag: \"e1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    out.len()
                 );
+                let _ = stream.write_all(&out);
             }
         });
         (format!("http://{addr}"), seen)
@@ -1050,15 +1221,24 @@ mod tests {
         ];
         a.append(&lines, day).unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        // Each object is PUT, then read back before it counts as acknowledged.
+        let methods: Vec<&str> = seen.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(methods, ["PUT", "GET", "PUT", "GET"]);
         let mut all = String::new();
         for (method, path, headers, body) in seen.iter() {
-            assert_eq!(method, "PUT");
+            let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            if method == "GET" {
+                assert!(
+                    h("authorization")
+                        .unwrap()
+                        .starts_with("AWS4-HMAC-SHA256 Credential=AKID/")
+                );
+                continue;
+            }
             assert!(
                 path.starts_with("/bkt/nanobpm-history/date%3D2026-11-21/processDefinitionId%3D"),
                 "{path}"
             );
-            let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
             assert!(
                 h("authorization")
                     .unwrap()
@@ -1083,7 +1263,8 @@ mod tests {
         let mut a = archive(&ep);
         a.append(&[rec(1, "order", 0)], 0).unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
+        let puts = seen.iter().filter(|r| r.0 == "PUT").count();
+        assert_eq!(puts, 3);
         assert!(seen.iter().all(|r| r.1 == seen[0].1));
         assert!(crate::metrics::history_archive_retries_total() >= before + 2);
     }
@@ -1112,6 +1293,79 @@ mod tests {
         let mut a = archive(&ep);
         let lines = vec![rec(1, "a", 0), rec(2, "b", 0)];
         assert!(a.append(&lines, 0).is_err());
+    }
+
+    /// A store that 2xx's the PUT but serves different bytes back must not
+    /// acknowledge the batch (the eviction it would authorise is irreversible).
+    #[test]
+    fn readback_mismatch_is_never_acknowledged() {
+        let (ep, seen) = mock_s3_with(vec![], |mut b| {
+            if let Some(x) = b.first_mut() {
+                *x ^= 0xff;
+            }
+            b
+        });
+        let mut a = archive(&ep);
+        let err = a.append(&[rec(1, "order", 0)], 0).unwrap_err();
+        assert!(
+            err.to_string().contains("read-back content mismatch"),
+            "{err}"
+        );
+        // Retried (same key) up to max_attempts, each PUT followed by a GET.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|r| r.0 == "PUT").count(), 3);
+        assert_eq!(seen.iter().filter(|r| r.0 == "GET").count(), 3);
+        assert!(a.acked.is_empty());
+    }
+
+    fn resp(status: u16, etag: Option<&str>, body: &[u8]) -> Response {
+        Response {
+            status,
+            etag: etag.map(str::to_string),
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn readback_verification_rules() {
+        let sent = hex(&Sha256::digest(b"abc"));
+        assert_eq!(
+            verify_readback(&sent, Some("\"x\""), &resp(200, Some("\"x\""), b"abc")),
+            Attempt::Ok
+        );
+        // No ETag on either side: the content hash alone decides.
+        assert_eq!(
+            verify_readback(&sent, None, &resp(200, None, b"abc")),
+            Attempt::Ok
+        );
+        assert_eq!(
+            verify_readback(&sent, Some("\"x\""), &resp(200, None, b"abc")),
+            Attempt::Ok
+        );
+        assert!(matches!(
+            verify_readback(&sent, Some("\"x\""), &resp(200, Some("\"y\""), b"abc")),
+            Attempt::Retryable(e) if e.contains("ETag mismatch")
+        ));
+        assert!(matches!(
+            verify_readback(&sent, None, &resp(200, None, b"abd")),
+            Attempt::Retryable(e) if e.contains("content mismatch")
+        ));
+        assert!(matches!(
+            verify_readback(&sent, None, &resp(200, None, b"")),
+            Attempt::Retryable(_)
+        ));
+        assert!(matches!(
+            verify_readback(&sent, None, &resp(404, None, b"")),
+            Attempt::Retryable(_)
+        ));
+        assert!(matches!(
+            verify_readback(&sent, None, &resp(503, None, b"")),
+            Attempt::Retryable(_)
+        ));
+        assert!(matches!(
+            verify_readback(&sent, None, &resp(403, None, b"abc")),
+            Attempt::Fatal(_)
+        ));
     }
 
     #[test]
