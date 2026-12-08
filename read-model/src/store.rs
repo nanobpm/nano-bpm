@@ -3232,15 +3232,6 @@ impl ReadStore {
         // it is durable from the first boot of this fix (issue #831).
         if with_archive && path.is_some() {
             store.backfill_terminal_archive();
-            if let Some(archive) = store.archive_path.as_deref()
-                && let Err(e) = establish_correlation_gc_floor(archive)
-            {
-                tracing::warn!(
-                    error = %e,
-                    "failed to establish the archived-correlation GC floor (#2291); \
-                     the GC deletes nothing until it is established"
-                );
-            }
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = drain_archive_retractions(&conn, store.archive_path.as_deref()) {
@@ -3252,13 +3243,33 @@ impl ReadStore {
             }
             // #2147: the write-through queue is TEMP, so a crash between the
             // projection commit and the archive copy drops it; reconcile.
-            if let Some(archive) = store.archive_path.as_deref()
-                && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
+            let reconciled = match store.archive_path.as_deref() {
+                Some(archive) => match copy_correlations_to_archive(&conn, archive, false) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to reconcile correlation history into the durable \
+                             audit archive at open (#2147)"
+                        );
+                        false
+                    }
+                },
+                None => false,
+            };
+            drop(conn);
+            // #2291: the GC floor protects every row already in the archive, so it
+            // is fixed only AFTER reconciliation has copied any legacy main-only
+            // correlation (lost write-through) into it. A failed reconcile leaves
+            // the floor unset (GC deletes nothing) and retries on the next open.
+            if reconciled
+                && let Some(archive) = store.archive_path.as_deref()
+                && let Err(e) = establish_correlation_gc_floor(archive)
             {
                 tracing::warn!(
                     error = %e,
-                    "failed to reconcile correlation history into the durable \
-                     audit archive at open (#2147)"
+                    "failed to establish the archived-correlation GC floor (#2291); \
+                     the GC deletes nothing until it is established"
                 );
             }
         }
@@ -4633,19 +4644,34 @@ impl ReadStore {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             attach_archive(&conn, archive)?;
+            // One transaction per page: autocommit would fsync (synchronous=FULL)
+            // once per key while holding write_lock + conn.
             let result = (|| -> rusqlite::Result<usize> {
-                let mut n = 0usize;
-                for k in &orphans {
-                    n += conn.execute(
-                        "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let r = (|| -> rusqlite::Result<usize> {
+                    let mut n = 0usize;
+                    for k in &orphans {
+                        n += conn.execute(
+                            "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
                          WHERE a.instance_key = ?1 AND NOT EXISTS ( \
                            SELECT 1 FROM main.correlated_message_subscriptions m \
                            WHERE m.message_key = a.message_key \
                              AND m.subscription_key = a.subscription_key)",
-                        params![k],
-                    )?;
+                            params![k],
+                        )?;
+                    }
+                    Ok(n)
+                })();
+                match r {
+                    Ok(n) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(n)
+                    }
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(e)
+                    }
                 }
-                Ok(n)
             })();
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
             deleted = result?;
@@ -17801,6 +17827,37 @@ mod element_instance_tests {
     }
 
     #[test]
+    fn gc_floor_covers_legacy_main_only_rows_reconciled_at_open() {
+        // #2291 review: a legacy row whose write-through was lost lives only in
+        // the main store. Open-time reconciliation copies it into the archive;
+        // the floor must be fixed after that copy so the row is protected.
+        let base = temp_base("2291-legacy-main-only");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_022, 82);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Legacy archive: lost write-through and no floor recorded.
+        let a = rusqlite::Connection::open(&archive).unwrap();
+        a.execute("DELETE FROM correlated_message_subscriptions", [])
+            .unwrap();
+        a.execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        drop(a);
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn gc_keeps_every_row_when_the_floor_is_missing() {
         // #2291 review: fail closed when the floor marker is absent (e.g. it
         // could not be established at open).
@@ -23268,9 +23325,11 @@ mod history_deletion_tests {
                  BEGIN SELECT RAISE(ABORT, 'injected'); END;",
             )
             .unwrap();
+            // Both terminal, cap 1: the prune genuinely targets unarchived 10.
             let events = [
                 Event::ProcessInstanceCompleted { instance_key: 10 },
                 created(30, None),
+                Event::ProcessInstanceCompleted { instance_key: 30 },
             ];
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
             store.prune_terminal_instances(1, 0).unwrap();
@@ -23296,9 +23355,6 @@ mod history_deletion_tests {
 
             // Once the capture succeeds again, eviction re-captures and proceeds.
             a.execute_batch("DROP TRIGGER inject_fail").unwrap();
-            store
-                .export(&[&Event::ProcessInstanceCompleted { instance_key: 30 }])
-                .unwrap();
             store.prune_terminal_instances(1, 0).unwrap();
             assert!(store.process_instance(10).is_none(), "10 not pruned");
             assert!(store.try_process_instance_any(10).unwrap().is_some());
