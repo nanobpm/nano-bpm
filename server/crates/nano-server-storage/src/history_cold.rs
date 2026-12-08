@@ -185,6 +185,12 @@ struct Segment {
     partition: u64,
     /// Batches in manifest (= append) order.
     batches: Vec<Batch>,
+    /// The partition's running maximum archive time at this segment's last
+    /// manifest entry: monotone in append order even across a clock rollback.
+    order_ms: u64,
+    /// Position of this segment's last manifest entry in its partition's
+    /// manifest: append order, which decides duplicate precedence.
+    last_seq: u64,
 }
 
 impl Segment {
@@ -379,6 +385,7 @@ fn load_segments(
         };
         let mut reader = io::BufReader::new(file);
         let mut line_no = 0usize;
+        let mut running_ms = 0u64;
         loop {
             if started.elapsed() >= budget.timeout {
                 coverage.truncated = Some(Truncation::Timeout);
@@ -414,15 +421,17 @@ fn load_segments(
             }
             match parse_manifest_line(&line) {
                 Some((seg, batch)) => {
-                    segments
-                        .entry(seg.clone())
-                        .or_insert_with(|| Segment {
-                            file: seg,
-                            partition,
-                            batches: Vec::new(),
-                        })
-                        .batches
-                        .push(batch);
+                    running_ms = running_ms.max(batch.at_ms);
+                    let s = segments.entry(seg.clone()).or_insert_with(|| Segment {
+                        file: seg,
+                        partition,
+                        batches: Vec::new(),
+                        order_ms: 0,
+                        last_seq: 0,
+                    });
+                    s.batches.push(batch);
+                    s.order_ms = running_ms;
+                    s.last_seq = u64::try_from(line_no).unwrap_or(u64::MAX);
                 }
                 None => coverage.unavailable.push(Unavailable {
                     file: name.clone(),
@@ -433,8 +442,17 @@ fn load_segments(
     }
     let mut out: Vec<Segment> = segments.into_values().collect();
     // Newest first: lists are newest-first, and a re-archived duplicate's
-    // newest copy is the one to show.
-    out.sort_by(|a, b| b.last_ms().cmp(&a.last_ms()).then(b.file.cmp(&a.file)));
+    // newest copy is the one to show. Ordered by each partition's running
+    // archive time, then append order, never by raw `archivedAtMs`: after a
+    // clock rollback a later-appended segment carries older timestamps, yet
+    // holds the newer copy of a key (a key lives in one partition, so within a
+    // partition this is exactly append order).
+    out.sort_by(|a, b| {
+        b.order_ms
+            .cmp(&a.order_ms)
+            .then(a.partition.cmp(&b.partition))
+            .then(b.last_seq.cmp(&a.last_seq))
+    });
     out
 }
 
@@ -569,12 +587,20 @@ fn read_segments(
                     && !torn
                     && let Some(expected) = seg.expected_records()
                 {
+                    // More records than acknowledged is as ambiguous as fewer:
+                    // a member whose manifest append failed shifts every later
+                    // record off its batch, so archive times cannot be trusted.
                     let read = index.saturating_add(report.corrupt);
-                    if read < expected {
+                    if read != expected {
                         coverage.unavailable.push(Unavailable {
                             file: seg.file.clone(),
                             reason: format!(
-                                "short segment: {read} of {expected} acknowledged records present"
+                                "{} segment: {read} records present, {expected} acknowledged",
+                                if read < expected {
+                                    "short"
+                                } else {
+                                    "unacknowledged records in"
+                                }
                             ),
                         });
                     }
@@ -902,6 +928,59 @@ mod tests {
 
     fn state_of(rec: &ArchivedInstance) -> serde_json::Value {
         serde_json::to_value(&rec.tables).unwrap()["process_instances"][0]["state"].clone()
+    }
+
+    /// A clock rollback opens a new segment whose timestamps are older than
+    /// the segment holding the stale copy; append order must still win, for
+    /// the point lookup and the scan alike.
+    #[test]
+    fn after_a_clock_rollback_the_later_appended_copy_wins() {
+        let d = tmp();
+        let day = 86_400_000u64;
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(5, 1)], 1_700_000_000_000 + day)
+            .unwrap();
+        // The clock moved back a day: a new segment, older timestamps, newer copy.
+        a.append(&[record_in_state(5, 2)], 1_700_000_000_000)
+            .unwrap();
+        drop(a);
+        let (found, cov) = find_instance(d.path(), 5, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(state_of(&found.unwrap().0), 2);
+        let mut seen = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+            seen.push(state_of(&rec));
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(seen, vec![serde_json::json!(2)]);
+    }
+
+    /// A gzip member whose manifest append failed leaves the segment holding
+    /// more records than acknowledged; later records' batches are then
+    /// unknown, so the read is reported, not dated from the wrong batch.
+    #[test]
+    fn an_unacknowledged_member_makes_the_segment_ambiguous() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let member = std::fs::read(&seg).unwrap();
+        // The orphan member: durable bytes, no manifest entry.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
+        std::io::Write::write_all(&mut f, &member).unwrap();
+        drop(f);
+        let (_, cov) = find_instance(d.path(), 1, &ColdBudget::default());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(
+            cov.unavailable[0].reason.contains("unacknowledged"),
+            "{cov:?}"
+        );
     }
 
     #[test]

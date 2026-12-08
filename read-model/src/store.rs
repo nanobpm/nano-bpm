@@ -2787,38 +2787,61 @@ impl ArchivedInstance {
     /// decode (a column missing from an older record).
     pub fn process_instance_row(&self) -> Option<ProcessInstanceRow> {
         self.decode_rows("process_instances", PROCESS_INSTANCE_COLS, map_instance)
+            .0
             .into_iter()
             .next()
     }
 
     /// The archived `variables` rows, ordered by name (as
-    /// `ReadStore::instance_variables` returns them).
-    pub fn variable_rows(&self) -> Vec<VariableRow> {
-        let mut rows = self.decode_rows("variables", VARIABLE_COLS, map_variable);
+    /// `ReadStore::instance_variables` returns them). `Err` when any archived
+    /// row does not decode: a detail missing a child row must not pass as
+    /// complete.
+    pub fn variable_rows(&self) -> Result<Vec<VariableRow>, UndecodableRows> {
+        let mut rows = Self::strict(
+            "variables",
+            self.decode_rows("variables", VARIABLE_COLS, map_variable),
+        )?;
         rows.sort_by(|a, b| a.name.cmp(&b.name));
-        rows
+        Ok(rows)
     }
 
-    /// The archived `incidents` rows.
-    pub fn incident_rows(&self) -> Vec<IncidentRow> {
-        self.decode_rows("incidents", INCIDENT_COLS, map_incident)
+    /// The archived `incidents` rows; `Err` when any of them does not decode.
+    pub fn incident_rows(&self) -> Result<Vec<IncidentRow>, UndecodableRows> {
+        Self::strict(
+            "incidents",
+            self.decode_rows("incidents", INCIDENT_COLS, map_incident),
+        )
+    }
+
+    fn strict<T>(
+        table: &'static str,
+        (rows, skipped): (Vec<T>, usize),
+    ) -> Result<Vec<T>, UndecodableRows> {
+        if skipped == 0 {
+            Ok(rows)
+        } else {
+            Err(UndecodableRows { table, skipped })
+        }
     }
 
     /// Decodes the archived rows of `table` with the live store's row mapper:
     /// each row's `cols` are bound as `SELECT ?1, ?2, …` on an in-memory
     /// connection and handed to `map`, which reads by position exactly as it
-    /// does from the live table. Rows that do not decode are skipped.
+    /// does from the live table. Returns the decoded rows and how many rows
+    /// did not decode (a non-array table counts as one).
     fn decode_rows<T>(
         &self,
         table: &str,
         cols: &str,
         map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
-    ) -> Vec<T> {
-        let Some(serde_json::Value::Array(rows)) = self.tables.get(table) else {
-            return Vec::new();
+    ) -> (Vec<T>, usize) {
+        let rows = match self.tables.get(table) {
+            None => return (Vec::new(), 0),
+            Some(serde_json::Value::Array(rows)) => rows,
+            Some(_) => return (Vec::new(), 1),
         };
         let Ok(conn) = Connection::open_in_memory() else {
-            return Vec::new();
+            return (Vec::new(), rows.len());
         };
         let names: Vec<&str> = cols
             .split(',')
@@ -2840,11 +2863,15 @@ impl ArchivedInstance {
                 .join(", ")
         );
         let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
+            return (Vec::new(), rows.len());
         };
         let mut out = Vec::with_capacity(rows.len());
+        let mut skipped = 0usize;
         for row in rows {
-            let Some(obj) = row.as_object() else { continue };
+            let Some(obj) = row.as_object() else {
+                skipped += 1;
+                continue;
+            };
             let mut values = Vec::with_capacity(names.len());
             for name in &names {
                 let v = match obj.get(*name) {
@@ -2868,14 +2895,26 @@ impl ArchivedInstance {
                 }
             }
             if values.len() != names.len() {
+                skipped += 1;
                 continue;
             }
-            if let Ok(r) = stmt.query_row(rusqlite::params_from_iter(values), map) {
-                out.push(r);
+            match stmt.query_row(rusqlite::params_from_iter(values), map) {
+                Ok(r) => out.push(r),
+                Err(_) => skipped += 1,
             }
         }
-        out
+        (out, skipped)
     }
+}
+
+/// Archived child rows of one table that did not decode (#1783).
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecodableRows {
+    /// The archived table.
+    pub table: &'static str,
+    /// How many of its rows did not decode.
+    pub skipped: usize,
 }
 
 /// Evicts every instance listed in the TEMP `_evict` table from every
@@ -14693,12 +14732,12 @@ mod definition_xml_tests {
         assert_eq!(cold.has_incident, live.has_incident);
         assert_eq!(cold.tags, live.tags);
         assert_eq!(cold.business_id, live.business_id);
-        let cold_vars = rec.variable_rows();
+        let cold_vars = rec.variable_rows().unwrap();
         assert_eq!(cold_vars.len(), live_vars.len());
         for (c, l) in cold_vars.iter().zip(&live_vars) {
             assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
         }
-        assert!(rec.incident_rows().is_empty());
+        assert!(rec.incident_rows().unwrap().is_empty());
     }
 
     #[test]
@@ -14706,7 +14745,70 @@ mod definition_xml_tests {
         let rec = super::decode_archive_record(FROZEN_FORMAT_1_RECORD).unwrap();
         // The frozen sample's row lacks most columns: skipped, never panics.
         assert!(rec.process_instance_row().is_none());
-        assert!(rec.variable_rows().is_empty());
+        // Its variable row lacks columns too: reported, never silently dropped.
+        assert_eq!(
+            rec.variable_rows().map(|_| ()),
+            Err(super::UndecodableRows {
+                table: "variables",
+                skipped: 1
+            })
+        );
+    }
+
+    /// #1783: every way a child row can fail to decode — a missing column, a
+    /// column of the wrong JSON type, a NULL the mapper rejects, a non-object
+    /// row, a non-array table — is counted, for variables and incidents alike.
+    #[test]
+    fn every_undecodable_child_row_is_reported() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 11;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let good = super::decode_archive_record(&archived[0]).unwrap();
+        let var = good.tables["variables"][0].clone();
+        let mut null_scope = var.clone();
+        null_scope["scope_key"] = serde_json::Value::Null;
+        let mut missing = var.clone();
+        missing.as_object_mut().unwrap().remove("name");
+        let mut wrong_type = var.clone();
+        wrong_type["name"] = serde_json::json!([1]);
+        for bad in [null_scope, missing, wrong_type, serde_json::json!(5)] {
+            for table in ["variables", "incidents"] {
+                let mut rec = good.clone();
+                rec.tables.insert(
+                    table.to_string(),
+                    serde_json::json!([var.clone(), bad.clone()]),
+                );
+                let err = if table == "variables" {
+                    rec.variable_rows().err().unwrap()
+                } else {
+                    rec.incident_rows().err().unwrap()
+                };
+                assert_eq!(err.table, table);
+                assert!(err.skipped >= 1, "{table}: {bad}");
+            }
+        }
+        let mut rec = good.clone();
+        rec.tables.insert(
+            "incidents".to_string(),
+            serde_json::json!({"not": "an array"}),
+        );
+        assert!(rec.incident_rows().is_err());
     }
 
     #[test]

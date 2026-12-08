@@ -270,8 +270,15 @@ pub(crate) async fn archived_instance_detail(
     };
     let mut instance = InstanceDto::from(&row);
     instance.archived = Some(ArchiveLocationDto::from(&at));
+    let undecodable = |e: nanobpmn_read_model::UndecodableRows| {
+        ArchiveLookupIncomplete(format!(
+            "archived record for instance {key} in {} has {} unreadable {} row(s)",
+            at.segment, e.skipped, e.table
+        ))
+    };
     let variables = rec
         .variable_rows()
+        .map_err(undecodable)?
         .into_iter()
         .map(|v| VariableDto {
             name: v.name,
@@ -281,6 +288,7 @@ pub(crate) async fn archived_instance_detail(
         .collect();
     let incidents = rec
         .incident_rows()
+        .map_err(undecodable)?
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
@@ -321,13 +329,44 @@ fn lookup_verdict<T>(
 }
 
 /// Deferred cold rows (hot-held at scan time) that rejoin the cold side
-/// because the hot side no longer holds them: pruned between the scan and
-/// the hot fetch, they would otherwise be in neither. Pure.
+/// because the hot side no longer holds them. A row pruned after the scan's
+/// check is in the cold scan's deferred set; whether the hot fetch's snapshot
+/// (window *and* total) still counted it is decided from the window alone:
+/// a key inside the window's key range, newer than a window that starts at
+/// the top, or older than a window that reached the end was not in the
+/// snapshot, so it rejoins. Otherwise the fetch may have counted it before the
+/// prune — it is left out and counted as `ambiguous`, so the caller reports
+/// the page as possibly off rather than double-count it. `window` is the hot
+/// rows' keys newest first, from `hot_start`, asked for `requested` rows.
+/// Pure.
 fn rejoin_pruned<T>(
     deferred: Vec<(ProcessInstanceRow, T)>,
     hot_holds: impl Fn(u64) -> bool,
-) -> impl Iterator<Item = (ProcessInstanceRow, T)> {
-    deferred.into_iter().filter(move |(r, _)| !hot_holds(r.key))
+    window: &[u64],
+    hot_start: usize,
+    requested: usize,
+) -> (Vec<(ProcessInstanceRow, T)>, usize) {
+    let at_top = hot_start == 0;
+    let at_end = window.len() < requested;
+    let mut back = Vec::new();
+    let mut ambiguous = 0usize;
+    for (r, t) in deferred {
+        if window.contains(&r.key) || hot_holds(r.key) {
+            continue;
+        }
+        let decided = match (window.first(), window.last()) {
+            (Some(&max), Some(&min)) => {
+                (min <= r.key && r.key <= max) || (r.key > max && at_top) || (r.key < min && at_end)
+            }
+            _ => at_top,
+        };
+        if decided {
+            back.push((r, t));
+        } else {
+            ambiguous += 1;
+        }
+    }
+    (back, ambiguous)
 }
 
 /// One line for a 503 body: why an archive lookup could not decide.
@@ -493,9 +532,23 @@ pub async fn instances_with_archive(
     // Re-check deferred rows after the hot read: one pruned in between is in
     // neither the scan's rows nor `hot_total`, so it rejoins the cold side.
     let store = server.store();
-    cold.extend(rejoin_pruned(deferred, |k| {
-        store.process_instance(k).is_some()
-    }));
+    let window: Vec<u64> = hot.iter().map(|r| r.key).collect();
+    let (back, ambiguous) = rejoin_pruned(
+        deferred,
+        |k| store.process_instance(k).is_some(),
+        &window,
+        hot_start,
+        hot_len,
+    );
+    cold.extend(back);
+    let mut notice = notice;
+    if ambiguous > 0 {
+        notice.complete = false;
+        notice.reason = Some(format!(
+            "{ambiguous} instance(s) moved from the hot store to the archive during this read; \
+             the page and total may be off by that many"
+        ));
+    }
     // Hot wins: a captured hot row may have been evicted (and archived) before
     // the cold scan checked hot membership.
     let hot_keys: std::collections::BTreeSet<u64> = hot.iter().map(|r| r.key).collect();
@@ -615,11 +668,38 @@ mod tests {
             (row(1, ProcessInstanceState::Completed, false), ()),
             (row(2, ProcessInstanceState::Completed, false), ()),
         ];
-        // Key 1 was pruned after the scan; key 2 is still hot.
-        let back: Vec<u64> = rejoin_pruned(deferred, |k| k == 2)
-            .map(|(r, _)| r.key)
-            .collect();
+        // Key 1 was pruned after the scan; key 2 is still hot. The window
+        // reached the end of the hot side, so 1 was not in its snapshot.
+        let (back, ambiguous) = rejoin_pruned(deferred, |k| k == 2, &[5, 3], 0, 10);
+        let back: Vec<u64> = back.into_iter().map(|(r, _)| r.key).collect();
         assert_eq!(back, vec![1]);
+        assert_eq!(ambiguous, 0);
+    }
+
+    /// The reviewer's case: hot [9,8,7,6,5], page offset 3 limit 1, deferred
+    /// key 9 pruned after the fetch. 9 sits before the window, so the fetch's
+    /// total may have counted it: it must not rejoin (which would shift the
+    /// page and inflate the total) — it is reported instead.
+    #[test]
+    fn a_row_pruned_outside_the_window_is_ambiguous_not_double_counted() {
+        let deferred = vec![(row(9, ProcessInstanceState::Completed, false), ())];
+        let (back, ambiguous) = rejoin_pruned(deferred, |_| false, &[7, 6], 2, 2);
+        assert!(back.is_empty());
+        assert_eq!(ambiguous, 1);
+        // Older than a full window: also undecidable.
+        let deferred = vec![(row(1, ProcessInstanceState::Completed, false), ())];
+        let (back, ambiguous) = rejoin_pruned(deferred, |_| false, &[7, 6], 0, 2);
+        assert!(back.is_empty());
+        assert_eq!(ambiguous, 1);
+        // Inside the window's key range but absent: decided, rejoins.
+        let deferred = vec![(row(7, ProcessInstanceState::Completed, false), ())];
+        let (back, ambiguous) = rejoin_pruned(deferred, |_| false, &[8, 6], 2, 2);
+        assert_eq!(back.len(), 1);
+        assert_eq!(ambiguous, 0);
+        // Empty window past the start: undecidable; at the start: decided.
+        let d = || vec![(row(4, ProcessInstanceState::Completed, false), ())];
+        assert_eq!(rejoin_pruned(d(), |_| false, &[], 3, 2).1, 1);
+        assert_eq!(rejoin_pruned(d(), |_| false, &[], 0, 2).0.len(), 1);
     }
 
     #[test]
