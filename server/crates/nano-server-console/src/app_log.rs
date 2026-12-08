@@ -300,14 +300,21 @@ impl Writer {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            // Plain write (not `append`): on Windows an append handle lacks
+            // the write-data right `set_len` needs, so tail repair and
+            // partial-write rollback would fail. Writes stay at the end
+            // because this writer is the path's only writer (per-path lock)
+            // and every truncation re-seeks to the new end.
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)
-                .append(true)
+                .write(true)
+                .truncate(false)
                 .open(&self.path)?;
             // A crash mid-append can leave a partial last record; cut it so
             // the next record starts on a line of its own.
             self.size = truncate_partial_tail(&mut f)?;
+            f.seek(SeekFrom::Start(self.size))?;
             self.file = Some(f);
         }
         match self.file.as_mut() {
@@ -373,7 +380,7 @@ impl Writer {
 }
 
 /// A file a record can be appended to and cut back to a length.
-trait RecordFile: Write {
+trait RecordFile: Write + Seek {
     fn truncate_to(&self, len: u64) -> std::io::Result<()>;
 }
 
@@ -390,7 +397,10 @@ fn append_record<F: RecordFile>(f: &mut F, bytes: &[u8], before: u64) -> std::io
     match f.write_all(bytes) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = f.truncate_to(before);
+            if f.truncate_to(before).is_ok() {
+                // Without `append`, the cursor must follow the cut end.
+                let _ = f.seek(SeekFrom::Start(before));
+            }
             Err(e)
         }
     }
@@ -653,6 +663,12 @@ mod tests {
         }
     }
 
+    impl Seek for HalfThenFail<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
     impl RecordFile for HalfThenFail<'_> {
         fn truncate_to(&self, len: u64) -> std::io::Result<()> {
             self.0.set_len(len)
@@ -674,6 +690,20 @@ mod tests {
         w.file = None;
         w.write(b"{\"a\":2}\n").unwrap();
         assert_eq!(lines(&path), vec![r#"{"a":1}"#, r#"{"a":2}"#]);
+        // The handle stays open after a rollback (no `append` mode): the
+        // cursor must follow the cut end so the next record is not written
+        // past a zero-filled gap.
+        let before = w.size;
+        {
+            let f = w.file.as_mut().unwrap();
+            let mut failing = HalfThenFail(f);
+            assert!(append_record(&mut failing, b"{\"lost\":2}\n", before).is_err());
+        }
+        w.write(b"{\"a\":3}\n").unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_vec()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

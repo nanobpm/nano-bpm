@@ -8405,6 +8405,40 @@ impl ProjectSupervisor {
             .clone()
     }
 
+    /// Looks up (or creates) the entry and marks it `Starting`, all under the
+    /// map lock. [`forget`] decides eviction under the same lock, so an entry
+    /// can never be evicted between lookup and activation (which would let a
+    /// same-name run start a second entry beside this one). `None` when the
+    /// project is already starting or running.
+    async fn claim_start(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        let mut phase = inner.phase.lock().await;
+        if matches!(*phase, Phase::Starting | Phase::Running) {
+            return None;
+        }
+        *phase = Phase::Starting;
+        drop(phase);
+        Some(inner)
+    }
+
+    /// Like [`claim_start`] for a compile: sets `compiling` under the map
+    /// lock. `None` when a compile is already in progress.
+    async fn claim_compile(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        if inner.compiling.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(inner)
+    }
+
     /// Drops a stopped project's supervisor entry and closes its on-disk log
     /// sink (bounded), so deleting or renaming projects never accumulates
     /// writer threads or open files. A later run under the same name starts a
@@ -8799,11 +8833,9 @@ impl ProjectSupervisor {
             );
         };
 
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let _ = ensure_project_sdk(name);
         // Boot hook: refresh the generated domain types from the live schema so
         // workers type against the current DB (ADR 0029 §4.1/§6). Best-effort and
@@ -9006,11 +9038,9 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found — install it and retry", argv[0]))?;
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let base_url = Self::base_url(cfg);
         Self::auto_deploy_resources(cfg, &dir, &base_url, &inner).await;
@@ -9280,10 +9310,9 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found", argv[0]))?;
-        let inner = self.entry(name).await;
-        if inner.compiling.swap(true, Ordering::Relaxed) {
+        let Some(inner) = self.claim_compile(name).await else {
             return Err("a compile is already in progress".into());
-        }
+        };
         inner
             .push_log("sys", format!("compiling: {}", argv.join(" ")))
             .await;
@@ -17275,6 +17304,19 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert_eq!(sink.dropped(), before + 1, "writer thread has exited");
         let text = std::fs::read_to_string(&path).expect("log");
         assert_eq!(text.lines().count(), 1, "queued line drained on close");
+
+        // #962 review: activation is claimed under the map lock, so a claimed
+        // entry is never evicted and same-name claims see the same entry.
+        let started = sup.claim_start("q").await.expect("claim start");
+        assert!(!sup.forget("q").await, "a claimed start is never evicted");
+        assert!(sup.claim_start("q").await.is_none(), "no second start");
+        *started.phase.lock().await = Phase::Stopped;
+        let compiling = sup.claim_compile("q").await.expect("claim compile");
+        assert!(Arc::ptr_eq(&compiling, &started));
+        assert!(!sup.forget("q").await, "a claimed compile is never evicted");
+        assert!(sup.claim_compile("q").await.is_none(), "no second compile");
+        compiling.compiling.store(false, Ordering::Relaxed);
+        assert!(sup.forget("q").await);
 
         // A later run under the same name gets a fresh entry with a fresh sink.
         let fresh = sup.entry("p").await;
