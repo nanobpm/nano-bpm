@@ -96,6 +96,13 @@ describe("analysisCoverage", () => {
     assert.deepEqual(c.missing, ["CodeQL|actions"]);
   });
 
+  it("requires a category an older ancestor had, even when the nearest analysed ancestor lacks it", () => {
+    const analyses = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(OLDER, "rust", 5)];
+    const c = analysisCoverage(analyses, SHA, HISTORY);
+    assert.equal(c.complete, false);
+    assert.deepEqual(c.missing, ["CodeQL|rust"]);
+  });
+
   it("is complete once all categories have analysed sha", () => {
     const analyses = [analysis(SHA, "actions", 31), analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 9)];
     assert.equal(analysisCoverage(analyses, SHA, HISTORY).complete, true);

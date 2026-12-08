@@ -17,7 +17,7 @@ import { parse } from 'yaml';
 import { NON_RELEASE_PUBLISHERS, jobsOf, publishes, readWorkflow, workflowFiles } from './lib-publish-jobs.mjs';
 
 export const GATE_WORKFLOW = './.github/workflows/security-gate.yml';
-const STATUS_FN = /\b(cancelled|always|failure|success)\s*\(/;
+const STATUS_FN = /\b(cancelled|always|failure|success)\s*\(/i; // Actions function names are case-insensitive
 
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 

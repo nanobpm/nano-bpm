@@ -65,6 +65,10 @@ test('direct and transitive needs both satisfy the rule', () => {
 test('a status-function `if:` must require the gate result explicitly', () => {
   assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', '${{ !cancelled() }}'))).length, 1);
   assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', '${{ always() }}'))).length, 1);
+  // Actions function names are case-insensitive.
+  for (const fn of ['!CANCELLED()', 'Always()', 'FAILURE()', 'Success()']) {
+    assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', `\${{ ${fn} }}`))).length, 1, fn);
+  }
   assert.deepEqual(
     violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', "${{ !cancelled() && needs.security-gate.result == 'success' }}"))),
     [],

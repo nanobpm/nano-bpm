@@ -149,8 +149,8 @@ const CLOCK_SKEW_MS = 60 * 60_000;
 
 /**
  * Decides whether code scanning has analysed `sha` with every tool/category
- * that analysed the baseline: the nearest of `ancestors` (SHAs of sha's
- * history, newest first) with any analysis. Ancestry, not timing, picks it, so a newer
+ * that analysed any of `ancestors` (SHAs of sha's history, newest first) in
+ * the window. The baseline is the nearest ancestor with any analysis. Ancestry, not timing, picks it, so a newer
  * commit whose scan happened to finish first cannot stand in for it. With no
  * analysed ancestor, every category seen is required (fails closed).
  * `analyses` comes from GET /code-scanning/analyses?ref=... (any order).
@@ -180,8 +180,12 @@ export function analysisCoverage(analyses, sha, ancestors) {
     if (a.error) failures.set(k, a.error);
     else present.add(k);
   }
+  // Every category that analysed any ancestor is required, not only the
+  // nearest analysed one: a partially analysed baseline (say JavaScript only)
+  // must not drop a category (Rust) an older ancestor proves is scanned.
+  const history = new Set(ancestors.filter((c) => c !== sha));
   const expected = new Set(
-    (baselineSha ? analyses.filter((a) => a.commit_sha === baselineSha) : analyses).map(analysisKey),
+    (baselineSha ? analyses.filter((a) => history.has(a.commit_sha)) : analyses).map(analysisKey),
   );
   for (const k of [...present, ...failures.keys()]) expected.add(k);
   const missing = [...expected].filter((k) => !present.has(k));
