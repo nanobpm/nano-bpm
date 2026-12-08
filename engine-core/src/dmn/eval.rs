@@ -692,6 +692,8 @@ fn unary_test_matches(
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
     let t = entry.trim();
+    // Trimmed whitespace is scanned but never lexed: charge it (#2608).
+    charge_unlexed(entry.len().saturating_sub(t.len()))?;
     // An empty entry or `-` is irrelevant: it always matches.
     if t.is_empty() || t == "-" {
         return Ok(true);
@@ -699,6 +701,8 @@ fn unary_test_matches(
 
     // `not( … )` negates a positive unary-test list.
     if let Some(inner) = strip_not(t) {
+        // The `not(` … `)` wrapper is scanned but never lexed (#2608).
+        charge_unlexed(t.len().saturating_sub(inner.len()))?;
         return Ok(!positive_list_matches(inner, input, ctx)?);
     }
 
@@ -720,17 +724,29 @@ fn positive_list_matches(
     // actually tested are lexed (and so charged). When an earlier fragment
     // matches, charge the skipped tail to the shared source budget, so the
     // split work is accounted cumulatively without double-charging (#2608).
+    let fragments = split_top_level_commas(list);
+    // The split trims each fragment and drops the commas: those bytes are
+    // scanned and copied but never lexed, so charge them up front (#2608).
+    let mut kept: usize = 0;
+    for test in &fragments {
+        kept = kept.saturating_add(test.len());
+    }
+    charge_unlexed(list.len().saturating_sub(kept))?;
     let mut tested: usize = 0;
-    for test in split_top_level_commas(list) {
-        tested = tested.saturating_add(test.len()).saturating_add(1);
-        if subtest_matches(&test, input, ctx)? {
-            let skipped = list.len().saturating_sub(tested);
-            crate::feel::charge_shared_source(u64::try_from(skipped).unwrap_or(u64::MAX))
-                .map_err(|e| e.0)?;
+    for test in &fragments {
+        tested = tested.saturating_add(test.len());
+        if subtest_matches(test, input, ctx)? {
+            charge_unlexed(kept.saturating_sub(tested))?;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Charges `n` source bytes that were scanned or copied but will never be
+/// lexed (and so are not charged by the lexer) to the shared source budget.
+fn charge_unlexed(n: usize) -> Result<(), String> {
+    crate::feel::charge_shared_source(u64::try_from(n).unwrap_or(u64::MAX)).map_err(|e| e.0)
 }
 
 fn subtest_matches(
@@ -752,6 +768,8 @@ fn subtest_matches(
     // Comparison endpoints: `< e`, `<= e`, `> e`, `>= e`.
     for op in ["<=", ">=", "<", ">"] {
         if let Some(rest) = t.strip_prefix(op) {
+            // Whitespace trimmed off the endpoint is never lexed (#2608).
+            charge_unlexed(rest.len().saturating_sub(rest.trim().len()))?;
             let expr = format!("{INPUT_VAR} {op} ({})", rest.trim());
             return eval_bool_with_input(&expr, input, ctx);
         }
@@ -761,6 +779,9 @@ fn subtest_matches(
     if let Some((lo, lo_inc, hi, hi_inc)) = parse_interval(t) {
         let lo_op = if lo_inc { ">=" } else { ">" };
         let hi_op = if hi_inc { "<=" } else { "<" };
+        // Only the endpoints are lexed; the brackets, `..` and the trimmed
+        // whitespace are scanned but never lexed (#2608).
+        charge_unlexed(t.len().saturating_sub(lo.len().saturating_add(hi.len())))?;
         let expr = format!("{INPUT_VAR} {lo_op} ({lo}) and {INPUT_VAR} {hi_op} ({hi})");
         return eval_bool_with_input(&expr, input, ctx);
     }

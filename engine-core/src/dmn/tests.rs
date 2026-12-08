@@ -708,3 +708,30 @@ fn skipped_split_tails_are_charged_cumulatively() {
         failure.message
     );
 }
+
+/// #2608: whitespace trimmed off an entry or its fragments is scanned and
+/// copied but never lexed, so it must still be charged to the shared source
+/// budget — on both the matching and the non-matching path.
+#[test]
+fn trimmed_whitespace_is_charged_cumulatively() {
+    let pad = " ".repeat(1_100_000);
+    for (label, entry) in [
+        ("outer match", format!("{pad}10{pad}")),
+        ("fragment no-match", format!("11,{pad}12{pad}")),
+        ("not wrapper", format!("not({pad}11{pad})")),
+        ("comparison", format!("&lt;{pad}5")),
+        ("interval", format!("[{pad}11..12{pad}]")),
+    ] {
+        let rules: String = (0..10).map(|_| rule(&entry, "1")).collect();
+        let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{label}: trimmed whitespace must be charged"));
+        assert!(
+            failure.message.contains("source bytes"),
+            "{label}: {}",
+            failure.message
+        );
+    }
+}
