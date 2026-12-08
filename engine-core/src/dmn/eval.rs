@@ -867,8 +867,9 @@ fn eval_bool_with_input(
 
 /// Builds the context [`eval_bool_with_input`] evaluates against.
 ///
-/// Under the #2608 shared budget only the variables `expr` actually
-/// references are copied (an unused large variable is never cloned once per
+/// Under the #2608 shared budget only the variables `expr` mentions
+/// anywhere (conservatively, ignoring local bindings, so an outer name a
+/// subscript reads numerically is never dropped) are copied (an unused large variable is never cloned once per
 /// rule), and every copy made — those variables and the input — is charged
 /// to the shared step budget before it is made. Older stamps keep the
 /// previous whole-context copy.
@@ -883,7 +884,7 @@ fn input_context(
         return Ok(c);
     }
     let mut c = BTreeMap::new();
-    for name in feel::free_variables(expr) {
+    for name in feel::referenced_variables(expr) {
         if name == INPUT_VAR {
             continue;
         }
@@ -1051,6 +1052,21 @@ mod value_nodes_capped_tests {
             crate::feel::charge_shared_source(crate::feel::MAX_EVAL_ELEMENTS - len).unwrap();
             eval_bool_with_input(&expr, &Value::Int(1), &ctx)
         });
+        assert_eq!(r, Ok(true));
+    }
+
+    /// #2608 review: a bare variable subscript (`orders[item]`) reads the
+    /// outer `item` as a numeric index, so the copied context must keep every
+    /// referenced name — a binding-aware "free variables" walk would drop it
+    /// and turn the index into a filter.
+    #[test]
+    fn input_context_keeps_outer_names_used_as_subscripts() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("orders".to_string(), Value::List(vec![Value::Int(5)]));
+        ctx.insert("item".to_string(), Value::Int(1));
+        let expr = format!("{INPUT_VAR} > orders[item]");
+        let r =
+            crate::feel::with_shared_budget(|| eval_bool_with_input(&expr, &Value::Int(10), &ctx));
         assert_eq!(r, Ok(true));
     }
 
