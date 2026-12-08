@@ -1090,3 +1090,40 @@ fn number_empty_decimal_separator_does_not_expand_uncharged() {
         assert_eq!(ctx.budget.elements(), MAX_EVAL_ELEMENTS - 1_500);
     });
 }
+
+#[test]
+fn number_decimal_only_replacement_is_charged() {
+    // #2604: with an empty grouping separator only the decimal replacement
+    // runs, so these cases guard its copy and scan charges independently of
+    // the grouping replacement.
+    use super::value::FeelVal;
+    let big = format!("1;{}", "0".repeat(5_000));
+    let args = || {
+        vec![
+            FeelVal::Str(big.clone()),
+            FeelVal::Str(String::new()),
+            FeelVal::Str(";".into()),
+        ]
+    };
+    // The decimal copy (s.len() elements) must trip the element budget.
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 1_000)
+            .unwrap();
+        let err = super::builtins::call("number", args(), ctx).unwrap_err();
+        assert!(err.0.contains("allocated elements"), "{}", err.0);
+    });
+    // Enough steps for the parse scan alone (s.len()), but not for the
+    // extra replacement scan on top of it.
+    with_ctx(|ctx| {
+        ctx.budget
+            .work(MAX_EVAL_STEPS as usize - (big.len() + big.len() / 2))
+            .unwrap();
+        let err = super::builtins::call("number", args(), ctx).unwrap_err();
+        assert!(err.0.contains("steps"), "{}", err.0);
+    });
+    with_ctx(|ctx| {
+        let v = super::builtins::call("number", args(), ctx).unwrap();
+        assert_eq!(v, FeelVal::num(1.0));
+    });
+}
