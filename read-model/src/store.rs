@@ -3152,20 +3152,13 @@ fn prune_oldest_terminal_gated(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
         terminal_state_predicate("state")
     );
-    let mut recaptured = true;
-    if terminal_archive.is_some() {
-        let candidates: Vec<Key> = {
-            let mut stmt = conn.prepare(&select)?;
-            let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-            rows.map(|r| r.map(|k| k as Key))
-                .collect::<rusqlite::Result<Vec<Key>>>()?
-        };
-        // Serialize the SQLite archive copy with every other writer.
-        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        recaptured = rearchive_eviction_candidates(conn, terminal_archive, &candidates);
-    }
+    // #2291: the terminal-archive re-capture runs under the SAME write-lock
+    // critical section as the eviction that relies on it, so no exporter write
+    // (e.g. `VariablesUpdated` on a terminal instance) can land between the
+    // re-capture and the delete and leave the archive stale.
     let Some(hook) = archive else {
         let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
         let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -3200,6 +3193,9 @@ fn prune_oldest_terminal_gated(
     // consumers dedupe); a key updated during archive I/O is kept for the next
     // sweep, which archives its new state — never a delete of unarchived data.
     let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
+    let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
+    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -3221,6 +3217,33 @@ fn prune_oldest_terminal_gated(
     let summary = evict_marked_instances(&tx)?;
     tx.commit()?;
     Ok(summary)
+}
+
+/// Re-captures the current `select` eviction candidates into the terminal
+/// archive (#2291). The caller MUST hold the shard write lock and keep holding
+/// it through the gated eviction, so the archive copy is current at delete
+/// time. Returns `true` when no archive is configured.
+#[cfg(feature = "native")]
+fn recapture_candidates(
+    conn: &Connection,
+    terminal_archive: Option<&Path>,
+    select: &str,
+    batch: usize,
+) -> rusqlite::Result<bool> {
+    if terminal_archive.is_none() {
+        return Ok(true);
+    }
+    let candidates: Vec<Key> = {
+        let mut stmt = conn.prepare(select)?;
+        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
+        rows.map(|r| r.map(|k| k as Key))
+            .collect::<rusqlite::Result<Vec<Key>>>()?
+    };
+    Ok(rearchive_eviction_candidates(
+        conn,
+        terminal_archive,
+        &candidates,
+    ))
 }
 
 /// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
@@ -23680,6 +23703,57 @@ mod history_deletion_tests {
             )
             .unwrap();
             assert!(store.process_instance(10).is_some(), "pruner evicted 10");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: an update projected onto a terminal instance while the
+    /// pruner's lock-free phase 1 runs must reach the terminal archive — the
+    /// re-capture runs inside the delete-phase write lock, after any archive
+    /// hook I/O, so the archive is current when eviction is decided.
+    #[test]
+    fn recapture_runs_after_interleaved_update_under_delete_lock() {
+        let dir = history_del_dir("evict-interleaved-update");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            let events = [
+                created(10, None),
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                // An exporter write interleaved with phase-1 archive I/O.
+                let upd = Event::VariablesUpdated {
+                    instance_key: 10,
+                    variables: std::collections::BTreeMap::from([(
+                        "late".to_string(),
+                        Value::Int(7),
+                    )]),
+                };
+                store.export(&[&upd]).unwrap();
+                Ok(())
+            };
+            super::prune_oldest_terminal_gated(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+                Some(&archive),
+            )
+            .unwrap();
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM variables WHERE instance_key = 10 AND name = 'late'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "archive missed the interleaved update");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
