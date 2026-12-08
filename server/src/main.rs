@@ -6980,11 +6980,17 @@ fn build_server(
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
-        redeliver_boot_tail(
+        let boot_delta = redeliver_boot_tail(
             pid,
             boot_tails.remove(&pid).unwrap_or_default(),
             sink.as_ref(),
         );
+        // The recovered tail's genuine creates/terminals are now tracked by the
+        // sink, so the in-flight gauge must count them too — otherwise a later
+        // terminal for a recovered instance subtracts unrelated new work.
+        if boot_delta != 0 {
+            inflight_saturating_add_signed(&server.inflight, boot_delta);
+        }
         spawn_exporter(
             pid,
             rx,
@@ -7069,10 +7075,16 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 
 /// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
 /// projection `sink` BEFORE the exporter thread starts, so it precedes every
-/// new batch in log order. Boot-fatal on failure, like catch-up itself.
-fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) {
+/// new batch in log order. Returns the export's net in-flight delta, which the
+/// caller must apply to the gauge. Boot-fatal on failure, like catch-up itself.
+///
+/// `build_server` runs inside `#[tokio::main]`, and the HTTP transport hands
+/// batches over with `blocking_send`, which panics in an async context. The
+/// export therefore runs on a plain OS thread that is joined before returning,
+/// keeping the ordering barrier ahead of `spawn_exporter`.
+fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> i64 {
     if tail.is_empty() {
-        return;
+        return 0;
     }
     tracing::info!(
         partition = pid,
@@ -7080,8 +7092,76 @@ fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) {
         "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
     );
     let refs: Vec<&Event> = tail.iter().collect();
-    if let Err(e) = sink.export(&refs) {
-        panic!("failed to redeliver the boot tail of read-model shard {pid}: {e}");
+    let joined = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(format!("boot-redeliver-{pid}"))
+            .spawn_scoped(scope, || sink.export(&refs))
+            .map(|handle| handle.join())
+    });
+    match joined {
+        Ok(Ok(Ok(outcome))) => outcome.inflight_delta,
+        Ok(Ok(Err(e))) => {
+            panic!("failed to redeliver the boot tail of read-model shard {pid}: {e}")
+        }
+        Ok(Err(_)) => panic!("boot-tail redelivery thread for read-model shard {pid} panicked"),
+        Err(e) => panic!("failed to spawn the boot-tail redelivery thread for shard {pid}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod boot_redelivery_tests {
+    use super::*;
+
+    /// A sink that, like the HTTP transport's `blocking_send`, panics when
+    /// called from inside a Tokio runtime context, and reports a fixed delta.
+    struct BlockingSink {
+        delta: i64,
+    }
+
+    impl ProjectionSink for BlockingSink {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "boot redelivery ran inside an async context"
+            );
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: self.delta,
+            })
+        }
+    }
+
+    fn tail() -> Vec<Event> {
+        vec![Event::ProcessInstanceCompleted { instance_key: 1 }]
+    }
+
+    /// #2634 review: boot redelivery must not run a blocking sink on the
+    /// async startup thread (`#[tokio::main]`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boot_redelivery_runs_off_the_async_context() {
+        assert_eq!(
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }),
+            1
+        );
+    }
+
+    /// #2634 review: the boot export's in-flight delta is returned so the
+    /// gauge accounts for a recovered still-active instance; its later
+    /// terminal then nets the gauge back to the new work only.
+    #[test]
+    fn boot_redelivery_delta_is_applied_to_inflight() {
+        let gauge = AtomicUsize::new(0);
+        inflight_saturating_add_signed(
+            &gauge,
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }),
+        );
+        inflight_saturating_add_signed(&gauge, 1); // unrelated new create
+        inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }),
+            0
+        );
     }
 }
 
