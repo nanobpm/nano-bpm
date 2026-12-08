@@ -789,6 +789,29 @@ pub fn retained_key_ranges(dir: &Path) -> Option<Vec<(u64, u64)>> {
     Some(ranges)
 }
 
+/// Sorts and merges inclusive `(lo, hi)` ranges into disjoint ascending
+/// ranges, so membership is a binary search rather than a scan of every
+/// manifest batch (#1783). Inverted ranges (`lo > hi`) hold nothing and are
+/// dropped.
+fn coalesce_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(lo, hi)| lo <= hi);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Whether `k` falls in one of the disjoint ascending `ranges`.
+fn range_contains(ranges: &[(u64, u64)], k: u64) -> bool {
+    let i = ranges.partition_point(|&(lo, _)| lo <= k);
+    i > 0 && ranges.get(i - 1).is_some_and(|&(_, hi)| k <= hi)
+}
+
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the archive's retention: drops every tombstone whose key no retained
 /// segment under `dir` can hold. Returns how many were dropped; `Ok(0)` and
@@ -803,7 +826,8 @@ pub fn sweep_instance_history_tombstones(
     let Some(ranges) = retained_key_ranges(dir) else {
         return Ok(0);
     };
-    let retained = |k: u64| ranges.iter().any(|&(lo, hi)| lo <= k && k <= hi);
+    let ranges = coalesce_ranges(ranges);
+    let retained = |k: u64| range_contains(&ranges, k);
     let mut dropped = 0usize;
     for (_, shard) in model.shards() {
         dropped =
@@ -816,6 +840,27 @@ pub fn sweep_instance_history_tombstones(
 mod tests {
     use super::*;
     use crate::history_archive::DirArchive;
+
+    /// Coalesced lookup agrees with the naive any-range scan it replaced.
+    #[test]
+    fn coalesced_range_lookup_matches_linear_scan() {
+        let raw = vec![
+            (10, 20),
+            (5, 12),
+            (30, 30),
+            (22, 25),
+            (21, 21),
+            (40, 35),
+            (u64::MAX - 1, u64::MAX),
+        ];
+        let merged = coalesce_ranges(raw.clone());
+        assert_eq!(merged, vec![(5, 25), (30, 30), (u64::MAX - 1, u64::MAX)]);
+        let naive = |k: u64| raw.iter().any(|&(lo, hi)| lo <= k && k <= hi);
+        for k in (0..60).chain([u64::MAX - 2, u64::MAX - 1, u64::MAX]) {
+            assert_eq!(range_contains(&merged, k), naive(k), "key {k}");
+        }
+        assert!(!range_contains(&[], 7));
+    }
 
     fn record(key: u64) -> String {
         serde_json::json!({

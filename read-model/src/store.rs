@@ -1337,6 +1337,10 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
 
 /// Every instance-history deletion tombstone on `conn` (#1783), read so a
 /// schema rebuild can carry them over.
+/// Tombstones deleted per lock acquisition by
+/// [`ReadStore::prune_instance_history_tombstones`] (#1783).
+const TOMBSTONE_PRUNE_BATCH: usize = 512;
+
 fn instance_history_tombstones(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut stmt = conn.prepare("SELECT key, deleted_at_ms FROM deleted_process_instances")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -4508,17 +4512,35 @@ impl ReadStore {
         min_age_ms: u64,
         retained: impl Fn(Key) -> bool,
     ) -> rusqlite::Result<usize> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cutoff = now_ms().saturating_sub(min_age_ms);
-        let keys = instance_history_tombstones(&conn)?;
-        let mut dropped = 0usize;
+        // Snapshot the tombstones, then decide retention with the shard's
+        // connection released: `retained` may be arbitrarily costly and must
+        // not block projection or instance reads (#1783).
+        let keys = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            instance_history_tombstones(&conn)?
+        };
+        let mut doomed = Vec::new();
         for (key, at) in keys {
             if u64::try_from(at).is_ok_and(|at| at <= cutoff) && !retained(key as Key) {
-                dropped += conn.execute(
-                    "DELETE FROM deleted_process_instances WHERE key = ?1",
-                    params![key],
+                doomed.push(key);
+            }
+        }
+        // Delete in bounded batches, re-taking the lock per batch. The age
+        // guard is re-checked in SQL so a tombstone re-written meanwhile
+        // survives.
+        let cutoff_sql = i64::try_from(cutoff).unwrap_or(i64::MAX);
+        let mut dropped = 0usize;
+        for chunk in doomed.chunks(TOMBSTONE_PRUNE_BATCH) {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            for key in chunk {
+                dropped += tx.execute(
+                    "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",
+                    params![key, cutoff_sql],
                 )?;
             }
+            tx.commit()?;
         }
         Ok(dropped)
     }
