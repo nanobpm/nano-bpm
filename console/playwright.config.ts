@@ -115,8 +115,11 @@ export default defineConfig({
   webServer: [
     {
       // Bind explicitly: vite's default `localhost` can resolve to ::1, which left
-      // Playwright polling 127.0.0.1 until it timed out.
-      command: `npm run dev -- --port ${PORT} --strictPort --host 127.0.0.1`,
+      // Playwright polling 127.0.0.1 until it timed out. `--bypass-lock`: since
+      // Vite 8 a dev server refuses to start while another one runs for the same
+      // project (its `vite:command-lock`), but this suite deliberately runs two
+      // (studio + observe), and a developer's own `npm run dev` may be up too.
+      command: `npm run dev -- --port ${PORT} --strictPort --host 127.0.0.1 --bypass-lock`,
       url: STUDIO_URL,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
@@ -127,7 +130,8 @@ export default defineConfig({
       // separate process is the only way to serve the operator build alongside
       // the studio one. Gated on WITH_OBSERVE (see above) so a desktop-only run
       // needn't start it or hold OBSERVE_PORT.
-      command: `npm run dev -- --port ${OBSERVE_PORT} --strictPort --host 127.0.0.1`,
+      // `--bypass-lock`: see the studio server above.
+      command: `npm run dev -- --port ${OBSERVE_PORT} --strictPort --host 127.0.0.1 --bypass-lock`,
       url: OBSERVE_URL,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
