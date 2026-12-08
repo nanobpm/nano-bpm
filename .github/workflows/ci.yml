@@ -75,7 +75,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       site: ${{ steps.filter.outputs.site }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
@@ -121,6 +121,9 @@ jobs:
               # (`file:` dep; typechecked, tested and formatted by the console job).
               - 'process-explorer/**'
               - 'spec-console/**'
+              # `gen:api` preloads this hook, so a hook-only change must rerun
+              # the API regeneration + generated-client drift check.
+              - 'scripts/ts6-api-hook.mjs'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
@@ -318,6 +321,40 @@ jobs:
             echo '::error file=server/crates/nano-server-console/src/lib.rs::server/crates/nano-server-console/src/landing.html is missing but server/crates/nano-server-console/src/lib.rs still include_str!("landing.html").'
             exit 1
           fi
+  # Intermittent-test age gate (#2531): reports every open `intermittent-test`
+  # issue older than 3 days, except the issues this PR closes (so the fix can
+  # always merge). REPORT-ONLY by default: overdue issues become warning
+  # annotations and the job summary, and the job passes. It blocks only when
+  # the repo variable INTERMITTENT_GATE_ENFORCE is `true` (see AGENTS.md for
+  # the enable steps). Never change-gated. Not run on push to main: main
+  # itself is not the place to block; PRs and the merge queue are.
+  intermittent-tests-gate:
+    name: intermittent-tests (age gate)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts/intermittent-tests.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Report intermittent-test issues older than 3 days (blocks only if enforced)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref || github.event.merge_group.head_ref }}
+          ENFORCE: ${{ vars.INTERMITTENT_GATE_ENFORCE }}
+        run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3 --enforce "$ENFORCE"
+
   fmt:
     name: rustfmt (pinned nightly)
     # linker: rustfmt only — never compiles or links Rust.
@@ -328,7 +365,7 @@ jobs:
     needs: changes
     if: &code_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Keep this version in lockstep with FMT_TOOLCHAIN in the Makefile. The
       # canonical style uses unstable rustfmt options, so a specific nightly is
       # pinned; bump it deliberately in a single style commit.
@@ -370,7 +407,7 @@ jobs:
     # wires it fail-open (a cache-backend outage degrades to an uncached build,
     # #1325) and sets CARGO_INCREMENTAL=0, which a compiler cache requires.
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -435,7 +472,7 @@ jobs:
         profile: [debug, release]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
@@ -476,7 +513,7 @@ jobs:
         run: |
           echo "::error::determinism cell result: ${{ needs.determinism-cell.result }}"
           exit 1
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -512,7 +549,7 @@ jobs:
     # console consumes the `engine-wasm-pkg` artifact this job builds (#1871).
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' || needs.changes.outputs.docs == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -823,6 +860,12 @@ jobs:
         # committed artifact is stale (mirrors the console `src/gen` drift guard).
         run: npm ci && npm run check
         working-directory: engine-wasm/readmodel-types
+      - name: TypeScript toolchain stays on one compiler major (#2458)
+        # Every npm package on TypeScript 7 (lockfile required); packages needing
+        # the JS compiler API via @typescript/typescript6 keep `tsc` on 7 (runs
+        # after npm ci above, so the linked readmodel-types tsc is checked too);
+        # @types/node tracks engines.node; ts6-api-hook redirects `typescript`.
+        run: node --test scripts/typescript-toolchain.test.mjs
       - name: Show manifest
         run: cat dist/engine-wasm-ffi/manifest.json
       - name: Upload dist artifact
@@ -839,7 +882,7 @@ jobs:
     needs: changes
     if: *code_gate
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -886,7 +929,7 @@ jobs:
       run:
         working-directory: clients/nano-bernd
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -917,7 +960,7 @@ jobs:
       run:
         working-directory: clients/engine-testkit
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -939,7 +982,7 @@ jobs:
       run:
         working-directory: clients/nano-bernd-jvm
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -1004,7 +1047,7 @@ jobs:
       run:
         working-directory: clients/ai-assert
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -1030,7 +1073,7 @@ jobs:
       run:
         working-directory: spec-app
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # test:unit runs `node --test` importing the `.ts` source directly, so
@@ -1057,12 +1100,17 @@ jobs:
     name: schemas (nanobpm.io publish build)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # website/build.mjs imports the .ts moddle descriptor directly, so it
           # needs a Node with TypeScript type-stripping on by default (>= 23.6).
           node-version: '24'
+      - name: Dependabot covers every lockfile and action directory (#2686)
+        # A lockfile Dependabot does not watch goes stale with open advisories
+        # and nobody notices; new lockfiles must be added to dependabot.yml.
+        # Runs in this unconditional job so website-only PRs are checked too.
+        run: node --test scripts/dependabot-coverage.test.mjs
       - name: Build publish site and test install copy controls
         # Near-zero-dep build (only markdown-it, for /nano-coder/docs/): fails if any tracked file still references the legacy
         # schema domain, or if a published $id/uri no longer resolves to
@@ -1103,22 +1151,31 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Every demo scenario runs to completion (#2689)
+        # site-build installed website/demo's deps; this drives each scripted
+        # scenario headless on the real wasm engine, so a script that no longer
+        # matches its BPMN fails here instead of stalling on the live page.
+        run: npm test
+        working-directory: website/demo
+      - name: TypeScript toolchain guard (#2458)
+        # Website-only dependency bumps skip engine-wasm-ffi-dist; run the guard here too.
+        run: node --test scripts/typescript-toolchain.test.mjs
 
   website-snippet:
     name: website snippet (typecheck)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Typecheck landing snippets against the published @nanobpm packages
         # The landing page (website/build.mjs) renders regions of
-        # website/snippets/*.ts VERBATIM: nage-review.ts and publish-video.ts (the
+        # website/snippets/*.ts VERBATIM: nage-review.ts, ship-sequence.ts and publish-video.ts (the
         # Nano Agent Graph Engine example flows, also compiled to the demo's BPMN)
         # and hero-pr-review.ts (the Nano server's defineFlow). This
         # job compiles them against the published @nanobpm/nano-agent-graph-engine
@@ -1141,7 +1198,7 @@ jobs:
       run:
         working-directory: dap-adapter
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -1171,7 +1228,7 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.formal == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -1404,7 +1461,7 @@ jobs:
       group: ${{ vars.RUN_CAMUNDA_PARITY == 'true' && 'parity-runtime-camunda' || format('parity-runtime-{0}', github.run_id) }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -1466,7 +1523,7 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.paritycoverage == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -1528,7 +1585,7 @@ jobs:
       # publish-processos-binaries.yml + processos/Cargo.toml).
       DUCKDB_DOWNLOAD_LIB: '1'
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -1594,7 +1651,7 @@ jobs:
     needs: changes
     if: *code_gate
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -1691,7 +1748,7 @@ jobs:
     needs: changes
     if: *code_gate
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -1794,7 +1851,7 @@ jobs:
     needs: [changes, server-build]
     if: *code_gate
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -1898,7 +1955,7 @@ jobs:
     # or cancelled `changes` still runs it (and it fails, members skipped).
     if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts
       - name: All server jobs succeeded (fail closed, scripts/ci-needs-gate.mjs)
@@ -1922,7 +1979,7 @@ jobs:
       run:
         working-directory: console
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # `npm test` runs `node --test` over the `.ts` unit tests directly, so
@@ -1997,7 +2054,7 @@ jobs:
       run:
         working-directory: console
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -2054,7 +2111,7 @@ jobs:
     # otherwise, matching the other change-gated checks.
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # `node --experimental-strip-types --test` imports the `.ts` sources
@@ -2076,6 +2133,16 @@ jobs:
         # surface — no second TypeScript/@types/node pin to drift.
         working-directory: console
         run: npm ci
+      - name: Linked tsc is TypeScript 7 (#2458)
+        # @typescript/typescript6 hoists a 6.x tsc bin; assert npm linked 7.
+        working-directory: .
+        run: node --test scripts/typescript-toolchain.test.mjs
+      - name: Production console build (#2458)
+        # PR jobs otherwise only run `npm run dev`; build for real so a bundling
+        # failure (e.g. the browser TypeScript compiler import used for type
+        # acquisition) is caught on the PR, not at release.
+        working-directory: console
+        run: npm run build
       - name: Typecheck + unit-test the server console TS (ADR 0040)
         # server/crates/nano-server-console/src/*.ts is the JS half of the console
         # gateway — the fuse composition algebra (`resolveShapes`), the typed

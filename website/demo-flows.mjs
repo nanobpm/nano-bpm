@@ -20,6 +20,18 @@ export const DEMO_FLOWS = [
       "clean. When the fix agent can't decide on its own, it escalates to you, and your answer goes back into the loop.",
   },
   {
+    id: "ship",
+    label: "Ship across repos",
+    snippet: "ship-sequence.ts",
+    caption: "Fix two components, wait for both to publish, integrate, then run the perf test on GCP.",
+    summary:
+      "An agent planned this release, and the engine runs it. Two agents fix two issues in two components, in parallel; " +
+      "each opens a PR, gets it through review and merges it. Each branch then waits, durably, for its package to " +
+      "publish: for minutes or over a weekend, surviving restarts. Only when <em>both</em> have shipped does a third agent " +
+      "integrate them into the app. When that release is out, a script runs the performance regression test on GCP. " +
+      "A regression goes to you, and your guidance goes back to the integration agent for another round.",
+  },
+  {
     id: "publish-video",
     label: "Publish a video",
     snippet: "publish-video.ts",

@@ -90,9 +90,21 @@ pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
         peak: 0,
         depth_exceeded: false,
     };
-    let node = parser.parse_bp(0)?;
+    // A depth-limit failure is a budget failure: mark the shared DMN budget
+    // (if any) so a caller that falls back on ordinary errors propagates it
+    // instead of swallowing it (#2608).
+    let node = match parser.parse_bp(0) {
+        Ok(node) => node,
+        Err(e) => {
+            if parser.depth_exceeded {
+                super::eval::mark_shared_exhausted();
+            }
+            return Err(e);
+        }
+    };
     parser.expect_end()?;
     if height_exceeds(&node, MAX_NESTING_DEPTH) {
+        super::eval::mark_shared_exhausted();
         return Err(FeelError(format!(
             "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
         )));

@@ -136,6 +136,11 @@ impl FeelVal {
         // Legacy entries (written before every member had the bound) keep
         // the previous release's result (#2390).
         if super::env::bounded() && v.depth_exceeds(crate::model::MAX_STORED_VALUE_DEPTH) {
+            // Under the #2608 stamp a depth failure is a budget failure:
+            // terminal, never folded into a caller's Null fallback.
+            if super::env::shared_eval_budget() {
+                super::eval::mark_shared_exhausted();
+            }
             return Err(super::FeelError(format!(
                 "result nesting exceeds the maximum stored depth of {}",
                 crate::model::MAX_STORED_VALUE_DEPTH

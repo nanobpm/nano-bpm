@@ -909,7 +909,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
         FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
         FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -990,6 +990,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // the previous release's limits on a peer without them.
             if item.stored_value_bounds && !required.contains(&FEATURE_STORED_VALUE_BOUNDS) {
                 required.push(FEATURE_STORED_VALUE_BOUNDS);
+            }
+            // #2608: an entry marked for the shared DMN evaluation budget
+            // would apply with v0.18.0's limits on a peer without it.
+            if item.stored_value_bounds_v2 && !required.contains(&FEATURE_STORED_VALUE_BOUNDS_V2) {
+                required.push(FEATURE_STORED_VALUE_BOUNDS_V2);
             }
             // #2277: a peer without it ignores the start-admission stamp and
             // would start the instances every other replica withholds.
@@ -1228,6 +1233,40 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #2608: an entry marked for the shared DMN evaluation budget never
+    /// ships to a peer without `stored-value-bounds-v2` (a v0.18.0 peer would
+    /// apply it with v1 limits and diverge); a v1-only entry requires only v1.
+    #[test]
+    fn a_bounds_v2_marked_entry_requires_stored_value_bounds_v2() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        };
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |v2| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.stored_value_bounds = true;
+            item.stored_value_bounds_v2 = v2;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2]
+        );
+        assert_eq!(
+            required_features_for(&req(false)),
+            vec![FEATURE_STORED_VALUE_BOUNDS]
+        );
+    }
+
     /// #2277: an entry stamped with the disk-pressure start admission never
     /// ships to a peer that would ignore the stamp and start the instances
     /// every other replica withholds; an unstamped entry requires nothing.
@@ -1276,6 +1315,7 @@ mod codec_tests {
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
                     stored_value_bounds: false,
+                    stored_value_bounds_v2: false,
                     start_admission_shed: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
@@ -1820,6 +1860,7 @@ mod codec_tests {
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
                         stored_value_bounds: false,
+                        stored_value_bounds_v2: false,
                         start_admission_shed: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,

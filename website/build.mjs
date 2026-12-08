@@ -545,6 +545,39 @@ ${nageInstallTabs()}
 ${flowExamples()}
 </section>
 
+<section class="band backbone" id="agentic-delivery">
+  <div class="wrap">
+    <p class="eyebrow">Agentic software delivery</p>
+    <h2>Your agents plan the work.<br><span class="grad">Nano makes sure it ships.</span></h2>
+    <p class="raad-sub">Agents are good at one task. Real delivery is a sequence: <em>fix these two
+    issues in these components; once both have merged and published, integrate them into the app;
+    when that ships, run the performance regression test on GCP.</em> That plan outlives any chat
+    session. So the agent writes it as a flow, and the engine holds it: across repos, machines and
+    days, waiting on merges and releases, and calling you when it's stuck.
+    (<a href="#tab-ex-ship">See that exact plan above</a>, as code and running.)</p>
+    <div class="caps">
+      <article><h3>Plans, not prompts</h3><p>The order of work, what runs in parallel and what waits
+      for what is a graph the engine executes. It isn't instructions an agent has to remember.</p></article>
+      <article><h3>Waits on the real world</h3><p>A step waits for a PR to merge or a package to
+      publish, for minutes or over a weekend. Restarts don't lose it.</p></article>
+      <article><h3>People in the loop</h3><p>A failed check, a regression or a judgement call
+      becomes a task for a person. The answer goes back into the plan.</p></article>
+      <article><h3>Watch it run</h3><p>Every plan is a BPMN diagram. See where each piece of work
+      is, what it's waiting on, and what every agent did.</p></article>
+    </div>
+    <p class="raad-sub"><b>Nano ships itself this way.</b> Nano's own milestones run as delivery
+    graphs on <a href="https://github.com/nanobpm/nano-workforce">Nano Workforce</a>: agents
+    implement issues across our repos, adversarial reviewers converge each PR, and the release
+    graph publishes the server, the WebAssembly engine and their downstream packages in order.
+    Nano Workforce is open source. It adds PR review loops, time limits and escalations on top of the
+    Nano server.</p>
+    <div class="cta spaced">
+      <a class="btn primary" href="https://github.com/nanobpm/nano-workforce">Nano Workforce on GitHub →</a>
+      <a class="btn ghost" href="/demo/?scenario=ship">Watch the plan run →</a>
+    </div>
+  </div>
+</section>
+
 <section class="how wrap">
   <h2>Right where you work.</h2>
   <p class="how-sub">No new app to learn. The engine shows up inside Claude Code, Claude Desktop and OpenCode.</p>
@@ -616,7 +649,7 @@ ${flowExamples()}
     the plugin, so start here when one laptop isn't enough.</p>
     <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
     TLS connections the Nano server makes or serves itself (cluster peers, the Raft uplink,
-    outbound HTTPS) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
+    outbound HTTPS, and worker traffic once you turn on native TLS for the public port) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
     with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
     classical-only peer still connects with a classical key exchange; set
     <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback.
@@ -684,6 +717,22 @@ ${videosSectionHtml(loadVideos(join(here, "data", "videos.json")))}
       });
     });
   });
+  // A link to a tab (#tab-ex-ship) selects it, then scrolls it into view.
+  function openHashTab() {
+    var id = location.hash.slice(1);
+    var tab = id && document.getElementById(id);
+    if (tab && tab.getAttribute("role") === "tab") { tab.click(); tab.scrollIntoView({ block: "center" }); }
+  }
+  window.addEventListener("hashchange", openHashTab);
+  // Following the same tab link twice leaves the hash unchanged, so no
+  // hashchange fires; handle every in-page tab-link click directly.
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest('a[href^="#"]');
+    if (!a || a.getAttribute("href").slice(1) !== location.hash.slice(1)) return;
+    e.preventDefault();
+    openHashTab();
+  });
+  openHashTab();
 })();
 </script>
 ${installCopyScript()}`;
@@ -1934,7 +1983,7 @@ function homePage(title, body) {
   /* Flow examples: a tab per example, then what it does, then code / live run. */
   /* "See it in action": a card per example flow, then what it does, then code / running model. */
   .examples-title { font-size: 1.5rem; margin: 3rem 0 1.2rem; text-align: center; }
-  .example-cards { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); max-width: 52rem; margin: 0 auto 2rem; }
+  .example-cards { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); max-width: 58rem; margin: 0 auto 2rem; }
   .example-card {
     display: flex; flex-direction: column; gap: .8rem; padding: 1rem; text-align: left; cursor: pointer;
     font: inherit; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);

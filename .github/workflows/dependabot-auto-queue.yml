@@ -83,7 +83,7 @@ jobs:
       group: dependabot-auto-queue-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           sparse-checkout: |
@@ -111,10 +111,18 @@ jobs:
             # skip on UNKNOWN would leave a green PR unqueued: poll (bounded).
             for attempt in 1 2 3 4 5 6; do
               gh pr view "$pr" -R "$REPO" \
-                --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments > pr.json
-              [ "$(jq -r .mergeable pr.json)" != "UNKNOWN" ] && break
+                --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup > view.json
+              [ "$(jq -r .mergeable view.json)" != "UNKNOWN" ] && break
               sleep 10
             done
+            # Comments come from the REST API, not `gh pr view`: the latter
+            # reports an App author as the bare slug, which decide() does not
+            # trust, so the per-SHA marker never matched and each green
+            # completion posted another queue comment (#2686). REST reports
+            # the App as `<slug>[bot]`.
+            gh api --paginate "repos/$REPO/issues/$pr/comments" \
+              --jq '.[] | {author: {login: .user.login}, body}' > comments.jsonl
+            jq --slurpfile c comments.jsonl '.comments = $c' view.json > pr.json
             decision=$(node scripts/dependabot-auto-queue.mjs pr.json)
             echo "PR #$pr: $decision"
             if [ "$decision" = "queue" ]; then
