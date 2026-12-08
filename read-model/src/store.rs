@@ -1665,11 +1665,19 @@ fn copy_terminal_to_archive(
     let result = conn
         .execute_batch("SAVEPOINT terminal_copy")
         .and_then(|()| {
-            let r = copy_terminal_rows(conn, keys);
-            match r {
-                Ok(()) => conn.execute_batch("RELEASE terminal_copy"),
+            // A failed outermost RELEASE (e.g. a commit-time I/O error) can
+            // leave the transaction open, so route it through the same
+            // rollback as a failed copy: the connection must never be left
+            // mid-transaction (DETACH and later exports would then fail).
+            match copy_terminal_rows(conn, keys)
+                .and_then(|()| conn.execute_batch("RELEASE terminal_copy"))
+            {
+                Ok(()) => Ok(()),
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK TO terminal_copy; RELEASE terminal_copy");
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
                     Err(e)
                 }
             }
@@ -23596,6 +23604,58 @@ mod history_deletion_tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// #2291 review: a failed outermost `RELEASE` (here a deferred foreign-key
+    /// violation, which SQLite reports at RELEASE and leaves the transaction
+    /// open) must still roll back, detach, and leave the connection usable.
+    #[test]
+    fn failed_release_rolls_back_and_detaches() {
+        let dir = history_del_dir("release-fail");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            store.export(&[&created(10, None)]).unwrap();
+            let conn = store.prune_connection().unwrap().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TEMP TABLE _terminal_copy(key INTEGER PRIMARY KEY);
+                 CREATE TABLE temp._fk_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE temp._fk_child(id INTEGER
+                   REFERENCES _fk_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER _fk_inject AFTER INSERT ON _terminal_copy
+                   BEGIN INSERT INTO _fk_child VALUES (NEW.key); END;",
+            )
+            .unwrap();
+            assert!(super::copy_terminal_to_archive(&conn, &archive, &[10]).is_err());
+            assert!(
+                conn.is_autocommit(),
+                "transaction left open after RELEASE failure"
+            );
+            let attached: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_database_list WHERE name = 'terminal_archive'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attached, 0, "archive left attached");
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "failed RELEASE left an archived row");
+            // The connection recovers: a normal capture succeeds afterwards.
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TRIGGER temp._fk_inject;")
+                .unwrap();
+            super::copy_terminal_to_archive(&conn, &archive, &[10]).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1948 review: batch deletion's candidate set must include instances
