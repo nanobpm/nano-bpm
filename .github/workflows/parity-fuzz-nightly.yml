@@ -83,6 +83,12 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Checkout v7 persists its auth header in an included file under
+          # RUNNER_TEMP that `git config --unset-all ...extraheader` cannot
+          # clear; without this, reproducer pushes would use GITHUB_TOKEN
+          # instead of the App token and would not trigger CI.
+          persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
