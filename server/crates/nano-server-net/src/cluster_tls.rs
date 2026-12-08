@@ -862,8 +862,8 @@ fn issue_slot(
 ) -> Result<LeafSlot, ClusterTlsError> {
     let leaf = cluster_ca::auto_leaf(issuer, node_label, now)
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-    let leaf_spki =
-        cluster_ca::cert_spki_der(&leaf.cert).map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    let leaf_spki = cluster_ca::cert_spki_der(&leaf.cert)
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
     if ca_spkis.contains(&leaf_spki) {
         return Err(ClusterTlsError::Policy(
             "refusing to sign handshakes with a CA key".into(),
@@ -978,7 +978,9 @@ impl RotatingIdentity {
                     Ok(fresh) => {
                         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
                         self.cap_rotations.fetch_add(1, Ordering::SeqCst);
-                        link_stats().leaf_cap_rotations.fetch_add(1, Ordering::Relaxed);
+                        link_stats()
+                            .leaf_cap_rotations
+                            .fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(
                             "cluster TLS: leaf key reached its signature cap; issued a fresh leaf"
                         );
@@ -2214,7 +2216,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let rogue = ca("rogue");
             let (c, k) = leaf(dir.path(), "rogue", &rogue);
-            let derived = crate::cluster_ca::derive_ca(b"shared-secret", crate::cluster_ca::SigAlg::MlDsa65).unwrap();
+            let derived =
+                crate::cluster_ca::derive_ca(b"shared-secret", crate::cluster_ca::SigAlg::MlDsa65)
+                    .unwrap();
             let ca_path = dir.path().join("derived.pem");
             std::fs::write(&ca_path, derived.cert_pem()).unwrap();
             let intruder = client_config(&ClusterTlsPaths {
@@ -2548,7 +2552,11 @@ mod pq_signing_tests {
                 None => seen.push((der, 1)),
             }
         }
-        assert!(seen.iter().all(|(_, n)| *n <= 2), "{:?}", seen.iter().map(|s| s.1).collect::<Vec<_>>());
+        assert!(
+            seen.iter().all(|(_, n)| *n <= 2),
+            "{:?}",
+            seen.iter().map(|s| s.1).collect::<Vec<_>>()
+        );
         assert_eq!(seen.len(), 4);
         assert_eq!(auto.signature_cap_rotations(), 3);
     }

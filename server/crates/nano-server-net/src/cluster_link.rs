@@ -99,10 +99,7 @@ pub fn record_link(
         key_exchange = %sec.key_exchange,
         "cluster TLS link established"
     );
-    let mut links = link_stats()
-        .links
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut links = link_stats().links.lock().unwrap_or_else(|e| e.into_inner());
     let n = links.entry((direction, sec.clone())).or_insert(0);
     *n = n.saturating_add(1);
     sec
@@ -265,10 +262,10 @@ impl Admission {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            extra.push(
-                item.parse::<IpAddr>()
-                    .map_err(|_| format!("{ALLOWED_SOURCES_ENV}: `{item}` is not an IP address"))?,
-            );
+            extra
+                .push(item.parse::<IpAddr>().map_err(|_| {
+                    format!("{ALLOWED_SOURCES_ENV}: `{item}` is not an IP address")
+                })?);
         }
         let (rate, burst) = match lookup(HANDSHAKE_RATE_ENV).filter(|v| !v.trim().is_empty()) {
             None => (DEFAULT_HANDSHAKE_RATE, DEFAULT_HANDSHAKE_BURST),
@@ -294,7 +291,9 @@ impl Admission {
         if let Some(peers) = &self.peers
             && !peers.contains(source).await
         {
-            link_stats().refused_non_peer.fetch_add(1, Ordering::Relaxed);
+            link_stats()
+                .refused_non_peer
+                .fetch_add(1, Ordering::Relaxed);
             let first = {
                 let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
                 warned.len() < MAX_WARNED_SOURCES && warned.insert(source)
@@ -329,7 +328,8 @@ impl Admission {
             });
         }
         let (tokens, at) = buckets.get(&source).copied().unwrap_or((full, now));
-        let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+        let elapsed =
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
         let (admit, after) = kernel::admit_handshake(tokens, elapsed, self.rate, self.burst);
         buckets.insert(source, (after, now));
         admit
@@ -428,10 +428,7 @@ mod tests {
             Err(Refusal::NonPeer)
         );
         assert_eq!(gate.admit("10.9.9.9".parse().unwrap()).await, Ok(()));
-        assert_eq!(
-            gate.admit("::ffff:10.9.9.9".parse().unwrap()).await,
-            Ok(())
-        );
+        assert_eq!(gate.admit("::ffff:10.9.9.9".parse().unwrap()).await, Ok(()));
         assert_eq!(gate.admit("192.0.2.7".parse().unwrap()).await, Ok(()));
     }
 
@@ -452,7 +449,12 @@ mod tests {
     fn env_configuration() {
         let peers = vec!["http://10.0.0.1:8080".to_string()];
         let none = |_: &str| None;
-        assert!(Admission::from_lookup(&peers, none).unwrap().peers.is_some());
+        assert!(
+            Admission::from_lookup(&peers, none)
+                .unwrap()
+                .peers
+                .is_some()
+        );
         let off = |n: &str| (n == PEER_FILTER_ENV).then(|| "off".to_string());
         assert!(Admission::from_lookup(&peers, off).unwrap().peers.is_none());
         assert!(Admission::from_lookup(&[], none).unwrap().peers.is_none());

@@ -217,8 +217,8 @@ impl Issuer {
         params.use_authority_key_identifier_extension = true;
         params.not_before = not_before;
         params.not_after = not_after;
-        let key = KeyPair::generate_for(rcgen_alg(leaf_alg))
-            .map_err(|e| err("generate leaf key", e))?;
+        let key =
+            KeyPair::generate_for(rcgen_alg(leaf_alg)).map_err(|e| err("generate leaf key", e))?;
         // Structural guard (#2454): a handshake key is never the CA key.
         if key.subject_public_key_info() == self.spki {
             return Err(CaError(
@@ -723,12 +723,20 @@ mod tests {
             let a = derive_ca(b"cluster-secret-one", alg).unwrap();
             let b = derive_ca(b"cluster-secret-one", alg).unwrap();
             let c = derive_ca(b"cluster-secret-two", alg).unwrap();
-            assert_eq!(a.spki_der(), b.spki_der(), "{alg:?}: same secret, same CA key");
+            assert_eq!(
+                a.spki_der(),
+                b.spki_der(),
+                "{alg:?}: same secret, same CA key"
+            );
             // The CA certificate's subject and key are identical; its bytes
             // may not be: ML-DSA signing is hedged (randomized), so the
             // self-signature differs per derivation. Trust anchors are subject
             // plus key, so every node still trusts every other node's leaves.
-            assert_ne!(a.spki_der(), c.spki_der(), "{alg:?}: other secret, other CA");
+            assert_ne!(
+                a.spki_der(),
+                c.spki_der(),
+                "{alg:?}: other secret, other CA"
+            );
             assert_eq!(cert_sig_alg(&a.cert_der()).unwrap(), Some(alg));
         }
         // The two algorithms' CAs are distinct (domain-separated labels).
@@ -843,7 +851,11 @@ mod tests {
         assert!(printed.contains("NANOBPMN_CLUSTER_TLS_KEY="), "{printed}");
         assert!(printed.contains("NANOBPMN_CLUSTER_TLS_CA="), "{printed}");
         let leaf = CertificateDer::from_pem_file(out.join("node-a.pem")).unwrap();
-        assert_eq!(cert_sig_alg(&leaf).unwrap(), Some(SigAlg::MlDsa65), "ML-DSA by default");
+        assert_eq!(
+            cert_sig_alg(&leaf).unwrap(),
+            Some(SigAlg::MlDsa65),
+            "ML-DSA by default"
+        );
         let ca_der = CertificateDer::from_pem_file(ca_dir.join("ca.pem")).unwrap();
         assert_eq!(cert_sig_alg(&ca_der).unwrap(), Some(SigAlg::MlDsa65));
         let (_, na) = cert_validity(&leaf).unwrap();
@@ -881,7 +893,10 @@ mod tests {
         run_cli(&init, now).unwrap();
         let ca_der = CertificateDer::from_pem_file(ca.join("ca.pem")).unwrap();
         assert_eq!(cert_curve(&ca_der).unwrap(), KeyCurve::P384);
-        for (alg, want) in [("ecdsa-p384", SigAlg::EcdsaP384), ("mldsa65", SigAlg::MlDsa65)] {
+        for (alg, want) in [
+            ("ecdsa-p384", SigAlg::EcdsaP384),
+            ("mldsa65", SigAlg::MlDsa65),
+        ] {
             let out = dir.path().join(alg);
             let mut args = issue_args(&ca, &out);
             args.extend(["--alg".to_string(), alg.to_string()]);

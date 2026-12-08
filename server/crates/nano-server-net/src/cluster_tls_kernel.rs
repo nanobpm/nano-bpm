@@ -590,7 +590,10 @@ mod kani_proofs {
         let (t, e, r, b): (u64, u64, u64, u64) = kani::any();
         let (admit, after) = admit_handshake(t, e, r, b);
         assert!(after <= b.saturating_mul(1000));
-        if t.saturating_add(e.saturating_mul(r)).min(b.saturating_mul(1000)) < 1000 {
+        if t.saturating_add(e.saturating_mul(r))
+            .min(b.saturating_mul(1000))
+            < 1000
+        {
             assert!(!admit);
         }
         kani::cover!(admit);

@@ -196,8 +196,11 @@ async fn auto_mode_mutual_handshake_is_ml_dsa_65_end_to_end() {
     let a = AutoTls::from_secret(b"pq-secret", "0").unwrap();
     let b = AutoTls::from_secret(b"pq-secret", "1").unwrap();
     assert_eq!(a.alg(), SigAlg::MlDsa65, "default signature algorithm");
-    let (addr, mut listener) =
-        cluster_listener(a.server_config(PqMode::Prefer).unwrap(), Admission::default()).await;
+    let (addr, mut listener) = cluster_listener(
+        a.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
     let (dialled, accepted) = tokio::join!(
         dial(addr, b.client_config(PqMode::Prefer).unwrap()),
         accept_echo(&mut listener)
@@ -325,7 +328,10 @@ async fn files_mode_loads_rcgen_ml_dsa_material() {
         accept_echo(&mut listener)
     );
     let mut tls = dialled.expect("files-mode ML-DSA peers link");
-    assert_eq!(cluster_link::describe(tls.get_ref().1).peer_signature, "ML_DSA_65");
+    assert_eq!(
+        cluster_link::describe(tls.get_ref().1).peer_signature,
+        "ML_DSA_65"
+    );
     assert_eq!(accepted.peer_signature, "ML_DSA_65");
     let mut b = [0u8; 1];
     tls.write_all(b"y").await.unwrap();
@@ -453,8 +459,11 @@ async fn the_ca_key_never_signs_handshakes() {
     for alg in cluster_ca::ALL_SIG_ALGS {
         let n = node(b"pq-secret", "0", alg, 1);
         let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
-        let (addr, mut listener) =
-            cluster_listener(n.server_config(PqMode::Prefer).unwrap(), Admission::default()).await;
+        let (addr, mut listener) = cluster_listener(
+            n.server_config(PqMode::Prefer).unwrap(),
+            Admission::default(),
+        )
+        .await;
         for _ in 0..3 {
             let leaf_spki = cluster_ca::cert_spki_der(&n.current_leaf()).unwrap();
             assert!(!n.trusted_ca_spkis().contains(&leaf_spki), "{alg:?}");
