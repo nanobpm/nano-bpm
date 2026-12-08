@@ -17,6 +17,18 @@ impl Engine {
         Self::with_partition(0)
     }
 
+    /// Creates an empty engine with an unbounded per-command fan-out
+    /// (#2578), for in-process drivers that apply commands directly and run
+    /// no tick loop to drain `ContinueFanout` continuations (the wasm
+    /// `TestEngine`, the processos simulators and replay harness). With the
+    /// default bounded cap such a driver would silently stop a fan-out after
+    /// its first chunk.
+    pub fn new_unbounded_fanout() -> Self {
+        let mut engine = Self::new();
+        engine.set_fanout_cap(usize::MAX);
+        engine
+    }
+
     /// Creates an empty engine that mints keys in partition `partition_id`'s
     /// namespace. Every key it produces carries `partition_id` in its high bits
     /// (see [`crate::compose_key`]), so keys are globally unique across a set of

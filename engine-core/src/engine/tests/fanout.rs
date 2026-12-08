@@ -766,3 +766,12 @@ fn signal_broadcast_watermark_ignores_non_matching_subscriptions() {
     assert_eq!(hot.len(), 1);
     assert_eq!(hot, run(false), "watermark must not depend on residency");
 }
+
+/// In-process drivers with no tick loop (wasm `TestEngine`, processos
+/// simulators/replay) must never chunk a fan-out (#2578 review).
+#[test]
+fn unbounded_fanout_engine_never_chunks() {
+    let engine = Engine::new_unbounded_fanout();
+    assert_eq!(engine.fanout_cap, usize::MAX);
+    assert_ne!(Engine::new().fanout_cap, usize::MAX);
+}

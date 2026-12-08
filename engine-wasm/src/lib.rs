@@ -160,9 +160,7 @@ struct LogEntry {
 /// `ContinueFanout` chunks, so it applies every fan-out (a signal broadcast,
 /// an instance cancel) whole in one command, as the pre-#2578 engine did.
 fn simulator_engine() -> Engine {
-    let mut engine = Engine::new();
-    engine.set_fanout_cap(usize::MAX);
-    engine
+    Engine::new_unbounded_fanout()
 }
 
 #[wasm_bindgen]
