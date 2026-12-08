@@ -37,7 +37,11 @@ const lock = (dir) => {
   return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
 };
 
-const tsPackages = packages.filter(({ pkg }) => deps(pkg).typescript);
+// A package is a TypeScript package if it depends on `typescript` OR any script
+// invokes `tsc`: deleting the direct pin must fail the guard, not drop the
+// package from it (and leave `tsc` resolving a transitive or global compiler).
+const invokesTsc = (pkg) => Object.values(pkg.scripts ?? {}).some((s) => /(^|[\s;&|(])tsc(\s|$)/.test(s));
+const tsPackages = packages.filter(({ pkg }) => deps(pkg).typescript || invokesTsc(pkg));
 
 test("the guard sees the TypeScript packages", () => {
   // console + clients + spec-app + websites + tooling: a glob regression that
@@ -47,6 +51,7 @@ test("the guard sees the TypeScript packages", () => {
 
 test("every package depends on TypeScript 7 and its lockfile resolves 7", () => {
   for (const { path, dir, pkg } of tsPackages) {
+    assert.ok(deps(pkg).typescript, `${path}: runs tsc but does not pin typescript directly`);
     assert.equal(major(deps(pkg).typescript), TS_MAJOR, `${path}: typescript ${deps(pkg).typescript}`);
     // A missing lockfile leaves the compiler unpinned: fail, never skip.
     const l = lock(dir);

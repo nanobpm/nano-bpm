@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Web console for the self-contained single-node nanobpmn distribution: cluster/topology view, BPMN modeler, process-instance explorer, and embedded workers.",
   "engines": {
-    "node": ">=22.6"
+    "node": "^22.18.0 || >=24"
   },
   "scripts": {
     "dev": "vite",

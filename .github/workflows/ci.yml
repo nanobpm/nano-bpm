@@ -121,6 +121,9 @@ jobs:
               # (`file:` dep; typechecked, tested and formatted by the console job).
               - 'process-explorer/**'
               - 'spec-console/**'
+              # `gen:api` preloads this hook, so a hook-only change must rerun
+              # the API regeneration + generated-client drift check.
+              - 'scripts/ts6-api-hook.mjs'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
