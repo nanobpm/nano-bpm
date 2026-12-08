@@ -1033,3 +1033,35 @@ fn wide_shallow_value_walks_use_depth_bounded_scratch() {
     assert_eq!(super::eval::value_depth_within(&nested, 8), Some(3));
     assert_eq!(super::eval::value_depth_within(&nested, 2), None);
 }
+
+#[test]
+fn number_grouping_and_decimal_copies_are_charged() {
+    // #2604: `number(s, grouping, decimal)` copies `s` once per replace and
+    // then scans it for the parse; both must be charged so a large string
+    // cannot be re-copied for free.
+    use super::value::FeelVal;
+    let big = format!("1{}", ",".repeat(5_000));
+    let args = || {
+        vec![
+            FeelVal::Str(big.clone()),
+            FeelVal::Str(",".into()),
+            FeelVal::Str(";".into()),
+        ]
+    };
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 1_000)
+            .unwrap();
+        let err = super::builtins::call("number", args(), ctx).unwrap_err();
+        assert!(err.0.contains("allocated elements"), "{}", err.0);
+    });
+    with_ctx(|ctx| {
+        ctx.budget.work(MAX_EVAL_STEPS as usize - 1_000).unwrap();
+        let err = super::builtins::call("number", args(), ctx).unwrap_err();
+        assert!(err.0.contains("steps"), "{}", err.0);
+    });
+    with_ctx(|ctx| {
+        let v = super::builtins::call("number", args(), ctx).unwrap();
+        assert!(matches!(v, FeelVal::Int(1) | FeelVal::Double(_)), "{v:?}");
+    });
+}

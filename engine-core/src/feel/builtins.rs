@@ -259,7 +259,7 @@ pub fn call(
     match name {
         // --- conversion ---
         "string" => Ok(arg(&args, 0).to_feel_string().map(Str).unwrap_or(Null)),
-        "number" => number_from(&args),
+        "number" => number_from(&args, ctx),
         "context" => context_from(&arg(&args, 0)),
         "get value" => Ok(match (arg(&args, 0), arg(&args, 1)) {
             (Context(m), Str(k)) => m.get(&k).cloned().unwrap_or(Null),
@@ -1263,7 +1263,7 @@ fn round_scale(n: f64, scale: i32, mode: RoundMode) -> f64 {
     rounded / factor
 }
 
-fn number_from(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn number_from(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let raw = match arg(args, 0) {
         FeelVal::Str(s) => s,
         FeelVal::Int(i) => return Ok(FeelVal::Int(i)),
@@ -1278,13 +1278,27 @@ fn number_from(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
         Some(FeelVal::Str(s)) => s.clone(),
         _ => ".".to_string(),
     };
+    let bounded = super::env::bounded();
     let mut s = raw;
+    // Each replace allocates a fresh copy of `s` (at most `s.len()` bytes,
+    // as both replacements shrink or keep the length): charge it before the
+    // copy, plus the scan, so a large string cannot be re-copied for free
+    // (#2604).
     if !grouping.is_empty() {
+        if bounded {
+            ctx.budget.charge(s.len())?;
+        }
+        charge_scan(ctx, &s)?;
         s = s.replace(&grouping, "");
     }
     if decimal != "." {
+        if bounded {
+            ctx.budget.charge(s.len())?;
+        }
+        charge_scan(ctx, &s)?;
         s = s.replace(&decimal, ".");
     }
+    charge_scan(ctx, &s)?;
     Ok(s.parse::<f64>().map(FeelVal::num).unwrap_or(FeelVal::Null))
 }
 
