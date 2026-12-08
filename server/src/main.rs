@@ -6930,17 +6930,10 @@ fn build_server(
         ),
     }
     let mut server = ServerImpl::new(journals, store, topology);
-    server.history_cold = match &archive_target {
-        None => nano_server_storage::history_cold::ColdSource::Off,
-        Some(ArchiveTarget::Dir(dir)) => {
-            nano_server_storage::history_cold::ColdSource::Dir(dir.clone())
-        }
-        Some(target @ ArchiveTarget::Exporter(_)) => {
-            nano_server_storage::history_cold::ColdSource::Unreadable(format!(
-                "the history archive is held by nano-exporter ({target}); this node cannot read it"
-            ))
-        }
-    };
+    // Reading archived history does not depend on whether pruning is on now:
+    // with retention turned off, an archive written earlier must stay
+    // visible (#1783).
+    server.history_cold = cold_source(archive_target_from_env().as_ref());
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
@@ -9537,6 +9530,46 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     )
 }
 
+/// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
+/// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
+fn archive_target_from_env() -> Option<ArchiveTarget> {
+    resolve_archive_target(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The single resolution of the archive target from its two settings: the
+/// directory wins; blank values are unset.
+fn resolve_archive_target(
+    archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
+) -> Option<ArchiveTarget> {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+}
+
+/// Where this node reads archived history (#1783): derived from the archive
+/// target alone, never from the retention mode.
+fn cold_source(target: Option<&ArchiveTarget>) -> nano_server_storage::history_cold::ColdSource {
+    use nano_server_storage::history_cold::ColdSource;
+    match target {
+        None => ColdSource::Off,
+        Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
+        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
+            "the history archive is held by nano-exporter ({target}); this node cannot read it"
+        )),
+    }
+}
+
 /// Pure policy selection for [`retention_from_env`] (unit-testable without
 /// mutating process env). See there for the table.
 fn resolve_retention(
@@ -9546,12 +9579,7 @@ fn resolve_retention(
     archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    fn non_blank(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|d| !d.is_empty())
-    }
-    let archive = non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive = resolve_archive_target(archive_dir, archive_endpoint);
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
         target,
@@ -9577,7 +9605,30 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
+    use super::{
+        ArchiveTarget, RetentionCfg, cold_source, resolve_archive_target, resolve_retention,
+    };
+
+    #[test]
+    fn archive_reads_stay_on_when_retention_is_off() {
+        use nano_server_storage::history_cold::ColdSource;
+        // Retention off with an archive dir: nothing is pruned…
+        assert_eq!(
+            resolve_retention(Some("off"), 0, Some("/arch"), None, BUDGET),
+            RetentionCfg::Off
+        );
+        // …but what was archived before stays readable.
+        let target = resolve_archive_target(Some("/arch"), None);
+        assert_eq!(
+            cold_source(target.as_ref()),
+            ColdSource::Dir(PathBuf::from("/arch"))
+        );
+        assert_eq!(cold_source(None), ColdSource::Off);
+        assert!(matches!(
+            cold_source(resolve_archive_target(None, Some("http://x")).as_ref()),
+            ColdSource::Unreadable(_)
+        ));
+    }
 
     const BUDGET: u64 = 4096;
 

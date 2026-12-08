@@ -49,10 +49,10 @@ pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
 mod history;
-pub use history::instances_with_archive;
 use history::{
     ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
 };
+pub use history::{ArchiveLookupIncomplete, instances_with_archive};
 pub mod local_operator;
 pub mod projects;
 pub mod pty;
@@ -3220,12 +3220,20 @@ fn apply_job_activation_overlay(
 }
 
 /// `GET /console/api/instances/{key}` — one instance with its variables, jobs,
-/// and incidents. Returns `None` when the key is malformed or unknown (404).
+/// and incidents. Returns `Ok(None)` when the key is malformed or unknown
+/// (404).
 ///
 /// A key the hot read model no longer holds is looked up in the history
-/// archive (#1783); a hit is returned with `instance.archived` set.
-pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<InstanceDetailDto> {
-    let key = key.parse::<u64>().ok()?;
+/// archive (#1783); a hit is returned with `instance.archived` set, and a
+/// lookup that could not read everything it needed is `Err` (503), never a
+/// 404.
+pub async fn instance_detail(
+    server: &dyn ConsoleServer,
+    key: &str,
+) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
+    let Ok(key) = key.parse::<u64>() else {
+        return Ok(None);
+    };
     let Some(row) = server.store().process_instance(key) else {
         return archived_instance_detail(server, key).await;
     };
@@ -3316,14 +3324,14 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
-    Some(InstanceDetailDto {
+    Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
         variables,
         jobs,
         incidents,
         active_elements,
         called_instances,
-    })
+    }))
 }
 
 #[cfg(test)]

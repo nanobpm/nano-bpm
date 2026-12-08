@@ -198,7 +198,7 @@ export type ArchiveCompleteness = {
      */
     truncated: boolean;
     /**
-     * Which budget stopped it: `segments`, `bytes`, `records` or `timeout`.
+     * Which budget stopped it: `segments`, `bytes`, `records` (segment lines scanned, decoded or not), `timeout`, `manifest` (manifest entries indexed) or `busy` (too many archive reads already in flight on this node; nothing was read).
      */
     truncatedBy: string | null;
     partitions: Array<ArchivePartitionCoverage>;
@@ -1784,6 +1784,10 @@ export type GetInstanceErrors = {
      * Not found
      */
     404: string;
+    /**
+     * The instance is not in the hot read model and the history archive could not be fully read (a segment or manifest unavailable, or a read budget exhausted), so whether it exists is unknown. Retryable; the body says what could not be read.
+     */
+    503: string;
 };
 
 export type GetInstanceError = GetInstanceErrors[keyof GetInstanceErrors];

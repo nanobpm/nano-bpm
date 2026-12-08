@@ -417,12 +417,15 @@ impl apis::instances::Instances for ServerImpl {
         path_params: &models::GetInstancePathParams,
     ) -> Result<apis::instances::GetInstanceResponse, ()> {
         match nano_server_console::instance_detail(self, &path_params.key).await {
-            Some(dto) => {
+            Ok(Some(dto)) => {
                 Ok(apis::instances::GetInstanceResponse::Status200_InstanceDetail(from_dto(dto)))
             }
-            None => Ok(apis::instances::GetInstanceResponse::Status404_NotFound(
+            Ok(None) => Ok(apis::instances::GetInstanceResponse::Status404_NotFound(
                 "no such instance".to_string(),
             )),
+            Err(nano_server_console::ArchiveLookupIncomplete(why)) => Ok(
+                apis::instances::GetInstanceResponse::Status503_TheInstanceIsNotInTheHotReadModelAndTheHistoryArchiveCouldNotBeFullyRead(why),
+            ),
         }
     }
 
@@ -2160,6 +2163,21 @@ mod tests {
         assert!(notice.complete && notice.available && !notice.truncated);
         assert_eq!(notice.partitions[0].partition, 1);
         assert_eq!(notice.partitions[0].segments_scanned, 1);
+
+        // An unreadable segment makes get-by-key undecidable: 503, not 404.
+        let segment = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap()
+            .path();
+        std::fs::remove_file(&segment).unwrap();
+        match get(&srv).await {
+            apis::instances::GetInstanceResponse::Status503_TheInstanceIsNotInTheHotReadModelAndTheHistoryArchiveCouldNotBeFullyRead(why) => {
+                assert!(why.contains("unavailable"), "{why}");
+            }
+            other => panic!("expected 503, got {other:?}"),
+        }
 
         // A degraded archive is reported, never presented as complete.
         std::fs::remove_dir_all(&dir).unwrap();

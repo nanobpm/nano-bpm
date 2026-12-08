@@ -133,53 +133,142 @@ impl ArchiveCompletenessDto {
 /// the blocking cold read (which stops itself at the budget's deadline).
 const COLD_READ_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Runs a cold read on the blocking pool under an outer timeout. `None` when
-/// the outer timeout fired (or the task failed): the caller reports it as a
-/// timeout, never as an empty archive.
+/// Cold reads allowed in flight on this node at once.
+const MAX_COLD_READS: usize = 4;
+
+/// Admission for cold reads. A slot is held by the blocking task itself and
+/// released only when that task actually returns — not when the request gives
+/// up waiting — so reads stalled on a wedged filesystem keep their slots and
+/// further reads are rejected instead of piling up on Tokio's shared blocking
+/// pool.
+pub(crate) struct ColdAdmission {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+impl ColdAdmission {
+    pub(crate) const fn new(max: usize) -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    fn try_acquire(&'static self) -> Option<ColdSlot> {
+        use std::sync::atomic::Ordering;
+        let mut n = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if n >= self.max {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                n,
+                n + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ColdSlot(self)),
+                Err(now) => n = now,
+            }
+        }
+    }
+}
+
+/// One admitted cold read; released on drop.
+struct ColdSlot(&'static ColdAdmission);
+
+impl Drop for ColdSlot {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+static COLD_READS: ColdAdmission = ColdAdmission::new(MAX_COLD_READS);
+
+/// Why a cold read produced no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdFailure {
+    /// [`MAX_COLD_READS`] reads are still running; this one was not started.
+    Busy,
+    /// The outer timeout fired (or the task failed).
+    TimedOut,
+}
+
+impl ColdFailure {
+    fn coverage(self) -> Coverage {
+        Coverage {
+            truncated: Some(match self {
+                ColdFailure::Busy => Truncation::Busy,
+                ColdFailure::TimedOut => Truncation::Timeout,
+            }),
+            ..Coverage::default()
+        }
+    }
+}
+
+/// Runs a cold read on the blocking pool under an outer timeout and the
+/// node-wide [`ColdAdmission`]. A failure is reported as such by the caller,
+/// never as an empty archive.
 async fn run_cold<T: Send + 'static>(
     budget: ColdBudget,
     read: impl FnOnce(&ColdBudget) -> T + Send + 'static,
-) -> Option<T> {
-    let task = tokio::task::spawn_blocking(move || read(&budget));
+) -> Result<T, ColdFailure> {
+    run_cold_in(&COLD_READS, budget, read).await
+}
+
+async fn run_cold_in<T: Send + 'static>(
+    admission: &'static ColdAdmission,
+    budget: ColdBudget,
+    read: impl FnOnce(&ColdBudget) -> T + Send + 'static,
+) -> Result<T, ColdFailure> {
+    let slot = admission.try_acquire().ok_or(ColdFailure::Busy)?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        read(&budget)
+    });
     match tokio::time::timeout(budget.timeout.saturating_add(COLD_READ_GRACE), task).await {
-        Ok(Ok(v)) => Some(v),
-        _ => None,
+        Ok(Ok(v)) => Ok(v),
+        _ => Err(ColdFailure::TimedOut),
     }
 }
 
-fn timed_out() -> Coverage {
-    Coverage {
-        truncated: Some(Truncation::Timeout),
-        ..Coverage::default()
-    }
-}
+/// An archive lookup that could not decide whether the key exists: a needed
+/// segment or manifest was unavailable, or a budget stopped the read. Served
+/// as 503, never as 404 (#1783).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveLookupIncomplete(pub String);
 
 /// Get-by-key fallback: `key` is not in the hot read model, so look it up in
-/// the archive. `None` (404) when there is no archive or it does not hold the
-/// key.
+/// the archive. `Ok(None)` (404) when there is no archive or a complete read
+/// shows it does not hold the key; `Err` (503) when the read was incomplete,
+/// so a miss is not definitive.
 pub(crate) async fn archived_instance_detail(
     server: &dyn ConsoleServer,
     key: u64,
-) -> Option<InstanceDetailDto> {
+) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
     let ColdSource::Dir(dir) = server.history_cold() else {
-        return None;
+        return Ok(None);
     };
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         history_cold::find_instance(&dir, key, b)
     })
     .await
-    .unwrap_or_else(|| (None, timed_out()));
+    .unwrap_or_else(|f| (None, f.coverage()));
     let Some((rec, at)) = found else {
-        if !coverage.complete() {
-            tracing::warn!(
-                key,
-                ?coverage,
-                "archive lookup incomplete; reporting the instance as not found"
-            );
+        if coverage.complete() {
+            return Ok(None);
         }
-        return None;
+        tracing::warn!(key, ?coverage, "archive lookup incomplete");
+        return Err(ArchiveLookupIncomplete(incomplete_reason(&coverage)));
     };
-    let row = rec.process_instance_row()?;
+    let Some(row) = rec.process_instance_row() else {
+        return Err(ArchiveLookupIncomplete(format!(
+            "archived record for instance {key} in {} has no readable process instance row",
+            at.segment
+        )));
+    };
     let mut instance = InstanceDto::from(&row);
     instance.archived = Some(ArchiveLocationDto::from(&at));
     let variables = rec
@@ -196,7 +285,7 @@ pub(crate) async fn archived_instance_detail(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Some(InstanceDetailDto {
+    Ok(Some(InstanceDetailDto {
         instance,
         variables,
         // An archived instance is terminal: no live jobs or token positions.
@@ -204,7 +293,25 @@ pub(crate) async fn archived_instance_detail(
         incidents,
         active_elements: Vec::new(),
         called_instances: Vec::new(),
-    })
+    }))
+}
+
+/// One line for a 503 body: why an archive lookup could not decide.
+fn incomplete_reason(c: &Coverage) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = c.truncated {
+        parts.push(format!("archive read stopped by its {} budget", t.as_str()));
+    }
+    for u in c.unavailable.iter().take(3) {
+        parts.push(format!("{} unavailable: {}", u.file, u.reason));
+    }
+    if c.corrupt_records > 0 {
+        parts.push(format!("{} corrupt archive record(s)", c.corrupt_records));
+    }
+    format!(
+        "the history archive could not be fully read, so the instance may exist: {}",
+        parts.join("; ")
+    )
 }
 
 /// Whether an archived row passes the console list filter. `state` is the
@@ -226,35 +333,56 @@ fn cold_row_matches(
     }
 }
 
+/// The hot rows a merged page can need, as `(start, len)` of the hot side's
+/// newest-first order. A hot row at hot index `i` sits at merged position
+/// `i + (cold rows newer than it)`, so it is in `[offset, offset + limit)` only
+/// if `offset - cold_len <= i < offset + limit`: the window is bounded by
+/// `limit + cold_len` (and `cold_len` by the cold budget), whatever the page
+/// number. Pure, for unit tests.
+fn hot_window(offset: usize, limit: usize, cold_len: usize) -> (usize, usize) {
+    let start = offset.saturating_sub(cold_len);
+    let end = offset.saturating_add(limit);
+    (start, end.saturating_sub(start))
+}
+
 /// Merges one page of hot and cold rows, newest (highest key) first. `hot` is
-/// the hot side's first `offset + limit` rows (so every row of the page is
-/// among them or among `cold`), `hot_total` its filtered total; `cold` must
-/// already exclude keys the hot side holds. Pure, for unit tests.
+/// the hot side's rows `[hot_start, hot_start + hot.len())` as planned by
+/// [`hot_window`], `hot_total` its filtered total; `cold` must already exclude
+/// keys the hot side holds. Each row's merged position is computed exactly
+/// (hot index plus newer cold rows; cold index plus newer hot rows, counting
+/// the `hot_start` rows before the window as newer — any cold row that is in
+/// truth newer than some of them lands before `offset` either way). Pure, for
+/// unit tests.
 fn merge_page(
     offset: usize,
     limit: usize,
+    hot_start: usize,
     hot: Vec<ProcessInstanceRow>,
     hot_total: usize,
-    cold: Vec<(ProcessInstanceRow, ArchivedAt)>,
+    mut cold: Vec<(ProcessInstanceRow, ArchivedAt)>,
 ) -> (Vec<InstanceDto>, usize) {
     let total = hot_total.saturating_add(cold.len());
-    let mut all: Vec<(u64, InstanceDto)> = hot
-        .iter()
-        .map(|r| (r.key, InstanceDto::from(r)))
-        .chain(cold.iter().map(|(r, at)| {
+    cold.sort_by_key(|(r, _)| std::cmp::Reverse(r.key));
+    let end = offset.saturating_add(limit);
+    let mut all: Vec<(usize, InstanceDto)> = Vec::new();
+    for (w, r) in hot.iter().enumerate() {
+        let newer_cold = cold.iter().take_while(|(c, _)| c.key > r.key).count();
+        let pos = hot_start.saturating_add(w).saturating_add(newer_cold);
+        if pos >= offset && pos < end {
+            all.push((pos, InstanceDto::from(r)));
+        }
+    }
+    for (j, (r, at)) in cold.iter().enumerate() {
+        let newer_hot = hot.iter().take_while(|h| h.key > r.key).count();
+        let pos = j.saturating_add(hot_start).saturating_add(newer_hot);
+        if pos >= offset && pos < end {
             let mut dto = InstanceDto::from(r);
             dto.archived = Some(ArchiveLocationDto::from(at));
-            (r.key, dto)
-        }))
-        .collect();
-    all.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let items = all
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|(_, d)| d)
-        .collect();
-    (items, total)
+            all.push((pos, dto));
+        }
+    }
+    all.sort_by_key(|e| e.0);
+    (all.into_iter().map(|(_, d)| d).collect(), total)
 }
 
 /// `GET /console/api/instances?include=archive` — one page over hot and
@@ -272,7 +400,7 @@ pub async fn instances_with_archive(
     let page_size = page_size.clamp(1, 500);
     let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
     let limit = usize::try_from(page_size).unwrap_or(0);
-    let (hot, hot_total) = fetch(0, offset.saturating_add(limit));
+    // Cold first: its (budget-bounded) size bounds the hot window.
     let (cold, notice) = match server.history_cold() {
         ColdSource::Off => (
             Vec::new(),
@@ -306,11 +434,20 @@ pub async fn instances_with_archive(
                 (rows, coverage)
             })
             .await;
-            let (rows, coverage) = read.unwrap_or_else(|| (Vec::new(), timed_out()));
+            let (rows, coverage) = read.unwrap_or_else(|f| (Vec::new(), f.coverage()));
             (rows, ArchiveCompletenessDto::from_coverage(&coverage))
         }
     };
-    let (items, total) = merge_page(offset, limit, hot, hot_total, cold);
+    let (hot_start, hot_len) = hot_window(offset, limit, cold.len());
+    let (hot, hot_total) = fetch(hot_start, hot_len);
+    // Hot wins: a captured hot row may have been evicted (and archived) before
+    // the cold scan checked hot membership.
+    let hot_keys: std::collections::BTreeSet<u64> = hot.iter().map(|r| r.key).collect();
+    let cold: Vec<_> = cold
+        .into_iter()
+        .filter(|(r, _)| !hot_keys.contains(&r.key))
+        .collect();
+    let (items, total) = merge_page(offset, limit, hot_start, hot, hot_total, cold);
     InstancePage {
         items,
         total: i64::try_from(total).unwrap_or(i64::MAX),
@@ -367,7 +504,7 @@ mod tests {
                 at(1_700_000_000_000),
             ),
         ];
-        let (items, total) = merge_page(0, 3, hot, 2, cold);
+        let (items, total) = merge_page(0, 3, 0, hot, 2, cold);
         assert_eq!(total, 4);
         let keys: Vec<&str> = items.iter().map(|d| d.key.as_str()).collect();
         assert_eq!(keys, vec!["9", "7", "5"]);
@@ -389,7 +526,7 @@ mod tests {
     fn merge_pages_past_the_hot_rows() {
         let hot = vec![row(9, ProcessInstanceState::Active, false)];
         let cold = vec![(row(3, ProcessInstanceState::Completed, false), at(0))];
-        let (items, total) = merge_page(1, 1, hot, 1, cold);
+        let (items, total) = merge_page(1, 1, 0, hot, 1, cold);
         assert_eq!(total, 2);
         assert_eq!(items[0].key, "3");
     }
@@ -450,7 +587,98 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(r.is_none());
+        assert_eq!(r.err(), Some(ColdFailure::TimedOut));
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_cold_read_keeps_its_slot_until_it_actually_finishes() {
+        static ADMISSION: ColdAdmission = ColdAdmission::new(1);
+        let budget = ColdBudget {
+            timeout: std::time::Duration::ZERO,
+            ..ColdBudget::default()
+        };
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        // The request gives up on the wedged read…
+        let r = run_cold_in(&ADMISSION, budget, move |_| {
+            let _ = wait.recv();
+        })
+        .await;
+        assert_eq!(r.err(), Some(ColdFailure::TimedOut));
+        // …but the read still occupies its slot, so the next one is refused.
+        let r = run_cold_in(&ADMISSION, budget, |_| ()).await;
+        assert_eq!(r.err(), Some(ColdFailure::Busy));
+        assert_eq!(
+            ColdFailure::Busy.coverage().truncated,
+            Some(Truncation::Busy)
+        );
+        // Once it returns, the slot is free again.
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ok = run_cold_in(&ADMISSION, ColdBudget::default(), |_| ()).await;
+            if ok.is_ok() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "slot never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The windowed merge equals a naive merge of every hot and cold row, for
+    /// every split of up to 7 keys into hot/cold and every page.
+    #[test]
+    fn windowed_merge_matches_a_full_merge_exhaustively() {
+        const N: u64 = 7;
+        for mask in 0u32..(1 << N) {
+            let keys: Vec<u64> = (1..=N).rev().collect();
+            let hot_keys: Vec<u64> = keys
+                .iter()
+                .copied()
+                .filter(|&k| mask & (1 << (k - 1)) != 0)
+                .collect();
+            let cold_keys: Vec<u64> = keys
+                .iter()
+                .copied()
+                .filter(|&k| mask & (1 << (k - 1)) == 0)
+                .collect();
+            let cold = || -> Vec<(ProcessInstanceRow, ArchivedAt)> {
+                cold_keys
+                    .iter()
+                    .map(|&k| (row(k, ProcessInstanceState::Completed, false), at(0)))
+                    .collect()
+            };
+            for offset in 0..=(N as usize + 1) {
+                for limit in 1..=(N as usize + 1) {
+                    let want: Vec<String> = keys
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|k| k.to_string())
+                        .collect();
+                    let (start, len) = hot_window(offset, limit, cold_keys.len());
+                    assert!(len <= limit + cold_keys.len());
+                    let window: Vec<ProcessInstanceRow> = hot_keys
+                        .iter()
+                        .skip(start)
+                        .take(len)
+                        .map(|&k| row(k, ProcessInstanceState::Completed, false))
+                        .collect();
+                    let (items, total) =
+                        merge_page(offset, limit, start, window, hot_keys.len(), cold());
+                    let got: Vec<String> = items.into_iter().map(|d| d.key).collect();
+                    assert_eq!(got, want, "mask {mask:b} offset {offset} limit {limit}");
+                    assert_eq!(total, N as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_deep_page_fetches_a_bounded_hot_window() {
+        let (start, len) = hot_window(1_000_000_000, 50, 10);
+        assert_eq!((start, len), (999_999_990, 60));
+        // No cold rows: exactly the plain hot page.
+        assert_eq!(hot_window(500, 50, 0), (500, 50));
     }
 }

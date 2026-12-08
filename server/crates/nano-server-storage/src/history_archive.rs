@@ -688,6 +688,8 @@ pub struct ReadReport {
     /// The segment ended in a torn gzip member (a crash mid-append); reading
     /// stopped there.
     pub torn_tail: Option<String>,
+    /// The caller's `tick` stopped the read before the segment ended.
+    pub stopped_by_tick: bool,
 }
 
 impl ReadReport {
@@ -711,18 +713,32 @@ pub fn read_segment(
     max_record_bytes: usize,
     mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance),
 ) -> io::Result<ReadReport> {
-    read_segment_until(path, max_record_bytes, |rec| {
-        on_record(rec);
-        std::ops::ControlFlow::Continue(())
-    })
+    read_segment_until(
+        path,
+        max_record_bytes,
+        |_| std::ops::ControlFlow::Continue(()),
+        |rec| {
+            on_record(rec);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
 }
 
 /// [`read_segment`] with early exit: reading stops as soon as `on_record`
 /// returns [`std::ops::ControlFlow::Break`] (a point lookup that found its
 /// key, or a cold read whose time budget ran out, #1783).
+///
+/// `tick` is consulted before every decompressed chunk and every line —
+/// including blank, corrupt, unknown-format and over-long ones, whose
+/// decompression `on_record` never sees — with the number of lines started so
+/// far; returning `Break` stops the read there. This is what bounds the work
+/// (wall time, lines scanned) of a read over malformed input (#1783), not only
+/// over records that decode. Stopping by `tick` sets
+/// [`ReadReport::stopped_by_tick`].
 pub fn read_segment_until(
     path: &Path,
     max_record_bytes: usize,
+    mut tick: impl FnMut(u64) -> std::ops::ControlFlow<()>,
     mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
 ) -> io::Result<ReadReport> {
     use std::io::BufRead;
@@ -732,11 +748,19 @@ pub fn read_segment_until(
     let mut report = ReadReport::default();
     let mut buf = Vec::new();
     let mut line_no = 0u64;
-    loop {
+    'lines: loop {
+        if tick(line_no).is_break() {
+            report.stopped_by_tick = true;
+            break;
+        }
         buf.clear();
         let mut overflow = false;
         // Read one line, keeping at most `max_record_bytes` of it.
         let ended = loop {
+            if tick(line_no).is_break() {
+                report.stopped_by_tick = true;
+                break 'lines;
+            }
             let chunk = match reader.fill_buf() {
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

@@ -50,9 +50,14 @@ pub struct ColdBudget {
     /// Compressed segment bytes read at most (a segment that would exceed it
     /// is not opened).
     pub max_bytes: u64,
-    /// Instances delivered at most (a scan stops once reached).
+    /// Segment lines scanned at most — every line counts, decoded or skipped
+    /// (blank, corrupt, unknown format, over-long), so malformed input cannot
+    /// keep a read busy past the budget.
     pub max_records: usize,
-    /// Wall-time limit; checked before each segment and after each record.
+    /// Manifest batch entries indexed at most (and manifest lines read).
+    pub max_manifest_entries: usize,
+    /// Wall-time limit for the whole read, manifest indexing included; checked
+    /// before each manifest line, each decompressed chunk and each record.
     pub timeout: Duration,
 }
 
@@ -62,10 +67,14 @@ impl Default for ColdBudget {
             max_segments: 64,
             max_bytes: 256 * 1024 * 1024,
             max_records: 10_000,
+            max_manifest_entries: 262_144,
             timeout: Duration::from_secs(5),
         }
     }
 }
+
+/// Longest manifest line accepted; a longer one is reported, not buffered.
+const MAX_MANIFEST_LINE: usize = 4096;
 
 /// Where an archived instance was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +120,11 @@ pub enum Truncation {
     Records,
     /// `timeout` reached.
     Timeout,
+    /// `max_manifest_entries` reached while indexing the manifests.
+    Manifest,
+    /// Too many archive reads already in flight on this node; this one was
+    /// not started.
+    Busy,
 }
 
 impl Truncation {
@@ -121,6 +135,8 @@ impl Truncation {
             Truncation::Bytes => "bytes",
             Truncation::Records => "records",
             Truncation::Timeout => "timeout",
+            Truncation::Manifest => "manifest",
+            Truncation::Busy => "busy",
         }
     }
 }
@@ -146,33 +162,54 @@ impl Coverage {
     }
 }
 
+/// One manifest batch: `(minKey, maxKey, archivedAtMs, instances)`.
+/// `instances` is the batch's record count (absent in very old manifests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Batch {
+    lo: u64,
+    hi: u64,
+    at_ms: u64,
+    instances: Option<u64>,
+}
+
 /// One segment as described by its manifest batches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Segment {
     file: String,
     partition: u64,
-    /// `(minKey, maxKey, archivedAtMs)` per batch, in manifest order.
-    batches: Vec<(u64, u64, u64)>,
+    /// Batches in manifest (= append) order.
+    batches: Vec<Batch>,
 }
 
 impl Segment {
     fn covers(&self, key: u64) -> bool {
-        self.batches
-            .iter()
-            .any(|&(lo, hi, _)| lo <= key && key <= hi)
+        self.batches.iter().any(|b| b.lo <= key && key <= b.hi)
     }
     fn first_ms(&self) -> u64 {
-        self.batches.iter().map(|b| b.2).min().unwrap_or(0)
+        self.batches.iter().map(|b| b.at_ms).min().unwrap_or(0)
     }
     fn last_ms(&self) -> u64 {
-        self.batches.iter().map(|b| b.2).max().unwrap_or(0)
+        self.batches.iter().map(|b| b.at_ms).max().unwrap_or(0)
     }
-    /// Archive time of the (first) batch whose key range holds `key`.
-    fn archived_at(&self, key: u64) -> u64 {
-        self.batches
-            .iter()
-            .find(|&&(lo, hi, _)| lo <= key && key <= hi)
-            .map_or_else(|| self.first_ms(), |b| b.2)
+    /// Archive time of the record at 0-based position `index` in the segment:
+    /// records are appended batch by batch, so the manifest's per-batch
+    /// `instances` counts locate the record's own batch. A key range is only a
+    /// candidate index (a later batch can hold a key inside an earlier batch's
+    /// range), so it is never used to date a record when counts exist. Without
+    /// counts (an old manifest) or past them, the record's batch is unknown and
+    /// the segment's last archive time is the best bound.
+    fn archived_at(&self, index: u64) -> u64 {
+        let mut end = 0u64;
+        for b in &self.batches {
+            let Some(n) = b.instances else {
+                return self.last_ms();
+            };
+            end = end.saturating_add(n);
+            if index < end {
+                return b.at_ms;
+            }
+        }
+        self.last_ms()
     }
 }
 
@@ -184,10 +221,57 @@ fn manifest_partition(name: &str) -> Option<u64> {
         .ok()
 }
 
-/// Reads every manifest in `dir` into segments, newest first. Unreadable
+/// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
+/// `Ok(None)` at end of input; `Ok(Some(true))` when the line was longer than
+/// `max` (its bytes are consumed and dropped, never buffered).
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut overflow = false;
+    let mut any = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(any.then_some(overflow));
+        }
+        any = true;
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !overflow {
+            if buf.len().saturating_add(take) > max.saturating_add(1) {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if done {
+            return Ok(Some(overflow));
+        }
+    }
+}
+
+/// Reads every manifest in `dir` into segments, newest first, within the
+/// budget's deadline (from `started`) and `max_manifest_entries`. Unreadable
 /// manifests, manifest lines and the directory itself are reported in
-/// `coverage.unavailable`, never treated as "empty".
-fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
+/// `coverage.unavailable`, never treated as "empty"; a budget stop is reported
+/// in `coverage.truncated`.
+fn load_segments(
+    dir: &Path,
+    budget: &ColdBudget,
+    started: Instant,
+    coverage: &mut Coverage,
+) -> Vec<Segment> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -200,6 +284,10 @@ fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
     };
     let mut manifests: Vec<(u64, String)> = Vec::new();
     for entry in entries {
+        if started.elapsed() >= budget.timeout {
+            coverage.truncated = Some(Truncation::Timeout);
+            return Vec::new();
+        }
         match entry {
             Ok(entry) => {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -216,7 +304,9 @@ fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
     manifests.sort();
     // Keyed by file name: batches of one segment are merged.
     let mut segments: BTreeMap<String, Segment> = BTreeMap::new();
-    for (partition, name) in manifests {
+    let mut entries_read = 0usize;
+    let mut buf = Vec::new();
+    'manifests: for (partition, name) in manifests {
         let file = match std::fs::File::open(dir.join(&name)) {
             Ok(f) => f,
             Err(e) => {
@@ -227,22 +317,43 @@ fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
                 continue;
             }
         };
-        for (i, line) in io::BufReader::new(file).lines().enumerate() {
-            let line = match line {
-                Ok(l) => l,
+        let mut reader = io::BufReader::new(file);
+        let mut line_no = 0usize;
+        loop {
+            if started.elapsed() >= budget.timeout {
+                coverage.truncated = Some(Truncation::Timeout);
+                break 'manifests;
+            }
+            if entries_read >= budget.max_manifest_entries {
+                coverage.truncated = Some(Truncation::Manifest);
+                break 'manifests;
+            }
+            let overflow = match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf) {
+                Ok(None) => break,
+                Ok(Some(o)) => o,
                 Err(e) => {
                     coverage.unavailable.push(Unavailable {
                         file: name.clone(),
-                        reason: format!("read failed at line {}: {e}", i + 1),
+                        reason: format!("read failed at line {}: {e}", line_no + 1),
                     });
                     break;
                 }
             };
+            line_no += 1;
+            entries_read += 1;
+            if overflow {
+                coverage.unavailable.push(Unavailable {
+                    file: name.clone(),
+                    reason: format!("manifest line {line_no} exceeds {MAX_MANIFEST_LINE} bytes"),
+                });
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf);
             if line.trim().is_empty() {
                 continue;
             }
             match parse_manifest_line(&line) {
-                Some((seg, lo, hi, at)) => {
+                Some((seg, batch)) => {
                     segments
                         .entry(seg.clone())
                         .or_insert_with(|| Segment {
@@ -251,11 +362,11 @@ fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
                             batches: Vec::new(),
                         })
                         .batches
-                        .push((lo, hi, at));
+                        .push(batch);
                 }
                 None => coverage.unavailable.push(Unavailable {
                     file: name.clone(),
-                    reason: format!("manifest line {} unreadable", i + 1),
+                    reason: format!("manifest line {line_no} unreadable"),
                 }),
             }
         }
@@ -267,7 +378,7 @@ fn load_segments(dir: &Path, coverage: &mut Coverage) -> Vec<Segment> {
     out
 }
 
-fn parse_manifest_line(line: &str) -> Option<(String, u64, u64, u64)> {
+fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let file = v.get("file")?.as_str()?;
     // Only bare file names: a manifest must never point outside the archive.
@@ -276,23 +387,31 @@ fn parse_manifest_line(line: &str) -> Option<(String, u64, u64, u64)> {
     }
     Some((
         file.to_string(),
-        v.get("minKey")?.as_u64()?,
-        v.get("maxKey")?.as_u64()?,
-        v.get("archivedAtMs")?.as_u64()?,
+        Batch {
+            lo: v.get("minKey")?.as_u64()?,
+            hi: v.get("maxKey")?.as_u64()?,
+            at_ms: v.get("archivedAtMs")?.as_u64()?,
+            instances: v.get("instances").and_then(serde_json::Value::as_u64),
+        },
     ))
 }
 
 /// Reads `segments` (already filtered and ordered) under `budget`, handing
-/// each decoded instance to `on_record`. `on_record` returns `Break` to stop
-/// (found, or caller satisfied) — that is not a truncation.
+/// instances to `on_record` newest first: segments in the given order and,
+/// within a segment, last-appended first, with only the newest copy of a key
+/// that one segment holds twice (retention can re-archive an updated instance
+/// into the open segment). Only records whose key passes `want` are buffered.
+/// `on_record` returns `Break` to stop (found, or caller satisfied) — that is
+/// not a truncation. The deadline runs from `started`.
 fn read_segments(
     dir: &Path,
     segments: &[Segment],
     budget: &ColdBudget,
+    started: Instant,
     coverage: &mut Coverage,
-    mut on_record: impl FnMut(ArchivedInstance, &Segment) -> ControlFlow<()>,
+    want: impl Fn(u64) -> bool,
+    mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) {
-    let started = Instant::now();
     let mut per_partition: BTreeMap<u64, PartitionCoverage> = BTreeMap::new();
     for seg in segments {
         per_partition
@@ -305,8 +424,12 @@ fn read_segments(
     }
     let mut opened = 0usize;
     let mut bytes = 0u64;
-    let mut delivered = 0usize;
-    'segments: for seg in segments {
+    let mut scanned = 0u64;
+    let max_lines = u64::try_from(budget.max_records).unwrap_or(u64::MAX);
+    for seg in segments {
+        if coverage.truncated.is_some() {
+            break;
+        }
         if started.elapsed() >= budget.timeout {
             coverage.truncated = Some(Truncation::Timeout);
             break;
@@ -332,23 +455,33 @@ fn read_segments(
         }
         opened += 1;
         bytes = bytes.saturating_add(len);
-        let mut stop: Option<Option<Truncation>> = None;
-        let report = read_segment_until(&path, MAX_RECORD_BYTES, |rec| {
-            if delivered >= budget.max_records {
-                stop = Some(Some(Truncation::Records));
-                return ControlFlow::Break(());
-            }
-            delivered += 1;
-            if on_record(rec, seg).is_break() {
-                stop = Some(None);
-                return ControlFlow::Break(());
-            }
-            if started.elapsed() >= budget.timeout {
-                stop = Some(Some(Truncation::Timeout));
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
+        let mut stop: Option<Truncation> = None;
+        let base = scanned;
+        let mut index = 0u64;
+        let mut wanted: Vec<(u64, ArchivedInstance)> = Vec::new();
+        let report = read_segment_until(
+            &path,
+            MAX_RECORD_BYTES,
+            |lines| {
+                scanned = base.saturating_add(lines);
+                if started.elapsed() >= budget.timeout {
+                    stop = Some(Truncation::Timeout);
+                    ControlFlow::Break(())
+                } else if scanned >= max_lines {
+                    stop = Some(Truncation::Records);
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+            |rec| {
+                if want(rec.instance_key) {
+                    wanted.push((index, rec));
+                }
+                index += 1;
+                ControlFlow::Continue(())
+            },
+        );
         match report {
             Ok(report) => {
                 coverage.corrupt_records = coverage.corrupt_records.saturating_add(report.corrupt);
@@ -367,17 +500,32 @@ fn read_segments(
                 continue;
             }
         }
+        // Deliver newest copy first; on a budget stop, what was read is still
+        // delivered, but the segment is not counted as covered.
+        let mut delivered_keys: BTreeSet<u64> = BTreeSet::new();
+        let mut satisfied = false;
+        while let Some((i, rec)) = wanted.pop() {
+            if !delivered_keys.insert(rec.instance_key) {
+                continue;
+            }
+            let at = ArchivedAt {
+                segment: seg.file.clone(),
+                archived_at_ms: seg.archived_at(i),
+            };
+            if on_record(rec, at).is_break() {
+                satisfied = true;
+                break;
+            }
+        }
         match stop {
-            // Stopped part-way by a budget: this segment is not covered.
-            Some(Some(t)) => {
+            Some(t) if !satisfied => {
                 coverage.truncated = Some(t);
-                break 'segments;
+                break;
             }
-            Some(None) => {
-                mark_scanned(&mut per_partition, seg);
-                break 'segments;
-            }
-            None => mark_scanned(&mut per_partition, seg),
+            _ => mark_scanned(&mut per_partition, seg),
+        }
+        if satisfied {
+            break;
         }
     }
     coverage.partitions = per_partition.into_values().collect();
@@ -393,33 +541,35 @@ fn mark_scanned(per_partition: &mut BTreeMap<u64, PartitionCoverage>, seg: &Segm
 }
 
 /// Get by key: finds `key` in the archive under `dir` through the manifests'
-/// key ranges. `Some` carries the instance and where it was archived; the
-/// [`Coverage`] says whether a `None` is a definitive miss (`complete()`).
+/// key ranges. `Some` carries the newest archived copy and where it was
+/// archived; the [`Coverage`] says whether a `None` is a definitive miss
+/// (`complete()`).
 pub fn find_instance(
     dir: &Path,
     key: u64,
     budget: &ColdBudget,
 ) -> (Option<(ArchivedInstance, ArchivedAt)>, Coverage) {
+    let started = Instant::now();
     let mut coverage = Coverage::default();
-    let candidates: Vec<Segment> = load_segments(dir, &mut coverage)
+    let candidates: Vec<Segment> = load_segments(dir, budget, started, &mut coverage)
         .into_iter()
         .filter(|s| s.covers(key))
         .collect();
     let mut found = None;
-    read_segments(dir, &candidates, budget, &mut coverage, |rec, seg| {
-        if rec.instance_key == key {
-            found = Some((
-                rec,
-                ArchivedAt {
-                    segment: seg.file.clone(),
-                    archived_at_ms: seg.archived_at(key),
-                },
-            ));
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
+    if coverage.truncated.is_none() {
+        read_segments(
+            dir,
+            &candidates,
+            budget,
+            started,
+            &mut coverage,
+            |k| k == key,
+            |rec, at| {
+                found = Some((rec, at));
+                ControlFlow::Break(())
+            },
+        );
+    }
     (found, coverage)
 }
 
@@ -432,19 +582,27 @@ pub fn scan(
     budget: &ColdBudget,
     mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) -> Coverage {
+    let started = Instant::now();
     let mut coverage = Coverage::default();
-    let segments = load_segments(dir, &mut coverage);
+    let segments = load_segments(dir, budget, started, &mut coverage);
+    if coverage.truncated.is_some() {
+        return coverage;
+    }
     let mut seen: BTreeSet<u64> = BTreeSet::new();
-    read_segments(dir, &segments, budget, &mut coverage, |rec, seg| {
-        if !seen.insert(rec.instance_key) {
-            return ControlFlow::Continue(());
-        }
-        let at = ArchivedAt {
-            segment: seg.file.clone(),
-            archived_at_ms: seg.archived_at(rec.instance_key),
-        };
-        on_record(rec, at)
-    });
+    read_segments(
+        dir,
+        &segments,
+        budget,
+        started,
+        &mut coverage,
+        |_| true,
+        |rec, at| {
+            if !seen.insert(rec.instance_key) {
+                return ControlFlow::Continue(());
+            }
+            on_record(rec, at)
+        },
+    );
     coverage
 }
 
@@ -565,7 +723,7 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert!(cov.complete(), "{cov:?}");
-        assert_eq!(keys, vec![30, 20, 21, 10, 11]);
+        assert_eq!(keys, vec![30, 21, 20, 11, 10]);
         assert_eq!(cov.partitions.len(), 2);
         let p1 = &cov.partitions[0];
         assert_eq!((p1.partition, p1.segments_scanned), (1, 2));
@@ -640,5 +798,138 @@ mod tests {
         });
         assert!(!cov.complete());
         assert!(cov.unavailable[0].reason.contains("manifest line"));
+    }
+
+    fn record_in_state(key: u64, state: u64) -> String {
+        serde_json::json!({
+            "format": 1,
+            "instanceKey": key,
+            "tables": {"process_instances": [{"key": key, "state": state}]},
+        })
+        .to_string()
+    }
+
+    fn state_of(rec: &ArchivedInstance) -> serde_json::Value {
+        serde_json::to_value(&rec.tables).unwrap()["process_instances"][0]["state"].clone()
+    }
+
+    #[test]
+    fn a_key_archived_twice_into_one_segment_resolves_to_the_newest_copy() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1), record(8)], 1_700_000_000_000)
+            .unwrap();
+        // Retention re-archived 7 after an update, into the same open segment.
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + 5)
+            .unwrap();
+        drop(a);
+        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        let (rec, at) = found.unwrap();
+        assert_eq!(state_of(&rec), 2);
+        assert_eq!(at.archived_at_ms, 1_700_000_000_000 + 5);
+
+        let mut seen = Vec::new();
+        scan(d.path(), &ColdBudget::default(), |rec, at| {
+            seen.push((rec.instance_key, state_of(&rec), at.archived_at_ms));
+            ControlFlow::Continue(())
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (7, serde_json::json!(2), 1_700_000_000_000 + 5),
+                (8, serde_json::json!(1), 1_700_000_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_is_dated_by_its_own_batch_not_an_overlapping_key_range() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(10), record(30)], 1_700_000_000_000)
+            .unwrap();
+        // 20 lies inside the first batch's range but was archived later.
+        a.append(&[record(20)], 1_700_000_000_000 + 9).unwrap();
+        drop(a);
+        let (found, _) = find_instance(d.path(), 20, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000 + 9);
+        let (found, _) = find_instance(d.path(), 30, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn malformed_segment_lines_count_against_the_scan_budget() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let garbage: Vec<String> = (0..50).map(|i| format!("not json {i}")).collect();
+        a.append(&garbage, 1_700_000_000_000).unwrap();
+        drop(a);
+        let mut n = 0;
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_records: 5,
+                ..ColdBudget::default()
+            },
+            |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(n, 0);
+        assert_eq!(cov.truncated, Some(Truncation::Records));
+        assert!(cov.corrupt_records <= 5, "{cov:?}");
+    }
+
+    #[test]
+    fn manifest_indexing_is_bounded_by_entries_and_line_length() {
+        let d = tmp();
+        seeded(d.path());
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_manifest_entries: 1,
+                ..ColdBudget::default()
+            },
+            |_, _| ControlFlow::Continue(()),
+        );
+        assert_eq!(cov.truncated, Some(Truncation::Manifest));
+
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join("manifest-p1.ndjson"))
+            .unwrap();
+        f.write_all(&vec![b'x'; MAX_MANIFEST_LINE * 4]).unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+            keys.push(rec.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(keys.len(), 5, "valid entries still index");
+        assert!(
+            cov.unavailable.iter().any(|u| u.reason.contains("exceeds")),
+            "{cov:?}"
+        );
+    }
+
+    #[test]
+    fn the_deadline_covers_manifest_indexing() {
+        let d = tmp();
+        seeded(d.path());
+        let (found, cov) = find_instance(
+            d.path(),
+            21,
+            &ColdBudget {
+                timeout: Duration::ZERO,
+                ..ColdBudget::default()
+            },
+        );
+        assert!(found.is_none());
+        assert_eq!(cov.truncated, Some(Truncation::Timeout));
+        assert!(cov.partitions.is_empty(), "no segment was read: {cov:?}");
     }
 }
