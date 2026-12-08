@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
 use super::config::OidcIssuerSection;
@@ -394,6 +394,25 @@ impl Issuer {
         KeyLookup::Unknown
     }
 
+    /// The library-level validation every token of this issuer goes through.
+    /// The registered-claim checks here are the first line; `check_nbf` and
+    /// `audience_ok` re-check the raw claims after decoding.
+    fn validation(&self, alg: Algorithm) -> Validation {
+        let mut v = Validation::new(alg);
+        v.leeway = LEEWAY_SECS;
+        v.validate_nbf = true;
+        v.set_issuer(&[&self.issuer]);
+        if self.audiences.is_empty() {
+            v.validate_aud = false;
+        } else {
+            v.set_audience(&self.audiences);
+            // jsonwebtoken does not require `aud` by itself: a missing or null
+            // audience must not pass when audiences are configured.
+            v.required_spec_claims.insert("aud".to_string());
+        }
+        v
+    }
+
     fn validate(&self, token: &str, header: &jsonwebtoken::Header) -> Result<Principal, AuthError> {
         let reject = |reason| Err(AuthError::new(NAME, reason));
         if !is_asymmetric(header.alg) {
@@ -422,20 +441,7 @@ impl Issuer {
         if keys.is_empty() {
             return reject(AuthFailureReason::UnknownKey);
         }
-        let mut v = Validation::new(header.alg);
-        v.leeway = LEEWAY_SECS;
-        v.validate_nbf = true;
-        v.set_issuer(&[&self.issuer]);
-        if self.audiences.is_empty() {
-            v.validate_aud = false;
-        } else {
-            v.set_audience(&self.audiences);
-        }
-        if !self.audiences.is_empty() {
-            // jsonwebtoken does not require `aud` by itself: a missing or null
-            // audience must not pass when audiences are configured.
-            v.required_spec_claims.insert("aud".to_string());
-        }
+        let v = self.validation(header.alg);
         // Try every usable candidate: the first whose signature verifies
         // decides. Signature failures and key-family mismatches (an EC key
         // sharing the kid with an RSA key from another source) move on.
@@ -446,7 +452,12 @@ impl Issuer {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm
+                        ErrorKind::InvalidSignature
+                            | ErrorKind::InvalidAlgorithm
+                            | ErrorKind::InvalidEcdsaKey
+                            | ErrorKind::InvalidEddsaKey
+                            | ErrorKind::InvalidRsaKey(_)
+                            | ErrorKind::InvalidKeyFormat
                     ) =>
                 {
                     last = Some(e);
@@ -532,6 +543,12 @@ fn parse_jwks(doc: &serde_json::Value) -> Result<Vec<Jwk>, String> {
     Ok(raw
         .iter()
         .filter_map(|k| match serde_json::from_value::<Jwk>(k.clone()) {
+            // jsonwebtoken 10 parses an unrecognised `alg` as UNKNOWN_ALGORITHM
+            // instead of failing; such a key can never verify, so skip it.
+            Ok(j) if j.common.key_algorithm == Some(KeyAlgorithm::UNKNOWN_ALGORITHM) => {
+                tracing::debug!(kid = ?j.common.key_id, "oidc: skipping JWK with unknown alg");
+                None
+            }
             Ok(j) => Some(j),
             Err(e) => {
                 tracing::debug!(error = %e, "oidc: skipping unsupported JWK");

@@ -86,8 +86,14 @@ latch:
 - Members advertise `FEATURE_FANOUT_BOUNDS` (`fanout-bounds-v1`).
 - The leader marks an entry `fanout_bounds` only while every member advertises
   that feature.
-- The mark stamps `CLUSTER_VERSION_FANOUT_BOUNDS` (3). A v0.18.0 binary
-  therefore fails closed on a marked entry instead of applying it unbounded.
+- The mark stamps `CLUSTER_VERSION_FANOUT_BOUNDS` (5). A binary supporting at
+  most `CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2` (4) therefore fails closed on a
+  marked entry instead of applying it unbounded. The test
+  `fanout_cluster_version_is_single_sourced` keeps this value equal to the
+  constant.
+- Rolling-upgrade boundary: nodes supporting a cluster version below 5 keep the
+  old, unbounded semantics. The cap turns on only when every member advertises
+  `fanout-bounds-v1`, that is, runs a build supporting version 5.
 - Every replica applies an entry under its mark (`fanout_cap_for`). An unmarked
   entry runs unbounded.
 - A marked entry is never shipped to a peer that does not advertise the feature.

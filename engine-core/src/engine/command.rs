@@ -177,9 +177,7 @@ impl Engine {
         // then fail to decode on replay: refuse it before anything runs
         // (#2390). Only under the replicated `Bounded` stamp: a legacy entry
         // applies exactly as the release that wrote it did.
-        if self.input_bounds == crate::model::InputBounds::Bounded
-            && command.payload_value_too_deep()
-        {
+        if self.input_bounds.audit_bounds() && command.payload_value_too_deep() {
             return Err(EngineError::ValueTooDeep {
                 max: crate::model::MAX_STORED_VALUE_DEPTH,
             });
