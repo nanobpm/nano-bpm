@@ -51,6 +51,12 @@ impl Budget {
         self.step()
     }
 
+    /// Allocated elements charged so far (tests pin exact charges, #2604).
+    #[cfg(test)]
+    pub(crate) fn elements(&self) -> u64 {
+        self.elements
+    }
+
     /// Whether a budget limit has fired during this evaluation.
     pub(crate) fn is_exhausted(&self) -> bool {
         self.exhausted
@@ -108,35 +114,19 @@ impl Budget {
     /// once the remaining budget is spent.
     pub(crate) fn charge_base(&mut self, v: &Value) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
-        let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
+        // The root is one element; nested nodes are paid for by their
+        // parent's slot count.
         let mut total: u64 = 1;
-        while let Some((cur, depth)) = stack.pop() {
-            if depth > MAX_VALUE_DEPTH {
-                // Terminal only under the #2608 stamp: older stamps keep a
-                // depth error suppressible (replica parity, #2650 review).
-                self.exhausted |= super::env::shared_eval_budget();
-                return Err(value_too_deep());
-            }
-            let below = depth.saturating_add(1);
-            match cur {
-                Value::List(items) => {
-                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                    stack.extend(items.iter().map(|i| (i, below)));
-                }
-                Value::Map(m) => {
-                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
-                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
-                    stack.extend(m.values().map(|i| (i, below)));
-                }
-                Value::Str(s) => {
-                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
-                }
-                _ => {}
-            }
-            if total > remaining {
-                break;
-            }
-        }
+        walk_base(v, MAX_VALUE_DEPTH, |cur, _| {
+            total = total.saturating_add(base_node_cost(cur));
+            total <= remaining
+        })
+        .map_err(|()| {
+            // Terminal only under the #2608 stamp: older stamps keep a
+            // depth error suppressible (replica parity, #2650 review).
+            self.exhausted |= super::env::shared_eval_budget();
+            value_too_deep()
+        })?;
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
 
@@ -177,62 +167,231 @@ impl Budget {
     /// [`Budget::charge_copy`] over several roots (a scope frame's values).
     pub(crate) fn charge_copies<'v>(
         &mut self,
-        roots: impl Iterator<Item = &'v FeelVal>,
+        roots: impl DoubleEndedIterator<Item = &'v FeelVal> + Clone,
     ) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
-        let mut stack: Vec<(&FeelVal, usize)> = roots.map(|r| (r, 1)).collect();
         // Every copied root is itself an allocated element (a frame or
         // closure entry), whatever its payload — a scalar or function root
-        // still costs one map/list slot.
-        let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
-        while let Some((cur, depth)) = stack.pop() {
-            if depth > MAX_VALUE_DEPTH {
+        // still costs one map/list slot, all charged up front. Nested nodes
+        // are paid for by their parent's slot count. Roots are walked last
+        // first, as the original LIFO walk did, so which limit fires first
+        // (and so the persisted incident reason) is unchanged (#2604).
+        let mut total: u64 = u64::try_from(roots.clone().count()).unwrap_or(u64::MAX);
+        for root in roots.rev() {
+            let mut within = true;
+            walk_feel(root, MAX_VALUE_DEPTH, |cur, _| {
+                total = total.saturating_add(feel_node_cost(cur));
+                within = total <= remaining;
+                within
+            })
+            .map_err(|()| {
                 // Terminal only under the #2608 stamp: older stamps keep a
                 // depth error suppressible (replica parity, #2650 review).
                 self.exhausted |= super::env::shared_eval_budget();
-                return Err(value_too_deep());
-            }
-            let below = depth.saturating_add(1);
-            match cur {
-                FeelVal::List(items) => {
-                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                    stack.extend(items.iter().map(|i| (i, below)));
-                }
-                FeelVal::Context(m) => {
-                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
-                    // Keys are owned strings copied with the context.
-                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
-                    stack.extend(m.values().map(|i| (i, below)));
-                }
-                FeelVal::Range(r) => {
-                    total = total.saturating_add(1);
-                    stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)));
-                }
-                FeelVal::Str(s) => {
-                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
-                }
-                // A closure's captured frame is part of the value: it nests
-                // (closures capturing closures) and is dropped recursively, so
-                // it is charged and depth-bounded like a context.
-                FeelVal::Function(Func::Lambda {
-                    params, closure, ..
-                }) => {
-                    total = total.saturating_add(u64::try_from(closure.len()).unwrap_or(u64::MAX));
-                    total =
-                        total.saturating_add(u64::try_from(key_bytes(closure)).unwrap_or(u64::MAX));
-                    // Parameter names are owned strings copied with the value.
-                    total = total
-                        .saturating_add(u64::try_from(param_bytes(params)).unwrap_or(u64::MAX));
-                    stack.extend(closure.values().map(|i| (i, below)));
-                }
-                _ => {}
-            }
-            if total > remaining {
+                value_too_deep()
+            })?;
+            if !within {
                 break;
             }
         }
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
+}
+
+/// What copying one [`FeelVal`] node allocates beyond its own slot (which
+/// its parent pays for): its children's slots, owned key / parameter bytes,
+/// and string bytes (#2301).
+fn feel_node_cost(v: &FeelVal) -> u64 {
+    let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    match v {
+        FeelVal::List(items) => n(items.len()),
+        // Keys are owned strings copied with the context.
+        FeelVal::Context(m) => n(m.len()).saturating_add(n(key_bytes(m))),
+        FeelVal::Range(_) => 1,
+        FeelVal::Str(s) => n(s.len()),
+        // A closure's captured frame is part of the value: it nests (closures
+        // capturing closures) and is dropped recursively, so it is charged
+        // and depth-bounded like a context; parameter names are owned too.
+        FeelVal::Function(Func::Lambda {
+            params, closure, ..
+        }) => n(closure.len())
+            .saturating_add(n(key_bytes(closure)))
+            .saturating_add(n(param_bytes(params))),
+        _ => 0,
+    }
+}
+
+/// [`feel_node_cost`] for an engine [`Value`] node.
+fn base_node_cost(v: &Value) -> u64 {
+    let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    match v {
+        Value::List(items) => n(items.len()),
+        Value::Map(m) => n(m.len()).saturating_add(n(key_bytes(m))),
+        Value::Str(s) => n(s.len()),
+        _ => 0,
+    }
+}
+
+/// The children still to visit at one open nesting level of a [`FeelVal`].
+enum FeelKids<'a> {
+    List(std::iter::Rev<std::slice::Iter<'a, FeelVal>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, FeelVal>>),
+    Pair(Option<&'a FeelVal>, Option<&'a FeelVal>),
+}
+
+impl<'a> FeelKids<'a> {
+    fn of(v: &'a FeelVal) -> Option<Self> {
+        match v {
+            FeelVal::List(items) => Some(FeelKids::List(items.iter().rev())),
+            FeelVal::Context(m) => Some(FeelKids::Map(m.values().rev())),
+            FeelVal::Range(r) => Some(FeelKids::Pair(r.start.as_ref(), r.end.as_ref())),
+            FeelVal::Function(Func::Lambda { closure, .. }) => {
+                Some(FeelKids::Map(closure.values().rev()))
+            }
+            _ => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a FeelVal> {
+        match self {
+            FeelKids::List(it) => it.next(),
+            FeelKids::Map(it) => it.next(),
+            FeelKids::Pair(a, b) => b.take().or_else(|| a.take()),
+        }
+    }
+}
+
+/// Visits `root` and every nested value depth-first — children last first,
+/// the order of the original LIFO walk, so error precedence between the
+/// depth and element limits is preserved (#2604) — calling `visit` with each
+/// node and its depth until it returns `false`. `Err(())` once a node sits deeper than
+/// `max_depth` (the root is depth 1). The walk keeps one child iterator per
+/// open nesting level, so its scratch is bounded by `max_depth` frames
+/// whatever the value's width: a wide, shallow value costs no scratch
+/// proportional to its breadth (#2604).
+pub(crate) fn walk_feel<'a>(
+    root: &'a FeelVal,
+    max_depth: usize,
+    mut visit: impl FnMut(&'a FeelVal, usize) -> bool,
+) -> Result<(), ()> {
+    reset_peak();
+    if max_depth == 0 {
+        return Err(());
+    }
+    if !visit(root, 1) {
+        return Ok(());
+    }
+    let mut stack: Vec<FeelKids<'a>> = Vec::new();
+    stack.extend(FeelKids::of(root));
+    note_peak(stack.len());
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(child) => {
+                // The child sits at depth `stack.len() + 1`.
+                if stack.len() >= max_depth {
+                    return Err(());
+                }
+                if !visit(child, stack.len().saturating_add(1)) {
+                    return Ok(());
+                }
+                stack.extend(FeelKids::of(child));
+                note_peak(stack.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The children still to visit at one open nesting level of a [`Value`].
+enum BaseKids<'a> {
+    List(std::iter::Rev<std::slice::Iter<'a, Value>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, Value>>),
+}
+
+impl<'a> BaseKids<'a> {
+    fn of(v: &'a Value) -> Option<Self> {
+        match v {
+            Value::List(items) => Some(BaseKids::List(items.iter().rev())),
+            Value::Map(m) => Some(BaseKids::Map(m.values().rev())),
+            _ => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a Value> {
+        match self {
+            BaseKids::List(it) => it.next(),
+            BaseKids::Map(it) => it.next(),
+        }
+    }
+}
+
+/// [`walk_feel`] over an engine [`Value`]: same order, depth rule and
+/// depth-bounded scratch (#2604).
+fn walk_base<'a>(
+    root: &'a Value,
+    max_depth: usize,
+    mut visit: impl FnMut(&'a Value, usize) -> bool,
+) -> Result<(), ()> {
+    reset_peak();
+    if max_depth == 0 {
+        return Err(());
+    }
+    if !visit(root, 1) {
+        return Ok(());
+    }
+    let mut stack: Vec<BaseKids<'a>> = Vec::new();
+    stack.extend(BaseKids::of(root));
+    note_peak(stack.len());
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(child) => {
+                if stack.len() >= max_depth {
+                    return Err(());
+                }
+                if !visit(child, stack.len().saturating_add(1)) {
+                    return Ok(());
+                }
+                stack.extend(BaseKids::of(child));
+                note_peak(stack.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Peak scratch frames of the last value walk on this thread, so tests
+    /// can pin that the walk's scratch tracks depth, not width (#2604).
+    static WALK_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_peak(frames: usize) {
+    WALK_PEAK.with(|p| p.set(p.get().max(frames)));
+}
+
+#[cfg(not(test))]
+fn note_peak(_frames: usize) {}
+
+#[cfg(test)]
+fn reset_peak() {
+    WALK_PEAK.with(|p| p.set(0));
+}
+
+#[cfg(not(test))]
+fn reset_peak() {}
+
+/// Peak scratch frames of the last value walk on this thread (#2604).
+#[cfg(test)]
+pub(crate) fn last_walk_peak() -> usize {
+    WALK_PEAK.with(std::cell::Cell::get)
 }
 
 /// Total bytes of a map's owned keys.
@@ -263,25 +422,11 @@ pub(crate) fn value_too_deep() -> FeelError {
 /// and its cost is bounded by the size of the value it inspects.
 pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
     let mut max = 0usize;
-    let mut stack: Vec<(&FeelVal, usize)> = vec![(v, 1)];
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > limit {
-            return None;
-        }
-        max = max.max(depth);
-        let below = depth.saturating_add(1);
-        match cur {
-            FeelVal::List(items) => stack.extend(items.iter().map(|i| (i, below))),
-            FeelVal::Context(m) => stack.extend(m.values().map(|i| (i, below))),
-            FeelVal::Range(r) => {
-                stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)))
-            }
-            FeelVal::Function(Func::Lambda { closure, .. }) => {
-                stack.extend(closure.values().map(|i| (i, below)))
-            }
-            _ => {}
-        }
-    }
+    walk_feel(v, limit, |_, d| {
+        max = max.max(d);
+        true
+    })
+    .ok()?;
     Some(max)
 }
 

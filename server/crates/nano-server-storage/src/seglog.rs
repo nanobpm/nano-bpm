@@ -3959,12 +3959,22 @@ pub fn catch_up_shard(
             }
         }
         CatchUpPlan::RebuildFromSurviving => {
-            rebuild_from_surviving_tail(
-                shard,
-                floor,
-                surviving,
-                "rebuild read model from surviving journal tail",
-            )?;
+            // #2291 review: with a compacted prefix the surviving tail alone
+            // misses every instance created below the floor. Reproject from the
+            // engine snapshot when one is available, so the read model (and the
+            // correlation GC's absence proof) stays complete.
+            match reseed_state {
+                Some(state) if floor > 0 => {
+                    let total = floor.saturating_add(surviving.len() as u64);
+                    reseed_from_engine_state(shard, total, state, surviving)?;
+                }
+                _ => rebuild_from_surviving_tail(
+                    shard,
+                    floor,
+                    surviving,
+                    "rebuild read model from surviving journal tail",
+                )?,
+            }
         }
         CatchUpPlan::CompactedGap { missing } => {
             if let Some(state) = reseed_state {
@@ -4118,6 +4128,10 @@ fn rebuild_from_surviving_tail(
     // #2147: reset keeps archived correlations (an evicted instance's only copy).
     shard.reset()?;
     if floor > 0 {
+        // #2291 review: the compacted prefix is not replayed, so instances
+        // created below the floor may be missing from every store; the
+        // correlation GC could no longer prove absence. Fail closed.
+        shard.disable_correlation_gc()?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -7030,6 +7044,102 @@ mod tests {
         assert_eq!(drgs[0].drg_key, v1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a read model AHEAD of a compacted journal (truncated
+    /// tail) must be reprojected from the engine snapshot, not rebuilt from the
+    /// surviving tail alone — which would drop every live instance created
+    /// below the floor and let the correlation GC treat it as absent.
+    #[test]
+    fn read_model_ahead_of_compacted_journal_reseeds_from_engine_snapshot() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("readmodel-ahead-compacted-2291");
+        {
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let shared = Arc::clone(&recovery.shared);
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+            let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            assert_eq!(compact(&shared, covered), 1, "sealed prefix compacted away");
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let (engine, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("reopen segmented");
+        assert!(recovery.first_index > 0, "must reproduce a non-zero floor");
+        let surviving: Vec<&Event> = recovery.events.iter().collect();
+        let live_instances = engine.engine_state().instances.len();
+        assert!(live_instances >= 2);
+
+        let store = ReadStore::open(None).expect("fresh in-memory read store");
+        // Ahead of the surviving tail: the RebuildFromSurviving plan.
+        store
+            .advance_exported(recovery.total_events as usize + 5)
+            .expect("advance");
+        assert_eq!(
+            plan_catch_up(
+                store.exported_position() as u64,
+                recovery.first_index,
+                surviving.len() as u64
+            ),
+            CatchUpPlan::RebuildFromSurviving
+        );
+        catch_up_shard(
+            &store,
+            recovery.first_index,
+            &surviving,
+            Some(engine.engine_state()),
+        )
+        .expect("catch-up succeeds");
+        assert_eq!(
+            store.process_instances().len(),
+            live_instances,
+            "the pre-floor live instance must be reseeded from the snapshot"
+        );
+        assert_eq!(store.exported_position() as u64, recovery.total_events);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a rebuild from a compacted tail with NO engine snapshot
+    /// (truncated tail, or the opt-in lossy gap rebuild) leaves the projection
+    /// incomplete, so it must permanently disable the correlation GC.
+    #[test]
+    fn lossy_rebuild_above_a_floor_disables_correlation_gc() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("readmodel-lossy-gc-2291");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).expect("open");
+        store.establish_correlation_gc_floor().expect("floor");
+        store.advance_exported(500).expect("advance");
+        // Ahead of the (empty) surviving tail above floor 100, no snapshot.
+        catch_up_shard(&store, 100, &[], None).expect("rebuild");
+        assert!(
+            !store.correlation_gc_enabled().expect("read gc state"),
+            "an incomplete rebuild must disable the correlation GC"
+        );
+        // Floor 0 replays the whole journal: complete, GC stays enabled.
+        let dir0 = temp_dir("readmodel-full-gc-2291");
+        std::fs::create_dir_all(&dir0).expect("create temp dir");
+        let full = ReadStore::open(Some(&dir0.join("read-model.sqlite"))).expect("open");
+        full.establish_correlation_gc_floor().expect("floor");
+        full.advance_exported(5).expect("advance");
+        catch_up_shard(&full, 0, &[], None).expect("rebuild");
+        assert!(full.correlation_gc_enabled().expect("read gc state"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir0);
     }
 
     #[test]

@@ -117,6 +117,13 @@ pub trait ProjectionSink: Send + Sync {
         let _ = (max_keep, max_delete);
         Ok(nanobpmn_read_model::EvictionSummary::default())
     }
+
+    /// Permanently disables this shard's archived-correlation GC (#2291
+    /// review), e.g. after a runtime snapshot adoption left instances
+    /// unprojected. A no-op for sinks that keep no correlation archive.
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl ProjectionSink for ReadStore {
@@ -132,6 +139,10 @@ impl ProjectionSink for ReadStore {
         Ok(ReadStore::prune_terminal_instances(
             self, max_keep, max_delete,
         )?)
+    }
+
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        Ok(ReadStore::disable_correlation_gc(self)?)
     }
 }
 
@@ -224,6 +235,96 @@ impl ReadModel {
     /// Number of shards (owned partitions).
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// One bounded pass of the archived-correlation orphan GC (#2291) over
+    /// every local shard: each shard scans at most `limit` archived instance
+    /// keys from its entry in `cursors` (indexed like [`Self::shards`], resized
+    /// as needed) and deletes the archived rows whose instance its OWNING shard
+    /// reports provably absent ([`ReadStore::instances_provably_absent`]). A key
+    /// owned by a partition this node does not host is never provable here, so
+    /// its row is kept. Each shard reads up to `max_pages` pages per pass and
+    /// stops early once its sweep wraps (cursor back to the start), so a pass
+    /// keeps pace with archive growth of up to `limit * max_pages` instances
+    /// per interval and older rows are revisited every sweep (#2291 review).
+    /// Locks are taken per page, never across pages. Returns the rows
+    /// deleted; a shard error is logged and that shard is retried from its
+    /// cursor on the next pass.
+    pub fn gc_orphaned_archived_correlations(
+        &self,
+        cursors: &mut Vec<Option<CorrelationGcCursor>>,
+        limit: usize,
+        max_pages: usize,
+    ) -> usize {
+        cursors.resize(self.shards.len(), None);
+        let mut deleted = 0;
+        for (shard, cursor) in self.shards.iter().zip(cursors.iter_mut()) {
+            for _ in 0..max_pages {
+                let page = self.gc_shard_page(shard, *cursor, limit);
+                match page {
+                    Ok(page) => {
+                        deleted += page.deleted;
+                        *cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "archived-correlation orphan GC failed on a shard (#2291); retrying next pass"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        deleted
+    }
+
+    fn gc_shard_page(
+        &self,
+        shard: &ReadStore,
+        cursor: Option<CorrelationGcCursor>,
+        limit: usize,
+    ) -> rusqlite::Result<CorrelationGcPage> {
+        shard.gc_orphaned_archived_correlations(cursor, limit, |keys| {
+            // One batched query per owning shard (not per key), with verdicts
+            // written back in the page's original order. Unrouted keys and a
+            // short owner answer stay `false` (fail closed: keep the row).
+            let mut out = vec![false; keys.len()];
+            let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Key>)> = BTreeMap::new();
+            for (i, &k) in keys.iter().enumerate() {
+                if let Some(&slot) = self.slot_by_partition.get(&partition_of(k)) {
+                    let g = groups.entry(slot).or_default();
+                    g.0.push(i);
+                    g.1.push(k);
+                }
+            }
+            for (slot, (idx, ks)) in groups {
+                let verdicts = self.shards[slot].instances_provably_absent(&ks)?;
+                for (i, v) in idx.into_iter().zip(verdicts) {
+                    out[i] = v;
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
+    /// upgrade boundary. Call only after boot catch-up, so pre-upgrade rows a
+    /// lagging catch-up archived are protected. A failure is logged and leaves
+    /// that shard's GC fail-closed until the next boot.
+    pub fn establish_correlation_gc_floors(&self) {
+        for shard in &self.shards {
+            if let Err(e) = shard.establish_correlation_gc_floor() {
+                tracing::warn!(
+                    error = %e,
+                    "failed to establish the archived-correlation GC floor (#2291); \
+                     the GC deletes nothing on this shard until it is established"
+                );
+            }
+        }
     }
 
     fn shard_for(&self, key: Key) -> Option<&ReadStore> {
@@ -1010,6 +1111,103 @@ mod tests {
             parent_process_instance_key: None,
             parent_element_instance_key: None,
         }
+    }
+
+    /// #2291: the read model routes each archived correlation row's instance to
+    /// its OWNING shard: a row on the message shard is collected once the owner
+    /// has provably projected past the instance and retains it nowhere, and a
+    /// row whose owner this node does not host is never collected.
+    #[test]
+    fn correlation_orphan_gc_routes_ownership_across_shards() {
+        use nanobpmn_engine_core::{MessageSubscriptionKind, compose_key};
+        let dir = std::env::temp_dir().join(format!(
+            "nano-2291-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: &str| Arc::new(ReadStore::open(Some(&dir.join(n))).unwrap());
+        let (msg, owner) = (open("p0.sqlite"), open("p1.sqlite"));
+        let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        // Boot catch-up is done (nothing to project): fix the GC floors.
+        model.establish_correlation_gc_floors();
+        let remote = |inst: Key, sub: Key| {
+            let kind = MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id: "b".to_string(),
+            };
+            vec![
+                Event::MessageSubscriptionCreated {
+                    start_message_key: None,
+                    subscription_key: sub,
+                    instance_key: inst,
+                    element_instance_key: inst + 1,
+                    element_id: "await".to_string(),
+                    message_name: "m".to_string(),
+                    correlation_key: "k".to_string(),
+                    kind: kind.clone(),
+                },
+                Event::RemoteMessageCorrelation {
+                    subscription_key: sub,
+                    message_key: compose_key(0, 9),
+                    instance_key: inst,
+                    element_instance_key: inst + 1,
+                    element_id: "await".to_string(),
+                    kind,
+                    variables: std::collections::BTreeMap::new(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ]
+        };
+        let owned = compose_key(1, 100);
+        let foreign = compose_key(7, 100);
+        let mut events = remote(owned, compose_key(1, 101));
+        events.extend(remote(foreign, compose_key(7, 101)));
+        msg.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        msg.reset_for_reseed().unwrap();
+        owner
+            .export(&[&created(owned), &created(compose_key(1, 200))])
+            .unwrap();
+        let mut cursors = Vec::new();
+        assert_eq!(
+            model.gc_orphaned_archived_correlations(&mut cursors, 1, 1),
+            0
+        );
+        assert_eq!(
+            model.gc_orphaned_archived_correlations(&mut cursors, 1, 1),
+            0
+        );
+        owner
+            .export(&[&Event::ProcessInstanceHistoryDeleted {
+                instance_key: owned,
+            }])
+            .unwrap();
+        let mut deleted = 0;
+        for _ in 0..4 {
+            deleted += model.gc_orphaned_archived_correlations(&mut cursors, 1, 1);
+        }
+        assert_eq!(deleted, 1);
+        // #2291 review: one multi-page pass completes a whole sweep (cursor
+        // wraps), so archive growth beyond one page per interval cannot
+        // strand older rows unrevisited.
+        let mut fresh = Vec::new();
+        model.gc_orphaned_archived_correlations(&mut fresh, 1, 8);
+        assert!(
+            fresh.iter().all(Option::is_none),
+            "sweep wrapped in one pass"
+        );
+        let left: Vec<Key> = msg
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .iter()
+            .map(|r| r.instance_key)
+            .collect();
+        assert_eq!(left, vec![foreign]);
+        drop((model, msg, owner));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `ProcessInstanceCreated` carrying a parent linkage, so a call-activity

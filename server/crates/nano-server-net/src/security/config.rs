@@ -40,7 +40,7 @@
 //! file = "/etc/nano/cluster-secret.toml"
 //!
 //! [cluster.mtls]
-//! enabled = true
+//! mode = "files"        # "auto" (default with peers) | "files" | "off"
 //! cert = "/etc/nano/node.pem"
 //! key = "/etc/nano/node.key"
 //! ca = "/etc/nano/ca.pem"
@@ -259,10 +259,29 @@ pub struct ClusterSecretSection {
     pub file: Option<PathBuf>,
 }
 
+/// `[cluster.mtls] mode` (issue #2575); `NANOBPMN_CLUSTER_TLS` is its env
+/// shorthand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClusterMtlsMode {
+    /// Mutual TLS with a CA derived from the cluster secret (the default when
+    /// the node has peers).
+    Auto,
+    /// Mutual TLS from operator-supplied PEM files (`cert`, `key`, `ca`).
+    Files,
+    /// Plaintext peer links: the explicit escape hatch (loud startup warning).
+    Off,
+}
+
 /// `[cluster.mtls]`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClusterMtlsSection {
+    /// The transport mode. Absent = the env shorthand, else the default
+    /// (`files` when certificate files are set, `auto` with peers).
+    #[serde(default)]
+    pub mode: Option<ClusterMtlsMode>,
+    /// Legacy switch from PR 2567: `true` is `mode = "files"`.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -435,6 +454,7 @@ exempt = true
 [cluster.secret]
 file = "/etc/nano/cluster.toml"
 [cluster.mtls]
+mode = "files"
 enabled = true
 cert = "c.pem"
 key = "k.pem"
@@ -451,6 +471,8 @@ ca = "ca.pem"
         );
         assert!(c.security.metrics.exempt);
         assert!(c.cluster.mtls.enabled);
+        assert_eq!(c.cluster.mtls.mode, Some(ClusterMtlsMode::Files));
+        assert!(parse("[cluster.mtls]\nmode = \"p256\"\n").is_err());
     }
 
     #[test]

@@ -107,7 +107,8 @@ impl EngineError {
             | E::PartitionFenced { .. }
             | E::DefinitionNotYetInstalled { .. }
             | E::ResourceDeletionInProgress { .. }
-            | E::StartDispatchAckPending { .. } => K::Unavailable,
+            | E::StartDispatchAckPending { .. }
+            | E::StartAdmissionShed { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
             | E::ResourceNotFound { .. }
@@ -465,6 +466,7 @@ mod tests {
                 "InstanceUnavailable",
                 "PartitionFenced",
                 "ResourceDeletionInProgress",
+                "StartAdmissionShed",
                 "StartDispatchAckPending"
             ]
         );

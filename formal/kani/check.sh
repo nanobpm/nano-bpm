@@ -82,8 +82,12 @@ ALL_HARNESSES=(
   start_dispatch_below_latch_journals_nothing_new
   start_dispatch_exactly_once_with_in_flight_copies
   start_dispatch_dedup_kernels_total
+  start_admission_shed_never_starts_nor_loses_dispatch
   chain_decide_first_non_abstain
   authorizer_decide_sound_and_complete
+  cluster_tls_select_mode_is_fail_closed
+  cluster_tls_scalar_check_is_sound
+  cluster_tls_expiry_is_total
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -92,7 +96,9 @@ ALL_HARNESSES=(
 # depend on them).
 harness_crate() {
   case "$1" in
-    chain_decide_first_non_abstain | authorizer_decide_sound_and_complete) echo server/crates/nano-server-net ;;
+    chain_decide_first_non_abstain | authorizer_decide_sound_and_complete | \
+      cluster_tls_select_mode_is_fail_closed | cluster_tls_scalar_check_is_sound | \
+      cluster_tls_expiry_is_total) echo server/crates/nano-server-net ;;
     *) echo engine-core ;;
   esac
 }

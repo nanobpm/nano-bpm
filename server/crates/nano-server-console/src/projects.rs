@@ -281,6 +281,10 @@ const STOP_ALL_TIMEOUT_MS: u64 = 5_000;
 #[cfg(test)]
 const STOP_ALL_TIMEOUT_MS: u64 = 250;
 
+/// Total budget for draining every project's on-disk app log in `stop_all`.
+/// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
+const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
+
 /// The config file name at the root of every project.
 pub const CONFIG_FILE: &str = "nanobpm.project.json";
 
@@ -7949,10 +7953,48 @@ struct ProjectInner {
     /// predates the handshake). Atomic so [`ProjectSupervisor::app_ui`] can read
     /// it without awaiting. Cleared on each (re)start and on exit.
     detected_port: AtomicU32,
+    /// Project name, used to tag on-disk log records.
+    project: String,
+    /// Where the persistent rotating on-disk copy of every log line goes
+    /// (#962), or `None` in tests that build a bare inner.
+    file_sink_path: Option<std::path::PathBuf>,
+    /// The sink, opened lazily on the first log line. `entry()` is reached
+    /// from read-only paths with unvalidated names, so opening eagerly would
+    /// spawn a writer thread per looked-up name.
+    file_sink: std::sync::OnceLock<super::app_log::AppLogSink>,
+    /// The current run's stdout/stderr reader tasks. Reaching a terminal
+    /// phase does not mean the pipes are drained, so shutdown awaits these
+    /// (bounded) before flushing the on-disk log.
+    readers: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// One NDJSON record in a project's on-disk app log.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppLogRecord<'a> {
+    ts_ms: u64,
+    project: &'a str,
+    stream: &'a str,
+    text: &'a str,
 }
 
 impl ProjectInner {
+    /// An inner whose log lines are also persisted to
+    /// `<logs dir>/app-<project>.log`.
+    fn for_project(name: &str) -> Arc<Self> {
+        Self::build(Some((name.to_string(), super::app_log::app_log_path(name))))
+    }
+
+    #[cfg(test)]
     fn new() -> Arc<Self> {
+        Self::build(None)
+    }
+
+    fn build(sink: Option<(String, std::path::PathBuf)>) -> Arc<Self> {
+        let (project, file_sink_path) = match sink {
+            Some((n, s)) => (n, Some(s)),
+            None => (String::new(), None),
+        };
         let (logs_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             phase: Mutex::new(Phase::Stopped),
@@ -7965,7 +8007,56 @@ impl ProjectInner {
             logs_tx,
             log_ring: Mutex::new(VecDeque::with_capacity(LOG_RING_CAP)),
             detected_port: AtomicU32::new(0),
+            project,
+            file_sink_path,
+            file_sink: std::sync::OnceLock::new(),
+            readers: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Tracks a run's pipe reader so shutdown can await it. Finished handles
+    /// from earlier runs are pruned so the list stays bounded.
+    fn track_reader(&self, h: tokio::task::JoinHandle<()>) {
+        let mut v = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|h| !h.is_finished());
+        v.push(h);
+    }
+
+    /// Awaits every tracked reader until `deadline`; aborts any still running.
+    async fn drain_readers(&self, deadline: std::time::Instant) {
+        let handles: Vec<_> =
+            std::mem::take(&mut *self.readers.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut h in handles {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if tokio::time::timeout(left, &mut h).await.is_err() {
+                h.abort();
+            }
+        }
+    }
+
+    /// Records the compile's final line, then releases the compile guard.
+    /// `forget` only evicts (and closes the sink) once `compiling` is clear,
+    /// so logging first means the last build line can never be dropped.
+    async fn finish_compile(&self, result: &Result<Vec<String>, String>) {
+        match result {
+            Ok(_) => self.push_log("sys", "compile complete".into()).await,
+            Err(e) => self.push_log("sys", format!("compile failed: {e}")).await,
+        }
+        self.compiling.store(false, Ordering::Relaxed);
+    }
+
+    /// Records a run's final lifecycle line (and error) and only THEN
+    /// publishes the terminal phase. `forget` evicts an entry and closes its
+    /// on-disk sink as soon as the phase is terminal, so publishing the phase
+    /// first would let a concurrent `forget` close the sink before the exit
+    /// diagnostics were written (#962). Every exit path goes through here.
+    async fn finish_run(&self, phase: Phase, line: String, error: Option<String>) {
+        debug_assert!(phase.is_terminal());
+        if let Some(e) = error {
+            *self.last_error.lock().await = Some(e);
+        }
+        self.push_log("sys", line).await;
+        *self.phase.lock().await = phase;
     }
 
     async fn push_log(&self, stream: &str, text: String) {
@@ -7980,6 +8071,20 @@ impl ProjectInner {
                 ring.pop_front();
             }
             ring.push_back(line.clone());
+        }
+        if let Some(path) = &self.file_sink_path {
+            let sink = self.file_sink.get_or_init(|| {
+                super::app_log::AppLogSink::open(path.clone(), super::app_log::Rotation::default())
+            });
+            let rec = AppLogRecord {
+                ts_ms: line.ts_ms,
+                project: &self.project,
+                stream: &line.stream,
+                text: &line.text,
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                sink.write_line(&json);
+            }
         }
         let _ = self.logs_tx.send(line);
     }
@@ -8321,8 +8426,75 @@ impl ProjectSupervisor {
     async fn entry(&self, name: &str) -> Arc<ProjectInner> {
         let mut map = self.projects.lock().await;
         map.entry(name.to_string())
-            .or_insert_with(ProjectInner::new)
+            .or_insert_with(|| ProjectInner::for_project(name))
             .clone()
+    }
+
+    /// Looks up (or creates) the entry and marks it `Starting`, all under the
+    /// map lock. [`forget`] decides eviction under the same lock, so an entry
+    /// can never be evicted between lookup and activation (which would let a
+    /// same-name run start a second entry beside this one). `None` when the
+    /// project is already starting or running.
+    async fn claim_start(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        let mut phase = inner.phase.lock().await;
+        if matches!(*phase, Phase::Starting | Phase::Running) {
+            return None;
+        }
+        *phase = Phase::Starting;
+        drop(phase);
+        Some(inner)
+    }
+
+    /// Like [`claim_start`] for a compile: sets `compiling` under the map
+    /// lock. `None` when a compile is already in progress.
+    async fn claim_compile(&self, name: &str) -> Option<Arc<ProjectInner>> {
+        let mut map = self.projects.lock().await;
+        let inner = map
+            .entry(name.to_string())
+            .or_insert_with(|| ProjectInner::for_project(name))
+            .clone();
+        if inner.compiling.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// Drops a stopped project's supervisor entry and closes its on-disk log
+    /// sink (bounded), so deleting or renaming projects never accumulates
+    /// writer threads or open files. A later run under the same name starts a
+    /// fresh entry and sink. Returns whether an entry was evicted.
+    pub async fn forget(&self, name: &str) -> bool {
+        let removed = {
+            let mut map = self.projects.lock().await;
+            match map.get(name) {
+                // A compile leaves the phase terminal but holds `compiling`;
+                // evicting then would let a second build start in the same
+                // directory and strip the running build's log sink.
+                Some(inner)
+                    if !inner.compiling.load(Ordering::Relaxed)
+                        && inner.phase.lock().await.is_terminal() =>
+                {
+                    map.remove(name)
+                }
+                _ => None,
+            }
+        };
+        let Some(inner) = removed else {
+            return false;
+        };
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        inner.drain_readers(deadline).await;
+        if let Some(sink) = inner.file_sink.get().cloned() {
+            let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = tokio::task::spawn_blocking(move || sink.close(timeout)).await;
+        }
+        true
     }
 
     /// Looks up an existing supervisor entry without creating one. Unlike
@@ -8400,6 +8572,19 @@ impl ProjectSupervisor {
         // guard. Matches the console's `appIsRunning`.
         match self.existing_entry(name).await {
             Some(inner) => !inner.phase.lock().await.is_terminal(),
+            None => false,
+        }
+    }
+
+    /// Whether `name` is running *or* compiling. Delete and rename gate on
+    /// this: removing a project mid-compile would leave the build writing
+    /// into a vanished directory and keep its supervisor entry (and log sink)
+    /// alive, since `forget` never evicts a compiling entry.
+    pub async fn is_busy(&self, name: &str) -> bool {
+        match self.existing_entry(name).await {
+            Some(inner) => {
+                inner.compiling.load(Ordering::Relaxed) || !inner.phase.lock().await.is_terminal()
+            }
             None => false,
         }
     }
@@ -8686,11 +8871,9 @@ impl ProjectSupervisor {
             );
         };
 
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let _ = ensure_project_sdk(name);
         // Boot hook: refresh the generated domain types from the live schema so
         // workers type against the current DB (ADR 0029 §4.1/§6). Best-effort and
@@ -8816,22 +8999,24 @@ impl ProjectSupervisor {
             .await;
 
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
 
         let inner = inner.clone();
@@ -8849,20 +9034,24 @@ impl ProjectSupervisor {
             let desired = inner.desired_running.load(Ordering::Relaxed);
             let code = status.and_then(|s| s.code());
             if !desired {
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application stopped".into()).await;
+                inner
+                    .finish_run(Phase::Stopped, "application stopped".into(), None)
+                    .await;
             } else if code == Some(0) {
                 // Finite apps (e.g. the Throughput Explorer) exit 0 when their
                 // work is done — a clean completion, not a crash.
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
@@ -8891,11 +9080,9 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found — install it and retry", argv[0]))?;
-        let inner = self.entry(name).await;
-        if matches!(*inner.phase.lock().await, Phase::Starting | Phase::Running) {
+        let Some(inner) = self.claim_start(name).await else {
             return Ok(());
-        }
-        *inner.phase.lock().await = Phase::Starting;
+        };
         let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let base_url = Self::base_url(cfg);
         Self::auto_deploy_resources(cfg, &dir, &base_url, &inner).await;
@@ -8941,22 +9128,24 @@ impl ProjectSupervisor {
             )
             .await;
         if let Some(stdout) = child.stdout.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.ingest_stdout_line(line).await;
+                    reader.ingest_stdout_line(line).await;
                 }
             });
+            inner.track_reader(h);
         }
         if let Some(stderr) = child.stderr.take() {
-            let inner = inner.clone();
-            tokio::spawn(async move {
+            let reader = inner.clone();
+            let h = tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    inner.push_log("err", line).await;
+                    reader.push_log("err", line).await;
                 }
             });
+            inner.track_reader(h);
         }
         let inner = inner.clone();
         tokio::spawn(async move {
@@ -8970,14 +9159,17 @@ impl ProjectSupervisor {
             let code = status.and_then(|s| s.code());
             if !desired || code == Some(0) {
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
@@ -9082,6 +9274,22 @@ impl ProjectSupervisor {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
+        // Children are reaped, so no new lines arrive: drain each on-disk app
+        // log (#962) with a bounded wait so accepted records survive a
+        // graceful restart. `push_log` never waits on this.
+        let flush_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+        // The pipe readers are detached from the reap task, so wait (within
+        // the same budget) for them to enqueue the final lines first.
+        for (_, inner) in &entries {
+            inner.drain_readers(flush_deadline).await;
+        }
+        for (_, inner) in &entries {
+            if let Some(sink) = inner.file_sink.get().cloned() {
+                let timeout = flush_deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = tokio::task::spawn_blocking(move || sink.flush(timeout)).await;
+            }
+        }
     }
 
     /// Compiles the project into `dist/` — once for the host, or once per
@@ -9147,10 +9355,9 @@ impl ProjectSupervisor {
         }
         let bin = super::extensions::find_program(&argv[0])
             .ok_or_else(|| format!("toolchain '{}' not found", argv[0]))?;
-        let inner = self.entry(name).await;
-        if inner.compiling.swap(true, Ordering::Relaxed) {
+        let Some(inner) = self.claim_compile(name).await else {
             return Err("a compile is already in progress".into());
-        }
+        };
         inner
             .push_log("sys", format!("compiling: {}", argv.join(" ")))
             .await;
@@ -9166,25 +9373,37 @@ impl ProjectSupervisor {
         }
         let result = match cmd.spawn() {
             Ok(mut child) => {
+                let mut readers = Vec::new();
                 if let Some(o) = child.stdout.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(o).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("out", line).await;
                         }
-                    });
+                    }));
                 }
                 if let Some(e) = child.stderr.take() {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    readers.push(tokio::spawn(async move {
                         let mut l = BufReader::new(e).lines();
                         while let Ok(Some(line)) = l.next_line().await {
                             inner.push_log("err", line).await;
                         }
-                    });
+                    }));
                 }
-                match child.wait().await {
+                let status = child.wait().await;
+                // Finish logging the compiler's last lines before releasing
+                // the compile guard, so `forget` cannot close the sink first.
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(APP_LOG_FLUSH_TIMEOUT_MS);
+                for mut h in readers {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if tokio::time::timeout(left, &mut h).await.is_err() {
+                        h.abort();
+                    }
+                }
+                match status {
                     Ok(st) if st.success() => Ok(vec!["target/release/".to_string()]),
                     Ok(st) => Err(format!("compile failed (code {:?})", st.code())),
                     Err(e) => Err(format!("compile error: {e}")),
@@ -9192,11 +9411,7 @@ impl ProjectSupervisor {
             }
             Err(e) => Err(format!("failed to spawn {}: {e}", argv[0])),
         };
-        inner.compiling.store(false, Ordering::Relaxed);
-        match &result {
-            Ok(_) => inner.push_log("sys", "compile complete".into()).await,
-            Err(e) => inner.push_log("sys", format!("compile failed: {e}")).await,
-        }
+        inner.finish_compile(&result).await;
         result
     }
 }
@@ -10351,6 +10566,121 @@ mod tests {
             );
             assert!(phase.is_terminal(), "{phase:?} is terminal");
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_lookups_open_no_app_log_sink() {
+        // #962 review: entry() is reached from read-only paths (logs history,
+        // subscribe, run_state) with unvalidated names; a lookup must not
+        // spawn a writer thread or create a file.
+        let inner = ProjectInner::for_project("probe-typo-name");
+        let _ = inner.log_ring.lock().await.len();
+        let _rx = inner.logs_tx.subscribe();
+        assert!(inner.file_sink.get().is_none());
+        inner.push_log("out", "hi".to_string()).await;
+        assert!(inner.file_sink.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn finish_compile_logs_before_releasing_the_compile_guard() {
+        // #962: `forget` evicts once `compiling` is clear, so the final build
+        // line must be recorded while the guard is still held.
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        for (result, line) in [
+            (Ok(vec![]), "compile complete".to_string()),
+            (Err("x".to_string()), "compile failed: x".to_string()),
+        ] {
+            let inner = sup.claim_compile("c").await.expect("claim");
+            assert!(sup.is_busy("c").await, "a compiling project is busy");
+            let ring = inner.log_ring.lock().await;
+            let fut = inner.finish_compile(&result);
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+            assert!(
+                inner.compiling.load(Ordering::Relaxed),
+                "guard released before the final line was logged"
+            );
+            drop(ring);
+            fut.await;
+            assert!(inner.log_ring.lock().await.iter().any(|l| l.text == line));
+            assert!(!sup.is_busy("c").await);
+            assert!(sup.forget("c").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_run_logs_before_publishing_terminal_phase() {
+        // #962: `forget` closes the sink once the phase is terminal, so the
+        // final lifecycle line must be accepted while the phase is still live.
+        let inner = ProjectInner::build(None);
+        *inner.phase.lock().await = Phase::Running;
+        let held = inner.phase.lock().await;
+        let fut = inner.finish_run(
+            Phase::Crashed,
+            "application exited".into(),
+            Some("boom".into()),
+        );
+        tokio::pin!(fut);
+        // While the phase lock is held the helper must already have logged.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+        assert!(
+            inner
+                .log_ring
+                .lock()
+                .await
+                .iter()
+                .any(|l| l.text == "application exited"),
+            "exit line must be recorded before the terminal phase is published"
+        );
+        assert_eq!(inner.last_error.lock().await.as_deref(), Some("boom"));
+        assert!(!held.is_terminal());
+        drop(held);
+        fut.await;
+        assert!(inner.phase.lock().await.is_terminal());
+    }
+
+    #[tokio::test]
+    async fn push_log_tees_to_the_on_disk_app_log() {
+        // #962: the ring and SSE are unchanged, and every line also lands in
+        // the persistent per-project NDJSON file.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nbpm-push-log-tee-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("app-proj.log");
+        let inner = ProjectInner::build(Some(("proj".to_string(), path.clone())));
+        assert!(inner.file_sink.get().is_none(), "sink opens lazily");
+        for i in 0..(LOG_RING_CAP + 4) {
+            inner.push_log("err", format!("warn {i}")).await;
+        }
+        let mut rx = inner.logs_tx.subscribe();
+        inner.push_log("err", "last".to_string()).await;
+        assert_eq!(inner.log_ring.lock().await.len(), LOG_RING_CAP);
+        assert_eq!(
+            rx.recv().await.map(|l| l.text).ok().as_deref(),
+            Some("last")
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lines = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            if lines.len() == LOG_RING_CAP + 5 {
+                break lines;
+            }
+            assert!(std::time::Instant::now() < deadline, "app log incomplete");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        // Lines rolled off the ring are still on disk.
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["project"], "proj");
+        assert_eq!(first["stream"], "err");
+        assert_eq!(first["text"], "warn 0");
+        assert!(first["tsMs"].as_u64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -17028,6 +17358,100 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         // `kill(pid, 0)` returns ESRCH once it's reaped.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "child process {pid} should have been reaped");
+    }
+
+    fn app_log_test_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nbpm-applog-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    /// #962 review: `forget` evicts a stopped project's entry and closes its
+    /// sink (the writer thread exits, so later lines are dropped, not
+    /// written), but never evicts a running project.
+    #[tokio::test]
+    async fn forget_evicts_stopped_entry_and_closes_its_sink() {
+        let dir = app_log_test_dir("forget");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("out", "hello".into()).await;
+
+        *inner.phase.lock().await = Phase::Running;
+        assert!(!sup.forget("p").await, "a running project is never evicted");
+        assert!(sup.projects.lock().await.contains_key("p"));
+
+        *inner.phase.lock().await = Phase::Stopped;
+        inner.compiling.store(true, Ordering::Relaxed);
+        assert!(
+            !sup.forget("p").await,
+            "an actively compiling project is never evicted"
+        );
+        assert!(sup.projects.lock().await.contains_key("p"));
+        inner.compiling.store(false, Ordering::Relaxed);
+        assert!(sup.forget("p").await);
+        assert!(sup.projects.lock().await.is_empty());
+        assert!(!sup.forget("p").await, "idempotent");
+        let sink = inner.file_sink.get().cloned().expect("sink opened");
+        let before = sink.dropped();
+        sink.write_line("{}");
+        assert_eq!(sink.dropped(), before + 1, "writer thread has exited");
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(text.lines().count(), 1, "queued line drained on close");
+
+        // #962 review: activation is claimed under the map lock, so a claimed
+        // entry is never evicted and same-name claims see the same entry.
+        let started = sup.claim_start("q").await.expect("claim start");
+        assert!(!sup.forget("q").await, "a claimed start is never evicted");
+        assert!(sup.claim_start("q").await.is_none(), "no second start");
+        *started.phase.lock().await = Phase::Stopped;
+        let compiling = sup.claim_compile("q").await.expect("claim compile");
+        assert!(Arc::ptr_eq(&compiling, &started));
+        assert!(!sup.forget("q").await, "a claimed compile is never evicted");
+        assert!(sup.claim_compile("q").await.is_none(), "no second compile");
+        compiling.compiling.store(false, Ordering::Relaxed);
+        assert!(sup.forget("q").await);
+
+        // A later run under the same name gets a fresh entry with a fresh sink.
+        let fresh = sup.entry("p").await;
+        assert!(!Arc::ptr_eq(&fresh, &inner));
+        assert!(fresh.file_sink.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #962 review: `stop_all` must await the detached pipe readers before
+    /// flushing, so a final line enqueued after the phase went terminal is on
+    /// disk when it returns.
+    #[tokio::test]
+    async fn stop_all_awaits_readers_before_flushing() {
+        let dir = app_log_test_dir("readers");
+        let path = dir.join("app-p.log");
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::build(Some(("p".to_string(), path.clone())));
+        sup.projects.lock().await.insert("p".into(), inner.clone());
+        inner.push_log("sys", "start".into()).await;
+        let reader = inner.clone();
+        inner.track_reader(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            reader.push_log("err", "final warning".into()).await;
+        }));
+        // Phase is already terminal (Stopped), as after a reap.
+        sup.stop_all().await;
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert!(
+            text.contains("final warning"),
+            "late reader line lost: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// When the run task is stuck or was dropped without reaping (so the stop

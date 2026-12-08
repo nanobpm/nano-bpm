@@ -101,6 +101,13 @@ impl ClusterSecretSet {
         &self.current
     }
 
+    /// Every accepted secret, [`current`](Self::current) first. Auto-mode
+    /// cluster TLS (#2575) trusts the CA derived from each of them, so a
+    /// secret rotation does not split the cluster.
+    pub fn accepted(&self) -> &[Vec<u8>] {
+        &self.accepted
+    }
+
     /// THE PLUG-IN SEAM for `[cluster.secret]`. Reads `NANOBPMN_CLUSTER_SECRET`
     /// from the process environment; see [`Self::from_config_with_env`].
     pub fn from_config(

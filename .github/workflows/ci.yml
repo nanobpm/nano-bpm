@@ -121,6 +121,9 @@ jobs:
               # (`file:` dep; typechecked, tested and formatted by the console job).
               - 'process-explorer/**'
               - 'spec-console/**'
+              # `gen:api` preloads this hook, so a hook-only change must rerun
+              # the API regeneration + generated-client drift check.
+              - 'scripts/ts6-api-hook.mjs'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
@@ -811,6 +814,12 @@ jobs:
         # committed artifact is stale (mirrors the console `src/gen` drift guard).
         run: npm ci && npm run check
         working-directory: engine-wasm/readmodel-types
+      - name: TypeScript toolchain stays on one compiler major (#2458)
+        # Every npm package on TypeScript 7 (lockfile required); packages needing
+        # the JS compiler API via @typescript/typescript6 keep `tsc` on 7 (runs
+        # after npm ci above, so the linked readmodel-types tsc is checked too);
+        # @types/node tracks engines.node; ts6-api-hook redirects `typescript`.
+        run: node --test scripts/typescript-toolchain.test.mjs
       - name: Show manifest
         run: cat dist/engine-wasm-ffi/manifest.json
       - name: Upload dist artifact
@@ -1095,6 +1104,9 @@ jobs:
       - uses: ./.github/actions/site-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: TypeScript toolchain guard (#2458)
+        # Website-only dependency bumps skip engine-wasm-ffi-dist; run the guard here too.
+        run: node --test scripts/typescript-toolchain.test.mjs
 
   website-snippet:
     name: website snippet (typecheck)
@@ -2064,6 +2076,16 @@ jobs:
         # surface — no second TypeScript/@types/node pin to drift.
         working-directory: console
         run: npm ci
+      - name: Linked tsc is TypeScript 7 (#2458)
+        # @typescript/typescript6 hoists a 6.x tsc bin; assert npm linked 7.
+        working-directory: .
+        run: node --test scripts/typescript-toolchain.test.mjs
+      - name: Production console build (#2458)
+        # PR jobs otherwise only run `npm run dev`; build for real so a bundling
+        # failure (e.g. the browser TypeScript compiler import used for type
+        # acquisition) is caught on the PR, not at release.
+        working-directory: console
+        run: npm run build
       - name: Typecheck + unit-test the server console TS (ADR 0040)
         # server/crates/nano-server-console/src/*.ts is the JS half of the console
         # gateway — the fuse composition algebra (`resolveShapes`), the typed

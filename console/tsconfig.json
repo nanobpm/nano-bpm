@@ -27,5 +27,6 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": ["src"],
-  "exclude": ["src/**/*.test.ts"]
+  // Node-runtime unit tests are typechecked by tsconfig.test.json (node types).
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
 }
