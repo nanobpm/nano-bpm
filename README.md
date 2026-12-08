@@ -688,7 +688,8 @@ a transient outage, so no operator action is needed.
 | `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. |
 | `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. |
 | `NANOBPMN_CLUSTER_SECRET=<secret>` | Shared secret peers present on the intra-cluster `/cluster` channel. **Required** for a multi-node topology: the node refuses to start without it. |
-| `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for peer TLS on `/cluster` (#2302). Cert + key: the internal listener (`NANOBPMN_INTERNAL_ADDR`, required) serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**: peers must present a certificate signed by it, and the uplink trusts only it. With TLS configured, a plaintext `http://` peer URL is refused. An incomplete configuration refuses to start. **The shared secret alone is not enough on an untrusted network**: on plain `ws://` it travels in the clear and can be replayed, so use (mutual) TLS anywhere the peer network is not private. |
+| `NANOBPMN_CLUSTER_TLS=auto\|files\|off` | Cluster transport mode (#2575, ADR 0068). **Default `auto`** on a node with peers: every node derives the same ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, issues itself a short-lived certificate in memory and speaks **mutual TLS** on `/cluster`, whatever the scheme of the `NANOBPMN_NODES` URLs (plaintext is refused). `files` uses the PEM files below; `off` is plaintext with a startup warning (rolling upgrades from older releases, trusted networks only). `[cluster.mtls] mode` in the config file wins. See [`docs/security/cluster.md`](docs/security/cluster.md). |
+| `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for files-mode peer TLS on `/cluster` (#2302); setting them selects `files`. Generate P-384 material with `nanobpm-gateway-rest-server cluster-tls init/issue`. Cert + key: the internal listener (`NANOBPMN_INTERNAL_ADDR`, required) serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**. A P-256 CA refuses to start; an expired node certificate refuses to start. An incomplete configuration refuses to start. |
 | `NANOBPMN_RAFT=on` | Enable per-partition Raft replication. Off ⇒ the single-homed, byte-identical path. |
 | `NANOBPMN_RF=<k>` | Replication factor: nodes per partition. Default `1`. Clamped to `[1, num_nodes]`. Use an odd node count with `RF=num_nodes` for fault tolerance. |
 | `NANOBPMN_REPLICATE_ACTIVATION=<mode>` | How the job-activation lock is handled under Raft (RF>1). Default under `quorum` ⇒ **`auto`**: a zero-config alias for **leader-local + soft digest** (identical to `digest`) — validated healthy across the whole payload/throughput range (2,400/s @ 50 KB, ~36k/s @ negligible payload; see PERFORMANCE.md). `1`/`quorum` ⇒ always **replicated** (strict lease; a per-activation quorum commit that collapses throughput at scale — unsafe at any non-trivial load, kept only for parity/testing). `0`/`off` ⇒ **leader-local** (lease in the leader's RAM only; immediate redelivery on failover). `digest` ⇒ leader-local **plus** a best-effort lease broadcast that narrows the failover redelivery window. All modes are at-least-once. See [`docs/adr/0002-leader-local-activation-and-lease-digest.md`](docs/adr/0002-leader-local-activation-and-lease-digest.md). |
@@ -704,7 +705,8 @@ the full design rationale.
 
 ## TLS and post-quantum key exchange
 
-Every TLS connection Nano makes or serves itself — peer TLS on `/cluster`, the
+Every TLS connection Nano makes or serves itself — native TLS on the public
+listener (when configured, see below), peer TLS on `/cluster`, the
 raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
 ProcessOS's model clients — uses one rustls provider, `aws-lc-rs`, built in one
 place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
@@ -715,9 +717,24 @@ recorded traffic against "harvest now, decrypt later".
 |---|---|
 | `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, then X25519, then P-384 (`secp384r1`) as classical fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: X25519, then P-384. No mode offers a P-256 (`secp256r1`) group, classical or hybrid. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
 
-- **Client-facing TLS is the reverse proxy's job.** Nano's public HTTP listener
-  is plaintext; terminate TLS in front of it with a proxy that already does the
-  hybrid: nginx built against OpenSSL 3.5 or later, Caddy, or `tailscale serve`.
+- **Client-facing TLS (REST, Falcon `wss://`, MCP, console).** Off by default:
+  the public listener is plaintext and worker traffic is **not** encrypted (nor
+  post-quantum protected) unless you turn native TLS on, or terminate TLS in a
+  reverse proxy that does the hybrid (nginx on OpenSSL 3.5+, Caddy,
+  `tailscale serve`). Native TLS uses the same builder as the cluster listener,
+  so `NANOBPMN_TLS_PQ` applies to worker traffic too:
+
+  | Variable / `[server.tls]` key | Description |
+  |---|---|
+  | `NANOBPMN_TLS_CERT` / `cert` | PEM certificate chain served on the public port. Hot reloaded: rotate it in place, no restart. |
+  | `NANOBPMN_TLS_KEY` / `key` | Its PEM private key. A certificate without its key (or the reverse) refuses to start (exit 2). |
+  | `NANOBPMN_TLS_CLIENT_CA` / `client-ca` | Optional PEM CA bundle: client certificates are verified against it. |
+  | `NANOBPMN_TLS_CLIENT_AUTH` / `client-auth` | `optional` (default with a CA: a presented certificate must verify) or `required` (no valid client certificate = handshake refused). Mapping a certificate to a principal is not implemented yet; bearer-token auth still applies. |
+
+  One port serves HTTPS and `wss://`. A plaintext connection is still accepted
+  **from loopback only**, so in-process workers and console proxies that dial
+  `http://127.0.0.1:<port>` keep working; any other plaintext connection is
+  dropped. `[server.tls]` in the security config file wins over the variables.
 - **Secrets:** generate the API token, cluster secret and exporter secret with at
   least 256 bits of entropy, e.g. `openssl rand -hex 32`. Symmetric keys of that
   size and SHA-256 are already post-quantum safe.

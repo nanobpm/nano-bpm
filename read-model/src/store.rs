@@ -26,7 +26,7 @@ use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
     AgentHistoryRole, AgentInstance, AgentInstanceStatus, Event, IncidentKind, IncidentState,
     JobKind, JobState, Key, LOCAL_MASK, ListenerEventType, ProcessInstanceState,
-    TaskListenerEventType, UserTaskState, Value, partition_of,
+    TaskListenerEventType, UserTaskState, Value, compose_key, partition_of,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -927,6 +927,173 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 5] = [
     "correlated_message_subscriptions",
 ];
 
+/// Opaque resume point of the archived-correlation orphan GC scan (#2291),
+/// returned in [`CorrelationGcPage::next`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorrelationGcCursor(i64);
+
+/// Outcome of one bounded page of
+/// [`ReadStore::gc_orphaned_archived_correlations`] (#2291).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorrelationGcPage {
+    /// Distinct instance keys examined.
+    pub scanned: usize,
+    /// Archived correlation rows deleted as orphans.
+    pub deleted: usize,
+    /// Where the next page resumes; `None` once the scan reached the end.
+    pub next: Option<CorrelationGcCursor>,
+}
+
+/// The orphan decision of the archived-correlation GC (#2291), kept pure and
+/// total: an archived correlation row may be deleted only when its owning
+/// instance is not live, not retained in the terminal archive, AND the owning
+/// shard has provably projected past the instance's creation (a newer
+/// same-partition instance is live). Any missing proof keeps the row.
+pub(crate) const fn correlation_instance_provably_absent(
+    live: bool,
+    archived: bool,
+    newer_projected: bool,
+) -> bool {
+    !live && !archived && newer_projected
+}
+
+/// Legacy-gap guard of the archived-correlation GC (#2291 review): an archive
+/// written before the eviction gate existed may lack instances pruned
+/// unarchived, so archive absence proves nothing for rows that were already
+/// archived when the GC floor was established. `floor` is the highest
+/// same-partition instance key archived at that time (`None`: the partition
+/// had no archived rows then). Same-partition keys order correctly as `i64`.
+pub(crate) const fn above_correlation_gc_floor(key: i64, floor: Option<i64>) -> bool {
+    match floor {
+        Some(f) => key > f,
+        None => true,
+    }
+}
+
+/// Maximum archived correlation rows the orphan GC deletes per write-lock
+/// hold (#2291), so a GC page never blocks projection for an unbounded time.
+const CORRELATION_GC_ROWS_PER_LOCK: usize = 256;
+/// Archive `meta` key marking that the correlation-GC floor was established.
+const CORRELATION_GC_FLOOR_SET: &str = "correlation_gc_floor_set";
+/// Archive `meta` key prefix of the per-partition correlation-GC floors.
+const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
+/// Archive `meta` key marking the correlation GC permanently disabled because
+/// the read model was rebuilt from an incomplete (compacted) journal tail with
+/// no engine snapshot to reseed from (#2291 review): live instances created
+/// below the compaction floor may then be absent from every store, so absence
+/// proves nothing. Sticky: [`read_correlation_gc_floors`] reports `None`.
+const CORRELATION_GC_DISABLED: &str = "correlation_gc_disabled";
+
+/// Records, once per archive, the per-partition GC floor (see
+/// [`above_correlation_gc_floor`]): every correlation row already archived
+/// when this binary first opens the archive is protected from the GC, and so is
+/// every `pending` instance key (an outstanding pre-upgrade delivery or open
+/// subscription whose consumed acknowledgement may first create its row after
+/// the floor is fixed, #2291 review).
+fn establish_correlation_gc_floor(archive: &Path, pending: &[i64]) -> rusqlite::Result<()> {
+    let mut conn = Connection::open(archive)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // IMMEDIATE: take the write lock up front so the read-then-write cannot
+    // fail a lock upgrade against a concurrent archive writer.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let set = tx
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_FLOOR_SET],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if set {
+        return Ok(());
+    }
+    let mut floors: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
+    {
+        let mut stmt =
+            tx.prepare("SELECT DISTINCT instance_key FROM correlated_message_subscriptions")?;
+        // Stream: only the per-partition maxima stay in memory, never the
+        // whole archived key set (#2291 review).
+        let mut fold = |k: i64| {
+            let f = floors.entry(partition_of(k as Key)).or_insert(k);
+            if k > *f {
+                *f = k;
+            }
+        };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            fold(r.get::<_, i64>(0)?);
+        }
+        for &k in pending {
+            fold(k);
+        }
+    }
+    for (p, f) in &floors {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![format!("{CORRELATION_GC_FLOOR_PREFIX}{p}"), f],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+        params![CORRELATION_GC_FLOOR_SET],
+    )?;
+    tx.commit()
+}
+
+/// Whether the archive at `archive` already records its correlation-GC floor
+/// (#2291). A missing archive file has no floor.
+fn correlation_gc_floor_is_set(archive: &Path) -> rusqlite::Result<bool> {
+    if !archive.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(read_correlation_gc_floors(&conn)?.is_some())
+}
+
+/// Reads the correlation-GC floors from an archive connection; `None` when the
+/// floor was never established (the GC then deletes nothing: fail closed).
+fn read_correlation_gc_floors(
+    conn: &Connection,
+) -> rusqlite::Result<Option<std::collections::BTreeMap<u64, i64>>> {
+    let set = conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_FLOOR_SET],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !set {
+        return Ok(None);
+    }
+    let disabled = conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_DISABLED],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if disabled {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT k, v FROM meta WHERE k LIKE ?1")?;
+    let rows = stmt.query_map(params![format!("{CORRELATION_GC_FLOOR_PREFIX}%")], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut floors = std::collections::BTreeMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        if let Some(p) = k
+            .strip_prefix(CORRELATION_GC_FLOOR_PREFIX)
+            .and_then(|p| p.parse::<u64>().ok())
+        {
+            floors.insert(p, v);
+        }
+    }
+    Ok(Some(floors))
+}
+
 /// Creates (idempotently) the connection-local TEMP table that records the
 /// keys of every correlation history row projected in the current export
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
@@ -1011,6 +1178,70 @@ fn copy_correlations_to_archive(
 /// (`correlated_message_subscriptions`, every row — see
 /// [`TERMINAL_ARCHIVE_DEP_TABLES`]).
 const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 3;
+
+/// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
+/// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
+/// archive), which otherwise leaves the shared connection inside an open
+/// transaction holding the write lock, so later writes silently join it.
+fn commit_or_rollback<T>(conn: &Connection, body: rusqlite::Result<T>) -> rusqlite::Result<T> {
+    match body.and_then(|v| conn.execute_batch("COMMIT").map(|()| v)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod commit_or_rollback_tests {
+    use rusqlite::Connection;
+
+    use super::commit_or_rollback;
+
+    /// A COMMIT that fails (here a deferred FK violation) must not leave the
+    /// connection inside the open transaction.
+    #[test]
+    fn failed_commit_rolls_back_and_leaves_autocommit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY); \
+             CREATE TABLE c(pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let body = conn.execute("INSERT INTO c(pid) VALUES (42)", []);
+        assert!(commit_or_rollback(&conn, body).is_err());
+        assert!(
+            conn.is_autocommit(),
+            "transaction left open after failed COMMIT"
+        );
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM c", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn body_error_rolls_back_and_ok_commits() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(x)").unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        let r: rusqlite::Result<()> = Err(rusqlite::Error::InvalidQuery);
+        assert!(commit_or_rollback(&conn, r).is_err());
+        assert!(conn.is_autocommit());
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let body = conn.execute("INSERT INTO t VALUES (2)", []);
+        assert_eq!(commit_or_rollback(&conn, body).unwrap(), 1);
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}
 
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
@@ -1181,13 +1412,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
                 }
                 Ok(())
             })();
-            match body {
-                Ok(()) => conn.execute_batch("COMMIT"),
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            }
+            commit_or_rollback(conn, body)
         })();
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         result?;
@@ -1278,13 +1503,7 @@ fn rebuild_schema_preserving_retractions(
         }
         enqueue_archive_retractions(conn, &pending)
     })();
-    match body {
-        Ok(()) => conn.execute_batch("COMMIT"),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    commit_or_rollback(conn, body)
 }
 
 /// Every persisted deletion tombstone on `conn` (#2278), read so a schema
@@ -1444,13 +1663,7 @@ fn delete_history_from_archive(
         let body = deletions
             .iter()
             .try_for_each(|&key| retract_history_tree(conn, archived, archive.is_some(), key));
-        match body {
-            Ok(()) => conn.execute_batch("COMMIT"),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        commit_or_rollback(conn, body)
     })();
     if archived {
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
@@ -1475,7 +1688,40 @@ fn copy_terminal_to_archive(
         return Ok(());
     }
     attach_archive(conn, archive)?;
-    let result = (|| -> rusqlite::Result<()> {
+    // One savepoint around the whole capture (#2291 review): the instance row
+    // and its dependent rows land in the archive atomically, so a failed
+    // dependent copy can never leave a parent row behind that the eviction
+    // gate ([`retain_archived_evictions`]) would mistake for a complete capture.
+    let result = conn
+        .execute_batch("SAVEPOINT terminal_copy")
+        .and_then(|()| {
+            // A failed outermost RELEASE (e.g. a commit-time I/O error) can
+            // leave the transaction open, so route it through the same
+            // rollback as a failed copy: the connection must never be left
+            // mid-transaction (DETACH and later exports would then fail).
+            match copy_terminal_rows(conn, keys)
+                .and_then(|()| conn.execute_batch("RELEASE terminal_copy"))
+            {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK TO terminal_copy; RELEASE terminal_copy");
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    Err(e)
+                }
+            }
+        });
+    // Always detach, even on error, so a later attach does not fail with
+    // "database terminal_archive is already in use".
+    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    result
+}
+
+/// The row copies of [`copy_terminal_to_archive`]; the caller owns the
+/// enclosing savepoint and the archive attachment.
+fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
+    {
         // Materialize the keys into a temp table rather than string-joining them
         // into a single inline `IN (...)` literal: a large catch-up/rebuild batch
         // can hold very many terminal keys, and an inline list would build an
@@ -1515,11 +1761,7 @@ fn copy_terminal_to_archive(
         }
         conn.execute_batch("DELETE FROM _terminal_copy")?;
         Ok(())
-    })();
-    // Always detach, even on error, so a later attach does not fail with
-    // "database terminal_archive is already in use".
-    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
-    result
+    }
 }
 
 // --- enum <-> integer code mappings (kept beside the engine enums) ---
@@ -2775,6 +3017,88 @@ fn decode_archive_record_v1(
     })
 }
 
+/// Best-effort re-capture of eviction candidates into the durable terminal
+/// archive (#2291). [`copy_terminal_to_archive`] on the export path is
+/// best-effort, so a terminal instance can reach eviction without an archive
+/// copy; re-copying here (idempotent `INSERT OR REPLACE`) repairs that before
+/// [`retain_archived_evictions`] gates the delete. Must run outside any open
+/// transaction (it `ATTACH`es). Returns whether the re-capture succeeded; a
+/// failure is logged and the caller must pass `false` to
+/// [`retain_archived_evictions`], which then keeps EVERY candidate live: an
+/// already-archived instance may hold a stale snapshot (e.g. a later
+/// `VariablesUpdated`), so a parent-row probe alone cannot prove the archive
+/// is current.
+#[cfg(feature = "native")]
+#[must_use]
+fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys: &[Key]) -> bool {
+    let Some(archive) = archive else {
+        return true;
+    };
+    if let Err(e) = copy_terminal_to_archive(conn, archive, keys) {
+        tracing::warn!(
+            error = %e,
+            count = keys.len(),
+            "failed to re-capture eviction candidates into the terminal archive \
+             (#2291); candidates are kept live until captured"
+        );
+        return false;
+    }
+    true
+}
+
+/// Eviction gate (#2291): with a terminal archive configured, removes from the
+/// TEMP `_evict` table every key the archive does not hold, so the live store
+/// never drops the last copy of a terminal instance. This is what makes the
+/// archive complete for every evicted instance, which the archived-correlation
+/// GC ([`ReadStore::instances_provably_absent`]) relies on. Fails closed: an
+/// unreadable or missing archive file evicts nothing. Without an archive
+/// (in-memory store) eviction is ungated. `recaptured == false` (the
+/// pre-delete re-capture failed) also evicts nothing.
+#[cfg(feature = "native")]
+fn retain_archived_evictions(
+    conn: &Connection,
+    archive: Option<&Path>,
+    recaptured: bool,
+) -> rusqlite::Result<()> {
+    let Some(archive) = archive else {
+        return Ok(());
+    };
+    if !recaptured {
+        conn.execute("DELETE FROM _evict", [])?;
+        return Ok(());
+    }
+    let keys: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT key FROM _evict")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let archived = archive
+        .exists()
+        .then(|| Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY))
+        .and_then(Result::ok);
+    let mut drop_key = conn.prepare_cached("DELETE FROM _evict WHERE key = ?1")?;
+    let Some(archived) = archived else {
+        conn.execute("DELETE FROM _evict", [])?;
+        return Ok(());
+    };
+    let mut probe = match archived.prepare("SELECT 1 FROM process_instances WHERE key = ?1") {
+        Ok(p) => p,
+        Err(_) => {
+            conn.execute("DELETE FROM _evict", [])?;
+            return Ok(());
+        }
+    };
+    for k in keys {
+        if !probe.exists(params![k]).unwrap_or(false) {
+            drop_key.execute(params![k])?;
+        }
+    }
+    Ok(())
+}
+
 /// Evicts every instance listed in the TEMP `_evict` table from every
 /// instance-scoped table ([`PROCESS_INSTANCE_HISTORY_TABLES`] — the single
 /// canonical list, shared with history deletion so retention can never leave a
@@ -2829,13 +3153,17 @@ fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Ev
 /// the exporter's mutex; the two serialize only at SQLite's write lock, briefly,
 /// per small batch. With `archive`, the batch is archived before it is deleted
 /// and an archive failure rolls the whole batch back (#1781).
+///
+/// With `terminal_archive`, only instances the durable terminal archive holds
+/// are evicted (#2291, see [`retain_archived_evictions`]).
 #[cfg(feature = "native")]
-fn prune_oldest_terminal(
+fn prune_oldest_terminal_gated(
     conn: &mut Connection,
     batch: usize,
     archive: Option<ArchiveHook<'_, '_>>,
     write_lock: &Mutex<()>,
     archive_max_bytes: usize,
+    terminal_archive: Option<&Path>,
 ) -> Result<EvictionSummary, PruneError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
@@ -2844,8 +3172,13 @@ fn prune_oldest_terminal(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
         terminal_state_predicate("state")
     );
+    // #2291: the terminal-archive re-capture runs under the SAME write-lock
+    // critical section as the eviction that relies on it, so no exporter write
+    // (e.g. `VariablesUpdated` on a terminal instance) can land between the
+    // re-capture and the delete and leave the archive stale.
     let Some(hook) = archive else {
         let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
         let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -2855,6 +3188,7 @@ fn prune_oldest_terminal(
             &format!("INSERT INTO _evict(key) {select}"),
             params![batch as i64],
         )?;
+        retain_archived_evictions(&tx, terminal_archive, recaptured)?;
         let summary = evict_marked_instances(&tx)?;
         tx.commit()?;
         return Ok(summary);
@@ -2879,6 +3213,9 @@ fn prune_oldest_terminal(
     // consumers dedupe); a key updated during archive I/O is kept for the next
     // sweep, which archives its new state — never a delete of unarchived data.
     let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
+    let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
+    let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -2896,9 +3233,49 @@ fn prune_oldest_terminal(
             }
         }
     }
+    retain_archived_evictions(&tx, terminal_archive, recaptured)?;
     let summary = evict_marked_instances(&tx)?;
     tx.commit()?;
     Ok(summary)
+}
+
+/// Re-captures the current `select` eviction candidates into the terminal
+/// archive (#2291). The caller MUST hold the shard write lock and keep holding
+/// it through the gated eviction, so the archive copy is current at delete
+/// time. Returns `true` when no archive is configured.
+#[cfg(feature = "native")]
+fn recapture_candidates(
+    conn: &Connection,
+    terminal_archive: Option<&Path>,
+    select: &str,
+    batch: usize,
+) -> rusqlite::Result<bool> {
+    if terminal_archive.is_none() {
+        return Ok(true);
+    }
+    let candidates: Vec<Key> = {
+        let mut stmt = conn.prepare(select)?;
+        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
+        rows.map(|r| r.map(|k| k as Key))
+            .collect::<rusqlite::Result<Vec<Key>>>()?
+    };
+    Ok(rearchive_eviction_candidates(
+        conn,
+        terminal_archive,
+        &candidates,
+    ))
+}
+
+/// [`prune_oldest_terminal_gated`] without a terminal archive (test shorthand).
+#[cfg(all(test, feature = "native"))]
+fn prune_oldest_terminal(
+    conn: &mut Connection,
+    batch: usize,
+    archive: Option<ArchiveHook<'_, '_>>,
+    write_lock: &Mutex<()>,
+    archive_max_bytes: usize,
+) -> Result<EvictionSummary, PruneError> {
+    prune_oldest_terminal_gated(conn, batch, archive, write_lock, archive_max_bytes, None)
 }
 
 /// The read model. Wraps a single SQLite connection behind a mutex: SQLite
@@ -3035,8 +3412,88 @@ impl ReadStore {
                      audit archive at open (#2147)"
                 );
             }
+            drop(conn);
+            // #2291: the archived-correlation GC floor is NOT fixed here. The
+            // journal catch-up that follows open may still project (and archive)
+            // pre-upgrade correlations whose owner an older binary pruned
+            // unarchived; the floor must cover them. The server fixes it via
+            // [`Self::establish_correlation_gc_floor`] once catch-up is done,
+            // and the GC deletes nothing until then (fail closed).
         }
         Ok(store)
+    }
+
+    /// Permanently disables the archived-correlation GC on this shard (#2291
+    /// review). Call it whenever the read model was rebuilt from an incomplete
+    /// journal (a compacted prefix it could not replay or reseed): the GC's
+    /// absence proof assumes every instance was projected, which no longer
+    /// holds. Fail closed: retaining orphans is safe, deleting a live
+    /// instance's sole correlation history is not.
+    pub fn disable_correlation_gc(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = Connection::open(archive)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+            params![CORRELATION_GC_DISABLED],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the archived-correlation GC may delete anything on this shard
+    /// (#2291): an archive exists, its floor is established, and the GC was
+    /// not disabled by an incomplete rebuild.
+    pub fn correlation_gc_enabled(&self) -> rusqlite::Result<bool> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(false);
+        };
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(read_correlation_gc_floors(&conn)?.is_some())
+    }
+
+    /// Fixes this shard's archived-correlation GC floor (#2291) — the durable
+    /// upgrade boundary. Call it only once the shard has caught up with its
+    /// journal: every correlation archived by then (including legacy rows that
+    /// a lagging catch-up projected after open) is protected from the GC. It
+    /// first reconciles main-only rows (lost write-through) into the archive,
+    /// and is a no-op once the floor was recorded (it is never moved).
+    pub fn establish_correlation_gc_floor(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        // Hold `write_lock` through BOTH reconciliation and floor
+        // establishment: the adaptive pruners are already running, and an
+        // archive capture racing the floor transaction would fail it with
+        // `database is locked`, leaving GC disabled until the next boot.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The floor is fixed once and never moved: on every later boot skip the
+        // full-history reconcile copy below, which open already performed
+        // (#2291 review: avoid a second whole-table archive rewrite per boot).
+        if correlation_gc_floor_is_set(archive)? {
+            return Ok(());
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            copy_correlations_to_archive(&conn, archive, false)?;
+            // Deliveries still in flight (and open subscriptions) at the
+            // boundary may be acknowledged later, creating a first row above a
+            // floor derived from archived rows alone: protect their owners too.
+            let mut stmt = conn.prepare(
+                "SELECT instance_key FROM paced_message_correlations \
+                 UNION SELECT instance_key FROM message_subscriptions",
+            )?;
+            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        establish_correlation_gc_floor(archive, &pending)
     }
 
     /// Performs a trivial no-op write to confirm the database (and the directory
@@ -3253,10 +3710,9 @@ impl ReadStore {
     /// so it removes the read model's dominant disk cost while keeping the
     /// compaction watermark honest. `n == 0` is a no-op.
     ///
-    /// NOTE: like `export`, the watermark advances once the batch has been
-    /// handed to the sink, not once a remote target has durably acknowledged it;
-    /// ack-gated advancement (so a crash cannot compact past an un-acked batch)
-    /// is a later milestone (see issue #133).
+    /// The remote sink calls this only once the remote target has
+    /// acknowledged the batch (ack-gated, #2271), so a crash cannot compact the
+    /// journal past an unacknowledged batch.
     pub fn advance_exported(&self, n: usize) -> rusqlite::Result<()> {
         if n == 0 {
             return Ok(());
@@ -3316,6 +3772,19 @@ impl ReadStore {
         // since rows missing from the archive could not be reconstructed.
         if let Some(archive) = &self.archive_path {
             copy_correlations_to_archive(&conn, archive, false)?;
+            // #2291 review: a terminal instance whose best-effort capture
+            // failed lives only here; archive it before the wipe, so the
+            // correlation GC's archive-absence proof stays sound.
+            let terminal: Vec<Key> = {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT key FROM process_instances WHERE {}",
+                    terminal_state_predicate("state")
+                ))?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.map(|r| r.map(|k| k as Key))
+                    .collect::<rusqlite::Result<Vec<Key>>>()?
+            };
+            copy_terminal_to_archive(&conn, archive, &terminal)?;
         }
         rebuild_schema_preserving_retractions(&conn, RebuildKeep::ReseedState)
     }
@@ -3851,6 +4320,32 @@ impl ReadStore {
             return Ok(EvictionSummary::default());
         }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let del_limit: i64 = if max_delete == 0 {
+            -1
+        } else {
+            max_delete as i64
+        };
+        let select = format!(
+            "SELECT key FROM ( \
+               SELECT key FROM process_instances WHERE {} \
+               ORDER BY key DESC LIMIT -1 OFFSET ?1 \
+             ) ORDER BY key ASC LIMIT ?2",
+            terminal_state_predicate("state")
+        );
+        // #2291: re-capture the candidates into the terminal archive before the
+        // gated delete (outside the transaction: it ATTACHes).
+        let mut recaptured = true;
+        if self.archive_path.is_some() {
+            let candidates: Vec<Key> = {
+                let mut stmt = conn.prepare(&select)?;
+                let rows =
+                    stmt.query_map(params![max_keep as i64, del_limit], |r| r.get::<_, i64>(0))?;
+                rows.map(|r| r.map(|k| k as Key))
+                    .collect::<rusqlite::Result<Vec<Key>>>()?
+            };
+            recaptured =
+                rearchive_eviction_candidates(&conn, self.archive_path.as_deref(), &candidates);
+        }
         let tx = conn.transaction()?;
         // Materialize the keys to evict: of the terminal instances beyond the most
         // recent `max_keep` (inner `LIMIT -1 OFFSET max_keep` = "all but the newest
@@ -3860,22 +4355,11 @@ impl ReadStore {
             "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
              DELETE FROM _evict;",
         )?;
-        let del_limit: i64 = if max_delete == 0 {
-            -1
-        } else {
-            max_delete as i64
-        };
         tx.execute(
-            &format!(
-                "INSERT INTO _evict(key) \
-                 SELECT key FROM ( \
-                   SELECT key FROM process_instances WHERE {} \
-                   ORDER BY key DESC LIMIT -1 OFFSET ?1 \
-                 ) ORDER BY key ASC LIMIT ?2",
-                terminal_state_predicate("state")
-            ),
+            &format!("INSERT INTO _evict(key) {select}"),
             params![max_keep as i64, del_limit],
         )?;
+        retain_archived_evictions(&tx, self.archive_path.as_deref(), recaptured)?;
         let summary = evict_marked_instances(&tx)?;
         if summary.count == 0 {
             tx.commit()?;
@@ -3910,6 +4394,23 @@ impl ReadStore {
     pub fn db_page_stats(&self) -> (u64, u64) {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         page_stats(&conn)
+    }
+
+    /// On-disk footprint in bytes of this shard's co-located terminal-audit
+    /// archive (#831) — its main file plus any `-wal` sidecar — or 0 when the
+    /// store has no archive or it does not exist yet. The archive is never
+    /// pruned by retention, so storage accounting reports it separately and the
+    /// history budget deducts it (#2274). An O(1) `stat`.
+    pub fn terminal_archive_bytes(&self) -> u64 {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return 0;
+        };
+        let mut wal = archive.as_os_str().to_owned();
+        wal.push("-wal");
+        [archive.to_path_buf(), PathBuf::from(wal)]
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Opens a second connection to this shard's database file for the decoupled
@@ -3971,12 +4472,13 @@ impl ReadStore {
             // The write lock is taken inside, for the delete only: archive I/O
             // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
-                match prune_oldest_terminal(
+                match prune_oldest_terminal_gated(
                     conn,
                     want,
                     archive.as_deref_mut(),
                     &self.write_lock,
                     ARCHIVE_HOOK_MAX_BYTES,
+                    self.archive_path.as_deref(),
                 ) {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
@@ -4247,6 +4749,233 @@ impl ReadStore {
             }
         }
         Ok(rows)
+    }
+
+    /// Owner-side half of the archived-correlation orphan GC (#2291): for each
+    /// of `keys` (instances minted by this shard's partition), whether the
+    /// instance is **provably** neither live nor retained here.
+    ///
+    /// An instance is provably absent only when all of these hold:
+    /// * it is not in the live store,
+    /// * it is not in the durable terminal archive. The export-time capture is
+    ///   best-effort, but eviction is gated on it (`retain_archived_evictions`
+    ///   keeps any terminal instance the archive does not hold live), so an
+    ///   instance absent from both stores was never evicted unarchived: only a
+    ///   history deletion (#1948) removes it from both, and
+    /// * the live store already holds a **newer** instance of the same
+    ///   partition. Keys are minted monotonically per partition and projected in
+    ///   journal order, so a newer projected key proves this shard has projected
+    ///   past the instance's creation — a lagging projection, an in-flight
+    ///   journal replay after [`Self::reset`], or the empty window of a
+    ///   below-floor reseed can never make a live instance look absent.
+    ///
+    /// Without an archive (in-memory store) nothing is provable: every entry is
+    /// `false`. Likewise when this owner's GC guard is unset or disabled
+    /// ([`Self::correlation_gc_enabled`]): after an incomplete compacted-tail
+    /// rebuild a missing pre-floor instance may still be live elsewhere in the
+    /// lost history, so absence proves nothing and a message shard must not
+    /// delete its archived correlations on this owner's say-so (#2291 review).
+    /// The decision itself is `correlation_instance_provably_absent`.
+    pub fn instances_provably_absent(&self, keys: &[Key]) -> rusqlite::Result<Vec<bool>> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(vec![false; keys.len()]);
+        };
+        if !self.correlation_gc_enabled()? {
+            return Ok(vec![false; keys.len()]);
+        }
+        let mut live_and_newer = Vec::with_capacity(keys.len());
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
+            // Same-partition keys share their high bits, so their signed (i64
+            // bit-pattern) order equals their unsigned order and a range scan on
+            // the primary key is exact.
+            let mut newer = conn.prepare_cached(
+                "SELECT 1 FROM process_instances WHERE key > ?1 AND key <= ?2 LIMIT 1",
+            )?;
+            for &k in keys {
+                let partition_max = compose_key(partition_of(k), LOCAL_MASK);
+                let is_live = live.exists(params![k as i64])?;
+                let has_newer = newer.exists(params![k as i64, partition_max as i64])?;
+                live_and_newer.push((is_live, has_newer));
+            }
+        }
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut archived = conn.prepare("SELECT 1 FROM process_instances WHERE key = ?1")?;
+        let mut out = Vec::with_capacity(keys.len());
+        for (&k, &(is_live, has_newer)) in keys.iter().zip(&live_and_newer) {
+            let is_archived = archived.exists(params![k as i64])?;
+            out.push(correlation_instance_provably_absent(
+                is_live,
+                is_archived,
+                has_newer,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// One bounded page of the archived-correlation orphan GC (#2291).
+    ///
+    /// Since #2147 no rebuild path deletes archived correlation history, so rows
+    /// from discarded history (a journal-start replay after a truncated log) and
+    /// rows on a message shard whose instance lives on another shard (and was
+    /// later history-deleted there) would be retained forever. This scans at
+    /// most `limit` distinct instance keys of this shard's archived correlation
+    /// rows, strictly after `cursor`, asks `provably_absent` — which must route
+    /// each key to its OWNING shard's [`Self::instances_provably_absent`] and
+    /// answer `false` for any shard it cannot consult — and deletes the archived
+    /// rows of the instances it reports provably absent. A row the live store
+    /// still holds is never deleted (it is not the archive's sole copy anyway
+    /// and is re-archived on the next reseed). The predicate is called without
+    /// this store's locks held, so it may consult this very store.
+    ///
+    /// `next` is `None` once the scan reached the last key (the caller restarts
+    /// from the beginning on its next cycle).
+    pub fn gc_orphaned_archived_correlations<F>(
+        &self,
+        cursor: Option<CorrelationGcCursor>,
+        limit: usize,
+        mut provably_absent: F,
+    ) -> rusqlite::Result<CorrelationGcPage>
+    where
+        F: FnMut(&[Key]) -> rusqlite::Result<Vec<bool>>,
+    {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(CorrelationGcPage::default());
+        };
+        if limit == 0 {
+            return Ok(CorrelationGcPage::default());
+        }
+        let after = cursor.map(|c| c.0).unwrap_or(i64::MIN);
+        let (raw, floors): (Vec<i64>, Option<std::collections::BTreeMap<u64, i64>>) = {
+            let conn =
+                Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let floors = read_correlation_gc_floors(&conn)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT instance_key FROM correlated_message_subscriptions \
+                 WHERE instance_key > ?1 ORDER BY instance_key LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
+            (rows.collect::<rusqlite::Result<Vec<i64>>>()?, floors)
+        };
+        let next = if raw.len() < limit {
+            None
+        } else {
+            raw.last().map(|&k| CorrelationGcCursor(k))
+        };
+        if raw.is_empty() {
+            return Ok(CorrelationGcPage {
+                scanned: 0,
+                deleted: 0,
+                next,
+            });
+        }
+        let keys: Vec<Key> = raw.iter().map(|&k| k as Key).collect();
+        let verdicts = provably_absent(&keys)?;
+        // A short or missing verdict is "not provable": keep the row.
+        let orphans: Vec<i64> = raw
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| verdicts.get(*i).copied().unwrap_or(false))
+            .filter(|&(_, &k)| {
+                floors.as_ref().is_some_and(|f| {
+                    above_correlation_gc_floor(k, f.get(&partition_of(k as Key)).copied())
+                })
+            })
+            .map(|(_, &k)| k)
+            .collect();
+        let mut deleted = 0usize;
+        // Bounded lock holds (#2291 review): `limit` bounds instance KEYS, not
+        // rows, and one instance can own arbitrarily many correlation rows. So
+        // each critical section examines at most
+        // `CORRELATION_GC_ROWS_PER_LOCK` rows (vetoed or not, via a rowid
+        // cursor) and then releases write_lock +
+        // conn, letting projection and queries interleave between chunks.
+        for k in &orphans {
+            let mut cursor: i64 = i64::MIN;
+            loop {
+                let (n, examined, last) = self.gc_correlation_chunk(archive, *k, cursor)?;
+                deleted = deleted.saturating_add(n);
+                if examined < CORRELATION_GC_ROWS_PER_LOCK {
+                    break;
+                }
+                cursor = last;
+            }
+        }
+        Ok(CorrelationGcPage {
+            scanned: raw.len(),
+            deleted,
+            next,
+        })
+    }
+
+    /// Examines at most [`CORRELATION_GC_ROWS_PER_LOCK`] archived correlation
+    /// rows of instance `key` with `rowid > after`, and deletes those with no
+    /// live copy, in one short write-locked transaction (#2291). The bound is
+    /// on rows *examined*, not deleted, so rows vetoed by a live copy cannot
+    /// make one lock hold rescan an unbounded retained prefix: the caller
+    /// advances a rowid cursor past every examined row. Returns
+    /// `(deleted, examined, last_examined_rowid)`.
+    fn gc_correlation_chunk(
+        &self,
+        archive: &Path,
+        key: i64,
+        after: i64,
+    ) -> rusqlite::Result<(usize, usize, i64)> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        attach_archive(&conn, archive)?;
+        let result = (|| -> rusqlite::Result<(usize, usize, i64)> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let r = (|| -> rusqlite::Result<(usize, usize, i64)> {
+                let page: Vec<i64> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid FROM terminal_archive.correlated_message_subscriptions \
+                         WHERE instance_key = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![key, after, CORRELATION_GC_ROWS_PER_LOCK as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    rows.collect::<rusqlite::Result<Vec<i64>>>()?
+                };
+                let Some(&last) = page.last() else {
+                    return Ok((0, 0, after));
+                };
+                let n = conn.execute(
+                    "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
+                     WHERE a.instance_key = ?1 AND a.rowid > ?2 AND a.rowid <= ?3 \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM main.correlated_message_subscriptions m \
+                         WHERE m.message_key = a.message_key \
+                           AND m.subscription_key = a.subscription_key)",
+                    params![key, after, last],
+                )?;
+                Ok((n, page.len(), last))
+            })();
+            commit_or_rollback(&conn, r)
+        })();
+        let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+        result
+    }
+
+    /// Every correlation history row in this shard's durable terminal archive
+    /// (#2291 tests and diagnostics), whether or not the live store also holds
+    /// it. Empty without an archive.
+    pub fn archived_correlated_message_subscriptions(
+        &self,
+    ) -> rusqlite::Result<Vec<CorrelatedMessageSubscriptionRow>> {
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(Vec::new());
+        };
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+        ))?;
+        let rows = stmt.query_map([], map_correlated_message_subscription)?;
+        rows.collect()
     }
 
     pub fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow> {
@@ -10453,6 +11182,29 @@ mod writability_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn terminal_archive_bytes_reports_the_archive_footprint() {
+        // #2274: the never-pruned archive must be visible to storage
+        // accounting; in-memory stores (no archive) report 0.
+        assert_eq!(ReadStore::open(None).unwrap().terminal_archive_bytes(), 0);
+        let path = scratch_db();
+        let store = ReadStore::open(Some(&path)).expect("open file-backed db");
+        let archive = ReadStore::terminal_archive_path(&path);
+        let on_disk = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let bytes = store.terminal_archive_bytes();
+        assert!(bytes >= on_disk, "{bytes} < {on_disk}");
+        // Pin the exact accounting: main file + `-wal` sidecar, so omitting
+        // either half (the WAL in particular) fails this test.
+        let mut wal = archive.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        std::fs::write(&archive, vec![0u8; 8192]).unwrap();
+        std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192 + 4096);
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192);
     }
 
     #[test]
@@ -17107,6 +17859,647 @@ mod element_instance_tests {
         base
     }
 
+    /// #2291: a top-level instance creation with an arbitrary key.
+    fn created_key(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    /// #2291: runs GC pages over `shard` until the scan wraps, routing every
+    /// ownership question to `owner`. Returns the rows deleted.
+    fn gc_all(shard: &ReadStore, owner: &ReadStore, limit: usize) -> usize {
+        let mut cursor = None;
+        let mut deleted = 0;
+        loop {
+            let page = shard
+                .gc_orphaned_archived_correlations(cursor, limit, |keys| {
+                    owner.instances_provably_absent(keys)
+                })
+                .unwrap();
+            deleted += page.deleted;
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return deleted,
+            }
+        }
+    }
+
+    fn archived_sub_keys(shard: &ReadStore) -> Vec<Key> {
+        let mut keys: Vec<Key> = shard
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .iter()
+            .map(|r| r.subscription_key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn gc_floor_covers_an_outstanding_pre_upgrade_delivery() {
+        // #2291 review: a delivery in flight at the upgrade boundary may be
+        // acknowledged later, creating its first correlation row then. The
+        // floor must already cover its owner, or the GC could delete the sole
+        // copy of a pre-upgrade row.
+        let base = temp_base("2291-delayed-ack");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let pending: i64 = 7_100_777;
+        shard
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO paced_message_correlations (subscription_key, message_key, \
+                 instance_key, element_instance_key, element_id, message_name, \
+                 correlation_key) VALUES (1, 2, ?1, 3, 'e', 'm', 'c')",
+                super::params![pending],
+            )
+            .unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let archive = super::Connection::open(shard.archive_path.as_deref().unwrap()).unwrap();
+        let floors = super::read_correlation_gc_floors(&archive)
+            .unwrap()
+            .unwrap();
+        let floor = floors.get(&super::partition_of(pending as Key)).copied();
+        assert!(!super::above_correlation_gc_floor(pending, floor));
+        drop((archive, shard));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orphan_decision_requires_every_proof() {
+        // #2291: exhaustive truth table of the pure orphan decision — only an
+        // instance neither live nor archived, on a shard that has projected
+        // past its creation, is collectable.
+        for live in [false, true] {
+            for archived in [false, true] {
+                for newer in [false, true] {
+                    assert_eq!(
+                        super::correlation_instance_provably_absent(live, archived, newer),
+                        !live && !archived && newer,
+                        "live={live} archived={archived} newer={newer}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gc_collects_a_cross_shard_row_whose_instance_is_gone_from_its_owner() {
+        // #2291: the history row of a cross-shard consumption lives in the
+        // message shard's (B) archive. Once the owning shard (A) has provably
+        // projected past the instance and retains it nowhere (e.g. its history
+        // was deleted), the archived row is an orphan and is collected.
+        let base = temp_base("2291-cross");
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a.establish_correlation_gc_floor().unwrap();
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_001, 61);
+        shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_001]);
+
+        // Owner has projected nothing: no proof, keep.
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        // Owner holds the instance live: keep.
+        shard_a.export(&[&deploy(), &created()]).unwrap();
+        shard_a.export(&[&created_key(INST + 5)]).unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_001]);
+        // Owner deletes the instance's history: now provably orphaned.
+        shard_a
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: INST }])
+            .unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 1);
+        assert!(archived_sub_keys(&shard_b).is_empty());
+        // ... and archive replay no longer resurrects it.
+        shard_b.replay_terminal_archive().unwrap();
+        assert!(shard_b.correlated_message_subscriptions().is_empty());
+        drop((shard_a, shard_b));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_a_row_whose_instance_is_retained_in_the_owners_archive() {
+        // #2291: an instance evicted below the snapshot floor survives only in
+        // its owner's terminal archive; its correlation row is NOT an orphan.
+        let base = temp_base("2291-retained");
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a.establish_correlation_gc_floor().unwrap();
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_002, 62);
+        shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset_for_reseed().unwrap();
+        shard_a
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+                &created_key(INST + 5),
+            ])
+            .unwrap();
+        // Below-floor reseed of the owner: live store wiped, the newer instance
+        // reseeded from engine state; INST lives only in the archive.
+        shard_a.reset_for_reseed().unwrap();
+        shard_a.export(&[&created_key(INST + 5)]).unwrap();
+        assert!(shard_a.process_instance(INST).is_none());
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_002]);
+        drop((shard_a, shard_b));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_collects_discarded_history_after_a_journal_start_replay() {
+        // #2291: a journal-start replay after a truncated log discards the
+        // instance; once the replay has projected past it, the archived row of
+        // the discarded history is collected on the instance's own shard —
+        // and a lagging replay (nothing newer projected yet) keeps it.
+        let base = temp_base("2291-discarded");
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let mut events = vec![deploy(), created()];
+        events.extend(remote_correlation_events(7_100_003, 63));
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        shard.reset().unwrap();
+        assert_eq!(gc_all(&shard, &shard, 16), 0, "replay has not caught up");
+        shard.export(&[&deploy(), &created_key(INST + 9)]).unwrap();
+        assert_eq!(gc_all(&shard, &shard, 16), 1);
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn re_establishing_the_gc_floor_skips_the_full_reconcile_copy() {
+        // #2291 review: the floor is fixed once; later boots must not rewrite
+        // the whole correlation history into the archive a second time (open
+        // already reconciled it). Observable: a row removed from the archive
+        // after the floor was set is not re-copied by a repeat call.
+        let base = temp_base("2291-floor-once");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_005, 65);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_005]);
+        let archive = shard.archive_path.clone().unwrap();
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM correlated_message_subscriptions", [])
+            .unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_never_deletes_an_archived_row_the_live_store_still_holds() {
+        // #2291: even under a (wrong) absent verdict, a row the live store
+        // holds is not the archive's sole copy and must stay archived.
+        let base = temp_base("2291-live");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_004, 64);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_deletes_an_orphan_with_more_rows_than_one_lock_hold() {
+        // #2291 review: `limit` bounds instance keys, not rows, so the delete
+        // is chunked per lock hold; an instance owning more rows than one
+        // chunk must still be fully collected within the page.
+        let base = temp_base("2291-chunked");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_006, 66);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let extra = (super::CORRELATION_GC_ROWS_PER_LOCK * 2 + 3) as i64;
+        let archive = shard.archive_path.clone().unwrap();
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                 INSERT INTO correlated_message_subscriptions \
+                 SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
+                   c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+                   c.correlation_key, c.correlation_time_ms, c.partition_id \
+                 FROM correlated_message_subscriptions c, n",
+                rusqlite::params![extra],
+            )
+            .unwrap();
+        assert_eq!(archived_sub_keys(&shard).len() as i64, extra + 1);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted as i64), (1, extra + 1));
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_chunk_bounds_rows_examined_not_rows_deleted() {
+        // #2291 review: rows vetoed by a live copy must still count against
+        // the per-lock bound and be skipped by the rowid cursor, so a large
+        // retained prefix is never rescanned under one lock hold and the
+        // orphans after it are still collected.
+        let base = temp_base("2291-veto-prefix");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_007, 67);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let chunk = super::CORRELATION_GC_ROWS_PER_LOCK as i64;
+        let archive = shard.archive_path.clone().unwrap();
+        let ac = rusqlite::Connection::open(&archive).unwrap();
+        // A vetoed prefix: 2*chunk archived rows the live store also holds.
+        ac.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+             INSERT INTO correlated_message_subscriptions \
+             SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
+               c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+               c.correlation_key, c.correlation_time_ms, c.partition_id \
+             FROM correlated_message_subscriptions c, n",
+            rusqlite::params![2 * chunk],
+        )
+        .unwrap();
+        {
+            let conn = shard.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO main.correlated_message_subscriptions \
+                 SELECT * FROM terminal_archive.correlated_message_subscriptions",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+        }
+        // Then 5 orphans (no live copy) after the prefix.
+        ac.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) \
+             INSERT INTO correlated_message_subscriptions \
+             SELECT c.business_id, c.message_key + 1000000 + n.i, c.subscription_key + 1000000 + n.i, \
+               c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
+               c.correlation_key, c.correlation_time_ms, c.partition_id \
+             FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
+            [],
+        )
+        .unwrap();
+        drop(ac);
+        let total = 2 * chunk + 1 + 5;
+        assert_eq!(archived_sub_keys(&shard).len() as i64, total);
+        let (n, examined, _) = shard
+            .gc_correlation_chunk(&archive, INST as i64, i64::MIN)
+            .unwrap();
+        assert_eq!((n, examined as i64), (0, chunk));
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 5));
+        assert_eq!(archived_sub_keys(&shard).len() as i64, 2 * chunk + 1);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_pages_are_bounded_and_resume_from_the_cursor() {
+        // #2291: each page examines at most `limit` instances and the cursor
+        // walks the whole archive across pages.
+        let base = temp_base("2291-pages");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        for i in 0..3u64 {
+            let mut evs = remote_correlation_events(7_100_010 + i, 70 + i);
+            for e in &mut evs {
+                match e {
+                    Event::MessageSubscriptionCreated { instance_key, .. }
+                    | Event::RemoteMessageCorrelation { instance_key, .. } => {
+                        *instance_key = INST + i
+                    }
+                    _ => {}
+                }
+            }
+            shard.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        }
+        shard.reset_for_reseed().unwrap();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = shard
+                .gc_orphaned_archived_correlations(cursor, 2, |keys| {
+                    assert!(keys.len() <= 2);
+                    seen.extend_from_slice(keys);
+                    Ok(vec![true; keys.len()])
+                })
+                .unwrap();
+            match page.next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec![INST, INST + 1, INST + 2]);
+        assert!(archived_sub_keys(&shard).is_empty());
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reseed_archives_unarchived_terminal_instances_before_wiping_them() {
+        // #2291 review: a terminal instance whose capture failed is still live
+        // only; a reseed must archive it before wiping the live tables, or the
+        // owner would later report it provably absent while its history was
+        // never deleted.
+        let base = temp_base("2291-reseed-capture");
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        assert!(shard.correlation_gc_enabled().unwrap());
+        shard
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+            ])
+            .unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        // Simulate a failed best-effort capture.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute(
+                "DELETE FROM process_instances WHERE key = ?1",
+                [INST as i64],
+            )
+            .unwrap();
+        shard.reset_for_reseed().unwrap();
+        shard.export(&[&created_key(INST + 5)]).unwrap();
+        assert!(shard.process_instance(INST).is_none());
+        assert_eq!(
+            shard.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_rows_archived_before_the_gc_floor_was_established() {
+        // #2291 review: an archive written by an older binary (no eviction
+        // gate) may lack instances that were pruned unarchived, so archive
+        // absence proves nothing for its rows. Every row present when the GC
+        // floor is first established is kept, even under an absent verdict.
+        let base = temp_base("2291-legacy");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_020, 80);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Pretend the archive predates this binary: no floor recorded.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        assert!(shard.correlation_gc_enabled().unwrap());
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_020]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_floor_covers_legacy_main_only_rows_reconciled_at_open() {
+        // #2291 review: a legacy row whose write-through was lost lives only in
+        // the main store. Open-time reconciliation copies it into the archive;
+        // the floor must be fixed after that copy so the row is protected.
+        let base = temp_base("2291-legacy-main-only");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_022, 82);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Legacy archive: lost write-through and no floor recorded.
+        let a = rusqlite::Connection::open(&archive).unwrap();
+        a.execute("DELETE FROM correlated_message_subscriptions", [])
+            .unwrap();
+        a.execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        drop(a);
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        shard.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_floor_covers_legacy_rows_projected_by_catch_up_after_open() {
+        // #2291 review: the journal catch-up runs AFTER open, so a lagging
+        // shard may project (and archive) a pre-upgrade correlation whose
+        // owner an older binary pruned unarchived. The floor is fixed only
+        // once catch-up is done, so that row is protected even when a later
+        // rebuild leaves it archive-only and its owner reports it absent.
+        let base = temp_base("2291-legacy-catch-up");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Legacy archive: written by an older binary, no floor recorded.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        // Upgrade boot: open, then the journal catch-up projects the lagging
+        // pre-upgrade correlation, then the server fixes the floor.
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_023, 83);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        // A later rebuild leaves the correlation archive-only.
+        shard.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_023]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_023]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_deletes_nothing_until_the_floor_is_established_after_catch_up() {
+        // #2291 review: open alone never fixes the floor; until the server
+        // signals catch-up is done, the GC fails closed.
+        let base = temp_base("2291-floor-unset-at-open");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_024, 84);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_floor_survives_a_concurrent_archive_writer() {
+        // #2291 review: the floor transaction must wait out a concurrent
+        // archive writer instead of failing with `database is locked`.
+        let base = temp_base("2291-floor-concurrent-writer");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let mut other = rusqlite::Connection::open(&archive).unwrap();
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        holder.join().unwrap();
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_every_row_when_the_floor_is_missing() {
+        // #2291 review: fail closed when the floor marker is absent (e.g. it
+        // could not be established at open).
+        let base = temp_base("2291-nofloor");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_021, 81);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        rusqlite::Connection::open(shard.archive_path.as_ref().unwrap())
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_floor_decision_is_partition_scoped() {
+        use nanobpmn_engine_core::compose_key;
+        let floor = compose_key(1, 10) as i64;
+        assert!(!super::above_correlation_gc_floor(
+            compose_key(1, 10) as i64,
+            Some(floor)
+        ));
+        assert!(super::above_correlation_gc_floor(
+            compose_key(1, 11) as i64,
+            Some(floor)
+        ));
+        assert!(super::above_correlation_gc_floor(
+            compose_key(1, 1) as i64,
+            None
+        ));
+    }
+
+    #[test]
+    fn disabled_owner_reports_nothing_absent_to_an_enabled_message_shard() {
+        // #2291 review: an owner rebuilt from an incomplete compacted tail
+        // disables its GC; its verdict must then be all-false even when a newer
+        // instance is projected, or an enabled message shard would delete the
+        // missing instance's sole archived correlations.
+        let base = temp_base("2291-disabled-owner");
+        let owner = ReadStore::open(Some(&base.join("owner.sqlite"))).unwrap();
+        let msg = ReadStore::open(Some(&base.join("msg.sqlite"))).unwrap();
+        owner.establish_correlation_gc_floor().unwrap();
+        msg.establish_correlation_gc_floor().unwrap();
+        owner.export(&[&deploy(), &created_key(INST + 5)]).unwrap();
+        let mut evs = remote_correlation_events(7_100_010, 70);
+        for e in &mut evs {
+            match e {
+                Event::MessageSubscriptionCreated { instance_key, .. }
+                | Event::RemoteMessageCorrelation { instance_key, .. } => *instance_key = INST,
+                _ => {}
+            }
+        }
+        msg.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        msg.reset_for_reseed().unwrap();
+        assert!(msg.correlation_gc_enabled().unwrap());
+        assert!(owner.correlation_gc_enabled().unwrap());
+        assert_eq!(
+            owner.instances_provably_absent(&[INST]).unwrap(),
+            vec![true]
+        );
+        owner.disable_correlation_gc().unwrap();
+        assert!(!owner.correlation_gc_enabled().unwrap());
+        assert_eq!(
+            owner.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        // The message shard routes its verdicts through the disabled owner.
+        let page = msg
+            .gc_orphaned_archived_correlations(None, 16, |keys| {
+                owner.instances_provably_absent(keys)
+            })
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop((owner, msg));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_is_a_no_op_without_an_archive() {
+        let store = ReadStore::open(None).unwrap();
+        assert_eq!(
+            store.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        let page = store
+            .gc_orphaned_archived_correlations(None, 16, |_| panic!("no archive, no scan"))
+            .unwrap();
+        assert_eq!(page, super::CorrelationGcPage::default());
+    }
+
     #[test]
     fn correlation_history_lost_write_through_is_reconciled_before_a_reseed() {
         // #2147: the write-through queue is TEMP, so a crash (or failed copy)
@@ -22499,6 +23892,244 @@ mod history_deletion_tests {
             assert!(store.process_instance(10).is_none(), "10 resurrected");
             assert!(store.try_process_instance_any(10).unwrap().is_none());
             assert!(store.process_instance(30).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 adversarial review: the export-time archive capture is
+    /// best-effort, so eviction must never drop a terminal instance the archive
+    /// does not hold — otherwise the correlation GC sees it as provably absent
+    /// and deletes its last remaining history. An injected, persistent capture
+    /// failure must keep the instance live on every eviction path.
+    #[test]
+    fn eviction_keeps_terminal_instances_the_archive_failed_to_capture() {
+        let dir = history_del_dir("evict-unarchived");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            store.export(&[&created(10, None)]).unwrap();
+            // Inject a persistent capture failure, then complete 10.
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            a.execute_batch(
+                "CREATE TRIGGER inject_fail BEFORE INSERT ON process_instances \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+            // Both terminal, cap 1: the prune genuinely targets unarchived 10.
+            let events = [
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                created(30, None),
+                Event::ProcessInstanceCompleted { instance_key: 30 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(
+                store.process_instance(10).is_some(),
+                "unarchived 10 evicted"
+            );
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            super::prune_oldest_terminal_gated(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                1,
+                Some(&archive),
+            )
+            .unwrap();
+            assert!(
+                store.process_instance(10).is_some(),
+                "pruner evicted unarchived 10"
+            );
+            assert_eq!(store.instances_provably_absent(&[10]).unwrap(), vec![false]);
+
+            // Once the capture succeeds again, eviction re-captures and proceeds.
+            a.execute_batch("DROP TRIGGER inject_fail").unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(store.process_instance(10).is_none(), "10 not pruned");
+            assert!(store.try_process_instance_any(10).unwrap().is_some());
+            assert_eq!(store.instances_provably_absent(&[10]).unwrap(), vec![false]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a failed re-capture of an ALREADY-archived instance must
+    /// keep it live on every eviction path — the archive's parent row may hold
+    /// a stale snapshot (a later update), so its presence proves nothing.
+    #[test]
+    fn eviction_keeps_archived_instance_when_recapture_fails() {
+        let dir = history_del_dir("evict-stale-archived");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            let events = [
+                created(10, None),
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                created(30, None),
+                Event::ProcessInstanceCompleted { instance_key: 30 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "precondition: 10 already archived");
+            a.execute_batch(
+                "CREATE TRIGGER inject_fail BEFORE INSERT ON process_instances \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(store.process_instance(10).is_some(), "prune evicted 10");
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            super::prune_oldest_terminal_gated(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                1,
+                Some(&archive),
+            )
+            .unwrap();
+            assert!(store.process_instance(10).is_some(), "pruner evicted 10");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: an update projected onto a terminal instance while the
+    /// pruner's lock-free phase 1 runs must reach the terminal archive — the
+    /// re-capture runs inside the delete-phase write lock, after any archive
+    /// hook I/O, so the archive is current when eviction is decided.
+    #[test]
+    fn recapture_runs_after_interleaved_update_under_delete_lock() {
+        let dir = history_del_dir("evict-interleaved-update");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            let events = [
+                created(10, None),
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+            ];
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                // An exporter write interleaved with phase-1 archive I/O.
+                let upd = Event::VariablesUpdated {
+                    instance_key: 10,
+                    variables: std::collections::BTreeMap::from([(
+                        "late".to_string(),
+                        Value::Int(7),
+                    )]),
+                };
+                store.export(&[&upd]).unwrap();
+                Ok(())
+            };
+            super::prune_oldest_terminal_gated(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+                Some(&archive),
+            )
+            .unwrap();
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM variables WHERE instance_key = 10 AND name = 'late'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "archive missed the interleaved update");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2291 review: a capture whose dependent-table copy fails must leave no
+    /// parent row in the archive, for every dependent table, so the eviction
+    /// gate never treats a partial capture as complete.
+    #[test]
+    fn failed_dependent_copy_leaves_no_archived_instance_row() {
+        for (i, table) in super::TERMINAL_ARCHIVE_DEP_TABLES.iter().enumerate() {
+            let dir = history_del_dir(&format!("partial-capture-{i}"));
+            let path = dir.join("read-model.sqlite");
+            {
+                let store = ReadStore::open(Some(&path)).unwrap();
+                let archive = store.archive_path.clone().expect("file-backed archive");
+                store.export(&[&created(10, None)]).unwrap();
+                let a = rusqlite::Connection::open(&archive).unwrap();
+                a.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+                let conn = store.prune_connection().unwrap().unwrap();
+                assert!(super::copy_terminal_to_archive(&conn, &archive, &[10]).is_err());
+                let n: i64 = a
+                    .query_row(
+                        "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 0, "partial capture left a parent row ({table})");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #2291 review: a failed outermost `RELEASE` (here a deferred foreign-key
+    /// violation, which SQLite reports at RELEASE and leaves the transaction
+    /// open) must still roll back, detach, and leave the connection usable.
+    #[test]
+    fn failed_release_rolls_back_and_detaches() {
+        let dir = history_del_dir("release-fail");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().expect("file-backed archive");
+            store.export(&[&created(10, None)]).unwrap();
+            let conn = store.prune_connection().unwrap().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TEMP TABLE _terminal_copy(key INTEGER PRIMARY KEY);
+                 CREATE TABLE temp._fk_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE temp._fk_child(id INTEGER
+                   REFERENCES _fk_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER _fk_inject AFTER INSERT ON _terminal_copy
+                   BEGIN INSERT INTO _fk_child VALUES (NEW.key); END;",
+            )
+            .unwrap();
+            assert!(super::copy_terminal_to_archive(&conn, &archive, &[10]).is_err());
+            assert!(
+                conn.is_autocommit(),
+                "transaction left open after RELEASE failure"
+            );
+            let attached: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_database_list WHERE name = 'terminal_archive'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attached, 0, "archive left attached");
+            let a = rusqlite::Connection::open(&archive).unwrap();
+            let n: i64 = a
+                .query_row(
+                    "SELECT COUNT(*) FROM process_instances WHERE key = 10",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "failed RELEASE left an archived row");
+            // The connection recovers: a normal capture succeeds afterwards.
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TRIGGER temp._fk_inject;")
+                .unwrap();
+            super::copy_terminal_to_archive(&conn, &archive, &[10]).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

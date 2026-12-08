@@ -40,7 +40,7 @@
 //! file = "/etc/nano/cluster-secret.toml"
 //!
 //! [cluster.mtls]
-//! enabled = true
+//! mode = "files"        # "auto" (default with peers) | "files" | "off"
 //! cert = "/etc/nano/node.pem"
 //! key = "/etc/nano/node.key"
 //! ca = "/etc/nano/ca.pem"
@@ -89,6 +89,8 @@ pub struct FileConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub server: ServerSection,
 }
 
 /// A provider name in `[security] providers`.
@@ -259,10 +261,29 @@ pub struct ClusterSecretSection {
     pub file: Option<PathBuf>,
 }
 
+/// `[cluster.mtls] mode` (issue #2575); `NANOBPMN_CLUSTER_TLS` is its env
+/// shorthand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClusterMtlsMode {
+    /// Mutual TLS with a CA derived from the cluster secret (the default when
+    /// the node has peers).
+    Auto,
+    /// Mutual TLS from operator-supplied PEM files (`cert`, `key`, `ca`).
+    Files,
+    /// Plaintext peer links: the explicit escape hatch (loud startup warning).
+    Off,
+}
+
 /// `[cluster.mtls]`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClusterMtlsSection {
+    /// The transport mode. Absent = the env shorthand, else the default
+    /// (`files` when certificate files are set, `auto` with peers).
+    #[serde(default)]
+    pub mode: Option<ClusterMtlsMode>,
+    /// Legacy switch from PR 2567: `true` is `mode = "files"`.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -271,6 +292,52 @@ pub struct ClusterMtlsSection {
     pub key: Option<PathBuf>,
     #[serde(default)]
     pub ca: Option<PathBuf>,
+}
+
+/// `[server]`: the public client-facing listener (issue #2627).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ServerSection {
+    #[serde(default)]
+    pub tls: ServerTlsSection,
+}
+
+/// `[server.tls]`: native TLS on the public listener (REST, Falcon `wss://`,
+/// MCP, console). Off unless `cert` and `key` are set.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ServerTlsSection {
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// PEM CA bundle client certificates are verified against.
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
+    /// `optional` (default when `client-ca` is set) or `required`.
+    #[serde(default)]
+    pub client_auth: Option<ClientAuthMode>,
+}
+
+/// Whether the public listener demands a client certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientAuthMode {
+    /// A client may present a certificate (it must verify if it does).
+    Optional,
+    /// A client without a valid certificate is refused at the handshake.
+    Required,
+}
+
+impl ClientAuthMode {
+    /// Parses the configuration spelling.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "optional" => Some(Self::Optional),
+            "required" => Some(Self::Required),
+            _ => None,
+        }
+    }
 }
 
 impl FileConfig {
@@ -435,6 +502,7 @@ exempt = true
 [cluster.secret]
 file = "/etc/nano/cluster.toml"
 [cluster.mtls]
+mode = "files"
 enabled = true
 cert = "c.pem"
 key = "k.pem"
@@ -451,6 +519,8 @@ ca = "ca.pem"
         );
         assert!(c.security.metrics.exempt);
         assert!(c.cluster.mtls.enabled);
+        assert_eq!(c.cluster.mtls.mode, Some(ClusterMtlsMode::Files));
+        assert!(parse("[cluster.mtls]\nmode = \"p256\"\n").is_err());
     }
 
     #[test]

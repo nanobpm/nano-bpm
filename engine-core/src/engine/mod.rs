@@ -56,6 +56,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;
 mod start_message_guard;
 mod step_budget;
@@ -413,6 +414,11 @@ pub struct Engine {
     /// one-time [`Event::StartDispatchAckActivated`] record; the
     /// acknowledgement protocol itself is gated on the durable latch only.
     start_dispatch_ack_envelope: bool,
+    /// The CURRENT envelope's start-admission stamp (#2277), as last passed
+    /// to [`Engine::set_start_admission_shed`]: while set, engine-internal
+    /// starts are withheld as [`start_admission::decide`] rules. Transient
+    /// (never snapshotted); the host re-arms it before every apply.
+    start_admission_shed: bool,
     /// Start of the log window the drain sweeps (`complete_drained_subprocesses`,
     /// `complete_finished_instances`) derive their touched-instance set from.
     /// `0` for a whole command; advanced to the fire point each time the
@@ -1331,6 +1337,11 @@ pub enum EngineError {
     /// (503) and deterministic: the delivery is not recorded and the sender
     /// re-drives it until this partition activates the protocol.
     StartDispatchAckPending { delivery_key: Key },
+    /// A routed start dispatch reached a partition that sheds engine-internal
+    /// starts under disk pressure (#2277). Retryable (503) and deterministic
+    /// (the shed stamp is part of the replicated entry): nothing is recorded,
+    /// and the sender re-drives the delivery until pressure clears.
+    StartAdmissionShed { delivery_key: Key },
 }
 
 impl std::fmt::Display for EngineError {
@@ -1553,6 +1564,13 @@ impl std::fmt::Display for EngineError {
                 write!(
                     f,
                     "process definition {resource_key} is being deleted; retry"
+                )
+            }
+            EngineError::StartAdmissionShed { delivery_key } => {
+                write!(
+                    f,
+                    "start dispatch {delivery_key} shed: this partition is under disk \
+                     pressure and admits no new process instances; retry"
                 )
             }
             EngineError::StartDispatchAckPending { delivery_key } => {
@@ -1923,6 +1941,7 @@ impl EngineError {
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
             | EngineError::StartDispatchAckPending { .. }
+            | EngineError::StartAdmissionShed { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }

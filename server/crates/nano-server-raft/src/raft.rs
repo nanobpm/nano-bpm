@@ -174,6 +174,19 @@ pub struct ReplicatedCommand {
     /// unbounded, as that release did; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fanout_bounds: bool,
+    /// The proposing leader's disk-pressure start-admission decision (#2277):
+    /// `true` withholds the engine-internal starts of this command (message
+    /// starts dropped, timer starts held armed, routed start dispatches
+    /// refused retryably; see `nanobpmn_engine_core::Engine::set_start_admission_shed`)
+    /// while it still advances existing instances. Decided ONCE before the
+    /// Raft log — only for a command that can start an instance on the
+    /// engine's initiative, only while every member advertises
+    /// [`FEATURE_START_ADMISSION_SHED`](nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED)
+    /// — and applied as written on every replica, so all replicas withhold
+    /// the same starts whatever their own disk. Additive: absent decodes as
+    /// `false` (admit), omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_admission_shed: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -235,6 +248,8 @@ struct ReplicatedCommandWireOut<'a> {
     stored_value_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fanout_bounds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    start_admission_shed: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -268,9 +283,11 @@ impl Serialize for ReplicatedCommand {
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
             fanout_bounds: self.fanout_bounds,
+            start_admission_shed: self.start_admission_shed,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
+                self.start_admission_shed,
                 self.fanout_bounds,
             ),
             entry_version: self.entry_version,
@@ -372,10 +389,12 @@ const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
 /// Serialized size of `,"stored_value_bounds":true` (#2390).
 const STORED_VALUE_BOUNDS_FIELD_BYTES: u64 = 27;
-/// Serialized size of `,"fanout_bounds":true,"cluster_version":3` (#2578):
+/// Serialized size of `,"fanout_bounds":true,"cluster_version":4` (#2578):
 /// the mark plus the cluster version it implies, an upper bound whatever
 /// other latch is also set.
 const FANOUT_BOUNDS_FIELD_BYTES: u64 = 41;
+/// Serialized size of `,"start_admission_shed":true` (#2277).
+const START_ADMISSION_SHED_FIELD_BYTES: u64 = 28;
 
 /// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
 /// that this field fences has been committed. Absent on the wire.
@@ -393,6 +412,18 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS: u32 = 2;
 /// Serialized size of `,"cluster_version":2` when the bounds mark is the
 /// only latch that stamps a version (#2390).
 const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+/// The cluster version of an entry stamped with the #2277 disk-pressure
+/// start admission. A binary supporting at most
+/// [`CLUSTER_VERSION_STORED_VALUE_BOUNDS`] ignores the unknown
+/// `start_admission_shed` flag, so without this stamp it could reload a
+/// committed-but-unapplied stamped entry from its own log and start the
+/// instances every upgraded replica withholds. Stamping it past that
+/// release makes the old decoder fail closed instead (the outbound
+/// capability gate protects only replication, not local log recovery).
+pub const CLUSTER_VERSION_START_ADMISSION_SHED: u32 = 3;
+/// Serialized size of `,"cluster_version":3` when the start-admission stamp
+/// is the only latch that stamps a version (#2277).
+const START_ADMISSION_SHED_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// The newest committed cluster version this build can apply (#2404).
 ///
 /// Once a cluster-version transition commits, rolling back to an older binary
@@ -404,12 +435,12 @@ const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
 pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
-/// v0.18.0 supports at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS`] and
-/// ignores the unknown `fanout_bounds` flag, so without this stamp a v0.18.0
-/// binary restarted over a committed-but-unapplied marked entry would replay
-/// it unbounded and diverge. Stamping it past that release makes the old
-/// decoder fail closed instead.
-pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 3;
+/// A binary supporting at most [`CLUSTER_VERSION_START_ADMISSION_SHED`]
+/// ignores the unknown `fanout_bounds` flag, so without this stamp it could
+/// reload a committed-but-unapplied marked entry and replay it unbounded and
+/// diverge. Stamping it past that release makes the old decoder fail closed
+/// instead.
+pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 4;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -421,10 +452,13 @@ fn is_base_cluster_version(version: &u32) -> bool {
 pub fn cluster_version_for(
     start_dispatch_ack: bool,
     stored_value_bounds: bool,
+    start_admission_shed: bool,
     fanout_bounds: bool,
 ) -> u32 {
     if fanout_bounds {
         CLUSTER_VERSION_FANOUT_BOUNDS
+    } else if start_admission_shed {
+        CLUSTER_VERSION_START_ADMISSION_SHED
     } else if stored_value_bounds {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS
     } else if start_dispatch_ack {
@@ -488,6 +522,15 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let shed =
+            if self.start_admission_shed && (self.start_dispatch_ack || self.stored_value_bounds) {
+                // An earlier latch already charged a one-digit version.
+                START_ADMISSION_SHED_FIELD_BYTES
+            } else if self.start_admission_shed {
+                START_ADMISSION_SHED_FIELD_BYTES + START_ADMISSION_SHED_CLUSTER_VERSION_FIELD_BYTES
+            } else {
+                0
+            };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -506,6 +549,7 @@ impl ReplicatedCommand {
             + start_ack
             + bounds
             + fanout
+            + shed
             + version
             + budget
     }
@@ -595,6 +639,18 @@ impl ReplicatedCommand {
         fanout_cap_for(self.fanout_bounds)
     }
 
+    /// Stamps the disk-pressure start-admission decision (#2277) when this
+    /// command can start an instance on the engine's initiative: called by
+    /// the propose batcher only while this node is degraded and every member
+    /// advertises
+    /// [`FEATURE_START_ADMISSION_SHED`](nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED).
+    /// Any other command keeps its byte-identical legacy entry.
+    fn shed_engine_starts(&mut self) {
+        if nanobpmn_engine_core::Engine::command_may_start_instances(&self.command) {
+            self.start_admission_shed = true;
+        }
+    }
+
     /// The engine input bounds this entry is applied under (#2390): the
     /// single mapping from the wire mark, used by every apply path.
     pub fn input_bounds(&self) -> nanobpmn_engine_core::InputBounds {
@@ -629,6 +685,8 @@ struct ReplicatedCommandWire {
     stored_value_bounds: bool,
     #[serde(default)]
     fanout_bounds: bool,
+    #[serde(default)]
+    start_admission_shed: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -696,6 +754,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         let expected_cluster_version = cluster_version_for(
             wire.start_dispatch_ack,
             wire.stored_value_bounds,
+            wire.start_admission_shed,
             wire.fanout_bounds,
         );
         if wire.cluster_version != expected_cluster_version {
@@ -727,6 +786,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
             fanout_bounds: wire.fanout_bounds,
+            start_admission_shed: wire.start_admission_shed,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -748,6 +808,7 @@ impl ReplicatedCommand {
             start_dispatch_ack: false,
             stored_value_bounds: false,
             fanout_bounds: false,
+            start_admission_shed: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -3238,6 +3299,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 start_dispatch_ack,
                                 stored_value_bounds,
                                 fanout_bounds,
+                                start_admission_shed,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3277,6 +3339,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // whether this command may latch the
                                 // start-dispatch acknowledgement protocol.
                                 journal.set_start_dispatch_ack(start_dispatch_ack);
+                                // #2277: the leader's disk-pressure start
+                                // admission, applied as written.
+                                journal.set_start_admission_shed(start_admission_shed);
                                 // Per-command actor profiling (off unless
                                 // NANOBPM_CMD_PROFILE): time + allocated-byte
                                 // delta by command kind, on the engine thread.
@@ -4720,6 +4785,22 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
+/// The disk-pressure start-admission shed decision (#2277): this leader's own
+/// disk is degraded and every member honours the stamp. The single predicate
+/// for both the batcher stamp and the tick's held-start-timer gate.
+async fn start_admission_shed_gate(
+    raft: &openraft::Raft<RaftConfig>,
+    transport: &dyn RaftTransport,
+) -> bool {
+    nano_server_storage::disk_pressure::global().degraded()
+        && cluster_capability_gate(
+            raft,
+            transport,
+            nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED,
+        )
+        .await
+}
+
 /// Whether every member of `raft`'s current membership — itself included
 /// (#2585) — is known (via `transport`) to support `feature` (#1664).
 /// Unknown counts as unsupported.
@@ -5033,6 +5114,18 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_bounds);
                 }
+                // #2277: the disk-pressure start admission, decided HERE —
+                // once, before the log — from this leader's own disk, and
+                // applied as written on every replica. Only while every
+                // member honours the stamp; an older peer would ignore it.
+                if items.iter().any(|item| {
+                    nanobpmn_engine_core::Engine::command_may_start_instances(&item.command)
+                }) && start_admission_shed_gate(&raft, transport.as_ref()).await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::shed_engine_starts);
+                }
                 // Refuse a too-deep payload BEFORE it reaches the log (#2390
                 // review): its tagged Raft encoding nests deeper than the
                 // decoder's recursion limit, so once persisted it would wedge
@@ -5194,6 +5287,8 @@ impl Batcher {
                 stored_value_bounds: false,
                 // Decided by the batcher at proposal time (#2578).
                 fanout_bounds: false,
+                // Decided by the batcher at proposal time (#2277).
+                start_admission_shed: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -6377,10 +6472,18 @@ impl RaftPartition {
         Ok(self.batcher.submit(command, now, None).await?.events)
     }
 
-    /// Like [`propose`](Self::propose) but returns the full per-command
-    /// [`ReplicatedItem`] so the caller can distinguish a successful apply
-    /// (events) from an engine rejection (`error`). Used by the server write path
-    /// to map 404/409 statuses through the Raft log.
+    /// Whether the batcher would stamp the disk-pressure start-admission
+    /// shed (#2277) on an engine-start entry proposed now — the exact
+    /// predicate it uses ([`start_admission_shed_gate`]), so the tick can skip
+    /// proposing `TriggerTimers` whose only due work is held start timers.
+    pub async fn start_admission_shed_active(&self) -> bool {
+        start_admission_shed_gate(
+            &self.batcher.gate_raft,
+            self.batcher.gate_transport.as_ref(),
+        )
+        .await
+    }
+
     /// Whether the batcher would stamp `feature`'s capability envelope on an
     /// entry proposed now — the exact predicate it uses (#1986), so a caller
     /// proposing an entry only to activate a capability never proposes one the
@@ -6394,6 +6497,10 @@ impl RaftPartition {
         .await
     }
 
+    /// Like [`propose`](Self::propose) but returns the full per-command
+    /// [`ReplicatedItem`] so the caller can distinguish a successful apply
+    /// (events) from an engine rejection (`error`). Used by the server write path
+    /// to map 404/409 statuses through the Raft log.
     pub async fn propose_result(
         &self,
         command: Command,
@@ -7806,18 +7913,18 @@ mod tests {
                 .contains("cluster_version")
         );
 
-        // One past the newest version this build supports, derived so a
-        // future latch bump keeps the probe in the future.
-        let past = SUPPORTED_CLUSTER_VERSION + 1;
+        // Derived from `SUPPORTED_CLUSTER_VERSION`, so a later latch bump
+        // keeps this probing "one past this build".
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
         let future = format!(
-            r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"start_dispatch_ack":true,"cluster_version":{past},"some_future_latch":true}}"#
+            r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"start_dispatch_ack":true,"cluster_version":{future_version},"some_future_latch":true}}"#
         );
         let err = serde_json::from_str::<ReplicatedCommand>(&future)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains(&format!("committed cluster version {past}"))
+            err.contains(&format!("committed cluster version {future_version}"))
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
@@ -11635,6 +11742,60 @@ mod tests {
     /// #2390 wire shape of the input-bounds mark: omitted when unset (so an
     /// entry is byte-identical to the previous release's), round-trips when
     /// set, decodes as unset when absent, and is counted by `approx_bytes`.
+    /// #2277: the start-admission stamp is additive — an unstamped entry is
+    /// byte-identical to a legacy one, the stamp round-trips, the size
+    /// accounting charges exactly its bytes, and only commands that can start
+    /// an instance on the engine's initiative are ever stamped.
+    #[test]
+    fn start_admission_shed_stamp_wire_shape() {
+        let plain = ReplicatedCommand::new(Command::TriggerTimers { now: 5 }, 1);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("start_admission_shed"), "{plain_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
+        assert!(!back.start_admission_shed);
+
+        let mut stamped = plain.clone();
+        stamped.shed_engine_starts();
+        assert!(stamped.start_admission_shed);
+        let stamped_json = serde_json::to_string(&stamped).unwrap();
+        assert!(
+            stamped_json.contains(r#","start_admission_shed":true"#),
+            "{stamped_json}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&stamped_json).unwrap();
+        assert!(back.start_admission_shed);
+        assert!(
+            stamped_json.contains(r#""cluster_version":3"#),
+            "{stamped_json}"
+        );
+        assert_eq!(
+            stamped.approx_bytes() - plain.approx_bytes(),
+            (stamped_json.len() - plain_json.len()) as u64
+        );
+        // Combined with earlier latches the version digit is charged once.
+        for (ack, bounds) in [(true, false), (false, true), (true, true)] {
+            let mut base = plain.clone();
+            base.start_dispatch_ack = ack;
+            base.stored_value_bounds = bounds;
+            let mut both = base.clone();
+            both.shed_engine_starts();
+            let base_json = serde_json::to_string(&base).unwrap();
+            let both_json = serde_json::to_string(&both).unwrap();
+            assert!(both_json.contains(r#""cluster_version":3"#), "{both_json}");
+            assert_eq!(
+                both.approx_bytes() - base.approx_bytes(),
+                (both_json.len() - base_json.len()) as u64,
+                "{both_json}"
+            );
+            assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
+        }
+
+        // A command that cannot start an instance keeps its legacy entry.
+        let mut job = ReplicatedCommand::new(Command::complete_job(7), 1);
+        job.shed_engine_starts();
+        assert!(!job.start_admission_shed);
+    }
+
     #[test]
     fn stored_value_bounds_mark_wire_shape() {
         let plain = ReplicatedCommand::new(Command::create_instance("p"), 1);
@@ -11682,6 +11843,42 @@ mod tests {
         );
         let both_json = serde_json::to_string(&both).unwrap();
         assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
+    }
+
+    /// #2277 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_STORED_VALUE_BOUNDS` ignores the unknown
+    /// `start_admission_shed` flag, so a stamped entry must carry a cluster
+    /// version past it — the old decoder then refuses it on local log
+    /// reload instead of starting the withheld instances.
+    #[test]
+    fn shed_stamped_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = 2;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for (ack, bounds) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = ack;
+            entry.stored_value_bounds = bounds;
+            let unstamped = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&unstamped) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            entry.shed_engine_starts();
+            let stamped = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&stamped) > PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{stamped}"
+            );
+        }
+        // A stamped entry whose version does not match its flags fails closed.
+        let err = serde_json::from_str::<ReplicatedCommand>(
+            r#"{"command":{"TriggerTimers":{"now":1}},"now":1,"start_admission_shed":true,"cluster_version":2,"stored_value_bounds":true}"#,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(err.contains("does not match its latch flags"), "{err}");
     }
 
     /// #2390 previous-release decoder regression: v0.17.0 (`SUPPORTED_CLUSTER_VERSION`
@@ -15828,6 +16025,158 @@ mod tests {
         assert_byte_identical(&[&engines[1], &engines[2]], "after failover").await;
         for p in &parts[1..] {
             p.raft.shutdown().await.ok();
+        }
+    }
+
+    /// #2578 mixed-version fence: while any member lacks
+    /// `fanout-bounds-v1` the leader marks nothing, so every replica applies
+    /// a signal broadcast unbounded (the previous release's semantics: all
+    /// subscribers in ONE entry, no continuation recorded). Control: the same
+    /// broadcast in an all-new group is chunked, proving the capability gate
+    /// (not the test ceiling) selects the semantics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_version_group_keeps_unbounded_fanout() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let mixed: Arc<dyn RaftTransport> = Arc::new(MixedVersion {
+            inner: cluster.clone(),
+            legacy: 2,
+        });
+        let (correlated, pending, marked) = broadcast_on_group(cluster, mixed).await;
+        assert!(!marked, "a mixed-version group never marks an entry");
+        assert_eq!(correlated, 8, "one unbounded entry correlates everyone");
+        assert!(
+            pending.iter().all(|p| *p == 0),
+            "no continuation: {pending:?}"
+        );
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (correlated, pending, marked) = broadcast_on_group(cluster, all_new).await;
+        assert!(marked, "an all-new group marks the entry");
+        assert_eq!(correlated, 3, "the marked entry is capped");
+        assert!(pending.iter().all(|p| *p == 1), "continuation: {pending:?}");
+    }
+
+    /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
+    /// of 3, broadcasts a signal to 8 waiting instances and returns the
+    /// correlations the broadcast entry produced, each replica's pending
+    /// continuation count, and whether the committed entry was marked.
+    async fn broadcast_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> (usize, Vec<usize>, bool) {
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine.with(|j| j.set_fanout_cap_ceiling_for_test(3)).await;
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let process = ProcessBuilder::new("await-signal")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "all-clear")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .expect("valid process");
+        parts[0]
+            .propose(Command::DeployProcess(process), 1_000)
+            .await
+            .expect("deploy");
+        for n in 0..8u64 {
+            parts[0]
+                .propose(Command::create_instance("await-signal"), 1_001 + n)
+                .await
+                .expect("create");
+        }
+        let events = parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        let correlated = events
+            .iter()
+            .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+            .count();
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut pending = Vec::new();
+        for e in &engines {
+            pending.push(e.with(|j| j.engine().pending_fanout_keys().len()).await);
+        }
+        let marked = cluster_capability_gate(
+            &parts[0].raft,
+            transport.as_ref(),
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+        )
+        .await;
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        (correlated, pending, marked)
+    }
+
+    /// #2578 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_START_ADMISSION_SHED` ignores the unknown
+    /// `fanout_bounds` flag, so a marked entry must carry a cluster version
+    /// past it, whatever other latch is set — the old decoder then refuses
+    /// it on local log reload instead of replaying it unbounded.
+    #[test]
+    fn fanout_marked_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_ADMISSION_SHED;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..8 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            entry.start_admission_shed = mask & 4 != 0;
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            entry.enable_fanout_bounds();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{marked}"
+            );
+            assert!(entry.approx_bytes() >= marked.len() as u64, "{marked}");
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.fanout_bounds);
         }
     }
 

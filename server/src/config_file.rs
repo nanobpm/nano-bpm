@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nano_server_net::cluster_tls::{self, ClusterTlsPaths};
+use nano_server_net::cluster_tls::{self, ClusterTls, ClusterTlsContext};
 use nano_server_net::remote_auth::API_TOKEN_ENV;
 use nano_server_net::secret::{CLUSTER_SECRET_ENV, ClusterSecretSet, SharedClusterSecrets};
 use nano_server_net::security::config::FileConfig;
@@ -138,9 +138,8 @@ pub fn effective_env(file: &FileConfig, env: &EnvShorthands) -> (EnvShorthands, 
 pub struct ClusterSetup {
     /// The swappable cluster secret set (`None` = no secret: single-node/dev).
     pub secrets: Option<Arc<SharedClusterSecrets>>,
-    /// The mTLS configuration (`None` = today's transport, configured by the
-    /// `NANOBPMN_CLUSTER_TLS_*` variables).
-    pub tls: Option<Arc<ClusterTlsPaths>>,
+    /// The resolved cluster transport (#2575): plaintext, off, files or auto.
+    pub tls: ClusterTls,
 }
 
 /// Passes `[cluster.secret]` and `[cluster.mtls]` to their modules'
@@ -149,13 +148,23 @@ pub fn build_cluster(
     file: &FileConfig,
     env: &EnvShorthands,
     files: &WatchedFileFactory,
+    tls_ctx: ClusterTlsContext,
 ) -> Result<ClusterSetup, ConfigError> {
     let secrets = ClusterSecretSet::from_config_with_env(
         &file.cluster.secret,
         files,
         env.cluster_secret.as_deref(),
     )?;
-    let tls = cluster_tls::from_config(&file.cluster.mtls, files)?;
+    let tls_ctx = ClusterTlsContext {
+        has_peers: cluster_tls_has_peers(
+            tls_ctx.has_peers,
+            tls_ctx.has_probe_peers,
+            secrets.is_some(),
+        ),
+        secrets: secrets.clone(),
+        ..tls_ctx
+    };
+    let tls = cluster_tls::from_config(&file.cluster.mtls, files, &tls_ctx)?;
     Ok(ClusterSetup { secrets, tls })
 }
 
@@ -164,9 +173,16 @@ pub fn build_cluster(
 /// console read the same secret set and TLS paths.
 pub fn install_cluster(setup: &ClusterSetup) {
     nano_server_net::secret::install_cluster_secrets(setup.secrets.clone());
-    if let Some(tls) = &setup.tls {
-        cluster_tls::install_paths((**tls).clone());
-    }
+    cluster_tls::install(setup.tls.clone());
+}
+
+/// Whether this process has cluster peers for the TLS mode decision: a
+/// multi-node topology, or a standalone console whose probes carry a
+/// configured cluster secret (#2629 review: never send it over plain HTTP).
+/// A secret-less standalone console authenticates with the API bearer and
+/// keeps its existing transport.
+fn cluster_tls_has_peers(topology_peers: bool, probe_peers: bool, has_secret: bool) -> bool {
+    topology_peers || (probe_peers && has_secret)
 }
 
 /// The loaded config, after precedence.
@@ -177,6 +193,9 @@ pub struct Loaded {
     /// The env shorthands each module may use (file > env applied).
     pub env: EnvShorthands,
     pub files: WatchedFileFactory,
+    /// Native TLS on the public listener (issue #2627): `[server.tls]` (wins)
+    /// or the `NANOBPMN_TLS_*` variables. `None` = plaintext, as before.
+    pub public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
 }
 
 /// Startup: locate, read and validate the file, apply precedence (logging a
@@ -193,21 +212,88 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
         tracing::warn!("{w}");
     }
     let files = WatchedFileFactory::default();
-    let cluster = build_cluster(&file, &env, &files)?;
+    // Cluster TLS (#2575) defaults to auto mode when this process talks to
+    // peers: a multi-node topology, or a standalone console's probe targets
+    // (which carry the cluster secret too, so must never select plaintext).
+    let topology = nano_server_runtime::cluster::Topology::from_env(1);
+    let standalone =
+        nano_server_runtime::runtime_config::ObservabilityConfig::resolve().is_standalone_console();
+    let tls_ctx = ClusterTlsContext {
+        has_probe_peers: standalone,
+        ..ClusterTlsContext::from_env(
+            !topology.is_single_node(),
+            None,
+            topology.node_id.to_string(),
+        )
+    };
+    let cluster = build_cluster(&file, &env, &files, tls_ctx)?;
     install_cluster(&cluster);
+    let public_tls = build_public_tls(&file, |n| std::env::var(n).ok(), &files)?;
     Ok(Loaded {
         file,
         path,
         env,
         files,
+        public_tls,
     })
+}
+
+/// Resolves the public listener's TLS from `[server.tls]` (wins) or the
+/// `NANOBPMN_TLS_*` variables read through `env`. Loads the material now, so a
+/// bad or half-configured certificate refuses startup.
+pub fn build_public_tls(
+    file: &FileConfig,
+    env: impl Fn(&str) -> Option<String>,
+    files: &WatchedFileFactory,
+) -> Result<Option<Arc<nano_server_net::public_tls::ServerConfigTls>>, ConfigError> {
+    use nano_server_net::public_tls;
+    let section = public_tls::effective(&file.server.tls, public_tls::from_lookup(env))?;
+    public_tls::server_config(&section, files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Issue #2627: no `[server.tls]` and no `NANOBPMN_TLS_*` = plaintext, as
+    /// before; a certificate without its key refuses startup (boot exits 2).
+    #[test]
+    fn public_tls_is_off_by_default_and_all_or_nothing() {
+        let files = WatchedFileFactory::default();
+        let none = build_public_tls(&FileConfig::default(), |_| None, &files).unwrap();
+        assert!(none.is_none(), "plaintext regression: TLS must stay off");
+        let cert_only = build_public_tls(
+            &FileConfig::default(),
+            |n| (n == nano_server_net::public_tls::TLS_CERT_ENV).then(|| "/c.pem".to_string()),
+            &files,
+        );
+        assert!(matches!(cert_only, Err(ConfigError::Invalid(_))));
+        let file = parse("[server.tls]\nkey = \"/k.pem\"\n").unwrap();
+        assert!(build_public_tls(&file, |_| None, &files).is_err());
+    }
+
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// #2629 review: a standalone console's peers count as peers, so auto
+    /// cluster TLS is selected instead of probing with the secret over HTTP.
+    #[test]
+    fn standalone_console_peers_count_for_cluster_tls() {
+        for topo in [false, true] {
+            for probe in [false, true] {
+                for secret in [false, true] {
+                    assert_eq!(
+                        cluster_tls_has_peers(topo, probe, secret),
+                        topo || (probe && secret),
+                        "topo={topo} probe={probe} secret={secret}"
+                    );
+                }
+            }
+        }
+        assert!(
+            cluster_tls_has_peers(false, true, true),
+            "standalone + secret"
+        );
+    }
 
     /// Malformed configs must never echo a rejected value (Serde messages and
     /// TOML excerpts both do), across the type-mismatch, syntax and
@@ -319,9 +405,15 @@ mod tests {
     fn cluster_defaults_follow_env() {
         let f = FileConfig::default();
         let files = WatchedFileFactory::default();
-        let s = build_cluster(&f, &env(None, None), &files).unwrap();
-        assert!(s.secrets.is_none() && s.tls.is_none());
-        let s = build_cluster(&f, &env(None, Some("abc")), &files).unwrap();
+        let s = build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap();
+        assert!(s.secrets.is_none() && matches!(s.tls, ClusterTls::Plaintext));
+        let s = build_cluster(
+            &f,
+            &env(None, Some("abc")),
+            &files,
+            ClusterTlsContext::default(),
+        )
+        .unwrap();
         assert_eq!(s.secrets.unwrap().load().current(), b"abc");
     }
 
@@ -332,10 +424,12 @@ mod tests {
         // is a startup error from that module.
         let files = WatchedFileFactory::default();
         let f = parse("[cluster.secret]\nfile = \"/nonexistent/s.toml\"\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
+        let err =
+            build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::File { .. }), "{err:?}");
         let f = parse("[cluster.mtls]\nenabled = true\n").unwrap();
-        let err = build_cluster(&f, &env(None, None), &files).unwrap_err();
+        let err =
+            build_cluster(&f, &env(None, None), &files, ClusterTlsContext::default()).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
     }
 }

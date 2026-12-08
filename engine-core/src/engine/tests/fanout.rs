@@ -475,8 +475,20 @@ fn zero_cap_is_normalised_and_a_broadcast_delivers_to_every_recipient() {
 fn zero_cap_ceiling_is_normalised_to_one() {
     let mut engine = Engine::new();
     engine.set_fanout_cap_ceiling_for_test(0);
-    engine.set_fanout_cap(usize::MAX);
+    engine.set_fanout_cap(5);
     assert_eq!(engine.fanout_cap, 1);
+}
+
+/// #2578 mixed-version: the test ceiling never bounds an unmarked entry's
+/// unbounded cap, so legacy (pre-capability) semantics stay observable.
+#[test]
+fn cap_ceiling_leaves_an_unbounded_cap_unbounded() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap_ceiling_for_test(3);
+    engine.set_fanout_cap(usize::MAX);
+    assert_eq!(engine.fanout_cap, usize::MAX);
+    engine.set_fanout_cap(10);
+    assert_eq!(engine.fanout_cap, 3);
 }
 
 /// #2578 review: a continuation reports the saved recipient window.

@@ -12,7 +12,7 @@
 #   * Java (JRE 17)   — runs the pinned openapi-generator-cli JAR (needs Java 11+)
 #   * Rust (rustup)   — cargo/rustc toolchain for the gateway + generated crate
 #   * uv              — locked Python env (PyYAML) for the spec-preprocessing helpers
-#   * Node.js 20 + npm — builds the console SPA (console/ -> console/dist via Vite)
+#   * Node.js 24 + npm (console engines: ^22.18.0 || >=24, for module.registerHooks) — builds the console SPA (console/ -> console/dist via Vite)
 #   * wasm-pack       — builds the in-browser engine, engine-wasm/pkg (needed by `make console-wasm`)
 #
 # After this, `make setup && make release` (or scripts/build-tagged.sh) works from a clean clone.
@@ -20,7 +20,7 @@
 # Usage: scripts/bootstrap-build-host.sh [--no-node] [--no-wasm-pack]
 set -euo pipefail
 
-NODE_MAJOR=20
+NODE_MAJOR=24
 WANT_NODE=1
 WANT_WASM_PACK=1
 while [ $# -gt 0 ]; do
@@ -123,10 +123,21 @@ fi
 # 5. Node.js + npm (console SPA)
 # ---------------------------------------------------------------------------
 if [ "$WANT_NODE" = 1 ]; then
+  # Must satisfy console/package.json engines (^22.18.0 || >=24): the API
+  # generation preload uses module.registerHooks. Checks the `node` the build
+  # will actually resolve on PATH.
+  node_supported() {
+    have node || return 1
+    ver=$(node --version | sed 's/^v//')
+    major=${ver%%.*}; rest=${ver#*.}; minor=${rest%%.*}
+    case "$major$minor" in *[!0-9]*|'') return 1 ;; esac
+    [ "$major" -ge 24 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 18 ]; }
+  }
   node_ok=0
-  if have node; then
-    cur=$(node --version | sed 's/^v//; s/\..*//')
-    [ "${cur:-0}" -ge 18 ] && node_ok=1
+  if node_supported; then
+    node_ok=1
+  elif have node; then
+    log "node $(node --version) is outside the console's supported range (^22.18.0 || >=24); installing ${NODE_MAJOR}.x"
   fi
   if [ "$node_ok" = 1 ]; then
     log "node present: $(node --version) (npm $(npm --version 2>/dev/null))"
@@ -136,6 +147,11 @@ if [ "$WANT_NODE" = 1 ]; then
     $SUDO -E bash "$installer" >/dev/null
     rm -f "$installer"
     $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs >/dev/null
+    hash -r
+    if ! node_supported; then
+      echo "bootstrap: after installing Node.js ${NODE_MAJOR}.x, PATH still resolves $(command -v node || echo 'no node') ($(node --version 2>/dev/null || echo none)), outside ^22.18.0 || >=24; remove or reorder the older node on PATH" >&2
+      exit 1
+    fi
     log "node installed: $(node --version) (npm $(npm --version))"
   fi
 else

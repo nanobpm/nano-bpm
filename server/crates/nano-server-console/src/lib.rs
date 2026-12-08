@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub mod agent_brief;
+pub mod app_log;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
@@ -692,8 +693,10 @@ mod stack_page_tests {
 ///
 /// Prefers `X-Forwarded-Proto`/`Host` (set by a reverse proxy); falls back to the
 /// `Host` header with an `http` scheme, and finally to `http://localhost` when no
-/// host is advertised at all. No trailing slash.
-fn request_base_url(headers: &HeaderMap) -> String {
+/// host is advertised at all. No trailing slash. `native_tls` forces `https`:
+/// the request reached the native-TLS listener over TLS (see
+/// [`arrived_over_native_tls`]).
+fn request_base_url(headers: &HeaderMap, native_tls: bool) -> String {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -709,21 +712,36 @@ fn request_base_url(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| s.eq_ignore_ascii_case("https"))
         .map(|_| "https")
-        .unwrap_or("http");
+        .unwrap_or(if native_tls { "https" } else { "http" });
     format!("{scheme}://{host}")
+}
+
+/// Whether a request reached the native-TLS public listener over TLS (issue
+/// #2627). That listener serves plaintext to loopback peers only, so a
+/// non-loopback peer there is TLS. A loopback peer is reported as plaintext:
+/// `http` links stay reachable for it either way.
+fn arrived_over_native_tls(extensions: &axum::http::Extensions) -> bool {
+    extensions
+        .get::<nano_server_net::NativeTlsListener>()
+        .is_some()
+        && extensions
+            .get::<ConnectInfo<nano_server_net::PeerAddr>>()
+            .is_some_and(|ConnectInfo(peer)| !peer.0.ip().to_canonical().is_loopback())
 }
 
 /// Serves the agent authoring brief (ADR 0051) at `/agent` (+ `/agent.md`) — the
 /// "point your agent here" Markdown, rendered live for this node.
-async fn agent_brief_md(headers: HeaderMap) -> Response {
-    let body = agent_brief::render(&request_base_url(&headers));
+async fn agent_brief_md(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render(&base);
     serve_text("text/markdown; charset=utf-8", body, &headers)
 }
 
 /// Serves the `/llms.txt` discovery index (ADR 0051): a short, link-first pointer
 /// at the agent brief and this node's machine-readable specs.
-async fn llms_txt(headers: HeaderMap) -> Response {
-    let body = agent_brief::render_llms_txt(&request_base_url(&headers));
+async fn llms_txt(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let base = request_base_url(&headers, arrived_over_native_tls(&extensions));
+    let body = agent_brief::render_llms_txt(&base);
     serve_text("text/plain; charset=utf-8", body, &headers)
 }
 
@@ -1342,7 +1360,22 @@ fn app_view_strip_request_header(name: &str) -> bool {
             | "trailer"
             | "upgrade"
             | "content-length"
+            | APP_VIEW_PREFIX_HEADER
     ) || FORWARDING_HEADERS.contains(&name)
+}
+
+/// The request header carrying the proxy's public path prefix upstream (issue
+/// #1038), so a proxied app can reconstruct its own public URL. Always stripped
+/// from the client request (see [`app_view_strip_request_header`]) and set by
+/// the proxy itself, so an app only ever sees the proxy's own value.
+const APP_VIEW_PREFIX_HEADER: &str = "x-forwarded-prefix";
+
+/// The public path prefix an app is served under through the app-view proxy:
+/// `/console/app-view/{name}`. The single source for both the request-side
+/// `X-Forwarded-Prefix` and the response-side `Location` rewrite. `name` must
+/// already have passed [`workspace::is_safe_name`].
+fn app_view_public_prefix(name: &str) -> String {
+    format!("/console/app-view/{name}")
 }
 
 /// Response headers we must not copy back: hop-by-hop, length/transfer framing
@@ -1377,20 +1410,33 @@ fn app_view_strip_response_header(name: &str) -> bool {
 /// (`http://127.0.0.1:{port}/foo`) targets; anything else (cross-host absolute,
 /// relative) is passed through unchanged.
 fn app_view_rewrite_location(value: &str, name: &str, port: u16) -> String {
-    let prefix = format!("/console/app-view/{name}");
+    let prefix = app_view_public_prefix(name);
     for origin in [
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
     ] {
         if let Some(rest) = value.strip_prefix(&origin) {
             let rest = if rest.is_empty() { "/" } else { rest };
-            return format!("{prefix}{rest}");
+            return app_view_prefix_path(&prefix, rest);
         }
     }
     if value.starts_with('/') && !value.starts_with("//") {
-        return format!("{prefix}{value}");
+        return app_view_prefix_path(&prefix, value);
     }
     value.to_string()
+}
+
+/// Prepend the mount `prefix` to a root-relative `path`, unless the path is
+/// already under the mount (a prefix-aware app honouring `X-Forwarded-Prefix`).
+/// The check is on a path boundary, so `/console/app-view/acme2` is not treated
+/// as being under `/console/app-view/acme`.
+fn app_view_prefix_path(prefix: &str, path: &str) -> String {
+    if let Some(after) = path.strip_prefix(prefix)
+        && (after.is_empty() || after.starts_with(['/', '?', '#']))
+    {
+        return path.to_string();
+    }
+    format!("{prefix}{path}")
 }
 
 /// Base path (`/console/app-view/{name}`) → redirect to the trailing-slash form
@@ -1542,6 +1588,7 @@ async fn app_view_proxy_inner(
         req = req.header(k, v);
     }
     req = req.header(local_operator::PROXIED_HEADER, "1");
+    req = req.header(APP_VIEW_PREFIX_HEADER, app_view_public_prefix(&name));
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1686,6 +1733,9 @@ async fn app_view_ws_tunnel(
         local_operator::PROXIED_HEADER,
         axum::http::HeaderValue::from_static("1"),
     );
+    if let Ok(prefix) = axum::http::HeaderValue::from_str(&app_view_public_prefix(&name)) {
+        request.headers_mut().insert(APP_VIEW_PREFIX_HEADER, prefix);
+    }
 
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -2332,9 +2382,22 @@ fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::effective();
-        nano_server_net::cluster_tls::client_config(&paths)
-            .map_err(|e| format!("cluster TLS config: {e}"))
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective();
+        let config = match &tls {
+            // Probes target the peers' public listener (health, metrics), not
+            // the auto-mode cluster identity: trust the public WebPKI roots.
+            nano_server_net::cluster_tls::ClusterTls::Auto(_) => None,
+            _ => tls
+                .client_config()
+                .map_err(|e| format!("cluster TLS config: {e}"))?,
+        };
+        match config {
+            Some(c) => Ok(c),
+            None => nano_server_net::cluster_tls::client_config(
+                &nano_server_net::cluster_tls::ClusterTlsPaths::default(),
+            )
+            .map_err(|e| format!("cluster TLS config: {e}")),
+        }
     })
     .clone()
 }
@@ -2392,6 +2455,63 @@ fn select_peer_probe_credential(
     cluster_secret.or_else(|| api_bearer.map(|b| ("authorization", b)))
 }
 
+/// A peer base URL to probe, after the auto-mode upgrade.
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeBase {
+    url: String,
+    /// The probe uses the cluster's auto-mode mutual TLS identity and trust:
+    /// an `http://` URL upgraded to TLS, or an `https://` URL, which in auto
+    /// mode is the same secret-derived listener.
+    auto_tls: bool,
+}
+
+/// In auto cluster-TLS mode (#2575) an `http://` peer URL is probed over
+/// TLS on the same host and port, exactly as the `/cluster` uplink dials it,
+/// so the cluster secret the probe presents never crosses the wire in the
+/// clear. An `https://` peer in auto mode presents the same secret-derived
+/// certificate and requires a client certificate, so it gets the same auto
+/// client configuration. Outside auto mode every URL is probed as given.
+fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
+    if !auto_mode {
+        return ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: false,
+        };
+    }
+    let has_scheme = |scheme: &str| {
+        base_url
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    };
+    match has_scheme("http://")
+        .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
+        .flatten()
+    {
+        Some(url) => ProbeBase {
+            url,
+            auto_tls: true,
+        },
+        None => ProbeBase {
+            url: base_url.to_string(),
+            auto_tls: has_scheme("https://"),
+        },
+    }
+}
+
+/// The auto-mode probe client: the node's own rotating cluster identity and
+/// trust in the derived cluster CAs (the `/cluster` uplink's configuration).
+fn auto_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        nano_server_net::cluster_tls::ClusterTls::effective()
+            .client_config()
+            .map_err(|e| format!("cluster TLS config: {e}"))?
+            .ok_or_else(|| "cluster TLS: auto mode has no client configuration".to_string())
+    })
+    .clone()
+}
+
 /// [`peer_http_get`] with an explicit peer credential `(header, value)`.
 async fn peer_http_get_as(
     base_url: &str,
@@ -2402,19 +2522,25 @@ async fn peer_http_get_as(
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
 
-    let uri: hyper::Uri = format!("{}{}", base_url.trim_end_matches('/'), path)
-        .parse()
-        .map_err(|e| format!("bad peer url: {e}"))?;
-
     // `https://` peers (cluster TLS, #2302) are probed with the same trust and
     // client identity as the `/cluster` uplink; `http://` stays plain only when
     // cluster TLS is not configured, so the cluster secret never leaves in the clear.
-    nano_server_net::cluster_tls::refuse_plaintext_peer(
-        uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
-        nano_server_net::cluster_tls::ClusterTlsPaths::effective().is_configured(),
-    )?;
+    // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
+    // TLS on the same port, as the `/cluster` uplink dials it.
+    let transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let base = probe_base_url(base_url, transport.upgrades_plaintext_urls());
+    let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
+        .parse()
+        .map_err(|e| format!("bad peer url: {e}"))?;
+    let secure = uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
+    let tls_config = if base.auto_tls {
+        auto_probe_tls()?
+    } else {
+        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, transport.is_enabled())?;
+        peer_probe_tls()?
+    };
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config((*peer_probe_tls()?).clone())
+        .with_tls_config((*tls_config).clone())
         .https_or_http()
         .enable_http1()
         .build();
@@ -4657,10 +4783,10 @@ mod missing_toolchain_tests {
 
 /// `DELETE /console/api/projects/{name}` — remove a project (must be stopped).
 pub async fn project_delete(name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before deleting it".to_string(),
+            "stop the application (and wait for any compile) before deleting it".to_string(),
         ));
     }
     // `delete_project` synchronously retires the project's data worker (a
@@ -4675,6 +4801,8 @@ pub async fn project_delete(name: &str) -> ApiResult {
             // project reusing this name re-creates its table on a fresh
             // datasource rather than trusting a stale memo.
             triggers::forget_inbox(name);
+            // Release the project's log sink thread and file (#962).
+            projects::supervisor().forget(name).await;
             Ok(serde_json::Value::Null)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4689,10 +4817,10 @@ pub async fn project_delete(name: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/rename` — rename a project (must be stopped).
 pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
-    if projects::supervisor().is_running(name).await {
+    if projects::supervisor().is_busy(name).await {
         return Err((
             StatusCode::CONFLICT,
-            "stop the application before renaming it".to_string(),
+            "stop the application (and wait for any compile) before renaming it".to_string(),
         ));
     }
     // `rename_project` synchronously retires the project's data worker (a
@@ -4710,6 +4838,12 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             // `ensure_inbox` skip the `CREATE`, so enqueue/drain fail on the
             // missing `trigger_inbox` table.
             triggers::forget_inbox(name);
+            // The old name's supervisor entry and log sink are dead (#962).
+            // A display-only rename keeps the same identity, so its ring,
+            // subscribers and sink stay.
+            if cfg.name != name {
+                projects::supervisor().forget(name).await;
+            }
             json_response(cfg)
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
@@ -5274,6 +5408,31 @@ mod app_view_proxy_tests {
     }
 
     #[test]
+    fn strips_client_supplied_forwarded_prefix() {
+        // Issue #1038: the proxy sets its own value; a client one never survives.
+        assert!(app_view_strip_request_header("x-forwarded-prefix"));
+    }
+
+    #[test]
+    fn public_prefix_is_a_safe_header_value_for_every_safe_name() {
+        // Issue #1038: `name` is validated by `is_safe_name` before the prefix is
+        // built, so the value can carry no header/CRLF or extra path separator.
+        for name in ["acme", "my-app", "app_1", "Workforce"] {
+            assert!(super::workspace::is_safe_name(name), "{name}");
+            let p = super::app_view_public_prefix(name);
+            assert_eq!(p, format!("/console/app-view/{name}"));
+            assert!(axum::http::HeaderValue::from_str(&p).is_ok());
+            assert_eq!(p.matches('/').count(), 3, "{p}");
+        }
+        for bad in ["a/b", "a\r\nx: y", "..", "a b", ""] {
+            assert!(
+                !super::workspace::is_safe_name(bad),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn strips_framing_guards_and_length_from_responses() {
         for h in [
             "x-frame-options",
@@ -5317,6 +5476,39 @@ mod app_view_proxy_tests {
             app_view_rewrite_location("http://127.0.0.1:3000", "acme", 3000),
             "/console/app-view/acme/"
         );
+    }
+
+    #[test]
+    fn does_not_double_prefix_locations_already_under_the_mount() {
+        // Root-relative, already prefixed (prefix-aware app honouring X-Forwarded-Prefix).
+        for (input, want) in [
+            (
+                "/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            ("/console/app-view/acme", "/console/app-view/acme"),
+            ("/console/app-view/acme?x=1", "/console/app-view/acme?x=1"),
+            // Loopback-absolute, already prefixed.
+            (
+                "http://127.0.0.1:3000/console/app-view/acme/login",
+                "/console/app-view/acme/login",
+            ),
+            (
+                "http://localhost:3000/console/app-view/acme/",
+                "/console/app-view/acme/",
+            ),
+            // Path-boundary: a sibling mount is NOT under ours, so it is prefixed.
+            (
+                "/console/app-view/acme2/x",
+                "/console/app-view/acme/console/app-view/acme2/x",
+            ),
+        ] {
+            assert_eq!(
+                app_view_rewrite_location(input, "acme", 3000),
+                want,
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -5444,7 +5636,7 @@ mod app_view_ws_tests {
     /// context. Accepts the upgrade but exchanges no frames.
     #[allow(clippy::type_complexity)]
     async fn start_auth_capturing_upstream(
-        tx: mpsc::UnboundedSender<(Option<String>, Option<String>)>,
+        tx: mpsc::UnboundedSender<(Option<String>, Option<String>, Vec<String>)>,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5460,7 +5652,13 @@ mod app_view_ws_tests {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned)
                         };
-                        let _ = tx.send((get("cookie"), get("authorization")));
+                        let prefixes = req
+                            .headers()
+                            .get_all("x-forwarded-prefix")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        let _ = tx.send((get("cookie"), get("authorization"), prefixes));
                         Ok(resp)
                     };
                     let _ = tokio_tungstenite::accept_hdr_async(stream, callback).await;
@@ -5628,7 +5826,7 @@ mod app_view_ws_tests {
             .await
             .expect("handshake should succeed");
 
-        let (cookie, authorization) =
+        let (cookie, authorization, _prefixes) =
             tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .ok()
@@ -5636,6 +5834,38 @@ mod app_view_ws_tests {
                 .expect("upstream should observe the handshake");
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // Issue #1038: the WS tunnel sets X-Forwarded-Prefix to the public mount
+    // and never forwards a client-supplied value.
+    #[tokio::test]
+    async fn ws_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "ws_prefix";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_auth_capturing_upstream(tx).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_console().await;
+
+        let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-prefix", HeaderValue::from_static("/evil"));
+        let (_ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("handshake should succeed");
+
+        let (_, _, prefixes) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("upstream should observe the handshake");
+        assert_eq!(prefixes, vec![format!("/console/app-view/{name}")]);
 
         super::projects::supervisor().test_force_stopped(name).await;
     }
@@ -5779,6 +6009,47 @@ mod app_view_ws_tests {
             "malformed WebSocket handshake must be 400, got: {head:?}"
         );
 
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // ---- Issue #1038: X-Forwarded-Prefix on the upstream request ----
+
+    #[tokio::test]
+    async fn app_view_http_sets_forwarded_prefix_replacing_client_value() {
+        let _g = glock();
+        let name = "fwd_prefix";
+        let console = start_console().await;
+        // Mock upstream echoing every x-forwarded-prefix value it received.
+        let up = Router::new().route(
+            "/{*rest}",
+            any(|h: axum::http::HeaderMap| async move {
+                h.get_all("x-forwarded-prefix")
+                    .iter()
+                    .map(|v| v.to_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, up).await.unwrap();
+        });
+        super::projects::supervisor()
+            .test_force_running(name, up_port)
+            .await;
+        let body = nano_tls::reqwest_client()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/api/x"
+            ))
+            .header("x-forwarded-prefix", "/evil")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, format!("/console/app-view/{name}"));
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
@@ -7170,10 +7441,10 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // No forwarded proto → http (the console is typically plain-http/local).
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // A proxy's X-Forwarded-Proto https wins so the printed URLs are reachable.
         h.insert("x-forwarded-proto", "https, http".parse().unwrap());
-        assert_eq!(request_base_url(&h), "https://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "https://nano.example.test");
     }
 
     #[test]
@@ -7182,16 +7453,46 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "nano.example.test".parse().unwrap());
         // A bogus/hostile scheme must not leak into emitted links — fall back to http.
         h.insert("x-forwarded-proto", "javascript".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
         // http is accepted and canonicalised.
         h.insert("x-forwarded-proto", "HTTP".parse().unwrap());
-        assert_eq!(request_base_url(&h), "http://nano.example.test");
+        assert_eq!(request_base_url(&h, false), "http://nano.example.test");
+    }
+
+    #[test]
+    fn request_base_url_uses_https_for_native_tls_requests() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "nano.example.test".parse().unwrap());
+        assert_eq!(request_base_url(&h, true), "https://nano.example.test");
+    }
+
+    #[test]
+    fn arrived_over_native_tls_only_for_remote_peers_on_the_tls_listener() {
+        let ext = |marker: bool, ip: &str| {
+            let mut e = axum::http::Extensions::new();
+            if marker {
+                e.insert(nano_server_net::NativeTlsListener);
+            }
+            e.insert(ConnectInfo(nano_server_net::PeerAddr(
+                std::net::SocketAddr::new(ip.parse().unwrap(), 1),
+            )));
+            e
+        };
+        assert!(arrived_over_native_tls(&ext(true, "203.0.113.7")));
+        // Loopback (incl. IPv4-mapped) may be plaintext: keep http.
+        assert!(!arrived_over_native_tls(&ext(true, "127.0.0.1")));
+        assert!(!arrived_over_native_tls(&ext(true, "::ffff:127.0.0.1")));
+        // Plain listener (no marker): never https by inference.
+        assert!(!arrived_over_native_tls(&ext(false, "203.0.113.7")));
     }
 
     #[test]
     fn request_base_url_falls_back_to_localhost() {
         // No Host header at all (e.g. a bare HTTP/1.0 probe) still yields a URL.
-        assert_eq!(request_base_url(&HeaderMap::new()), "http://localhost");
+        assert_eq!(
+            request_base_url(&HeaderMap::new(), false),
+            "http://localhost"
+        );
     }
 
     #[tokio::test]
@@ -7199,7 +7500,7 @@ mod asset_encoding_tests {
         use axum::body::to_bytes;
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local:9000".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_TYPE)
@@ -7219,7 +7520,7 @@ mod asset_encoding_tests {
         h.insert(header::HOST, "node.local".parse().unwrap());
         // Uncompressed branch (no Accept-Encoding) still carries both headers, so a
         // proxy neither caches a per-host body nor mixes up encoding variants.
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CACHE_CONTROL)
@@ -7240,7 +7541,7 @@ mod asset_encoding_tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "node.local".parse().unwrap());
         h.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let resp = agent_brief_md(h).await;
+        let resp = agent_brief_md(axum::http::Extensions::new(), h).await;
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_ENCODING)
@@ -7497,5 +7798,33 @@ mod peer_probe_credential_tests {
             ))
         );
         assert_eq!(super::select_peer_probe_credential(None, None), None);
+    }
+
+    /// #2575: in auto mode an `http://` peer is probed over the cluster TLS,
+    /// so the secret the probe carries never leaves in the clear; an
+    /// `https://` peer in auto mode presents the same secret-derived listener,
+    /// so it gets the auto client identity too (not WebPKI with no identity).
+    #[test]
+    fn auto_mode_upgrades_plaintext_probe_urls() {
+        for (url, auto, want_url, want_auto) in [
+            ("http://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("http://node-a", true, "https://node-a:80", true),
+            ("http://node-a/base", true, "https://node-a:80/base", true),
+            ("https://n1:8443", true, "https://n1:8443", true),
+            ("HTTPS://n1:8443", true, "HTTPS://n1:8443", true),
+            ("HTTP://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
+            ("Https://n1:8443", true, "Https://n1:8443", true),
+            ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
+            ("https://n1:8443", false, "https://n1:8443", false),
+        ] {
+            assert_eq!(
+                super::probe_base_url(url, auto),
+                super::ProbeBase {
+                    url: want_url.to_string(),
+                    auto_tls: want_auto
+                },
+                "{url} auto={auto}"
+            );
+        }
     }
 }

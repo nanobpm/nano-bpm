@@ -14,9 +14,12 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -36,12 +39,19 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^18.19.130",
     "@types/ws": "^8.18.2",
     "tsup": "^9.0.0",
-    "typescript": "^5.6.0",
+    "typescript": "^7.0.2",
     "vitest": "^2.1.0"
   },
-  "keywords": ["nanobpmn", "camunda", "bpmn", "websocket", "stream", "job-worker"],
+  "keywords": [
+    "nanobpmn",
+    "camunda",
+    "bpmn",
+    "websocket",
+    "stream",
+    "job-worker"
+  ],
   "license": "SEE LICENSE IN ../../LICENSE"
 }

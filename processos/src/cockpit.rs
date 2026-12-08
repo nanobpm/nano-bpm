@@ -485,6 +485,7 @@ pub async fn latest_process_xml(nano: &NanoClient, process_id: &str) -> Result<S
         })
         .and_then(|d| d.get("processDefinitionKey").and_then(|k| k.as_str()))
         .ok_or_else(|| format!("no deployed definition for process '{process_id}'"))?;
+    let key = crate::contracts::engine_key_segment(key)?;
     nano.get_text(&format!("/v2/process-definitions/{key}/xml"))
         .await
 }
@@ -537,6 +538,7 @@ pub async fn submit_decision(
     // so a note-less round clears any guidance left over from a prior one.
     variables.insert("pilotNote".into(), json!(pilot_note.unwrap_or("")));
     let body = json!({ "variables": Value::Object(variables) });
+    let task = crate::contracts::engine_key_segment(&task)?;
     nano.post_no_content(&format!("/v2/user-tasks/{task}/completion"), &body)
         .await
 }

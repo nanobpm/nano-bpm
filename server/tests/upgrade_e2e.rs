@@ -175,6 +175,10 @@ impl Cluster {
             .env("NANOBPMN_NODES", &self.nodes)
             // #2302: a multi-node topology refuses to start without a secret.
             .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
+            // #2575 upgrade boundary: a rolling upgrade from a release without
+            // auto cluster mTLS runs with it off for the roll (older binaries
+            // ignore the variable). Documented in docs/upgrading.md.
+            .env("NANOBPMN_CLUSTER_TLS", "off")
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
             .env("NANOBPMN_PARTITIONS", PARTITIONS.to_string())

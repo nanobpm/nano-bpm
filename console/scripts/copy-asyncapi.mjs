@@ -11,6 +11,8 @@ import { join } from "node:path";
 import yaml from "js-yaml";
 import MarkdownIt from "markdown-it";
 
+import { esc, escAttr } from "./docs-render.mjs";
+
 // Descriptions/summaries in the spec are authored in Markdown (bold, inline
 // code, bullet lists). Render them to HTML instead of dumping the literals.
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
@@ -35,11 +37,6 @@ function resolveRef(node) {
   return cur;
 }
 
-const esc = (s) =>
-  String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 
 // Render a Markdown description as a full HTML block (paragraphs, lists, code).
 const mdBlock = (s) => md.render(String(s ?? "").trim());
@@ -98,7 +95,7 @@ function renderMessage(msgRef) {
   const discriminator = schema?.properties?.type?.const ?? msg.name ?? "";
   const summary = prose(msg.summary);
   const description = prose(msg.description);
-  return `<section class="msg" id="msg-${esc(discriminator)}">
+  return `<section class="msg" id="msg-${escAttr(discriminator)}">
     <div class="msg-head">
       <code class="tag">type: "${esc(discriminator)}"</code>
       <h3>${esc(msg.title ?? msg.name ?? discriminator)}</h3>

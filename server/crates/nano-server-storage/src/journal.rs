@@ -91,6 +91,12 @@ pub struct ExportBatch {
     /// projected, so the waiter knows the read model reflects every event this
     /// partition committed before the fence. `None` on every event batch.
     pub fence: Option<oneshot::Sender<()>>,
+    /// `true` only on the empty marker batch a runtime snapshot adoption
+    /// enqueues (#2291 review): the adopted engine state holds instances that
+    /// were never projected into this shard, so the shard can no longer prove
+    /// an instance absent. The exporter permanently disables the shard's
+    /// archived-correlation GC before projecting anything queued after it.
+    pub disable_correlation_gc: bool,
 }
 
 impl ExportBatch {
@@ -100,6 +106,7 @@ impl ExportBatch {
             events,
             bytes,
             fence: None,
+            disable_correlation_gc: false,
         }
     }
 
@@ -109,6 +116,18 @@ impl ExportBatch {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: Some(fence),
+            disable_correlation_gc: false,
+        }
+    }
+
+    /// The empty marker batch that disables the shard's archived-correlation
+    /// GC after a runtime snapshot adoption (#2291 review).
+    pub fn disable_correlation_gc() -> Self {
+        Self {
+            events: Arc::new(Vec::new()),
+            bytes: 0,
+            fence: None,
+            disable_correlation_gc: true,
         }
     }
 }
@@ -567,6 +586,12 @@ pub struct Journal {
     /// wall-clock timestamp); it is reported to the Raft LEADER, which proposes a
     /// stamped, replica-independent quarantine (#1447).
     replicated_apply: bool,
+    /// The disk-pressure rail (#1781) a NON-replicated journal consults to
+    /// shed engine-internal starts (#2277): with no Raft log, this journal's
+    /// own apply is the proposal, so it stamps the decision itself. A
+    /// replicated journal never reads it — the leader's entry envelope
+    /// carries the decision ([`set_start_admission_shed`](Self::set_start_admission_shed)).
+    disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
     /// Per-job-type rotation cursor for cold activation candidates (#1388): the
@@ -1495,6 +1520,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1537,6 +1563,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1685,6 +1712,14 @@ impl Journal {
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
         self.evict_completed_retaining_cold_parents();
+        // #2291 review: the adopted state's instances never flowed through this
+        // shard's exporter, so a newer projected creation could make the
+        // correlation GC treat a snapshot-only (still live) instance as
+        // provably absent. Fail closed: disable the shard's GC, ahead of every
+        // event projected after the adoption.
+        if let Some((tx, _)) = self.exporter_sender() {
+            let _ = tx.send(ExportBatch::disable_correlation_gc());
+        }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
         // supersede whose retry never committed must be re-parked from the
@@ -1866,6 +1901,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1917,6 +1953,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1976,6 +2013,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2029,6 +2067,7 @@ impl Journal {
             stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
+            disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -4347,6 +4386,7 @@ impl Journal {
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
+        self.arm_local_start_admission(&command);
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
@@ -4625,6 +4665,7 @@ impl Journal {
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
+        self.arm_local_start_admission(&command);
         let events = Arc::new(self.engine.apply_command(command)?);
         let commit = self.persist(&events)?;
         self.maybe_spill();
@@ -5231,6 +5272,7 @@ impl Journal {
         {
             return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
+        self.arm_local_start_admission(&Command::TriggerTimers { now });
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events)?;
         Ok((events, commit))
@@ -5338,7 +5380,22 @@ impl Journal {
         }
     }
 
+    /// Whether the Raft tick should propose `TriggerTimers` (#2277): any due
+    /// timer, except that due process-level start timers alone do not count
+    /// while `start_timers_held` (the leader's start-admission shed is active)
+    /// — the shed tick would only re-hold them, so proposing would write an
+    /// empty entry every tick on a partition already under disk pressure.
+    /// They count again once the shed clears, so held starts resume.
+    pub fn timer_tick_due(&self, now: u64, start_timers_held: bool) -> bool {
+        self.has_due_timers_except_start_timers(now)
+            || (!start_timers_held && self.engine.state().has_due_start_timer(now))
+    }
+
     pub fn has_due_timers(&self, now: u64) -> bool {
+        self.timer_tick_due(now, false)
+    }
+
+    fn has_due_timers_except_start_timers(&self, now: u64) -> bool {
         // Mirror the engine's own due filter (`TriggerTimers` fires only
         // `Created` timers — fired ones are retained so they never re-fire).
         let hot_due = self
@@ -5356,15 +5413,6 @@ impl Journal {
             // their deadline after the last due timer fired; keep ticking
             // until that backlog is swept.
             || self.engine.state().has_expired_buffered_message(now)
-            // Process-level start timers fire through `TriggerTimers` too,
-            // capped per tick (#2578): a due backlog must keep the tick
-            // proposing after the last ordinary timer fired.
-            || self
-                .engine
-                .state()
-                .start_timers
-                .values()
-                .any(|t| t.due_at.is_some_and(|d| d <= now))
             || self
                 .cold
                 .as_ref()
@@ -5503,6 +5551,37 @@ impl Journal {
         self.engine.set_start_dispatch_ack(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated start-admission
+    /// stamp (#2277; see [`Engine::set_start_admission_shed`]): the proposing
+    /// leader's disk-pressure decision, applied as written on every replica.
+    /// Refused outside a Raft entry on a replicated-apply journal, like the
+    /// other envelope bits.
+    pub fn set_start_admission_shed(&mut self, shed: bool) {
+        let shed = shed && self.capability_envelope_armable();
+        self.engine.set_start_admission_shed(shed);
+    }
+
+    /// Points a non-replicated journal's start admission (#2277) at
+    /// `pressure` instead of the process-wide rail (tests).
+    pub fn set_disk_pressure(&mut self, pressure: &'static crate::disk_pressure::DiskPressure) {
+        self.disk_pressure = pressure;
+    }
+
+    /// The start-admission decision of a NON-replicated journal (#2277),
+    /// armed before each local apply: with no Raft log this apply is the
+    /// proposal, so the node's own disk pressure decides, for the commands
+    /// that can start an instance on the engine's initiative. Its events (not
+    /// the command) are journaled, so replay never re-decides it. A
+    /// replicated journal (or an open Raft entry) keeps the envelope's stamp.
+    fn arm_local_start_admission(&mut self, command: &Command) {
+        if self.replicated_apply || self.raft_entry.is_some() {
+            return;
+        }
+        let shed = nanobpmn_engine_core::Engine::command_may_start_instances(command)
+            && self.disk_pressure.degraded();
+        self.engine.set_start_admission_shed(shed);
+    }
+
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
     /// now: always on a non-replicated journal (its local tick is the only
     /// arbiter), only inside an open Raft entry on a replicated one (#2054).
@@ -5517,6 +5596,7 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_start_dispatch_ack(false);
+            self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
@@ -6233,6 +6313,17 @@ impl Journal {
                         .map(|s| s.instance.key),
                 ),
             ),
+            // Lean mode (#1893): the var store's capture-bound read view over
+            // the variable-spilled instances, so a re-spill after capture
+            // never leaks a newer payload into the snapshot.
+            varstore_pin: self.varstore.as_ref().map(|vs| {
+                vs.pin_view(
+                    resident
+                        .iter()
+                        .filter(|s| s.instance.variables_spilled)
+                        .map(|s| s.instance.key),
+                )
+            }),
         };
         Some((
             crate::snapstream::StreamingCapture { control, resident },
@@ -10661,9 +10752,17 @@ mod tests {
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
         let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        // #2291 review: the adoption first queues the marker that disables the
+        // shard's correlation GC (snapshot-only instances were never projected),
+        // AHEAD of every event projected after the adoption.
+        let marker = rx
+            .try_recv()
+            .expect("snapshot adoption must queue the correlation-GC disable marker");
+        assert!(marker.disable_correlation_gc && marker.events.is_empty());
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
+        assert!(!batch.disable_correlation_gc);
         assert!(
             batch.events.iter().any(|e| e.instance_key() == Some(key)),
             "the created instance's events must reach the preserved exporter"
@@ -15759,5 +15858,131 @@ mod tests {
                 &mut known,
             );
         }
+    }
+}
+
+/// #2277: a non-replicated journal stamps its own disk-pressure start
+/// admission on the commands that can start an instance on the engine's
+/// initiative, and a replicated one only ever applies the envelope's stamp.
+#[cfg(test)]
+mod start_admission_tests {
+    use nanobpmn_engine_core::{Command, Event, ProcessBuilder};
+
+    use super::Journal;
+    use crate::disk_pressure::DiskPressure;
+
+    fn deployed() -> Journal {
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("p")
+            .message_start_event("ms", "go")
+            .end_event("end")
+            .connect("ms", "end")
+            .build()
+            .unwrap();
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        journal
+    }
+
+    fn created(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .count()
+    }
+
+    fn degraded() -> &'static DiskPressure {
+        let p: &'static DiskPressure = Box::leak(Box::new(DiskPressure::new()));
+        p.set_reserve(1024);
+        p.observe(Some(1));
+        assert!(p.degraded());
+        p
+    }
+
+    #[test]
+    fn a_local_journal_sheds_message_starts_under_disk_pressure() {
+        let mut journal = deployed();
+        journal.set_disk_pressure(degraded());
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 0, "{events:?}");
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let events = journal
+            .apply_synced(Command::correlate_message("go", "k"))
+            .unwrap();
+        assert_eq!(created(&events), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_replicated_journal_ignores_local_pressure_and_applies_the_envelope() {
+        let mut journal = deployed();
+        journal.set_replicated_apply(true);
+        journal.set_disk_pressure(degraded());
+        journal.begin_raft_entry();
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "k"), 1)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "local pressure never decides a replica's apply: {events:?}"
+        );
+        journal.set_start_admission_shed(true);
+        let (events, _) = journal
+            .apply_command_at(Command::correlate_message("go", "j"), 2)
+            .unwrap();
+        assert_eq!(created(&events), 0, "the envelope stamp sheds: {events:?}");
+        journal.abort_raft_entry();
+    }
+
+    // #2277: a shed tick holds a due process-level start timer armed. The
+    // Raft tick pre-check (`has_due_timers`) must still see it as due, or an
+    // idle partition never proposes the tick that fires it once pressure
+    // clears.
+    #[test]
+    fn has_due_timers_covers_held_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        let def = ProcessBuilder::new("delayed-start")
+            .timer_start_event_once("start", 10)
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        let _ = journal
+            .apply_command_at(Command::DeployProcess(def), 0)
+            .unwrap();
+        assert!(!journal.has_due_timers(9), "not yet due");
+        assert!(journal.has_due_timers(10), "start timer due");
+
+        journal.set_disk_pressure(degraded());
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 10 }, 10)
+            .unwrap();
+        assert_eq!(created(&events), 0, "shed tick holds it: {events:?}");
+        assert!(
+            journal.has_due_timers(10),
+            "a held start timer stays visible to the tick pre-check"
+        );
+        assert!(
+            !journal.timer_tick_due(10, true),
+            "while starts are shed, held start timers alone propose no empty tick"
+        );
+        assert!(
+            journal.timer_tick_due(10, false),
+            "once the shed clears, held start timers drive the tick again"
+        );
+
+        journal.set_disk_pressure(Box::leak(Box::new(DiskPressure::new())));
+        let (events, _) = journal
+            .apply_command_at(Command::TriggerTimers { now: 11 }, 11)
+            .unwrap();
+        assert_eq!(
+            created(&events),
+            1,
+            "fires once pressure clears: {events:?}"
+        );
+        assert!(!journal.has_due_timers(u64::MAX), "one-shot fired");
     }
 }

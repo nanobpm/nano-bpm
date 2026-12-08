@@ -79,6 +79,7 @@ impl Engine {
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
+            start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied: None,
@@ -237,11 +238,19 @@ impl Engine {
     pub fn set_fanout_cap(&mut self, cap: usize) {
         // A zero cap would make collectors disagree with the kernel's
         // "zero means one" rule (#2578 review): normalise it once here.
-        self.fanout_cap = cap.max(1).min(self.fanout_cap_ceiling);
+        // The test ceiling lowers only a bounded cap: an unmarked entry
+        // (`usize::MAX`, the previous release's behaviour) stays unbounded,
+        // so a mixed-version test observes the real legacy semantics.
+        self.fanout_cap = if cap == usize::MAX {
+            cap
+        } else {
+            cap.max(1).min(self.fanout_cap_ceiling)
+        };
     }
 
-    /// Test-only: lowers every fan-out cap this engine is later given
-    /// (including the Raft apply loop's per-entry cap), so a replicated test
+    /// Test-only: lowers every bounded fan-out cap this engine is later given
+    /// (including the Raft apply loop's per-entry cap; an unbounded cap
+    /// stays unbounded), so a replicated test
     /// can chunk with a handful of records (#2578). Production never sets it.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
@@ -382,6 +391,19 @@ impl Engine {
     /// `false` is ignored.
     pub fn set_start_dispatch_ack(&mut self, enabled: bool) {
         self.start_dispatch_ack_envelope = enabled;
+    }
+
+    /// Sets the start-admission stamp (#2277) the NEXT applied command runs
+    /// under: `true` withholds engine-internal starts (message starts are
+    /// dropped, timer starts stay armed, routed start dispatches are refused
+    /// retryably) while the command still advances existing instances.
+    ///
+    /// The decision belongs to the proposer, BEFORE the Raft log: a
+    /// replicating host stamps it on the entry envelope and every replica
+    /// sets it from there, so all replicas withhold the same starts. A host
+    /// must re-arm it before every apply so no command inherits another's.
+    pub fn set_start_admission_shed(&mut self, shed: bool) {
+        self.start_admission_shed = shed;
     }
 
     /// Records the one-time `start-dispatch-ack-v1` latch (#2404) when the
@@ -641,6 +663,7 @@ impl Engine {
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
+            start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied,

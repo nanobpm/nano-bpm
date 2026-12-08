@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout_budget,
     gate_activated, install_stage, limit_error_message, message_start_lock, migration,
-    opens_start_chain, publication_decision, resource_deletion, start_dispatch,
+    opens_start_chain, publication_decision, resource_deletion, start_admission, start_dispatch,
     start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
     StepDriver,
 };
@@ -1310,12 +1310,25 @@ impl Engine {
                 let due = self.earliest_first_within_cap(due);
                 // Process-level start timers fire after the in-instance timers
                 // (deterministic by key), each creating a new instance.
-                let due_starts: Vec<(u64, Key)> = self
-                    .state
-                    .start_timers
-                    .values()
-                    .filter_map(|t| t.due_at.filter(|d| *d <= now).map(|d| (d, t.timer_key)))
-                    .collect();
+                // Under disk-pressure start shedding (#2277) a due start
+                // timer is held: it stays armed and fires on the first tick
+                // after pressure clears. Admitted starts are capped per tick
+                // too (#2578), oldest due first; the rest stays due.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::Timer,
+                );
+                let due_starts: Vec<(u64, Key)> = if start_decision
+                    == start_admission::StartDecision::Start
+                {
+                    self.state
+                        .start_timers
+                        .values()
+                        .filter_map(|t| t.due_at.filter(|d| *d <= now).map(|d| (d, t.timer_key)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let due_starts = self.earliest_first_within_cap(due_starts);
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
@@ -2803,7 +2816,15 @@ impl Engine {
                 // for the same publish (Zeebe parity, issue #1156).
                 // Deterministic by process-definition key.
                 // The message's variables seed the new instance.
-                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription {
+                // Under disk-pressure start shedding (#2277) a message start
+                // is dropped; the publish still correlates and buffers.
+                let start_decision = start_admission::decide(
+                    self.start_admission_shed,
+                    start_admission::StartTrigger::Message,
+                );
+                let mut started: Vec<(String, ElementId, Key)> = if correlated_to_subscription
+                    || start_decision != start_admission::StartDecision::Start
+                {
                     Vec::new()
                 } else {
                     self.state
@@ -4868,6 +4889,26 @@ impl Engine {
                         return Err(EngineError::StartDispatchAckPending { delivery_key });
                     }
                     start_dispatch::ReceiveGate::Proceed => {}
+                }
+                // Disk-pressure start shedding (#2277): the sender already
+                // admitted this start, so it is refused retryably (nothing
+                // recorded) and re-driven until this partition has room. A
+                // duplicate above is still answered, so shedding never
+                // re-opens an exactly-once delivery. Only a dispatch the
+                // sender retains as pending (keyed AND ack-protocol, the same
+                // `retains_pending` predicate the sender's apply uses) has a
+                // durable re-drive; any other (unkeyed, or keyed but legacy
+                // non-ack) dispatch would be lost on a sender restart, so the
+                // kernel admits it rather than lose it (r4835722751).
+                let trigger = if !start_dispatch::retains_pending(delivery_key != 0, ack_protocol) {
+                    start_admission::StartTrigger::DispatchedUnkeyed
+                } else {
+                    start_admission::StartTrigger::Dispatched
+                };
+                if start_admission::decide(self.start_admission_shed, trigger)
+                    == start_admission::StartDecision::RejectRetryable
+                {
+                    return Err(EngineError::StartAdmissionShed { delivery_key });
                 }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
