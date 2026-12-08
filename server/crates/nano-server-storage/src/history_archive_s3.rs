@@ -109,7 +109,10 @@ impl std::fmt::Debug for S3Config {
     // Never print credentials.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &crate::remote_sink::redact_endpoint(&self.endpoint),
+            )
             .field("bucket", &self.bucket)
             .field("region", &self.region)
             .field("prefix", &self.prefix)
@@ -124,9 +127,21 @@ impl std::fmt::Display for S3Config {
         write!(
             f,
             "s3://{}/{} via {}",
-            self.bucket, self.prefix, self.endpoint
+            self.bucket,
+            self.prefix,
+            crate::remote_sink::redact_endpoint(&self.endpoint)
         )
     }
+}
+
+/// True when any `/`-separated segment of `path` is a dot segment (`.`/`..`,
+/// including the percent-encoded `%2e` spellings) that a WHATWG URL parser
+/// collapses, so the transmitted path would differ from the signed one.
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase().replace("%2e", ".");
+        s == "." || s == ".."
+    })
 }
 
 impl S3Config {
@@ -154,6 +169,32 @@ impl S3Config {
         if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
             return Err(format!("{ENV_ENDPOINT} must be an http(s) URL"));
         }
+        // The endpoint is signed verbatim (SigV4 canonical URI + Host), so it
+        // must be exactly what the HTTP client transmits: no userinfo, query
+        // or fragment (also keeps secrets out of logs), and no dot segments,
+        // which the WHATWG parser would collapse after signing.
+        let parsed = reqwest::Url::parse(&endpoint)
+            .map_err(|e| format!("{ENV_ENDPOINT} is not a valid URL: {e}"))?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || endpoint.contains('?')
+            || endpoint.contains('#')
+        {
+            return Err(format!(
+                "{ENV_ENDPOINT} must not carry credentials, a query or a fragment"
+            ));
+        }
+        let endpoint_path = endpoint
+            .split_once("://")
+            .map(|(_, rest)| rest.split_once('/').map_or("", |(_, p)| p))
+            .unwrap_or("");
+        if has_dot_segment(endpoint_path) {
+            return Err(format!(
+                "{ENV_ENDPOINT} path must not contain . or .. segments"
+            ));
+        }
         let access_key_id = val(ENV_ACCESS_KEY_ID)
             .or_else(|| val("AWS_ACCESS_KEY_ID"))
             .ok_or_else(|| format!("{ENV_BUCKET} is set but {ENV_ACCESS_KEY_ID} is not"))?;
@@ -179,6 +220,12 @@ impl S3Config {
             .unwrap_or_else(|| DEFAULT_PREFIX.to_string())
             .trim_matches('/')
             .to_string();
+        if has_dot_segment(&prefix) {
+            return Err(format!("{ENV_PREFIX} must not contain . or .. segments"));
+        }
+        if has_dot_segment(&bucket) || bucket.contains('/') {
+            return Err(format!("{ENV_BUCKET} must be a single bucket name"));
+        }
         Ok(Some(Self {
             endpoint,
             bucket,
@@ -1071,5 +1118,59 @@ mod tests {
             .port();
         let mut a = archive(&format!("http://127.0.0.1:{port}"));
         assert!(a.append(&[rec(1, "a", 0)], 0).is_err());
+    }
+
+    fn cfg_with(extra: &[(&str, &str)]) -> Result<Option<S3Config>, String> {
+        let mut m: std::collections::BTreeMap<String, String> = [
+            (ENV_BUCKET, "b"),
+            (ENV_ACCESS_KEY_ID, "AK"),
+            (ENV_SECRET_ACCESS_KEY, "SK"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+        for (k, v) in extra {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        S3Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn rejects_dot_segment_prefix_endpoint_and_bucket() {
+        for p in ["reports/../history", "./x", "a/%2E%2e/b", "a/.%2e", ".."] {
+            assert!(cfg_with(&[(ENV_PREFIX, p)]).is_err(), "prefix {p}");
+        }
+        for e in ["http://h/a/../b", "http://h/./b", "http://h/%2e%2E"] {
+            assert!(cfg_with(&[(ENV_ENDPOINT, e)]).is_err(), "endpoint {e}");
+        }
+        for b in ["..", ".", "a/b"] {
+            assert!(cfg_with(&[(ENV_BUCKET, b)]).is_err(), "bucket {b}");
+        }
+        assert!(cfg_with(&[(ENV_PREFIX, "a..b/c.d")]).is_ok());
+        assert!(cfg_with(&[(ENV_ENDPOINT, "http://h/base.v1")]).is_ok());
+    }
+
+    #[test]
+    fn rejects_credential_bearing_endpoints() {
+        for e in [
+            "https://user:pw@h",
+            "https://user@h",
+            "https://h/?token=secret",
+            "https://h/#frag",
+        ] {
+            assert!(cfg_with(&[(ENV_ENDPOINT, e)]).is_err(), "endpoint {e}");
+        }
+    }
+
+    #[test]
+    fn display_and_debug_redact_endpoint_credentials() {
+        let mut c = cfg_with(&[]).unwrap().unwrap();
+        // Constructed directly (bypassing validation) to pin the formatters.
+        c.endpoint = "https://user:hunter2@h/p?token=qsecret#f".to_string();
+        for out in [format!("{c}"), format!("{c:?}")] {
+            assert!(!out.contains("hunter2"), "{out}");
+            assert!(!out.contains("qsecret"), "{out}");
+            assert!(!out.contains("user"), "{out}");
+        }
     }
 }
