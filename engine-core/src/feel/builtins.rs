@@ -1122,10 +1122,10 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
             // The key path drives `put_nested`'s recursion and the nesting of
             // the result: bound it like any other evaluation depth (#2301).
             if keys.len() > super::eval::MAX_EVAL_DEPTH {
-                return Err(FeelError(format!(
+                return Err(depth_limit(FeelError(format!(
                     "context put: key path longer than {} entries",
                     super::eval::MAX_EVAL_DEPTH
-                )));
+                ))));
             }
             check_put_depth(keys.len(), v)?;
             put_nested(&mut map, &keys, v.clone());
@@ -1143,8 +1143,19 @@ fn check_put_depth(path_len: usize, v: &FeelVal) -> Result<(), FeelError> {
     let limit = super::eval::MAX_VALUE_DEPTH.saturating_sub(path_len);
     match super::eval::value_depth_within(v, limit) {
         Some(_) => Ok(()),
-        None => Err(super::eval::value_too_deep()),
+        None => Err(depth_limit(super::eval::value_too_deep())),
     }
+}
+
+/// A builtin's depth-limit error. Under the #2608 stamp it is a budget
+/// failure — terminal, never folded into a caller's Null fallback (#2650
+/// review) — so it marks the shared budget spent. Older stamps keep it an
+/// ordinary (suppressible) error for replica parity.
+fn depth_limit(e: FeelError) -> FeelError {
+    if super::env::shared_eval_budget() {
+        super::eval::mark_shared_exhausted();
+    }
+    e
 }
 
 fn put_nested(map: &mut BTreeMap<String, FeelVal>, keys: &[FeelVal], value: FeelVal) {

@@ -796,6 +796,26 @@ fn too_deep_output_value_fails_the_decision() {
     }
 }
 
+/// #2608 (#2650 review): a builtin's own depth limit (`context put`'s key
+/// path and result depth) is a budget failure too, so an outputValues entry
+/// that trips it fails the decision instead of degrading to "no priority".
+#[test]
+fn builtin_depth_limit_in_output_value_fails_the_decision() {
+    let path = vec!["\"k\""; 300].join(",");
+    for expr in [format!("context put({{}}, [{path}], 1)")] {
+        let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(
+                result.failure.is_some(),
+                "{policy}: builtin depth failure in {expr} must be terminal"
+            );
+        }
+    }
+}
+
 /// #2608: variable copies are charged to the shared element budget, so many
 /// rules re-reading one large variable cannot copy unbounded data while
 /// spending only a few shared steps — in outputs and in unary tests alike.
