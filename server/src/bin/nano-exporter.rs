@@ -30,8 +30,11 @@
 //! has durably accepted every record, and the node deletes the batch only on
 //! that ack (any other status rolls the eviction back and it is retried), so
 //! nano-exporter can be the node's archive-then-prune target
-//! (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`). Records are written idempotently
-//! (keyed by partition + `instanceKey`) because a retried batch may arrive twice.
+//! (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`). Each record becomes an ES document
+//! with `_id` `p<partition>-<instanceKey>-<fnv64(record)>`: a redelivered
+//! identical record dedupes onto itself (a retried batch may arrive twice),
+//! while differing snapshots of one instance become separate documents, so
+//! readers must pick the latest per `instanceKey`.
 //!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
@@ -300,7 +303,8 @@ async fn archive(
 }
 
 /// Parses an NDJSON archive body: every non-blank line must be a JSON object
-/// carrying a numeric `instanceKey` (the dedupe key). One bad line rejects the
+/// carrying a numeric `instanceKey` (the required instance identifier;
+/// dedup is by full record content, see [`archive_bulk_body`]). One bad line rejects the
 /// whole batch, so an ack always covers every record the node sent.
 fn parse_archive_records(body: &[u8]) -> Result<Vec<Value>, String> {
     let text = std::str::from_utf8(body).map_err(|e| format!("not UTF-8: {e}"))?;
@@ -385,6 +389,9 @@ impl ElasticsearchTarget {
 /// differing snapshot of the same instance (a terminal instance can still take
 /// variable updates between retries) gets its own immutable document, so a
 /// stale write completing late can never overwrite an acknowledged one.
+/// The digest is key-order independent: records are parsed into
+/// `serde_json::Value`, whose maps are sorted (`BTreeMap`; this crate does not
+/// enable serde_json's `preserve_order`), so re-serialization is canonical.
 fn archive_bulk_body(partition: u64, records: &[Value]) -> anyhow::Result<String> {
     let mut body = String::with_capacity(records.len() * 256);
     for record in records {
