@@ -65815,18 +65815,18 @@ mod subscription_placement_tests {
         assert_eq!(collected, vec!["A", "A2", "B"]);
     }
 
-    /// Complete a job through REST and return whether it was accepted (204).
-    async fn e2e_try_complete(server: &ServerImpl, job: &models::ActivatedJobResult) -> bool {
+    /// Complete a job through REST and return the raw response.
+    async fn e2e_try_complete(
+        server: &ServerImpl,
+        job: &models::ActivatedJobResult,
+    ) -> apis::job::CompleteJobResponse {
         let path = models::CompleteJobPathParams {
             job_key: job.job_key.0.clone(),
         };
-        matches!(
-            server
-                .complete_job_impl(&path, &None)
-                .await
-                .expect("complete_job_impl returns Ok"),
-            apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
-        )
+        server
+            .complete_job_impl(&path, &None)
+            .await
+            .expect("complete_job_impl returns Ok")
     }
 
     /// #150: an agent result with `isCancelRemainingInstances` completes the
@@ -65854,10 +65854,16 @@ mod subscription_placement_tests {
             &server,
             &agents[0],
             serde_json::json!({}),
-            Some(e2e_adhoc_result(&[], false, true)),
+            Some(e2e_adhoc_result(&["toolB"], false, true)),
         )
         .await;
 
+        // toolB was requested in the cancelling turn: if the flag were dropped,
+        // toolB would activate and the container would not complete.
+        assert!(
+            e2e_activate(&server, "e2e-toolB").await.is_empty(),
+            "isCancelRemainingInstances suppresses the turn's requested activations"
+        );
         assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
         let after = e2e_activate(&server, "e2e-after").await;
         assert_eq!(
@@ -65902,9 +65908,13 @@ mod subscription_placement_tests {
         )
         .await;
 
+        let resp = e2e_try_complete(&server, &b[0]).await;
         assert!(
-            !e2e_try_complete(&server, &b[0]).await,
-            "the in-flight toolB job was cancelled with the container"
+            matches!(
+                resp,
+                apis::job::CompleteJobResponse::Status404_TheJobWithTheGivenKeyWasNotFound(_)
+            ),
+            "the in-flight toolB job was cancelled with the container (expected 404), got {resp:?}"
         );
         assert!(
             e2e_activate(&server, "e2e-agent").await.is_empty(),
@@ -65957,7 +65967,14 @@ mod subscription_placement_tests {
             e2e_activate(&server, "e2e-after").await.is_empty(),
             "the container defers while toolB is still running"
         );
-        e2e_complete(&server, &b[0], serde_json::json!({"result": "B"}), None).await;
+        // toolB reports `done: false`: the earlier fulfillment stays latched.
+        e2e_complete(
+            &server,
+            &b[0],
+            serde_json::json!({"result": "B", "done": false}),
+            None,
+        )
+        .await;
 
         assert!(e2e_activate(&server, "e2e-agent").await.is_empty());
         let after = e2e_activate(&server, "e2e-after").await;
