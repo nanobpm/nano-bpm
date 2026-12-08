@@ -95,11 +95,11 @@ The mode comes from `[cluster.mtls] mode`; when the file does not set it, from `
 mode = "auto"   # auto (default) | files | off
 ```
 
-In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ECDSA P-384** ([No P-256](#no-p-256)).
+In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ML-DSA-65** (FIPS 204, post-quantum, the default) or **ECDSA P-384** (the classical fallback); never P-256 ([Signature algorithm](#signature-algorithm-ml-dsa-65), [No P-256](#no-p-256)).
 
 ### Auto mode (default)
 
-Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384, label `nanobpm/cluster-ca/v1`), then issues itself a 7-day node certificate signed by that CA, in memory, and serves and dials mutual TLS with it.
+Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384 into a 32-byte ML-DSA-65 key-generation seed, label `nanobpm/cluster-ca/mldsa65/v1`; for `ecdsa-p384`, a P-384 scalar under label `nanobpm/cluster-ca/v1`), then issues itself a 7-day node certificate signed by that CA, in memory, and serves and dials mutual TLS with it. A node trusts the CA of **both** algorithms for every accepted secret, so nodes on different `NANOBPMN_CLUSTER_TLS_SIG` settings still link.
 
 - Peers dial TLS **whatever the scheme** of their `NANOBPMN_NODES` URL, so existing `http://` peer lists keep working, now encrypted. A plaintext connection to `/cluster` is refused.
 - Without `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served on the public port, but only to connections that open with a TLS handshake and present a cluster certificate. Ordinary HTTP clients on the same port are unaffected, and a plaintext request for `/cluster` gets `404`. With `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served with TLS on that listener.
@@ -131,7 +131,7 @@ The same can be set with `NANOBPMN_CLUSTER_TLS_CERT`, `NANOBPMN_CLUSTER_TLS_KEY`
 
 #### Generating certificates: `cluster-tls`
 
-The server binary has a small CA tool. It only makes ECDSA P-384 material and has no P-256 option.
+The server binary has a small CA tool. It makes ML-DSA-65 material by default; `--alg ecdsa-p384` makes ECDSA P-384 instead. It has no P-256 option. Files mode loads either kind of PEM key.
 
 ```sh
 # once, on a trusted machine (keep ca-key.pem offline):
@@ -152,11 +152,35 @@ nanobpm-gateway-rest-server cluster-tls issue --ca ./cluster-ca --node node-0 \
    **Known limitation:** the console's node health and metrics probes also dial the `NANOBPMN_NODES` URL. The internal listener serves only `/cluster`, so once peers point at it, healthy remote nodes show as unreachable in the console. Monitor each node through its own public gateway listener instead. Auto mode does not have this limitation.
 4. Restart the nodes. Nodes in different modes cannot talk to each other, so changing mode in a live cluster means a short window where they are split.
 
+### Signature algorithm: ML-DSA-65
+
+`NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` selects the signature algorithm of auto mode's derived CA and node certificate. The default is `mldsa65`: **ML-DSA-65** (FIPS 204, NIST category 3), which pairs with the `X25519MLKEM768` key exchange, so the peer channel is post-quantum for both confidentiality and authentication. `ecdsa-p384` (CNSA 1.0) is the escape hatch for a peer that cannot verify ML-DSA. An unknown value refuses to start. Every link logs the peer's signature scheme and the key-exchange group when it is established, and `/metrics` exposes `nanobpm_cluster_tls_links_total{direction,peer_signature,key_exchange}` plus the hardening counters below.
+
+A node from a release with ECDSA-only auto mode trusts only the P-384 CA and cannot verify ML-DSA. When rolling from such a release, set `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` on the upgraded nodes for the roll, then remove it (nodes on this release accept either algorithm, so that second change needs no coordination).
+
+The public client API listener is **out of scope** and stays classical: browsers and SDK TLS stacks cannot verify ML-DSA certificates yet.
+
+### Threat model: run `/cluster` on a private network
+
+In TLS 1.3 the server signs a `CertificateVerify` on **every** handshake, before it authenticates the client. Anyone who can reach `/cluster` can therefore make a node sign on demand. Signatures seen only on the network leak nothing, but an attacker who also has a side channel or can inject faults on the signing host (shared or co-located hardware: a noisy neighbour VM, a shared CPU cache) can combine the two: Schubert et al. ([eprint 2026/472](https://eprint.iacr.org/2026/472)) recover ML-DSA subkeys from as few as 5,000-35,000 leaky signatures.
+
+**On shared or co-located hardware, put `/cluster` on a private network** (`NANOBPMN_INTERNAL_ADDR` on a private interface, or a firewall that admits only peers). Nano also limits what an attacker can get out of a reachable node:
+
+| Mitigation | Default | Setting |
+| --- | --- | --- |
+| **Signature cap per leaf key.** Auto mode retires the node's leaf key after this many handshake signatures (as well as at half its lifetime) and issues a fresh one in memory. Cluster links are long-lived, so real handshake volume is tiny. Established links are unaffected. Counted in `nanobpm_cluster_tls_leaf_cap_rotations_total`. | 1000 | `NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES` |
+| **Non-peer refusal.** When peers are configured, a TCP connection from an address that is not a resolved peer address is closed **before** the TLS handshake, so it never makes the node sign. Add addresses peers dial *from* (NAT, a second interface) with `NANOBPMN_CLUSTER_ALLOWED_SOURCES=ip,ip`; `NANOBPMN_CLUSTER_PEER_FILTER=off` disables the filter (for example behind a load balancer). | on | `NANOBPMN_CLUSTER_PEER_FILTER`, `NANOBPMN_CLUSTER_ALLOWED_SOURCES` |
+| **Handshake rate limit per source IP.** A token bucket per source address bounds unauthenticated signing; excess connections are closed before the handshake. | 20/s, burst 100 | `NANOBPMN_CLUSTER_HANDSHAKE_RATE=<rate>/<burst>` |
+| **Hedged signing.** ML-DSA signs in aws-lc-rs's default hedged (randomized) mode, never deterministic, which is more exposed to fault attacks. A guard test asserts two signatures over one message differ. | always | — |
+| **The CA key never signs handshakes.** The derived CA key signs only node certificates; the type holding it exposes no key to rustls, and startup refuses a leaf whose key is a CA key. | always | — |
+
+Refusals are counted in `nanobpm_cluster_tls_refused_total{reason="non_peer"|"rate_limited"}`. One consequence of hedged signing: each node's copy of the derived ML-DSA CA certificate has the same subject and key but a different signature, so do not compare CA certificate bytes across nodes; compare the key.
+
 ### No P-256
 
 Chrome will distrust ECDSA P-256 CA keys from 2027-03-15 and recommends CNSA 1.0 chains. The cluster channel does not use P-256:
 
-- Auto mode and `cluster-tls` generate P-384 only.
+- Auto mode and `cluster-tls` generate ML-DSA-65 or P-384 only.
 - Files mode **refuses to start** when the CA key is P-256, with an error naming the key type. A P-256 node certificate logs a startup warning; no peer accepts its signatures, so replace it.
 - The cluster channel's certificate verifiers (listener and uplink) do not accept `ECDSA_NISTP256_SHA256` signatures. Outbound HTTPS to other services is not affected.
 

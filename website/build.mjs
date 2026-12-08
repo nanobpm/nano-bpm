@@ -619,7 +619,9 @@ ${flowExamples()}
     outbound HTTPS) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
     with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
     classical-only peer still connects with a classical key exchange; set
-    <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback.
+    <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback. Cluster peers also authenticate
+    each other with post-quantum ML-DSA-65 signatures by default
+    (<code>NANOBPMN_CLUSTER_TLS_SIG=mldsa65</code>); the public API listener stays classical.
     <a href="${NANO_SERVER_REPO}#tls-and-post-quantum-key-exchange">How it works →</a></p>
     ${installCommand("Install a Nano Workforce")}
     <p class="install-note center">Installs the CLI, hires your coding agents, and brings up a Nano

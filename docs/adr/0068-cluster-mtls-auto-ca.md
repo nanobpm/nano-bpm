@@ -71,9 +71,25 @@ is a TLS handshake record; plaintext connections reach the public app, which doe
 
 ### Moving to post-quantum signatures
 
-The derivation label is versioned (`v1`). When ML-DSA lands (#2454), a `v2` label derives an
-ML-DSA CA. A transition release trusts both the `v1` and `v2` CAs and keeps presenting `v1`
-leaves; the next release presents `v2` leaves. Key exchange already prefers X25519MLKEM768.
+The derivation label is versioned (`v1`). Implemented in #2454: a separate label,
+`nanobpm/cluster-ca/mldsa65/v1`, derives a 32-byte seed for FIPS 204 `ML-DSA.KeyGen_internal`
+(aws-lc-rs `PqdsaKeyPair::from_seed`), so every node derives the same ML-DSA-65 CA. Rather than
+a two-release transition, every node trusts the CAs of **both** algorithms for every accepted
+secret and presents a leaf in the configured algorithm (`NANOBPMN_CLUSTER_TLS_SIG`, default
+`mldsa65`; `ecdsa-p384` is the classical escape hatch), so an upgraded node links with an
+ECDSA node without a coordinated roll. The upgrade boundary of this ADR (plaintext vs TLS) is
+unchanged.
+
+Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA certificate has
+a different signature over identical contents; trust anchors are subject plus key, so this does
+not matter for verification.
+
+Side-channel hardening (eprint 2026/472): a cap on handshake signatures per leaf key (default
+1000, then the leaf is re-issued in memory), refusal of non-peer source addresses before the
+handshake, a per-source handshake token bucket (`admit_handshake` kernel, Kani harness), hedged
+signing with a guard test, and a structural guarantee that the CA key is never a handshake key
+(`cluster_ca::Issuer` exposes no key; startup refuses a leaf whose SPKI is a CA SPKI). See
+`docs/security/cluster.md`, "Threat model".
 
 ## Consequences
 

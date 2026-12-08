@@ -730,8 +730,16 @@ recorded traffic against "harvest now, decrypt later".
   outbound HTTPS to a third-party server that supports *only* P-256 key
   exchange fails the handshake. This should be very rare, since X25519 is
   supported by every modern TLS stack.
-- Post-quantum signatures and certificates (ML-DSA) are not in use yet: the
-  certificate ecosystem is not ready.
+- **Post-quantum signatures on the cluster channel.** Cluster peers (auto
+  mode, the default) authenticate each other with **ML-DSA-65** (FIPS 204)
+  certificates derived from the cluster secret, so the peer channel is
+  post-quantum for both key exchange and authentication.
+  `NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` (default `mldsa65`) selects
+  the algorithm; `ecdsa-p384` is the classical fallback for a peer that cannot
+  verify ML-DSA. See [`docs/security/cluster.md`](docs/security/cluster.md).
+- **The public API listener stays classical.** Browsers and SDK TLS stacks
+  cannot verify ML-DSA certificates yet, so client-facing certificates (at
+  your reverse proxy) remain classical.
 
 ## Falcon protocol (WebSocket)
 

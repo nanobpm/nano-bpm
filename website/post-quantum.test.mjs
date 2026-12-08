@@ -41,6 +41,15 @@ test("every setting the callout names is documented in the README", () => {
   assert.ok(readme.includes("X25519MLKEM768"), "README names the hybrid group the callout claims");
 });
 
+test("the callout's ML-DSA claim is backed by the README (#2454)", () => {
+  const html = buildSite()("index.html");
+  const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0].replace(/\s+/g, " ");
+  assert.match(callout, /ML-DSA-65/, "the callout names the signature algorithm");
+  assert.match(callout, /public API listener stays classical/, "and scopes it to cluster peers");
+  assert.ok(readme.includes("ML-DSA-65"), "README documents ML-DSA-65");
+  assert.doesNotMatch(readme, /ML-DSA\) are not in use/, "README no longer says ML-DSA is unused");
+});
+
 test("the callout does not claim post-quantum protection unconditionally", () => {
   // The default policy is `prefer`, which falls back to classical groups
   // for classical-only peers; the copy must say so and not claim every connection.
