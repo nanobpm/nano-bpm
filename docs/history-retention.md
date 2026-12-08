@@ -117,6 +117,14 @@ target instead of a directory. If both are set, the directory wins.
   index on first use with `instanceKey` mapped as `unsigned_long` (keys exceed
   the signed `long` range) and date detection off (a date-looking business id must not pin a `date` mapping); a pre-existing index keeps its own mapping. A
   malformed batch is rejected whole with `400`.
+- A batch is split into POSTs of at most
+  `NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES` (default 8 MiB), well under
+  nano-exporter's default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB). If you lower
+  the exporter limit, set this one to the same value or less; otherwise every
+  oversized POST is answered `413`, the eviction rolls back each pass and the
+  history is never pruned (it is kept, not lost; the failures are counted in
+  `nanobpm_history_archive_failures_total`). A single record larger than the
+  exporter limit can never be archived; raise the exporter limit.
 - The timeout and stall behaviour below applies unchanged.
 
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is

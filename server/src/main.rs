@@ -7402,6 +7402,7 @@ fn spawn_adaptive_pruner(
                 partition,
                 history_archive_timeout(),
             )
+            .map(|a| a.with_max_body(history_archive_max_body()))
             .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout())),
         } {
             Ok(a) => Some(a),
@@ -7544,6 +7545,39 @@ fn parse_history_archive_timeout(raw: Option<&str>) -> std::time::Duration {
         nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT,
         |secs| std::time::Duration::from_secs(secs.max(1)),
     )
+}
+
+/// Per-POST byte budget for the nano-exporter archive target
+/// (`NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES`). Must not exceed nano-exporter's
+/// `NANO_EXPORTER_MAX_BODY_BYTES`, or every chunk is answered `413`.
+fn history_archive_max_body() -> usize {
+    parse_history_archive_max_body(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_history_archive_max_body(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(nano_server_storage::history_archive::DEFAULT_EXPORTER_ARCHIVE_MAX_BODY)
+}
+
+#[cfg(test)]
+mod history_archive_max_body_tests {
+    use nano_server_storage::history_archive::DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
+
+    use super::parse_history_archive_max_body;
+
+    #[test]
+    fn parses_bytes_with_default_for_absent_invalid_or_zero() {
+        let d = DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
+        assert_eq!(parse_history_archive_max_body(None), d);
+        assert_eq!(parse_history_archive_max_body(Some("x")), d);
+        assert_eq!(parse_history_archive_max_body(Some("0")), d);
+        assert_eq!(parse_history_archive_max_body(Some(" 1048576 ")), 1_048_576);
+    }
 }
 
 #[cfg(test)]
