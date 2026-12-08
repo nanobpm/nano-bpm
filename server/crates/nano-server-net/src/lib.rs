@@ -65,6 +65,13 @@ pub struct PeerAddr(
     pub SocketAddr,
 );
 
+/// Request extension marking an app served by the native-TLS public listener
+/// (issue #2627). On that listener plaintext is accepted only from loopback, so
+/// a request from a non-loopback peer carrying this marker arrived over TLS —
+/// URL builders use it to advertise `https` links the client can reach.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTlsListener;
+
 /// Enables `ConnectInfo<PeerAddr>` extraction when the app is served over the
 /// custom [`NoDelayListener`]; axum ships a `Connected` impl for the stock
 /// `TcpListener` but not for a wrapper, so we forward the peer address the

@@ -189,7 +189,11 @@ fn certified_key(
         Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
             Err("the private key does not match the certificate".into())
         }
-        _ => Ok(ck),
+        // `Unknown`: the key type cannot report its public key, so the match
+        // is unverifiable — not a malformed certificate. Any other error
+        // (e.g. an unparseable leaf certificate) fails closed.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(ck),
+        Err(e) => Err(format!("invalid certificate: {e}")),
     }
 }
 
@@ -273,6 +277,19 @@ impl ResolvesServerCert for ReloadingCert {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leaf whose DER is garbage inside valid PEM must fail closed, both at
+    /// startup and on reload (both go through `certified_key`), rather than be
+    /// served and break every handshake.
+    #[test]
+    fn malformed_leaf_certificate_is_rejected() {
+        let provider = nano_tls::provider_for(nano_tls::PqMode::Prefer);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+        let bogus = vec![CertificateDer::from(vec![0x30, 0x03, 0x01, 0x02, 0x03])];
+        let err = certified_key(&provider, &bogus, &key).err().unwrap();
+        assert!(err.contains("invalid certificate"), "{err}");
+    }
 
     #[test]
     fn env_lookup_reads_trims_and_validates_client_auth() {

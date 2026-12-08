@@ -38266,6 +38266,16 @@ async fn main() {
     // setup — and serve until shutdown.
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
+        // The standalone console serves plaintext only; refuse native TLS
+        // rather than silently leave the public console on http (#2627).
+        if security_config.public_tls.is_some() {
+            eprintln!(
+                "native TLS (NANOBPMN_TLS_CERT/KEY or [server.tls]) is not supported in \
+                 standalone-console mode (NANOBPMN_CONSOLE_STANDALONE); terminate TLS at a \
+                 reverse proxy or unset the TLS settings"
+            );
+            std::process::exit(2);
+        }
         // A security config file applies here too: build (and validate) the
         // configured gate before branching, or its providers would be
         // silently bypassed. Env-only keeps the console's own remote auth.
@@ -40459,7 +40469,9 @@ async fn main() {
     // self-contained distribution.
     #[cfg(feature = "console")]
     {
-        let base = format!("{scheme}://127.0.0.1:{local_port}");
+        // Always http: loopback plaintext is served on the TLS listener and
+        // the loopback companion is plaintext, so this link works either way.
+        let base = format!("http://127.0.0.1:{local_port}");
         println!("\nNano BPM is up:");
         println!("  Landing page   {base}/");
         println!("  Why Nano BPM   {base}/features");
@@ -40530,6 +40542,9 @@ async fn main() {
             let tls_listener =
                 nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
                     .expect("public TLS listener");
+            // Marker so served documents advertise https to remote clients.
+            // Added after the companion cloned `app`: it stays plaintext-only.
+            let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
             #[allow(
                 clippy::expect_used,
                 reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
