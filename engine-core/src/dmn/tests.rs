@@ -486,13 +486,12 @@ fn priority_rule_outputs_are_charged() {
 /// whole hit-policy pass and must be charged too.
 #[test]
 fn priority_output_value_lists_are_charged() {
-    // Large values built from compact expressions: the source stays far under
-    // the source budget, so only retention charging can reject them.
-    let value = format!(
-        "string join(for i in 1..1000 return \"{}\")",
-        "v".repeat(200)
-    );
-    let values: Vec<String> = (0..60).map(|_| value.clone()).collect();
+    // Compact numeric lists: each element allocates one FEEL element but
+    // retains several bytes, so the lists exceed the retained-bytes budget
+    // while staying under the shared allocation and step budgets. Only the
+    // retention charge can reject them.
+    let value = "for i in 1..100000 return i".to_string();
+    let values: Vec<String> = (0..20).map(|_| value.clone()).collect();
     let ov = format!(
         "<outputValues id=\"ov\"><text>{}</text></outputValues>",
         values.join(",")
@@ -505,11 +504,8 @@ fn priority_output_value_lists_are_charged() {
     .unwrap();
     let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
     let failure = result.failure.expect("priority lists must be charged");
-    // Either the retention charge or the shared allocation budget (which
-    // now meters the cumulative string building) rejects it.
     assert!(
-        failure.message.contains("retained bytes")
-            || failure.message.contains("allocated elements"),
+        failure.message.contains("retained bytes"),
         "{}",
         failure.message
     );
@@ -518,7 +514,8 @@ fn priority_output_value_lists_are_charged() {
 /// #2608: a priority value whose evaluation hits a budget limit fails the
 /// decision even when the limit did not exhaust the shared counters — an
 /// oversized source (refused before it is charged) and an allocation-budget
-/// failure — instead of falling back to a null priority.
+/// failure, or a parser nesting-depth failure — instead of falling back to a
+/// null priority.
 #[test]
 fn priority_value_budget_failures_are_not_swallowed() {
     let oversized = format!("\"{}\"", "v".repeat(10_000_001));
@@ -526,7 +523,13 @@ fn priority_value_budget_failures_are_not_swallowed() {
         "string join(for i in 1..2000 return \"{}\")",
         "v".repeat(6_000)
     );
-    for (name, value) in [("source", oversized), ("allocation", allocation)] {
+    // Nested past the parser's depth limit (#2608 review).
+    let depth = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+    for (name, value) in [
+        ("source", oversized),
+        ("allocation", allocation),
+        ("depth", depth),
+    ] {
         for policy in ["PRIORITY", "OUTPUT ORDER"] {
             let ov = format!("<outputValues id=\"ov\"><text>{value}</text></outputValues>");
             let drg =

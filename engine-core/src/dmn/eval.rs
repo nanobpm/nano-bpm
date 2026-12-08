@@ -861,9 +861,40 @@ fn eval_bool_with_input(
     input: &Value,
     ctx: &BTreeMap<String, Value>,
 ) -> Result<bool, String> {
-    let mut c = ctx.clone();
-    c.insert(INPUT_VAR.to_string(), input.clone());
+    let c = input_context(expr, input, ctx)?;
     feel::eval_bool(expr, &c).map_err(|e| e.0)
+}
+
+/// Builds the context [`eval_bool_with_input`] evaluates against.
+///
+/// Under the #2608 shared budget only the variables `expr` actually
+/// references are copied (an unused large variable is never cloned once per
+/// rule), and every copy made — those variables and the input — is charged
+/// to the shared step budget before it is made. Older stamps keep the
+/// previous whole-context copy.
+fn input_context(
+    expr: &str,
+    input: &Value,
+    ctx: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, String> {
+    if !crate::feel::env::shared_eval_budget() {
+        let mut c = ctx.clone();
+        c.insert(INPUT_VAR.to_string(), input.clone());
+        return Ok(c);
+    }
+    let mut c = BTreeMap::new();
+    for name in feel::free_variables(expr) {
+        if name == INPUT_VAR {
+            continue;
+        }
+        if let Some(v) = ctx.get(&name) {
+            crate::feel::charge_shared_steps(value_nodes_capped(v, u64::MAX)).map_err(|e| e.0)?;
+            c.insert(name, v.clone());
+        }
+    }
+    crate::feel::charge_shared_steps(value_nodes_capped(input, u64::MAX)).map_err(|e| e.0)?;
+    c.insert(INPUT_VAR.to_string(), input.clone());
+    Ok(c)
 }
 
 /// Strips a `not( … )` wrapper, returning its inner unary-test list.
@@ -977,6 +1008,25 @@ mod value_nodes_capped_tests {
         assert_eq!(min_value_nodes(&wide, &one), 1);
         assert_eq!(min_value_nodes(&one, &wide), 1);
         assert_eq!(min_value_nodes(&wide, &wide), value_nodes(&wide));
+    }
+
+    /// #2608 review: an input-entry comparison copies only the variables its
+    /// expression references, so an unused large variable is never cloned
+    /// once per rule, and the copies it does make are charged.
+    #[test]
+    fn input_context_copies_only_referenced_variables() {
+        let mut ctx = BTreeMap::new();
+        ctx.insert(
+            "unused".to_string(),
+            Value::List((0..100_000).map(Value::Int).collect()),
+        );
+        ctx.insert("limit".to_string(), Value::Int(5));
+        let expr = format!("{INPUT_VAR} < (limit)");
+        let c =
+            crate::feel::with_shared_budget(|| input_context(&expr, &Value::Int(1), &ctx)).unwrap();
+        assert!(!c.contains_key("unused"));
+        assert_eq!(c.get("limit"), Some(&Value::Int(5)));
+        assert_eq!(c.get(INPUT_VAR), Some(&Value::Int(1)));
     }
 
     /// Nested wide lists: queued children count against the cap, so the
