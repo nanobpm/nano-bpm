@@ -16,11 +16,16 @@
     "./wasm": "./wasm/nano_engine.wasm",
     "./manifest.json": "./wasm/manifest.json"
   },
-  "files": ["dist", "wasm/nano_engine.wasm", "wasm/manifest.json", "README.md"],
+  "files": [
+    "dist",
+    "wasm/nano_engine.wasm",
+    "wasm/manifest.json",
+    "README.md"
+  ],
   "scripts": {
     "sync-wasm": "node scripts/sync-wasm.mjs",
     "prebuild": "npm run sync-wasm",
-    "build": "tsup",
+    "build": "tsup && tsc --emitDeclarationOnly",
     "pretest": "npm run sync-wasm",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -30,12 +35,21 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^20.19.43",
     "tsup": "^9.0.0",
-    "typescript": "^5.6.0",
+    "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
-  "keywords": ["nano", "nanobpm", "bernd", "bpmn", "wasm", "embedded", "ffi", "engine"],
+  "keywords": [
+    "nano",
+    "nanobpm",
+    "bernd",
+    "bpmn",
+    "wasm",
+    "embedded",
+    "ffi",
+    "engine"
+  ],
   "license": "Apache-2.0",
   "homepage": "https://github.com/nanobpm/nano-bpm/tree/main/clients/nano-bernd#readme",
   "bugs": {

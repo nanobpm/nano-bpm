@@ -1,0 +1,98 @@
+// Guards the repo's TypeScript toolchain shape (issue #2458).
+//
+// - Every npm package is on ONE compiler major (TypeScript 7). Dependabot
+//   proposes majors per directory; merging them piecemeal leaves the repo on two
+//   compilers, so a package that drifts back fails here.
+// - A package that needs the JavaScript compiler API (gone from `typescript` in
+//   7) installs `@typescript/typescript6`. That package depends on
+//   `"@typescript/old": "npm:typescript@^6"`, which npm hoists, and whose `tsc`
+//   bin then wins `node_modules/.bin/tsc` over TypeScript 7's — silently
+//   type-checking with 6. Such packages pin `@typescript/old` to TypeScript 7 at
+//   the top level, which keeps the 6.x copy nested and `tsc` on 7.
+// - `@types/node` tracks the oldest Node runtime the package supports
+//   (`engines.node`), not the newest types, so code cannot use APIs the
+//   supported runtime lacks.
+// - `scripts/ts6-api-hook.mjs` resolves `typescript` to the 6.x API package.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const TS_MAJOR = 7;
+
+const packages = execFileSync("git", ["ls-files", "*package.json"], { cwd: root, encoding: "utf8" })
+  .split("\n")
+  .filter((p) => p && !p.includes("node_modules/"))
+  .map((p) => ({ path: p, dir: dirname(p), pkg: JSON.parse(readFileSync(join(root, p), "utf8")) }));
+
+const deps = (pkg) => ({ ...pkg.dependencies, ...pkg.devDependencies });
+const major = (range) => Number(/(\d+)/.exec(range)?.[1]);
+const lock = (dir) => {
+  const p = join(root, dir, "package-lock.json");
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
+};
+
+const tsPackages = packages.filter(({ pkg }) => deps(pkg).typescript);
+
+test("the guard sees the TypeScript packages", () => {
+  // console + clients + spec-app + websites + tooling: a glob regression that
+  // finds none would pass every check below vacuously.
+  assert.ok(tsPackages.length >= 10, `only ${tsPackages.length} packages found`);
+});
+
+test("every package depends on TypeScript 7 and its lockfile resolves 7", () => {
+  for (const { path, dir, pkg } of tsPackages) {
+    assert.equal(major(deps(pkg).typescript), TS_MAJOR, `${path}: typescript ${deps(pkg).typescript}`);
+    const l = lock(dir);
+    if (l) {
+      const v = l.packages?.["node_modules/typescript"]?.version;
+      assert.equal(major(v ?? ""), TS_MAJOR, `${dir}/package-lock.json: typescript ${v}`);
+    }
+  }
+});
+
+test("packages using @typescript/typescript6 keep `tsc` on TypeScript 7", () => {
+  for (const { path, dir, pkg } of packages) {
+    if (!deps(pkg)["@typescript/typescript6"]) continue;
+    const old = deps(pkg)["@typescript/old"];
+    assert.ok(
+      old && old.startsWith("npm:typescript@") && major(old.slice("npm:typescript@".length)) === TS_MAJOR,
+      `${path}: pin "@typescript/old": "npm:typescript@^${TS_MAJOR}…" so the hoisted 6.x tsc cannot shadow tsc 7`,
+    );
+    const l = lock(dir);
+    assert.ok(l, `${dir}: missing package-lock.json`);
+    const hoisted = l.packages["node_modules/@typescript/old"]?.version;
+    assert.equal(major(hoisted ?? ""), TS_MAJOR, `${dir}: hoisted @typescript/old is ${hoisted}`);
+  }
+});
+
+test("@types/node tracks engines.node", () => {
+  for (const { path, pkg } of packages) {
+    const types = deps(pkg)["@types/node"];
+    const engine = pkg.engines?.node;
+    if (!types || !engine) continue;
+    assert.equal(major(types), major(engine), `${path}: @types/node ${types} vs engines.node ${engine}`);
+  }
+});
+
+test("ts6-api-hook resolves `typescript` to @typescript/typescript6", () => {
+  // From a directory without the compat package the redirect must fail loudly
+  // naming it — never fall back to a TypeScript 7 `typescript`.
+  const dir = mkdtempSync(join(tmpdir(), "ts6-hook-"));
+  try {
+    const r = spawnSync(
+      process.execPath,
+      ["--import", join(root, "scripts", "ts6-api-hook.mjs"), "--input-type=module", "-e", 'await import("typescript")'],
+      { cwd: dir, encoding: "utf8" },
+    );
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Cannot find package '@typescript\/typescript6'/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

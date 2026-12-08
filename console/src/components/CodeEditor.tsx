@@ -254,10 +254,12 @@ function ensureAta(): Promise<AtaRun | null> {
     ataPromise = (async () => {
       try {
         // typescript is multi-MB; load it (and ATA) in their own async chunk,
-        // only the first time a TS/JS file is edited.
+        // only the first time a TS/JS file is edited. ATA needs the JavaScript
+        // compiler API, which TypeScript 7 (the native compiler) no longer
+        // ships in `typescript`: the 6.x API lives in `@typescript/typescript6`.
         const [ata, tsmod] = await Promise.all([
           import("@typescript/ata"),
-          import("typescript"),
+          import("@typescript/typescript6"),
         ]);
         const ts = (tsmod as unknown as { default?: unknown }).default ?? tsmod;
         return ata.setupTypeAcquisition({

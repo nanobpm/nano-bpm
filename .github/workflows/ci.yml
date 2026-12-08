@@ -564,6 +564,11 @@ jobs:
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
         run: node --test scripts/determinism-ci.test.mjs
+      - name: TypeScript toolchain stays on one compiler major (#2458)
+        # Every npm package on TypeScript 7; packages needing the JS compiler
+        # API via @typescript/typescript6 keep `tsc` on 7; @types/node tracks
+        # engines.node; ts6-api-hook redirects `typescript` to the 6.x API.
+        run: node --test scripts/typescript-toolchain.test.mjs
       - name: deploy.sh validates node preconditions before the wipe (#2299)
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
