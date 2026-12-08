@@ -340,3 +340,93 @@ fn cancel_continuation_is_cleared_not_rerun_once_the_instance_left_terminating()
 fn repeated_cancel_restates_the_earlier_write() {
     assert!(Command::cancel_instance(1).eventless_success_restates_earlier_write());
 }
+
+/// Marks `inst` as under a chunked cancel, as the first chunk leaves it.
+fn mark_cancel_pending(engine: &mut Engine, inst: Key) {
+    engine.state.instances.get_mut(&inst).unwrap().state = ProcessInstanceState::Terminating;
+    engine.state.pending_fanouts.insert(
+        inst,
+        crate::state::FanoutContinuation::CancelInstance { instance_key: inst },
+    );
+}
+
+/// Between cancel chunks, an external ad-hoc activation against a container
+/// of the terminating instance is NOT_FOUND and mints no new work.
+#[test]
+fn adhoc_activation_is_rejected_while_cancel_is_pending() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(adhoc_agent_process()))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let container = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap()
+        .element_instance_key;
+    mark_cancel_pending(&mut engine, inst);
+    let jobs_before = engine.state().jobs.len();
+    for cancel_remaining in [false, true] {
+        let err = engine
+            .apply_command(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key: container,
+                activate_elements: vec![activate_element("toolA")],
+                cancel_remaining,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::AdHocSubProcessNotFound { .. }),
+            "got {err:?}"
+        );
+    }
+    assert_eq!(engine.state().jobs.len(), jobs_before);
+    assert!(engine.state().instances[&inst]
+        .adhoc_instances
+        .contains_key(&container));
+}
+
+/// Between cancel chunks, a call-activity child that completes does not
+/// release the terminating parent's call token: the parent takes no outgoing
+/// flow and creates no new work.
+#[test]
+fn child_completion_does_not_release_a_pending_cancel_parent() {
+    let leaf = ProcessBuilder::new("leaf")
+        .start_event("ls")
+        .service_task("leaf_work", "leaf-job")
+        .end_event("le")
+        .connect("ls", "leaf_work")
+        .connect("leaf_work", "le")
+        .build()
+        .unwrap();
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .call_activity("c1", "leaf")
+        .service_task("after", "after-job")
+        .end_event("done")
+        .connect("start", "c1")
+        .connect("c1", "after")
+        .connect("after", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(leaf)).unwrap();
+    engine.apply_command(Command::DeployProcess(orch)).unwrap();
+    let parent = create_instance_key(&mut engine, "orch");
+    mark_cancel_pending(&mut engine, parent);
+    let events = complete_one(&mut engine, "leaf-job");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.instance_key() == Some(parent) && !matches!(e, Event::JobCanceled { .. })),
+        "the parent must not advance: {events:?}"
+    );
+    assert!(engine
+        .pending_jobs()
+        .iter()
+        .all(|j| j.job_type != "after-job"));
+    assert!(engine.state().instances[&parent]
+        .active
+        .values()
+        .any(|id| id == "c1"));
+}

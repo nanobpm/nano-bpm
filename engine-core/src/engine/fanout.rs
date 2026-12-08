@@ -99,6 +99,21 @@ impl Engine {
                 .map(|_| EngineError::IncidentNotFound {
                     incident_key: *incident_key,
                 }),
+            // An ad-hoc container of a terminating instance is gone to the
+            // caller: activating its tools or completing it would mint new
+            // work between cancel chunks.
+            C::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                ..
+            } => self
+                .state
+                .instances
+                .iter()
+                .find(|(_, inst)| inst.adhoc_instances.contains_key(ad_hoc_instance_key))
+                .filter(|(ik, _)| self.cancel_is_pending(**ik))
+                .map(|_| EngineError::AdHocSubProcessNotFound {
+                    ad_hoc_instance_key: *ad_hoc_instance_key,
+                }),
             C::ModifyInstance { instance_key, .. } | C::MigrateInstance { instance_key, .. }
                 if self.cancel_is_pending(*instance_key) =>
             {
