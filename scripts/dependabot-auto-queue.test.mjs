@@ -169,7 +169,7 @@ test("Mergify lets the queue App send the queue command", () => {
   const queue = block.slice(block.search(/^ {2}queue:\s*$/m));
   assert.match(block, /^ {2}queue:\s*$/m, "commands_restrictions.queue must be configured");
   assert.match(queue, /^\s*- sender-permission\s*>=\s*write\s*$/m);
-  assert.match(queue, new RegExp(`^\\s*- sender\\s*=\\s*${QUEUE_APP_LOGIN.replace(/[[\]]/g, "\\$&")}\\s*$`, "m"));
+  assert.match(queue, new RegExp(`^\\s*- sender\\s*=\\s*${QUEUE_APP_LOGIN.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "m"));
 });
 
 test("the queue App login names the App that mints the workflow token", () => {
