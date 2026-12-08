@@ -1278,6 +1278,13 @@ fn number_from(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, 
         Some(FeelVal::Str(s)) => s.clone(),
         _ => ".".to_string(),
     };
+    // An empty decimal separator would make `replace("", ".")` interleave a
+    // '.' between every char (2n + 1 bytes — an expansion the shrink-only
+    // charge below would undercount), and the result can never parse as a
+    // number anyway: answer null without allocating (#2604).
+    if decimal.is_empty() {
+        return Ok(FeelVal::Null);
+    }
     let bounded = super::env::bounded();
     let mut s = raw;
     // Each replace allocates a fresh copy of `s` (at most `s.len()` bytes,

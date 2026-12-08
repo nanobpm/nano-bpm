@@ -1065,3 +1065,28 @@ fn number_grouping_and_decimal_copies_are_charged() {
         assert!(matches!(v, FeelVal::Int(1) | FeelVal::Double(_)), "{v:?}");
     });
 }
+
+#[test]
+fn number_empty_decimal_separator_does_not_expand_uncharged() {
+    // #2604: `replace("", ".")` would expand n bytes to 2n + 1; an empty
+    // decimal separator must answer null without that allocation.
+    use super::value::FeelVal;
+    let big = "1".repeat(1_000);
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 1_500)
+            .unwrap();
+        let v = super::builtins::call(
+            "number",
+            vec![
+                FeelVal::Str(big.clone()),
+                FeelVal::Str(String::new()),
+                FeelVal::Str(String::new()),
+            ],
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(v, FeelVal::Null);
+        assert_eq!(ctx.budget.elements(), MAX_EVAL_ELEMENTS - 1_500);
+    });
+}
