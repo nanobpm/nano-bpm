@@ -864,7 +864,7 @@ fn issue_slot(
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
     let leaf_spki =
         cluster_ca::cert_spki_der(&leaf.cert).map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-    if ca_spkis.iter().any(|ca| *ca == leaf_spki) {
+    if ca_spkis.contains(&leaf_spki) {
         return Err(ClusterTlsError::Policy(
             "refusing to sign handshakes with a CA key".into(),
         ));
@@ -2493,5 +2493,63 @@ mod tests {
         drop(tls);
         tokio::task::yield_now().await;
         plain_roundtrip(addr, &mut plain).await;
+    }
+}
+
+#[cfg(test)]
+mod pq_signing_tests {
+    use super::*;
+
+    /// #2454 item 10: the handshake signer uses aws-lc-rs ML-DSA in its
+    /// default hedged (randomized) mode. Deterministic ML-DSA would sign one
+    /// message identically twice and is more exposed to fault attacks.
+    #[test]
+    fn ml_dsa_handshake_signing_is_hedged() {
+        let auto = AutoTls::from_secret(b"s", "0").unwrap();
+        let slot = auto.identity.slot();
+        let signer = slot
+            .key
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+            .expect("the auto-mode leaf signs ML-DSA-65");
+        assert_eq!(signer.scheme(), rustls::SignatureScheme::ML_DSA_65);
+        let m = b"the same CertificateVerify transcript";
+        let (x, y) = (signer.sign(m).unwrap(), signer.sign(m).unwrap());
+        assert_ne!(x, y, "two signatures over one message must differ");
+        // Both still verify: randomization, not corruption.
+        let leaf = auto.current_leaf();
+        let (_, cert) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        let pk = aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ML_DSA_65,
+            cert.public_key().subject_public_key.data.to_vec(),
+        );
+        assert!(pk.verify(m, &x).is_ok() && pk.verify(m, &y).is_ok());
+    }
+
+    /// Reserving past the cap re-issues before signing: no slot is ever
+    /// handed out more than `max_signatures` times.
+    #[test]
+    fn reserve_never_exceeds_the_cap() {
+        let auto = AutoTls::from_secret_with(
+            b"s",
+            "0",
+            AutoOptions {
+                alg: cluster_ca::SigAlg::MlDsa65,
+                max_signatures: 2,
+            },
+        )
+        .unwrap();
+        let mut seen: Vec<(Vec<u8>, u32)> = Vec::new();
+        for _ in 0..7 {
+            let key = auto.identity.reserve().unwrap();
+            let der = key.cert.first().unwrap().to_vec();
+            match seen.iter_mut().find(|(d, _)| *d == der) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((der, 1)),
+            }
+        }
+        assert!(seen.iter().all(|(_, n)| *n <= 2), "{:?}", seen.iter().map(|s| s.1).collect::<Vec<_>>());
+        assert_eq!(seen.len(), 4);
+        assert_eq!(auto.signature_cap_rotations(), 3);
     }
 }

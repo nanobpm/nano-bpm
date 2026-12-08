@@ -1,6 +1,13 @@
-//! Post-quantum key exchange on peer TLS (issue #2451): two cluster nodes
-//! negotiate the hybrid `X25519MLKEM768`; `require` refuses a classical-only
-//! peer; a classical-only peer still connects to a `prefer` node.
+//! Post-quantum peer TLS.
+//!
+//! * Key exchange (issue #2451): two cluster nodes negotiate the hybrid
+//!   `X25519MLKEM768`; `require` refuses a classical-only peer; a
+//!   classical-only peer still connects to a `prefer` node.
+//! * Signatures (issue #2454): auto mode authenticates with ML-DSA-65 by
+//!   default, end to end over the `/cluster` listener; ECDSA P-384 is the
+//!   fallback; files mode loads rcgen-issued ML-DSA material; the
+//!   side-channel hardening (signature cap, pre-handshake admission, hedged
+//!   signing, CA key never signing handshakes) holds.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -100,4 +107,363 @@ async fn prefer_falls_back_to_classical_for_a_classical_only_peer() {
     let (client, server) = handshake(PqMode::Prefer, PqMode::Off).await.unwrap();
     assert_eq!(client, server);
     assert_ne!(client, NamedGroup::X25519MLKEM768);
+}
+
+// ---------------------------------------------------------------------------
+// ML-DSA signatures (issue #2454).
+// ---------------------------------------------------------------------------
+
+use nano_server_net::cluster_ca::{self, SigAlg};
+use nano_server_net::cluster_link::{self, Admission, LinkSecurity};
+use nano_server_net::cluster_tls::{AutoOptions, AutoTls, TlsListener};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+fn node(secret: &[u8], label: &str, alg: SigAlg, cap: u64) -> AutoTls {
+    AutoTls::from_secret_with(
+        secret,
+        label,
+        AutoOptions {
+            alg,
+            max_signatures: cap,
+        },
+    )
+    .unwrap()
+}
+
+/// A running `/cluster` TLS listener for `server` behind `admission`.
+async fn cluster_listener(
+    server: Arc<rustls::ServerConfig>,
+    admission: Admission,
+) -> (std::net::SocketAddr, TlsListener) {
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let listener = TlsListener::with_admission(tcp, server, Arc::new(admission)).unwrap();
+    (addr, listener)
+}
+
+/// An established, echoing link from `client` to the listener at `addr`;
+/// returns the client stream and what the client saw negotiated.
+async fn dial(
+    addr: std::net::SocketAddr,
+    client: Arc<rustls::ClientConfig>,
+) -> Option<(
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    LinkSecurity,
+)> {
+    let stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let name = rustls::pki_types::ServerName::try_from("10.0.0.7").unwrap();
+    let tls = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_rustls::TlsConnector::from(client).connect(name, stream),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let sec = cluster_link::describe(tls.get_ref().1);
+    Some((tls, sec))
+}
+
+/// Accepts one connection on `listener` and echoes one byte on it in the
+/// background; returns what the server saw negotiated.
+async fn accept_echo(listener: &mut TlsListener) -> LinkSecurity {
+    use axum::serve::Listener as _;
+    let (mut tls, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("listener accepted no link");
+    let sec = cluster_link::describe(tls.get_ref().1);
+    tokio::spawn(async move {
+        let mut b = [0u8; 1];
+        while tls.read_exact(&mut b).await.is_ok() {
+            if tls.write_all(&b).await.is_err() {
+                break;
+            }
+        }
+    });
+    sec
+}
+
+async fn echo(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) -> bool {
+    let mut b = [0u8; 1];
+    tls.write_all(b"x").await.is_ok() && tls.read_exact(&mut b).await.is_ok() && b == *b"x"
+}
+
+/// The guard: with no configuration auto mode signs with ML-DSA-65 and
+/// exchanges keys with the hybrid ML-KEM group, end to end over the
+/// `/cluster` listener, in both directions of mutual TLS. A dependency or
+/// refactor that silently downgrades either fails here.
+#[tokio::test]
+async fn auto_mode_mutual_handshake_is_ml_dsa_65_end_to_end() {
+    let a = AutoTls::from_secret(b"pq-secret", "0").unwrap();
+    let b = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    assert_eq!(a.alg(), SigAlg::MlDsa65, "default signature algorithm");
+    let (addr, mut listener) =
+        cluster_listener(a.server_config(PqMode::Prefer).unwrap(), Admission::default()).await;
+    let (dialled, accepted) = tokio::join!(
+        dial(addr, b.client_config(PqMode::Prefer).unwrap()),
+        accept_echo(&mut listener)
+    );
+    let (mut tls, client_saw) = dialled.expect("peers with one secret link");
+    assert!(echo(&mut tls).await);
+    // The client saw the server's ML-DSA-65 CertificateVerify, the server the
+    // client's; both negotiated the hybrid group.
+    for sec in [&client_saw, &accepted] {
+        assert_eq!(sec.peer_signature, "ML_DSA_65", "{sec:?}");
+        assert_eq!(sec.key_exchange, "X25519MLKEM768", "{sec:?}");
+    }
+    let metrics = cluster_link::prometheus_text();
+    assert!(
+        metrics.contains("peer_signature=\"ML_DSA_65\",key_exchange=\"X25519MLKEM768\""),
+        "{metrics}"
+    );
+}
+
+/// Two nodes derive the same ML-DSA CA from one secret (so they link), and a
+/// node holding another secret is refused in both directions.
+#[tokio::test]
+async fn derivation_is_shared_across_nodes_and_other_secret_is_refused() {
+    let a = cluster_ca::derive_ca(b"pq-secret", SigAlg::MlDsa65).unwrap();
+    let b = cluster_ca::derive_ca(b"pq-secret", SigAlg::MlDsa65).unwrap();
+    assert_eq!(a.spki_der(), b.spki_der());
+    let node_a = AutoTls::from_secret(b"pq-secret", "0").unwrap();
+    let stranger = AutoTls::from_secret(b"other-secret", "9").unwrap();
+    let (addr, mut listener) = cluster_listener(
+        node_a.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let mut accepting = Box::pin(accept_echo(&mut listener));
+    let dialled = tokio::select! {
+        d = dial(addr, stranger.client_config(PqMode::Prefer).unwrap()) => d,
+        _ = &mut accepting => panic!("a stranger's link was accepted"),
+    };
+    // The client may finish its half before the server rejects its
+    // certificate; the link must not carry data either way.
+    if let Some((mut tls, _)) = dialled {
+        assert!(!echo(&mut tls).await, "a stranger's link carried data");
+    }
+    let (addr2, _l2) = cluster_listener(
+        stranger.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    assert!(
+        dial(addr2, node_a.client_config(PqMode::Prefer).unwrap())
+            .await
+            .is_none(),
+        "a server with another secret is refused by the uplink"
+    );
+}
+
+/// The classical escape hatch: an `ecdsa-p384` node links with an ML-DSA
+/// node (auto mode trusts both derived CAs), each side verifying the other's
+/// own algorithm.
+#[tokio::test]
+async fn ecdsa_p384_fallback_links_with_an_ml_dsa_node() {
+    let pq = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
+    let classic = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    assert_eq!(
+        cluster_ca::cert_sig_alg(&classic.current_leaf()).unwrap(),
+        Some(SigAlg::EcdsaP384)
+    );
+    let (addr, mut listener) = cluster_listener(
+        classic.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let (dialled, accepted) = tokio::join!(
+        dial(addr, pq.client_config(PqMode::Prefer).unwrap()),
+        accept_echo(&mut listener)
+    );
+    let (mut tls, client_saw) = dialled.expect("mixed-algorithm peers link");
+    assert!(echo(&mut tls).await);
+    assert_eq!(client_saw.peer_signature, "ECDSA_NISTP384_SHA384");
+    assert_eq!(accepted.peer_signature, "ML_DSA_65");
+}
+
+/// Files mode with rcgen-issued ML-DSA-65 material: a CA and two leaves
+/// written as PEM load and complete a mutual handshake.
+#[tokio::test]
+async fn files_mode_loads_rcgen_ml_dsa_material() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        PKCS_ML_DSA_65,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    std::fs::write(dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
+    let leaf = |name: &str| {
+        let mut p = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+        let cert = p.signed_by(&key, &issuer).unwrap();
+        std::fs::write(dir.path().join(format!("{name}.pem")), cert.pem()).unwrap();
+        std::fs::write(dir.path().join(format!("{name}.key")), key.serialize_pem()).unwrap();
+        ClusterTlsPaths {
+            cert: Some(dir.path().join(format!("{name}.pem"))),
+            key: Some(dir.path().join(format!("{name}.key"))),
+            ca: Some(dir.path().join("ca.pem")),
+        }
+    };
+    let (server, client) = (leaf("node"), leaf("client"));
+    nano_server_net::cluster_tls::check_file_material(&server, time_now()).unwrap();
+    let server_cfg = server_config_with_mode(&server, PqMode::Prefer)
+        .unwrap()
+        .unwrap();
+    let client_cfg = client_config_with_mode(&client, PqMode::Prefer).unwrap();
+    let (addr, mut listener) = cluster_listener(server_cfg, Admission::default()).await;
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let (dialled, accepted) = tokio::join!(
+        tokio_rustls::TlsConnector::from(client_cfg).connect(name, stream),
+        accept_echo(&mut listener)
+    );
+    let mut tls = dialled.expect("files-mode ML-DSA peers link");
+    assert_eq!(cluster_link::describe(tls.get_ref().1).peer_signature, "ML_DSA_65");
+    assert_eq!(accepted.peer_signature, "ML_DSA_65");
+    let mut b = [0u8; 1];
+    tls.write_all(b"y").await.unwrap();
+    tls.read_exact(&mut b).await.unwrap();
+    assert_eq!(&b, b"y");
+}
+
+fn time_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// #2454 item 8: a leaf key is retired after `max_signatures` handshake
+/// signatures (a fresh leaf is issued in memory), and links established on
+/// the old leaf keep working.
+#[tokio::test]
+async fn leaf_rotates_at_the_signature_cap_and_links_survive() {
+    let server = node(b"pq-secret", "0", SigAlg::MlDsa65, 3);
+    let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    let first_leaf = server.current_leaf();
+    let (addr, mut listener) = cluster_listener(
+        server.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let mut links = Vec::new();
+    for _ in 0..3 {
+        let (d, _) = tokio::join!(
+            dial(addr, client.client_config(PqMode::Prefer).unwrap()),
+            accept_echo(&mut listener)
+        );
+        links.push(d.expect("link").0);
+    }
+    assert_eq!(server.current_leaf_signatures(), 3);
+    assert_eq!(server.signature_cap_rotations(), 0);
+    assert_eq!(server.current_leaf(), first_leaf, "still within the cap");
+    // The fourth handshake would exceed the cap: a fresh leaf signs it.
+    let (d, _) = tokio::join!(
+        dial(addr, client.client_config(PqMode::Prefer).unwrap()),
+        accept_echo(&mut listener)
+    );
+    links.push(d.expect("link after rotation").0);
+    assert_eq!(server.signature_cap_rotations(), 1);
+    assert_ne!(server.current_leaf(), first_leaf, "rotated at the cap");
+    assert_eq!(server.current_leaf_signatures(), 1);
+    for tls in &mut links {
+        assert!(echo(tls).await, "established links survive the rotation");
+    }
+}
+
+/// #2454 item 9: a source that is not a configured peer is closed before the
+/// TLS handshake, so it never makes this node sign.
+#[tokio::test]
+async fn a_non_peer_address_never_triggers_a_signature() {
+    let server = AutoTls::from_secret(b"pq-secret", "0").unwrap();
+    let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    // The only peer is 10.9.9.9; this test dials from 127.0.0.1.
+    let gate = Admission::peers_only(
+        &["http://10.9.9.9:8080".to_string()],
+        Vec::new(),
+        1000,
+        1000,
+    );
+    let (addr, _listener) =
+        cluster_listener(server.server_config(PqMode::Prefer).unwrap(), gate).await;
+    for _ in 0..5 {
+        assert!(
+            dial(addr, client.client_config(PqMode::Prefer).unwrap())
+                .await
+                .is_none(),
+            "a non-peer completed a handshake"
+        );
+    }
+    assert_eq!(server.current_leaf_signatures(), 0, "no signature was made");
+    // The same source, once allowed, links (the refusal was the gate's).
+    let allowed = Admission::peers_only(
+        &["http://10.9.9.9:8080".to_string()],
+        vec!["127.0.0.1".parse().unwrap()],
+        1000,
+        1000,
+    );
+    let (addr, mut listener) =
+        cluster_listener(server.server_config(PqMode::Prefer).unwrap(), allowed).await;
+    let (d, _) = tokio::join!(
+        dial(addr, client.client_config(PqMode::Prefer).unwrap()),
+        accept_echo(&mut listener)
+    );
+    assert!(d.is_some());
+    assert_eq!(server.current_leaf_signatures(), 1);
+}
+
+/// #2454 item 9: handshakes beyond the per-source rate are refused before
+/// the handshake, without a signature.
+#[tokio::test]
+async fn handshakes_beyond_the_source_rate_are_refused_unsigned() {
+    let server = AutoTls::from_secret(b"pq-secret", "0").unwrap();
+    let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    let (addr, mut listener) = cluster_listener(
+        server.server_config(PqMode::Prefer).unwrap(),
+        Admission::rate_limit_only(1, 2),
+    )
+    .await;
+    for _ in 0..2 {
+        let (d, _) = tokio::join!(
+            dial(addr, client.client_config(PqMode::Prefer).unwrap()),
+            accept_echo(&mut listener)
+        );
+        assert!(d.is_some());
+    }
+    assert!(
+        dial(addr, client.client_config(PqMode::Prefer).unwrap())
+            .await
+            .is_none(),
+        "the burst is exhausted"
+    );
+    assert_eq!(server.current_leaf_signatures(), 2);
+}
+
+/// #2454 item 11: across first issue, cap rotations and secret rotations,
+/// the handshake key is never a derived CA key.
+#[tokio::test]
+async fn the_ca_key_never_signs_handshakes() {
+    for alg in cluster_ca::ALL_SIG_ALGS {
+        let n = node(b"pq-secret", "0", alg, 1);
+        let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+        let (addr, mut listener) =
+            cluster_listener(n.server_config(PqMode::Prefer).unwrap(), Admission::default()).await;
+        for _ in 0..3 {
+            let leaf_spki = cluster_ca::cert_spki_der(&n.current_leaf()).unwrap();
+            assert!(!n.trusted_ca_spkis().contains(&leaf_spki), "{alg:?}");
+            let (d, _) = tokio::join!(
+                dial(addr, client.client_config(PqMode::Prefer).unwrap()),
+                accept_echo(&mut listener)
+            );
+            assert!(d.is_some());
+        }
+        assert!(n.signature_cap_rotations() >= 2, "{alg:?}");
+    }
 }
