@@ -245,6 +245,13 @@ impl Engine {
         command: &Command,
         cold: &dyn ColdTopology,
     ) -> BTreeMap<Key, u64> {
+        // #2578: a continuation chunk cascades like the command it continues.
+        if let Command::ContinueFanout { key } = command {
+            return self
+                .fanout_residency_proxy(*key)
+                .map(|proxy| self.resolve_cascade_terminal_deadlines_with(&proxy, cold))
+                .unwrap_or_default();
+        }
         if self.state.activated_jobs.is_empty() || !Self::command_may_cascade_soft_jobs(command) {
             return BTreeMap::new();
         }

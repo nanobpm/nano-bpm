@@ -155,13 +155,23 @@ struct LogEntry {
     event: Event,
 }
 
+/// The engine a [`TestEngine`] runs. An in-browser simulator has no Raft
+/// command budget to protect and no leader tick to propose
+/// `ContinueFanout` chunks, so it applies every fan-out (a signal broadcast,
+/// an instance cancel) whole in one command, as the pre-#2578 engine did.
+fn simulator_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(usize::MAX);
+    engine
+}
+
 #[wasm_bindgen]
 impl TestEngine {
     /// Create a fresh, empty simulated engine. The virtual clock starts at 0.
     #[wasm_bindgen(constructor)]
     pub fn new() -> TestEngine {
         TestEngine {
-            engine: Engine::new(),
+            engine: simulator_engine(),
             now: 0,
             seq: 0,
             log: Vec::new(),
@@ -186,7 +196,7 @@ impl TestEngine {
     /// to start a clean run — this is what makes a re-run start from zero
     /// completed instances rather than accumulating across runs.
     pub fn reset(&mut self) {
-        self.engine = Engine::new();
+        self.engine = simulator_engine();
         self.now = 0;
         self.seq = 0;
         self.log.clear();

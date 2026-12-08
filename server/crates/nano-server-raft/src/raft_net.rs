@@ -908,7 +908,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_REPLICATED_LENIENT_COMPLETION,
         FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
         FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_FANOUT_BOUNDS, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -989,6 +989,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // the previous release's limits on a peer without them.
             if item.stored_value_bounds && !required.contains(&FEATURE_STORED_VALUE_BOUNDS) {
                 required.push(FEATURE_STORED_VALUE_BOUNDS);
+            }
+            // #2578: an entry marked for the fan-out bounds would run
+            // unbounded on a peer without them.
+            if item.fanout_bounds && !required.contains(&FEATURE_FANOUT_BOUNDS) {
+                required.push(FEATURE_FANOUT_BOUNDS);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,

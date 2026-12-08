@@ -151,6 +151,16 @@ pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 /// does not advertise it.
 pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
 
+/// Per-command fan-out bounds (#2578): this binary caps every per-command
+/// fan-out (timer catch-up, job activation and expiry, message expiry) and
+/// chunks a signal broadcast or an instance cancel through journaled
+/// continuations. A previous release runs them unbounded, so replicas would
+/// reach different results for the same command. The Raft leader marks an
+/// entry `fanout_bounds` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry unbounded),
+/// and a marked entry never ships to a peer that does not advertise it.
+pub const FEATURE_FANOUT_BOUNDS: &str = "fanout-bounds-v1";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
@@ -278,6 +288,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_FAIL_JOB_VARIABLES,
+    FEATURE_FANOUT_BOUNDS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

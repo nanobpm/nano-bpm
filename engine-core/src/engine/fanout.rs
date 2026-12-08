@@ -343,6 +343,31 @@ impl Engine {
         self.state.pending_fanouts.keys().copied().collect()
     }
 
+    /// The command a `ContinueFanout { key }` chunk acts like, for the
+    /// host's cold-tier residency and proposal-time deadline resolution: the
+    /// original `BroadcastSignal` (its recipient set is a superset of the
+    /// chunk's) or `CancelInstance`. `None` when nothing is pending at `key`
+    /// (the chunk is a no-op).
+    pub fn fanout_residency_proxy(&self, key: Key) -> Option<crate::Command> {
+        match self.state.pending_fanouts.get(&key)? {
+            state::FanoutContinuation::SignalBroadcast {
+                signal_key,
+                signal_name,
+                ..
+            } => Some(crate::Command::BroadcastSignal {
+                signal_name: signal_name.clone(),
+                variables: BTreeMap::new(),
+                signal_key: Some(*signal_key),
+            }),
+            state::FanoutContinuation::CancelInstance { instance_key } => {
+                Some(crate::Command::CancelInstance {
+                    instance_key: *instance_key,
+                    terminate_suspended: true,
+                })
+            }
+        }
+    }
+
     // ---- cancel phases (collectors) --------------------------------------
 
     fn cancel_phase_len(&self, instance_key: Key, phase: usize) -> usize {

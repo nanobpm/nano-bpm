@@ -164,6 +164,16 @@ pub struct ReplicatedCommand {
     /// previous release's limits; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stored_value_bounds: bool,
+    /// Whether this entry is applied under the #2578 per-command fan-out cap
+    /// ([`MAX_FANOUT_PER_COMMAND`](nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND)).
+    /// Decided once by the proposing leader — `true` only while every cluster
+    /// member advertises
+    /// [`FEATURE_FANOUT_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS)
+    /// — and applied as written on every replica. Additive: absent (every
+    /// entry a previous release wrote) decodes as `false` and applies
+    /// unbounded, as that release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fanout_bounds: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -223,6 +233,8 @@ struct ReplicatedCommandWireOut<'a> {
     start_dispatch_ack: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stored_value_bounds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fanout_bounds: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -255,7 +267,12 @@ impl Serialize for ReplicatedCommand {
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
-            cluster_version: cluster_version_for(self.start_dispatch_ack, self.stored_value_bounds),
+            fanout_bounds: self.fanout_bounds,
+            cluster_version: cluster_version_for(
+                self.start_dispatch_ack,
+                self.stored_value_bounds,
+                self.fanout_bounds,
+            ),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -355,6 +372,10 @@ const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
 /// Serialized size of `,"stored_value_bounds":true` (#2390).
 const STORED_VALUE_BOUNDS_FIELD_BYTES: u64 = 27;
+/// Serialized size of `,"fanout_bounds":true,"cluster_version":3` (#2578):
+/// the mark plus the cluster version it implies, an upper bound whatever
+/// other latch is also set.
+const FANOUT_BOUNDS_FIELD_BYTES: u64 = 41;
 
 /// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
 /// that this field fences has been committed. Absent on the wire.
@@ -381,7 +402,14 @@ const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
+/// The cluster version of an entry marked for the #2578 fan-out bounds.
+/// v0.18.0 supports at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS`] and
+/// ignores the unknown `fanout_bounds` flag, so without this stamp a v0.18.0
+/// binary restarted over a committed-but-unapplied marked entry would replay
+/// it unbounded and diverge. Stamping it past that release makes the old
+/// decoder fail closed instead.
+pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 3;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -390,8 +418,14 @@ fn is_base_cluster_version(version: &u32) -> bool {
 /// The cluster version an entry with these one-way latch flags is stamped
 /// with (#2404): the single derivation used when encoding an entry and when
 /// validating a decoded one, so the stamp cannot drift from the flags.
-pub fn cluster_version_for(start_dispatch_ack: bool, stored_value_bounds: bool) -> u32 {
-    if stored_value_bounds {
+pub fn cluster_version_for(
+    start_dispatch_ack: bool,
+    stored_value_bounds: bool,
+    fanout_bounds: bool,
+) -> u32 {
+    if fanout_bounds {
+        CLUSTER_VERSION_FANOUT_BOUNDS
+    } else if stored_value_bounds {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS
     } else if start_dispatch_ack {
         CLUSTER_VERSION_START_DISPATCH_ACK
@@ -449,6 +483,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let fanout = if self.fanout_bounds {
+            FANOUT_BOUNDS_FIELD_BYTES
+        } else {
+            0
+        };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -466,6 +505,7 @@ impl ReplicatedCommand {
             + ack_v2
             + start_ack
             + bounds
+            + fanout
             + version
             + budget
     }
@@ -542,6 +582,19 @@ impl ReplicatedCommand {
         self.stored_value_bounds = true;
     }
 
+    /// Marks this command for the #2578 fan-out bounds: called by the propose
+    /// batcher only once every member advertises
+    /// [`FEATURE_FANOUT_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS).
+    fn enable_fanout_bounds(&mut self) {
+        self.fanout_bounds = true;
+    }
+
+    /// The engine fan-out cap this entry is applied under (#2578): the single
+    /// mapping from the wire mark, used by every apply path.
+    pub fn fanout_cap(&self) -> usize {
+        fanout_cap_for(self.fanout_bounds)
+    }
+
     /// The engine input bounds this entry is applied under (#2390): the
     /// single mapping from the wire mark, used by every apply path.
     pub fn input_bounds(&self) -> nanobpmn_engine_core::InputBounds {
@@ -574,6 +627,8 @@ struct ReplicatedCommandWire {
     start_dispatch_ack: bool,
     #[serde(default)]
     stored_value_bounds: bool,
+    #[serde(default)]
+    fanout_bounds: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -638,8 +693,11 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
-        let expected_cluster_version =
-            cluster_version_for(wire.start_dispatch_ack, wire.stored_value_bounds);
+        let expected_cluster_version = cluster_version_for(
+            wire.start_dispatch_ack,
+            wire.stored_value_bounds,
+            wire.fanout_bounds,
+        );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
@@ -668,6 +726,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
+            fanout_bounds: wire.fanout_bounds,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -688,8 +747,20 @@ impl ReplicatedCommand {
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
             stored_value_bounds: false,
+            fanout_bounds: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
+    }
+}
+
+/// The engine fan-out cap a replicated entry's `fanout_bounds` mark selects
+/// (#2578): the cap when marked, else unbounded, exactly as the previous
+/// release ran it.
+pub fn fanout_cap_for(fanout_bounds: bool) -> usize {
+    if fanout_bounds {
+        nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
+    } else {
+        usize::MAX
     }
 }
 
@@ -3166,6 +3237,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
                                 stored_value_bounds,
+                                fanout_bounds,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3189,6 +3261,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // before every member supported them keeps
                                 // the previous release's limits everywhere.
                                 journal.set_input_bounds(input_bounds_for(stored_value_bounds));
+                                // #2578: the fan-out cap the leader marked,
+                                // applied as written (unmarked: unbounded).
+                                journal.set_fanout_cap(fanout_cap_for(fanout_bounds));
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4944,6 +5019,20 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds);
                 }
+                // Rolling-upgrade boundary of the #2578 fan-out bounds: an
+                // entry is applied capped only once every member caps it too.
+                // Until then every replica runs it unbounded.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_fanout_bounds);
+                }
                 // Refuse a too-deep payload BEFORE it reaches the log (#2390
                 // review): its tagged Raft encoding nests deeper than the
                 // decoder's recursion limit, so once persisted it would wedge
@@ -5103,6 +5192,8 @@ impl Batcher {
                 start_dispatch_ack: false,
                 // Decided by the batcher at proposal time (#2390).
                 stored_value_bounds: false,
+                // Decided by the batcher at proposal time (#2578).
+                fanout_bounds: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,

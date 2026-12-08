@@ -3276,6 +3276,13 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
+        // #2578: a continuation chunk needs what the command it continues
+        // needs (the same recipients, the same instance tree).
+        if let Command::ContinueFanout { key } = command
+            && let Some(proxy) = self.engine.fanout_residency_proxy(*key)
+        {
+            return self.ensure_resident_for_command(&proxy);
+        }
         // Timer holds are per-tick: never let one leak into a later command.
         self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
@@ -5358,6 +5365,34 @@ impl Journal {
         self.engine.set_budget_scope(scope);
     }
 
+    /// Sets, for the NEXT applied command, the per-command fan-out cap marked
+    /// into its replicated entry (#2578; see [`Engine::set_fanout_cap`]):
+    /// applied as written on every replica, so an entry written before every
+    /// member bounded fan-out runs unbounded everywhere. Reset to the current
+    /// cap at the entry boundary, so no local command inherits a legacy mark.
+    pub fn set_fanout_cap(&mut self, cap: usize) {
+        self.engine.set_fanout_cap(cap);
+    }
+
+    /// Applies one chunk of every pending chunked fan-out (#2578): the
+    /// standalone tick's counterpart of the Raft leader proposing
+    /// `ContinueFanout` through the log. Returns the chunks' events.
+    pub fn continue_fanouts(&mut self, now: u64) -> Vec<Event> {
+        let mut events = Vec::new();
+        for key in self.engine.pending_fanout_keys() {
+            match self.apply_command_at(Command::ContinueFanout { key }, now) {
+                Ok((applied, commit)) => {
+                    commit.detach();
+                    events.extend(applied.iter().cloned());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, key, "fan-out continuation deferred");
+                }
+            }
+        }
+        events
+    }
+
     /// Sets, for the NEXT applied command, the input bounds marked into its
     /// replicated entry (#2390; see [`Engine::set_input_bounds`]): applied as
     /// written on every replica, so an entry written before every member
@@ -5405,6 +5440,8 @@ impl Journal {
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
+            self.engine
+                .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
             self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
         }

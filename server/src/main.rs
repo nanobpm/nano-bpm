@@ -29831,6 +29831,8 @@ impl ServerImpl {
                         None => Vec::new(),
                     };
                     let expired = journal.expire_jobs(now);
+                    // #2578: the next chunk of every pending fan-out.
+                    let continued = journal.continue_fanouts(now);
                     // Shed to disk if hot RAM is over the high-water mark
                     // (cheap no-op below it / when unset): active-backlog
                     // variables first, then whole dormant instances.
@@ -29842,6 +29844,7 @@ impl ServerImpl {
                         fired
                             .iter()
                             .chain(recovered.iter())
+                            .chain(continued.iter())
                             .filter(|e| {
                                 e.is_routable()
                             })
@@ -29857,6 +29860,7 @@ impl ServerImpl {
                     (
                         !fired.is_empty()
                             || !recovered.is_empty()
+                            || !continued.is_empty()
                             || !expired.is_empty()
                             || !leased_expired.is_empty(),
                         routable,
@@ -29903,7 +29907,7 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
-        let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches, fanouts) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -29940,6 +29944,9 @@ impl ServerImpl {
                 };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
+                // #2578: every chunked fan-out still pending (a signal
+                // broadcast or instance cancel past the per-command cap).
+                let fanouts = journal.engine().pending_fanout_keys();
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -29947,6 +29954,7 @@ impl ServerImpl {
                     journal.engine().replicated_lenient_completion(),
                     stranded,
                     latches,
+                    fanouts,
                 )
             })
             .await;
@@ -30000,6 +30008,25 @@ impl ServerImpl {
             produced = true;
             if multi_partition {
                 routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+            }
+        }
+        // #2578: the next chunk of every pending fan-out, proposed through
+        // the log so every replica applies the same chunk. The continuation
+        // lives in replicated engine state, so a new leader picks the chain
+        // up where the old one left it; a duplicate proposal of a chunk the
+        // log already applied finds the key cleared or advanced (no-op or
+        // the next chunk — never a repeat).
+        for key in fanouts {
+            if let Ok(resp) = part
+                .propose_result(Command::ContinueFanout { key }, now)
+                .await
+                && resp.error.is_none()
+                && !resp.events.is_empty()
+            {
+                produced = true;
+                if multi_partition {
+                    routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                }
             }
         }
         if (timers_due || activation_due)

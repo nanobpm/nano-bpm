@@ -9833,6 +9833,10 @@ fn project_event(
         | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }
         | Event::StartInstanceDispatched { .. }
+        // Engine-internal chunked fan-out bookkeeping (#2578); each chunk's
+        // effects project through their own records.
+        | Event::FanoutContinuationRecorded { .. }
+        | Event::FanoutContinuationCleared { .. }
         // Engine-internal message-start lock bookkeeping (#2137); the
         // correlation itself projects via `MessageStartEventCorrelated`.
         | Event::MessageStartLockAcquired { .. }
