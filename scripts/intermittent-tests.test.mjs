@@ -466,14 +466,26 @@ test("changeSource: a pull_request run with an empty pull_requests array is diff
   // unregistered Kani harness two commits earlier.
   const sha = "50c116f1603b780a46e9728c995da3f20763b0b9";
   const run = { head_sha: sha, head_branch: "feat/m19-confirm-p0-2432", event: "pull_request", pull_requests: [] };
-  const pulls = [{ number: 2593, head: { sha, ref: "feat/m19-confirm-p0-2432" }, base: { ref: "main" } }];
+  const pulls = [{ number: 2593, head: { sha, ref: "feat/m19-confirm-p0-2432" }, base: { ref: "main" }, state: "open" }];
   assert.deepEqual(changeSource(run, pulls), { compare: `main...${sha}` });
   // A stacked PR is diffed against ITS base (epic branch), not the default branch.
-  const stacked = [{ number: 2566, head: { sha: "06da", ref: "feat/phase2" }, base: { ref: "epic/security-provider" } }];
-  assert.deepEqual(changeSource({ head_sha: "06da", head_branch: "feat/phase2", pull_requests: [] }, stacked), { compare: "epic/security-provider...06da" });
+  const stacked = [{ number: 2566, head: { sha: "06da", ref: "feat/phase2" }, base: { ref: "epic/security-provider" }, state: "open" }];
+  assert.deepEqual(changeSource({ head_sha: "06da", head_branch: "feat/phase2", event: "pull_request", pull_requests: [] }, stacked), { compare: "epic/security-provider...06da" });
   // The payload's own PR still wins; no PR at all is a push: the head commit.
   assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [{ base: { sha: "b" } }] }, pulls), { compare: "b...h" });
   assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [] }, []), { commit: "h" });
+});
+
+test("changeSource: a push/merge_group/schedule run on main is its head commit, never the merged PR's empty main...sha diff", () => {
+  const sha = "abc123";
+  const merged = [{ number: 1, head: { sha: "other", ref: "feat/x" }, base: { ref: "main" }, state: "closed" }];
+  for (const event of ["push", "merge_group", "schedule", undefined]) {
+    assert.deepEqual(changeSource({ head_sha: sha, head_branch: "main", event, pull_requests: [] }, merged), { commit: sha });
+  }
+  // A pull_request run never falls back to an unrelated or closed PR.
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, merged), { commit: sha });
+  const closedOwn = [{ head: { sha, ref: "feat/y" }, base: { ref: "main" }, state: "closed" }];
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, closedOwn), { commit: sha });
 });
 
 test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {

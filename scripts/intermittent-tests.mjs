@@ -656,14 +656,20 @@ export const FILES_JQ = "[.files[] | .filename, (.previous_filename // empty)]";
  * branch, a closed PR, a fork): the head commit alone then hides every earlier
  * commit of the PR, so a guard broken in commit 1 and still red in commit 3
  * was filed as intermittent (#2680). `pulls` are the PRs that contain the head
- * commit (`commits/{sha}/pulls`); the PR whose head is this commit wins, else
- * the first. Returns { compare: "<base>...<head>" } or { commit: sha }.
+ * commit (`commits/{sha}/pulls`). Only a `pull_request`/`pull_request_target`
+ * run consults them, and only an OPEN PR whose head is this commit/branch: a
+ * push to main lists the MERGED PR (base main), and `main...<main head>` is
+ * an empty diff that would file every real red on main as intermittent.
+ * Returns { compare: "<base>...<head>" } or { commit: sha }.
  */
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
 export function changeSource(run, pulls = []) {
   const pr = run.pull_requests?.[0];
   if (pr?.base?.sha) return { compare: `${pr.base.sha}...${run.head_sha}` };
-  const list = Array.isArray(pulls) ? pulls : [];
-  const own = list.find((p) => p?.head?.sha === run.head_sha) ?? list.find((p) => p?.head?.ref === run.head_branch) ?? list[0];
+  if (!PR_EVENTS.has(run.event)) return { commit: run.head_sha };
+  const list = (Array.isArray(pulls) ? pulls : []).filter((p) => p?.state === "open");
+  const own = list.find((p) => p?.head?.sha === run.head_sha) ?? list.find((p) => p?.head?.ref === run.head_branch);
   if (own?.base?.ref) return { compare: `${own.base.ref}...${run.head_sha}` };
   return { commit: run.head_sha };
 }
@@ -671,7 +677,7 @@ export function changeSource(run, pulls = []) {
 function changedFiles(repo, run) {
   // No try/catch: an unavailable diff is not evidence that the change is
   // unrelated, so the run fails loudly instead of classifying everything.
-  const pulls = run.pull_requests?.[0]?.base?.sha ? [] : ghJson(["api", `repos/${repo}/commits/${run.head_sha}/pulls`]);
+  const pulls = run.pull_requests?.[0]?.base?.sha || !PR_EVENTS.has(run.event) ? [] : ghJson(["api", `repos/${repo}/commits/${run.head_sha}/pulls`]);
   const src = changeSource(run, pulls);
   if (src.compare) return ghJson(["api", `repos/${repo}/compare/${src.compare}`, "--jq", FILES_JQ]);
   return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
