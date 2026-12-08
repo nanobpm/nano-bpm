@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import * as monaco from "monaco-editor";
 import { Editor, loader } from "@monaco-editor/react";
 import { useTheme } from "../theme/ThemeProvider";
@@ -247,38 +247,33 @@ export function invalidateProjectSdkLibs(): void {
 // `@camunda8/orchestration-cluster-api` (or any npm package) lights up with
 // full IntelliSense. This is a *progressive enhancement*: it needs network
 // access from the browser. The editor and the SDK types above stay offline.
-type AtaRun = (code: string) => void;
 let ataPromise: Promise<AtaRun | null> | null = null;
 function ensureAta(): Promise<AtaRun | null> {
   if (!ataPromise) {
-    ataPromise = (async () => {
-      try {
-        // typescript is multi-MB; load it (and ATA) in their own async chunk,
-        // only the first time a TS/JS file is edited. ATA needs the JavaScript
-        // compiler API, which TypeScript 7 (the native compiler) no longer
-        // ships in `typescript`: the 6.x API lives in `@typescript/typescript6`.
-        const [ata, tsmod] = await Promise.all([
-          import("@typescript/ata"),
-          import("@typescript/typescript6"),
-        ]);
-        const ts = (tsmod as unknown as { default?: unknown }).default ?? tsmod;
-        return ata.setupTypeAcquisition({
-          projectName: "nano-workers",
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          typescript: ts as any,
-          delegate: {
-            receivedFile: (code: string, path: string) => {
-              monaco.typescript.typescriptDefaults.addExtraLib(
-                code,
-                `file://${path}`,
-              );
-            },
+    ataPromise = loadAta(async () => {
+      // typescript is multi-MB; load it (and ATA) in their own async chunk,
+      // only the first time a TS/JS file is edited. ATA needs the JavaScript
+      // compiler API, which TypeScript 7 (the native compiler) no longer
+      // ships in `typescript`: the 6.x API lives in `@typescript/typescript6`.
+      const [ata, tsmod] = await Promise.all([
+        import("@typescript/ata"),
+        import("@typescript/typescript6"),
+      ]);
+      const ts = (tsmod as unknown as { default?: unknown }).default ?? tsmod;
+      return ata.setupTypeAcquisition({
+        projectName: "nano-workers",
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        typescript: ts as any,
+        delegate: {
+          receivedFile: (code: string, path: string) => {
+            monaco.typescript.typescriptDefaults.addExtraLib(
+              code,
+              `file://${path}`,
+            );
           },
-        });
-      } catch {
-        return null; // offline or load failure — editor still works
-      }
-    })();
+        },
+      });
+    });
   }
   return ataPromise;
 }
@@ -292,6 +287,12 @@ function acquireTypes(code: string): void {
 // single ext→language table — including any file types registered from
 // installed lang packs at runtime.
 import { languageForFile } from "../lib/editorLang";
+import {
+  type AtaRun,
+  getAtaStatus,
+  loadAta,
+  subscribeAtaStatus,
+} from "../lib/typeAcquisition";
 export { languageForFile };
 import { initMonacoIntellisense } from "../lib/monacoIntellisense";
 import { ensureBundledJsonSchemas } from "../lib/jsonSchemas";
@@ -366,6 +367,7 @@ export default function CodeEditor({
   // Monaco is theme-managed per instance; follow the console's resolved
   // appearance (light/dark/system/theme packs all reduce to one of the two).
   const { appearance } = useTheme();
+  const ataStatus = useSyncExternalStore(subscribeAtaStatus, getAtaStatus);
 
   // Keep the latest onSave in a ref so the Cmd/Ctrl+S keybinding registered on
   // mount always calls the current handler (avoids a stale closure).
@@ -402,40 +404,53 @@ export default function CodeEditor({
   }, [path, isCode, value, sdkProject]);
 
   return (
-    <Editor
-      value={value}
-      language={language}
-      path={path}
-      theme={appearance === "light" ? "light" : "vs-dark"}
-      onChange={(v) => {
-        const next = v ?? "";
-        onChange(next);
-        scheduleAta(next);
-      }}
-      onMount={(editor) => {
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () =>
-          saveRef.current?.(),
-        );
-        // Monaco measures monospace glyph widths at init; if the JetBrains Mono
-        // webfont is still loading it measures the fallback and the caret/columns
-        // misalign. Remeasure once the font is ready so glyphs line up.
-        void document.fonts.ready.then(() => monaco.editor.remeasureFonts());
-      }}
-      loading={<div className="p-4 text-sm text-fg-faint">Loading editor…</div>}
-      options={{
-        readOnly,
-        fontFamily:
-          '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-        fontSize: 13,
-        tabSize: 2,
-        insertSpaces: true,
-        minimap: { enabled: false },
-        scrollBeyondLastLine: false,
-        automaticLayout: true,
-        smoothScrolling: true,
-        renderWhitespace: "none",
-        fixedOverflowWidgets: true,
-      }}
-    />
+    <div className="relative h-full w-full">
+      {ataStatus === "unavailable" && isCode && (
+        <div
+          role="status"
+          className="absolute right-2 top-1 z-10 rounded px-2 py-0.5 text-xs text-fg-faint bg-bg-subtle"
+          title="Failed to load the TypeScript compiler for npm type acquisition; see the browser console."
+        >
+          type acquisition unavailable
+        </div>
+      )}
+      <Editor
+        value={value}
+        language={language}
+        path={path}
+        theme={appearance === "light" ? "light" : "vs-dark"}
+        onChange={(v) => {
+          const next = v ?? "";
+          onChange(next);
+          scheduleAta(next);
+        }}
+        onMount={(editor) => {
+          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () =>
+            saveRef.current?.(),
+          );
+          // Monaco measures monospace glyph widths at init; if the JetBrains Mono
+          // webfont is still loading it measures the fallback and the caret/columns
+          // misalign. Remeasure once the font is ready so glyphs line up.
+          void document.fonts.ready.then(() => monaco.editor.remeasureFonts());
+        }}
+        loading={
+          <div className="p-4 text-sm text-fg-faint">Loading editor…</div>
+        }
+        options={{
+          readOnly,
+          fontFamily:
+            '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontSize: 13,
+          tabSize: 2,
+          insertSpaces: true,
+          minimap: { enabled: false },
+          scrollBeyondLastLine: false,
+          automaticLayout: true,
+          smoothScrolling: true,
+          renderWhitespace: "none",
+          fixedOverflowWidgets: true,
+        }}
+      />
+    </div>
   );
 }
