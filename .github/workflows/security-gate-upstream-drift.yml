@@ -14,6 +14,12 @@ on:
     - cron: "23 5 * * 1"
   workflow_dispatch:
 
+# Issue lookup + create is not atomic: serialize runs so overlapping scheduled
+# and manual runs cannot open duplicate tracking issues.
+concurrency:
+  group: security-gate-upstream-drift
+  cancel-in-progress: false
+
 permissions:
   contents: read
   issues: write

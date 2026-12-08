@@ -611,3 +611,9 @@ describe("api_error in security-gate.yml mirrors isOutage", () => {
     }
   });
 });
+
+it("a gh call timeout message is classified as an outage", async () => {
+  const { isOutage, GH_CALL_TIMEOUT_MS } = await import("./security-gate.mjs");
+  assert.ok(GH_CALL_TIMEOUT_MS > 0);
+  assert.ok(isOutage({ ok: false, status: null, message: `gh api timed out after ${GH_CALL_TIMEOUT_MS} ms` }));
+});

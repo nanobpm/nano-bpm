@@ -416,10 +416,22 @@ export function evaluate(config, results) {
 
 // --- gh API helpers -------------------------------------------------------
 
+export const GH_CALL_TIMEOUT_MS = 60_000;
+
 function gh(args) {
-  const r = spawnSync("gh", ["api", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync("gh", ["api", ...args], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    // Bound each request so a stalled API call surfaces as a timeout that
+    // isOutage classifies, instead of hanging until the job timeout.
+    timeout: GH_CALL_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
   if (r.status === 0) return { ok: true, data: JSON.parse(r.stdout || "null") };
   const status = Number(/HTTP (\d{3})/.exec(r.stderr ?? "")?.[1]) || null;
+  if (r.error?.code === "ETIMEDOUT") {
+    return { ok: false, status: null, message: `gh api timed out after ${GH_CALL_TIMEOUT_MS} ms` };
+  }
   let message = (r.stderr ?? "").trim() || r.error?.message || "gh api failed";
   try {
     message = JSON.parse(r.stdout).message || message;
