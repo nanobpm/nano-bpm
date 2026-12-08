@@ -40,7 +40,7 @@
   "devDependencies": {
     "@types/node": "^22.20.1",
     "@vscode/debugadapter-testsupport": "^1.68.0",
-    "typescript": "^5.5.0",
+    "typescript": "^7.0.2",
     "vitest": "^2.1.0"
   }
 }

@@ -32,7 +32,7 @@ serde_json = "1.0.157"
 serde = { version = "1", features = ["derive"] }
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.22.1"
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
 tracing = "0.1"
 # Parses the hot-reloaded provider files (tokens, users, cluster secrets).
@@ -47,6 +47,8 @@ x509-parser = "0.16"
 time = "0.3"
 
 [dev-dependencies]
+# `ws`: the public-TLS end-to-end test upgrades a WebSocket over `wss://`.
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

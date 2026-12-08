@@ -1090,3 +1090,70 @@ async fn claimed_tokens_verify_on_the_blocking_pool() {
     assert!(matches!(r, Some(Ok(_))), "{r:?}");
     assert_eq!(src.hits(), 1);
 }
+
+/// GHSA-h395-gr6q-cpjc (CVE-2026-25537): jsonwebtoken < 10.3 treated a
+/// registered claim of the wrong JSON type as absent, so an `exp` sent as a
+/// string skipped the expiry check entirely. Guard the whole defect class:
+/// `exp`, `nbf`, `aud` and `iss` of an unexpected type must never authenticate.
+#[test]
+fn registered_claims_of_the_wrong_json_type_are_rejected() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let expired = now() - LEEWAY_SECS - 600;
+    let future = now() + LEEWAY_SECS + 600;
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        // The advisory's case: a long-expired token whose `exp` is a string.
+        ("exp", json!(expired.to_string())),
+        ("exp", json!(future.to_string())),
+        ("exp", json!(true)),
+        ("exp", json!([future])),
+        ("exp", json!({"v": future})),
+        ("exp", json!(null)),
+        ("nbf", json!(future.to_string())),
+        ("nbf", json!({"v": future})),
+        ("aud", json!(42)),
+        ("aud", json!(true)),
+        ("aud", json!({"aud": "nano-api"})),
+        ("aud", json!([42])),
+        ("aud", json!([{"aud": "nano-api"}])),
+        ("iss", json!([ISS_A])),
+    ];
+    for (claim, bad) in cases {
+        let mut c = claims(ISS_A);
+        c[claim] = bad.clone();
+        let r = p.authenticate_token(&key.sign(&c));
+        assert!(
+            !matches!(r, Some(Ok(_))),
+            "`{claim}` = {bad} must not authenticate"
+        );
+    }
+}
+
+/// The advisory's case at the library layer of our validator: the
+/// `Validation` this issuer builds must itself reject a registered claim of
+/// the wrong JSON type. jsonwebtoken 9.x parsed such a claim as "absent" and
+/// skipped its check (only our own `check_nbf` / `audience_ok` re-checks
+/// caught it); 10.3+ rejects it in `decode`.
+#[test]
+fn library_validation_rejects_registered_claims_of_the_wrong_json_type() {
+    let key = Key::new("k1");
+    let (p, _) = one_issuer(&key);
+    let issuer = &p.issuers[0];
+    let decoding = DecodingKey::from_jwk(&key.jwk).unwrap();
+    let v = issuer.validation(Algorithm::ES256);
+    let future = now() + LEEWAY_SECS + 600;
+    for (claim, bad) in [
+        ("nbf", json!(future.to_string())),
+        ("nbf", json!([future])),
+        ("exp", json!((now() - LEEWAY_SECS - 600).to_string())),
+        ("aud", json!(42)),
+    ] {
+        let mut c = claims(ISS_A);
+        c[claim] = bad.clone();
+        assert!(
+            jsonwebtoken::decode::<Claims>(&key.sign(&c), &decoding, &v).is_err(),
+            "`{claim}` = {bad} must be rejected by the library validation"
+        );
+    }
+    assert!(jsonwebtoken::decode::<Claims>(&key.sign(&claims(ISS_A)), &decoding, &v).is_ok());
+}

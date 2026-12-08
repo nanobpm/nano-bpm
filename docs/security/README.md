@@ -97,6 +97,12 @@ exempt = false                             # true: /metrics needs no credentials
 [cluster.secret]
 file = "/etc/nanobpm/cluster-secret.toml"  # current + next, for rotation
 
+[server.tls]                               # native TLS on the public port (#2627)
+cert = "/etc/nanobpm/server.pem"           # hot reloaded
+key = "/etc/nanobpm/server.key"
+client-ca = "/etc/nanobpm/clients-ca.pem"  # optional
+client-auth = "optional"                   # optional | required
+
 [cluster.mtls]
 enabled = false
 cert = "/etc/nanobpm/node.pem"
@@ -123,6 +129,7 @@ pub fn from_config(section: &<ItsSection>, files: &WatchedFileFactory)
 | `security::authorizer` | `AuthorizationsSection` | `security_gate::build_authorizer`, only when `enabled` is true |
 | `secret::ClusterSecretSet` | `ClusterSecretSection` | `config_file::build_cluster` |
 | `cluster_tls` | `ClusterMtlsSection` | `config_file::build_cluster` |
+| `public_tls` | `ServerTlsSection` | `config_file::build_public_tls` (falls back to `NANOBPMN_TLS_*`) |
 
 If a module's section is absent from the file, `from_config` returns `Ok(None)`. The exceptions are static-tokens and the cluster secret, which fall back to their environment variables instead. To enable a feature, a slice fills in its module's constructor; the call sites stay the same.
 

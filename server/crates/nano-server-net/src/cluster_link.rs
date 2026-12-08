@@ -53,8 +53,8 @@ pub struct LinkSecurity {
 #[derive(Debug, Default)]
 pub struct LinkStats {
     links: Mutex<BTreeMap<(LinkDirection, LinkSecurity), u64>>,
-    /// Leaves retired at the signature cap.
-    pub leaf_cap_rotations: AtomicU64,
+    /// Handshake signatures made by a leaf past its signature cap.
+    pub leaf_over_cap_signatures: AtomicU64,
     /// Connections refused before the handshake: source not a peer.
     pub refused_non_peer: AtomicU64,
     /// Connections refused before the handshake: handshake rate exceeded.
@@ -123,14 +123,14 @@ pub fn prometheus_text() -> String {
     }
     drop(links);
     out.push_str(&format!(
-        "# HELP nanobpm_cluster_tls_leaf_cap_rotations_total Auto-mode leaves retired at the per-key signature cap.\n\
-         # TYPE nanobpm_cluster_tls_leaf_cap_rotations_total counter\n\
-         nanobpm_cluster_tls_leaf_cap_rotations_total {}\n\
+        "# HELP nanobpm_cluster_tls_leaf_over_cap_signatures_total Handshake signatures made by an auto-mode leaf past its signature cap.\n\
+         # TYPE nanobpm_cluster_tls_leaf_over_cap_signatures_total counter\n\
+         nanobpm_cluster_tls_leaf_over_cap_signatures_total {}\n\
          # HELP nanobpm_cluster_tls_refused_total /cluster connections refused before the TLS handshake.\n\
          # TYPE nanobpm_cluster_tls_refused_total counter\n\
          nanobpm_cluster_tls_refused_total{{reason=\"non_peer\"}} {}\n\
          nanobpm_cluster_tls_refused_total{{reason=\"rate_limited\"}} {}\n",
-        stats.leaf_cap_rotations.load(Ordering::Relaxed),
+        stats.leaf_over_cap_signatures.load(Ordering::Relaxed),
         stats.refused_non_peer.load(Ordering::Relaxed),
         stats.refused_rate_limited.load(Ordering::Relaxed),
     ));

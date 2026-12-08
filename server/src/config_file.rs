@@ -193,6 +193,9 @@ pub struct Loaded {
     /// The env shorthands each module may use (file > env applied).
     pub env: EnvShorthands,
     pub files: WatchedFileFactory,
+    /// Native TLS on the public listener (issue #2627): `[server.tls]` (wins)
+    /// or the `NANOBPMN_TLS_*` variables. `None` = plaintext, as before.
+    pub public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
 }
 
 /// Startup: locate, read and validate the file, apply precedence (logging a
@@ -241,17 +244,49 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
     };
     let cluster = build_cluster(&file, &env, &files, tls_ctx)?;
     install_cluster(&cluster);
+    let public_tls = build_public_tls(&file, |n| std::env::var(n).ok(), &files)?;
     Ok(Loaded {
         file,
         path,
         env,
         files,
+        public_tls,
     })
+}
+
+/// Resolves the public listener's TLS from `[server.tls]` (wins) or the
+/// `NANOBPMN_TLS_*` variables read through `env`. Loads the material now, so a
+/// bad or half-configured certificate refuses startup.
+pub fn build_public_tls(
+    file: &FileConfig,
+    env: impl Fn(&str) -> Option<String>,
+    files: &WatchedFileFactory,
+) -> Result<Option<Arc<nano_server_net::public_tls::ServerConfigTls>>, ConfigError> {
+    use nano_server_net::public_tls;
+    let section = public_tls::effective(&file.server.tls, public_tls::from_lookup(env))?;
+    public_tls::server_config(&section, files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2627: no `[server.tls]` and no `NANOBPMN_TLS_*` = plaintext, as
+    /// before; a certificate without its key refuses startup (boot exits 2).
+    #[test]
+    fn public_tls_is_off_by_default_and_all_or_nothing() {
+        let files = WatchedFileFactory::default();
+        let none = build_public_tls(&FileConfig::default(), |_| None, &files).unwrap();
+        assert!(none.is_none(), "plaintext regression: TLS must stay off");
+        let cert_only = build_public_tls(
+            &FileConfig::default(),
+            |n| (n == nano_server_net::public_tls::TLS_CERT_ENV).then(|| "/c.pem".to_string()),
+            &files,
+        );
+        assert!(matches!(cert_only, Err(ConfigError::Invalid(_))));
+        let file = parse("[server.tls]\nkey = \"/k.pem\"\n").unwrap();
+        assert!(build_public_tls(&file, |_| None, &files).is_err());
+    }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 

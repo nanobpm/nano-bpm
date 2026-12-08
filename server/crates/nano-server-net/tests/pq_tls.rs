@@ -115,7 +115,7 @@ async fn prefer_falls_back_to_classical_for_a_classical_only_peer() {
 
 use nano_server_net::cluster_ca::{self, SigAlg};
 use nano_server_net::cluster_link::{self, Admission, LinkSecurity};
-use nano_server_net::cluster_tls::{AutoOptions, AutoTls, TlsListener};
+use nano_server_net::cluster_tls::{AutoOptions, AutoTls, ServedStream, TlsListener};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn node(secret: &[u8], label: &str, alg: SigAlg, cap: u64) -> AutoTls {
@@ -172,9 +172,12 @@ async fn dial(
 /// background; returns what the server saw negotiated.
 async fn accept_echo(listener: &mut TlsListener) -> LinkSecurity {
     use axum::serve::Listener as _;
-    let (mut tls, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+    let (served, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("listener accepted no link");
+    let ServedStream::Tls(mut tls) = served else {
+        panic!("a cluster link was served as plaintext");
+    };
     let sec = cluster_link::describe(tls.get_ref().1);
     tokio::spawn(async move {
         let mut b = [0u8; 1];
@@ -397,11 +400,11 @@ fn time_now() -> i64 {
         .as_secs() as i64
 }
 
-/// #2454 item 8: a leaf key is retired after `max_signatures` handshake
-/// signatures (a fresh leaf is issued in memory), and links established on
-/// the old leaf keep working.
+/// #2454 item 8: a leaf key past its signature cap keeps serving: a handshake
+/// never issues a leaf, and links established on it keep working. Only the
+/// scheduled rotation replaces it.
 #[tokio::test]
-async fn leaf_rotates_at_the_signature_cap_and_links_survive() {
+async fn the_signature_cap_never_triggers_issuance_and_links_survive() {
     let server = node(b"pq-secret", "0", SigAlg::MlDsa65, 3);
     let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
     let first_leaf = server.current_leaf();
@@ -411,27 +414,62 @@ async fn leaf_rotates_at_the_signature_cap_and_links_survive() {
     )
     .await;
     let mut links = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..5 {
         let (d, _) = tokio::join!(
             dial(addr, client.client_config(PqMode::Prefer).unwrap()),
             accept_echo(&mut listener)
         );
         links.push(d.expect("link").0);
     }
-    assert_eq!(server.current_leaf_signatures(), 3);
-    assert_eq!(server.signature_cap_rotations(), 0);
-    assert_eq!(server.current_leaf(), first_leaf, "still within the cap");
-    // The fourth handshake would exceed the cap: a fresh leaf signs it.
-    let (d, _) = tokio::join!(
-        dial(addr, client.client_config(PqMode::Prefer).unwrap()),
-        accept_echo(&mut listener)
+    assert_eq!(server.current_leaf_signatures(), 5);
+    assert_eq!(server.signatures_over_cap(), 2);
+    assert_eq!(
+        server.current_leaf(),
+        first_leaf,
+        "no handshake-driven issuance"
     );
-    links.push(d.expect("link after rotation").0);
-    assert_eq!(server.signature_cap_rotations(), 1);
-    assert_ne!(server.current_leaf(), first_leaf, "rotated at the cap");
-    assert_eq!(server.current_leaf_signatures(), 1);
+    assert_eq!(server.leaf_issuances(), 1);
+    // The scheduled rotation (here forced) is what replaces the leaf.
+    server.rotate_now(time::OffsetDateTime::now_utc()).unwrap();
+    assert_ne!(server.current_leaf(), first_leaf);
+    assert_eq!(server.leaf_issuances(), 2);
     for tls in &mut links {
         assert!(echo(tls).await, "established links survive the rotation");
+    }
+}
+
+/// #2454: N unauthenticated handshakes (a client whose certificate this node
+/// does not trust) make the node's leaf sign N times but its CA zero times,
+/// even far past the per-leaf signature cap.
+#[tokio::test]
+async fn unauthenticated_handshakes_never_make_the_ca_sign() {
+    for alg in cluster_ca::ALL_SIG_ALGS {
+        let server = node(b"pq-secret", "0", alg, 2);
+        let stranger = node(b"other-secret", "1", alg, 1000);
+        let (addr, _listener) = cluster_listener(
+            server.server_config(PqMode::Prefer).unwrap(),
+            Admission::default(),
+        )
+        .await;
+        let n = 10;
+        for _ in 0..n {
+            assert!(
+                dial(addr, stranger.client_config(PqMode::Prefer).unwrap())
+                    .await
+                    .is_none(),
+                "an untrusted client linked"
+            );
+        }
+        assert_eq!(
+            server.current_leaf_signatures(),
+            n,
+            "{alg:?}: the leaf signed"
+        );
+        assert_eq!(
+            server.leaf_issuances(),
+            1,
+            "{alg:?}: the CA signed only at startup"
+        );
     }
 }
 
@@ -503,8 +541,8 @@ async fn handshakes_beyond_the_source_rate_are_refused_unsigned() {
     assert_eq!(server.current_leaf_signatures(), 2);
 }
 
-/// #2454 item 11: across first issue, cap rotations and secret rotations,
-/// the handshake key is never a derived CA key.
+/// #2454 item 11: across first issue and scheduled rotations, the handshake
+/// key is never a derived CA key.
 #[tokio::test]
 async fn the_ca_key_never_signs_handshakes() {
     for alg in cluster_ca::ALL_SIG_ALGS {
@@ -523,7 +561,126 @@ async fn the_ca_key_never_signs_handshakes() {
                 accept_echo(&mut listener)
             );
             assert!(d.is_some());
+            n.rotate_now(time::OffsetDateTime::now_utc()).unwrap();
         }
-        assert!(n.signature_cap_rotations() >= 2, "{alg:?}");
+        assert_eq!(n.leaf_issuances(), 4, "{alg:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mixed-version interop with the previous, ECDSA-only release (#2454).
+// ---------------------------------------------------------------------------
+
+/// A node of the previous release, rebuilt from its wire contract: it trusts
+/// only the P-384 CA derived under `nanobpm/cluster-ca/v1` (the derivation is
+/// pinned unchanged by `cluster_ca`'s `derivation_known_answer`), presents a
+/// P-384 leaf issued by it, and can verify ECDSA P-384 signatures only (no
+/// ML-DSA).
+struct PreviousRelease {
+    server: Arc<rustls::ServerConfig>,
+    client: Arc<rustls::ClientConfig>,
+}
+
+fn previous_release(secret: &[u8]) -> PreviousRelease {
+    let ca = cluster_ca::derive_ca(secret, SigAlg::EcdsaP384).unwrap();
+    let leaf = cluster_ca::auto_leaf(&ca, "previous", time::OffsetDateTime::now_utc()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.cert_der()).unwrap();
+    let roots = Arc::new(roots);
+    let mut provider = nano_tls::provider_for(PqMode::Prefer);
+    let mapping: Vec<_> = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .filter(|(s, _)| *s == rustls::SignatureScheme::ECDSA_NISTP384_SHA384)
+        .cloned()
+        .collect();
+    provider.signature_verification_algorithms.mapping = Box::leak(mapping.into_boxed_slice());
+    let provider = Arc::new(provider);
+    let chain = vec![leaf.cert.clone(), ca.cert_der()];
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::clone(&roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(chain.clone(), leaf.key.clone_key())
+        .unwrap();
+    let server_verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
+            .build()
+            .unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_webpki_verifier(server_verifier)
+        .with_client_auth_cert(chain, leaf.key)
+        .unwrap();
+    PreviousRelease {
+        server: Arc::new(server),
+        client: Arc::new(client),
+    }
+}
+
+/// Dials `addr` naming the auto-mode identity, as an auto-mode uplink does.
+async fn dial_auto_name(
+    addr: std::net::SocketAddr,
+    client: Arc<rustls::ClientConfig>,
+) -> Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let name = rustls::pki_types::ServerName::try_from(cluster_ca::AUTO_SERVER_NAME).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_rustls::TlsConnector::from(client).connect(name, stream),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+/// A node of this version with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` and a
+/// node of the previous ECDSA-only release form a cluster: each dials the
+/// other and both directions authenticate with ECDSA P-384.
+#[tokio::test]
+async fn ecdsa_p384_node_links_with_the_previous_release_both_ways() {
+    let old = previous_release(b"pq-secret");
+    let new = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    // previous release -> this version
+    let (addr, mut listener) = cluster_listener(
+        new.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let (dialled, accepted) = tokio::join!(
+        dial_auto_name(addr, Arc::clone(&old.client)),
+        accept_echo(&mut listener)
+    );
+    let mut tls = dialled.expect("the previous release dials this version");
+    assert!(echo(&mut tls).await);
+    assert_eq!(accepted.peer_signature, "ECDSA_NISTP384_SHA384");
+    // this version -> previous release
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&old.server));
+    let server = tokio::spawn(async move {
+        let (s, _) = tcp.accept().await.unwrap();
+        let mut tls = acceptor
+            .accept(s)
+            .await
+            .expect("the previous release accepts");
+        let mut b = [0u8; 1];
+        tls.read_exact(&mut b).await.unwrap();
+        tls.write_all(&b).await.unwrap();
+        tls.flush().await.unwrap();
+    });
+    let (mut tls, saw) = dial(addr, new.client_config(PqMode::Prefer).unwrap())
+        .await
+        .expect("this version dials the previous release");
+    assert!(echo(&mut tls).await);
+    assert_eq!(saw.peer_signature, "ECDSA_NISTP384_SHA384");
+    server.await.unwrap();
 }

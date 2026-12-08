@@ -82,6 +82,7 @@ ALL_HARNESSES=(
   start_dispatch_below_latch_journals_nothing_new
   start_dispatch_exactly_once_with_in_flight_copies
   start_dispatch_dedup_kernels_total
+  start_admission_shed_never_starts_nor_loses_dispatch
   chain_decide_first_non_abstain
   authorizer_decide_sound_and_complete
   cluster_tls_select_mode_is_fail_closed

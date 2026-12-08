@@ -344,6 +344,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/start_admission.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the start-admission decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/step_budget.rs",
       "pred": "kani",
       "count": 1,

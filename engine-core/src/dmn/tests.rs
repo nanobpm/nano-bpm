@@ -460,3 +460,446 @@ fn large_output_metadata_is_charged_under_count() {
         failure.message
     );
 }
+
+/// #2608: PRIORITY keeps every matched rule's outputs until it picks one, so
+/// those outputs are charged to the retained budget like COLLECT's.
+#[test]
+fn priority_rule_outputs_are_charged() {
+    let rules: String = (0..100).map(|_| rule("&gt; 1", "big")).collect();
+    let ov = "<outputValues id=\"ov\"><text>\"a\"</text></outputValues>";
+    let drg = parse_dmn(&single_input_table("PRIORITY", &rules, ov)).unwrap();
+    let big = Value::Str("x".repeat(1_000_000));
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big)]),
+    );
+    let failure = result.failure.expect("PRIORITY retention must be charged");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: the evaluated `<outputValues>` priority lists are retained for the
+/// whole hit-policy pass and must be charged too.
+#[test]
+fn priority_output_value_lists_are_charged() {
+    // Compact numeric lists: each element allocates one FEEL element but
+    // retains several bytes, so the lists exceed the retained-bytes budget
+    // while staying under the shared allocation and step budgets. Only the
+    // retention charge can reject them.
+    let value = "for i in 1..100000 return i".to_string();
+    let values: Vec<String> = (0..20).map(|_| value.clone()).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let drg = parse_dmn(&single_input_table(
+        "PRIORITY",
+        &rule("&gt; 1", "\"a\""),
+        &ov,
+    ))
+    .unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("priority lists must be charged");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: a priority value whose evaluation hits a budget limit fails the
+/// decision even when the limit did not exhaust the shared counters — an
+/// oversized source (refused before it is charged) and an allocation-budget
+/// failure, or a parser nesting-depth failure — instead of falling back to a
+/// null priority.
+#[test]
+fn priority_value_budget_failures_are_not_swallowed() {
+    let oversized = format!("\"{}\"", "v".repeat(10_000_001));
+    let allocation = format!(
+        "string join(for i in 1..2000 return \"{}\")",
+        "v".repeat(6_000)
+    );
+    // Nested past the parser's depth limit (#2608 review).
+    let depth = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+    for (name, value) in [
+        ("source", oversized),
+        ("allocation", allocation),
+        ("depth", depth),
+    ] {
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let ov = format!("<outputValues id=\"ov\"><text>{value}</text></outputValues>");
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(result.failure.is_some(), "{name}/{policy} was swallowed");
+        }
+    }
+}
+
+/// #2608: priority lookups compare values structurally, so a list priority
+/// value costs a scan of its items, not one step. Lists sharing a long prefix
+/// must be charged per node visited.
+#[test]
+fn structural_priority_comparisons_are_charged() {
+    let prefix: Vec<String> = (0..99).map(|_| "0".to_string()).collect();
+    let list = |last: usize| format!("[{},{last}]", prefix.join(","));
+    let values: Vec<String> = (1..=2000).map(list).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", &list(0))).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: structural comparisons must be charged"));
+        assert!(failure.message.contains("steps"), "{}", failure.message);
+    }
+}
+
+/// #2608: OUTPUT ORDER computes each rule's key once and sorts on them, so a
+/// small table still orders its matches by priority.
+#[test]
+fn output_order_sorts_by_priority() {
+    let rules = format!(
+        "{}{}{}",
+        rule("&gt; 1", "\"c\""),
+        rule("&gt; 1", "\"a\""),
+        rule("&gt; 1", "\"b\"")
+    );
+    let ov = "<outputValues id=\"ov\"><text>\"a\",\"b\",\"c\"</text></outputValues>";
+    let drg = parse_dmn(&single_input_table("OUTPUT ORDER", &rules, ov)).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    assert_eq!(
+        result.decision_output,
+        Value::List(vec![
+            Value::Str("a".into()),
+            Value::Str("b".into()),
+            Value::Str("c".into())
+        ])
+    );
+}
+
+/// #2608: a raw unary-test list is copied whole when split, so it must fit in
+/// the source budget even when its first fragment already matches.
+#[test]
+fn raw_unary_test_list_is_bounded_before_splitting() {
+    let entry = format!("10{}", ",1".repeat(5_000_001));
+    let drg = parse_dmn(&single_input_table("COLLECT", &rule(&entry, "1"), "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("raw entry must be bounded");
+    assert!(
+        failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: the `rules × values` comparisons PRIORITY makes are charged to the
+/// decision's shared step budget.
+#[test]
+fn priority_comparisons_are_charged_to_the_step_budget() {
+    let values: Vec<String> = (0..50_000).map(|i| format!("\"v{i}\"")).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", "\"z\"")).collect();
+    let drg = parse_dmn(&single_input_table("PRIORITY", &rules, &ov)).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result
+        .failure
+        .expect("priority comparisons must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}
+
+/// #2608: a priority lookup stops at the first equal value, so only the
+/// comparisons actually made are charged: rules whose value is the
+/// highest-priority entry of a huge list stay cheap.
+#[test]
+fn priority_lookup_charges_only_comparisons_made() {
+    let values: Vec<String> = (0..50_000).map(|i| format!("\"v{i}\"")).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", "\"v0\"")).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        assert!(result.failure.is_none(), "{policy}: {:?}", result.failure);
+    }
+}
+
+/// #2608: every expression is lexed separately, so the raw source of all the
+/// entries one evaluation lexes is charged cumulatively: many rules whose
+/// entries each pass the per-expression source check still exceed it together.
+#[test]
+fn cumulative_expression_source_length_is_charged() {
+    let entry = format!("\"{}\"", "y".repeat(110_000));
+    let rules: String = (0..100).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("cumulative source must be charged");
+    assert!(
+        failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: each expression's source is charged to the shared pool exactly
+/// once. Total source at ~60% of the budget must evaluate; a double charge
+/// (once on lex, again on tokenize) would reject it.
+#[test]
+fn cumulative_source_under_the_budget_is_charged_once() {
+    let entry = format!("\"{}\"", "y".repeat(110_000));
+    let rules: String = (0..55).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    assert!(
+        result.failure.is_none(),
+        "{:?}",
+        result.failure.map(|f| f.message)
+    );
+}
+
+/// #2608: computation is charged across all rules of one decision: each
+/// output entry stays under the per-expression step budget, but together
+/// they exceed it.
+#[test]
+fn cumulative_rule_computation_is_charged() {
+    let rules: String = (0..20)
+        .map(|_| rule("&gt; 1", "count(for i in 1..300000 return i)"))
+        .collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let one = parse_dmn(&single_input_table(
+        "COLLECT",
+        &rule("&gt; 1", "count(for i in 1..300000 return i)"),
+        "",
+    ))
+    .unwrap();
+    // One rule alone is well inside the budget.
+    assert!(evaluate(&one, "dec", &ctx(&[("score", Value::Int(10))]))
+        .failure
+        .is_none());
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("cumulative steps must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}
+
+/// #2608: equality scans string bytes, so strings sharing a long common
+/// prefix must be charged per byte, not as one node.
+#[test]
+fn long_common_prefix_string_comparisons_are_charged() {
+    let prefix = "x".repeat(2_000);
+    let s = |i: usize| format!("\"{prefix}{i}\"");
+    let values: Vec<String> = (1..=1000).map(s).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", &s(0))).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: string byte comparisons must be charged"));
+        assert!(failure.message.contains("steps"), "{}", failure.message);
+    }
+}
+
+/// #2608: splitting scans and copies the whole raw entry, including tails
+/// skipped because the first fragment matched, so that work is charged
+/// cumulatively across rules.
+#[test]
+fn skipped_split_tails_are_charged_cumulatively() {
+    let entry = format!("10,\"{}\"", "y".repeat(1_100_000));
+    let rules: String = (0..10).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("split tails must be charged");
+    assert!(
+        failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: whitespace trimmed off an entry or its fragments is scanned and
+/// copied but never lexed, so it must still be charged to the shared source
+/// budget — on both the matching and the non-matching path.
+#[test]
+fn trimmed_whitespace_is_charged_cumulatively() {
+    let pad = " ".repeat(1_100_000);
+    for (label, entry) in [
+        ("outer match", format!("{pad}10{pad}")),
+        ("fragment no-match", format!("11,{pad}12{pad}")),
+        ("not wrapper", format!("not({pad}11{pad})")),
+        ("comparison", format!("&lt;{pad}5")),
+        ("interval", format!("[{pad}11..12{pad}]")),
+    ] {
+        let rules: String = (0..10).map(|_| rule(&entry, "1")).collect();
+        let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{label}: trimmed whitespace must be charged"));
+        assert!(
+            failure.message.contains("source bytes"),
+            "{label}: {}",
+            failure.message
+        );
+    }
+}
+
+/// #2608 (#2650 review): a value-expression unary test compares the input
+/// structurally, so that comparison is charged to the shared step budget:
+/// many nonmatching rules against a huge list input must exhaust it.
+#[test]
+fn unary_value_comparisons_are_charged() {
+    let big = |last: i64| {
+        let mut items: Vec<Value> = (0..100_000).map(|_| Value::Int(0)).collect();
+        items.push(Value::Int(last));
+        Value::List(items)
+    };
+    let rules: String = (0..1000).map(|_| rule("other", "\"a\"")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", big(1)), ("other", big(2))]));
+    let failure = result
+        .failure
+        .expect("unary structural comparisons must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}
+
+/// #2608 (#2650 review): an outputValues expression whose result exceeds the
+/// stored depth is a budget failure under the shared budget, never folded
+/// into the "no priority" Null fallback.
+#[test]
+fn too_deep_output_value_fails_the_decision() {
+    let deep = format!("{}1{}", "[".repeat(60), "]".repeat(60));
+    let ov = format!("<outputValues id=\"ov\"><text>\"a\",{deep}</text></outputValues>");
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: depth failure must be terminal"));
+        assert!(failure.message.contains("depth"), "{}", failure.message);
+    }
+}
+
+/// #2608 (#2650 review): a builtin's own depth limit (`context put`'s key
+/// path and result depth) is a budget failure too, so an outputValues entry
+/// that trips it fails the decision instead of degrading to "no priority".
+#[test]
+fn builtin_depth_limit_in_output_value_fails_the_decision() {
+    let path = vec!["\"k\""; 300].join(",");
+    for expr in [
+        format!("context put({{}}, [{path}], 1)"),
+        // A suppressed nested index probe must not hide the exhaustion.
+        format!("[][context put({{}}, [{path}], 1)]"),
+        "[][context put({}, for i in 1..300 return \"k\", 1)]".to_string(),
+    ] {
+        let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(
+                result.failure.is_some(),
+                "{policy}: builtin depth failure in {expr} must be terminal"
+            );
+        }
+    }
+}
+
+/// #2650 review: a regex resource-limit failure (replacement output past
+/// `MAX_REPLACE_OUTPUT`) is terminal under the #2608 stamp, like the depth
+/// limits, so PRIORITY / OUTPUT ORDER cannot succeed past it.
+#[test]
+fn regex_resource_limit_in_output_value_fails_the_decision() {
+    let template = "$1".repeat(2001);
+    // outputValues see no input variables, so build the 5,000-byte capture
+    // inline.
+    let big = "string join(for i in 1..5000 return \"x\")";
+    for expr in [
+        format!("replace({big}, \"(.+)\", \"{template}\")"),
+        format!("[][replace({big}, \"(.+)\", \"{template}\")]"),
+    ] {
+        let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+        for policy in ["PRIORITY", "OUTPUT ORDER"] {
+            let drg =
+                parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+            let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+            assert!(
+                result.failure.is_some(),
+                "{policy}: regex resource limit in {expr} must be terminal"
+            );
+        }
+    }
+}
+
+/// #2650 review: a resource-limit failure suppressed by a nested index probe
+/// must stop the enclosing loop at once, not only fail the expression after
+/// every iteration re-ran the over-limit work.
+#[test]
+fn suppressed_resource_limit_stops_the_enclosing_loop() {
+    let template = "$1".repeat(2001);
+    let big = "string join(for i in 1..5000 return \"x\")";
+    let expr = format!("for i in 1..20 return [][replace({big}, \"(.+)\", \"{template}\")]");
+    let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = format!("{:?}", result.failure);
+        assert!(
+            failure.contains("replacement output exceeds"),
+            "{policy}: the first resource-limit error must propagate, got {failure}"
+        );
+    }
+}
+
+/// #2608: variable copies are charged to the shared element budget, so many
+/// rules re-reading one large variable cannot copy unbounded data while
+/// spending only a few shared steps — in outputs and in unary tests alike.
+#[test]
+fn repeated_variable_copies_share_the_element_budget() {
+    let big = Value::List((0..100_000).map(Value::Int).collect());
+    let cases = [
+        (0..200)
+            .map(|_| rule("&gt; 1", "count(big)"))
+            .collect::<String>(),
+        (0..200).map(|_| rule("big", "1")).collect::<String>(),
+    ];
+    for rules in cases {
+        let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+        let result = evaluate(
+            &drg,
+            "dec",
+            &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+        );
+        let failure = result.failure.expect("cumulative copies must exhaust");
+        assert!(
+            failure.message.contains("allocated elements"),
+            "{}",
+            failure.message
+        );
+    }
+    // A few reads stay within the budget.
+    let rules: String = (0..3).map(|_| rule("&gt; 1", "count(big)")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big)]),
+    );
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+}

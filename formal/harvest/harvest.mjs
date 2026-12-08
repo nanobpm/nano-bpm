@@ -733,13 +733,13 @@ function providerRows(src, annAt) {
   };
   if (arrRe.test(expr)) return initOf(expr);
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(expr)) return null;
-  const decl = new RegExp(`\\bObject\\s*\\[\\s*\\]\\s*\\[\\s*\\]\\s+${expr.replace(/\$/g, '\\$')}\\s*=`, 'g');
+  const decl = new RegExp(`\\bObject\\s*\\[\\s*\\]\\s*\\[\\s*\\]\\s+${esc(expr)}\\s*=`, 'g');
   const decls = [...masked.matchAll(decl)];
   if (decls.length !== 1) return null;
   // The local must be used only by its declaration and the `return`: any other
   // use (a reassignment, `rows[i][k] = …`, passing it to a mutator) could change
   // the returned value, so the provider is rejected (#2264 review).
-  const uses = masked.match(new RegExp(`(?<![A-Za-z0-9_$.])${expr.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`, 'g')) || [];
+  const uses = masked.match(new RegExp(`(?<![A-Za-z0-9_$.])${esc(expr)}(?![A-Za-z0-9_$])`, 'g')) || [];
   if (uses.length !== 2) return null;
   const d = decls[0];
   return initOf(statementText(mbody, d.index + d[0].length).trim());
@@ -838,7 +838,7 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
       const out = [];
       for (let k = 0; k < stmts.length; k++) {
         const st = stmts[k];
-        const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${param.replace(/\$/g, '\\$')}\\s*\\)$`).exec(st);
+        const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${esc(param)}\\s*\\)$`).exec(st);
         const part = acc
           ? resolveConsumerArg(acc[1], constants, consumers, depth, true)
           : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
@@ -1342,7 +1342,7 @@ function parameterisedBindings(src, at, params) {
   // String/char literals are masked so `"miBuilder"` is not a field use (#2264 review).
   const text = maskLiterals(chainSource(src, at));
   const code = maskLiterals(src);
-  const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
+  const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}(?![A-Za-z0-9_$])`).test(text);
   // Each USE of field `f` in the statement is resolved at its own position, so
   // an in-chain lambda parameter `miBuilder -> …` is not mistaken for the
   // field (#2264 review).
@@ -1420,8 +1420,9 @@ function oneParamDeclarations(code, name) {
   return n;
 }
 
-function esc(name) {
-  return name.replace(/\$/g, '\\$');
+/** Escape every RegExp metacharacter (incl. `\\`) so `name` matches literally. */
+export function esc(name) {
+  return String(name).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
 /**

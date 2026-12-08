@@ -51,9 +51,18 @@ impl Budget {
         self.step()
     }
 
-    /// Whether a budget limit has fired during this evaluation.
+    /// Allocated elements charged so far (tests pin exact charges, #2604).
+    #[cfg(test)]
+    pub(crate) fn elements(&self) -> u64 {
+        self.elements
+    }
+
+    /// Whether a budget limit has fired during this evaluation, or (under
+    /// the #2608 stamp) a builtin marked the shared pool spent, so every
+    /// caller that suppresses errors propagates at once instead of letting
+    /// an enclosing loop re-run the over-limit work (#2650 review).
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted || shared_budget_exhausted()
     }
 
     fn leave(&mut self) {
@@ -108,32 +117,19 @@ impl Budget {
     /// once the remaining budget is spent.
     pub(crate) fn charge_base(&mut self, v: &Value) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
-        let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
+        // The root is one element; nested nodes are paid for by their
+        // parent's slot count.
         let mut total: u64 = 1;
-        while let Some((cur, depth)) = stack.pop() {
-            if depth > MAX_VALUE_DEPTH {
-                return Err(value_too_deep());
-            }
-            let below = depth.saturating_add(1);
-            match cur {
-                Value::List(items) => {
-                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                    stack.extend(items.iter().map(|i| (i, below)));
-                }
-                Value::Map(m) => {
-                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
-                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
-                    stack.extend(m.values().map(|i| (i, below)));
-                }
-                Value::Str(s) => {
-                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
-                }
-                _ => {}
-            }
-            if total > remaining {
-                break;
-            }
-        }
+        walk_base(v, MAX_VALUE_DEPTH, |cur, _| {
+            total = total.saturating_add(base_node_cost(cur));
+            total <= remaining
+        })
+        .map_err(|()| {
+            // Terminal only under the #2608 stamp: older stamps keep a
+            // depth error suppressible (replica parity, #2650 review).
+            self.exhausted |= super::env::shared_eval_budget();
+            value_too_deep()
+        })?;
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
 
@@ -174,59 +170,231 @@ impl Budget {
     /// [`Budget::charge_copy`] over several roots (a scope frame's values).
     pub(crate) fn charge_copies<'v>(
         &mut self,
-        roots: impl Iterator<Item = &'v FeelVal>,
+        roots: impl DoubleEndedIterator<Item = &'v FeelVal> + Clone,
     ) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
-        let mut stack: Vec<(&FeelVal, usize)> = roots.map(|r| (r, 1)).collect();
         // Every copied root is itself an allocated element (a frame or
         // closure entry), whatever its payload — a scalar or function root
-        // still costs one map/list slot.
-        let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
-        while let Some((cur, depth)) = stack.pop() {
-            if depth > MAX_VALUE_DEPTH {
-                return Err(value_too_deep());
-            }
-            let below = depth.saturating_add(1);
-            match cur {
-                FeelVal::List(items) => {
-                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                    stack.extend(items.iter().map(|i| (i, below)));
-                }
-                FeelVal::Context(m) => {
-                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
-                    // Keys are owned strings copied with the context.
-                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
-                    stack.extend(m.values().map(|i| (i, below)));
-                }
-                FeelVal::Range(r) => {
-                    total = total.saturating_add(1);
-                    stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)));
-                }
-                FeelVal::Str(s) => {
-                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
-                }
-                // A closure's captured frame is part of the value: it nests
-                // (closures capturing closures) and is dropped recursively, so
-                // it is charged and depth-bounded like a context.
-                FeelVal::Function(Func::Lambda {
-                    params, closure, ..
-                }) => {
-                    total = total.saturating_add(u64::try_from(closure.len()).unwrap_or(u64::MAX));
-                    total =
-                        total.saturating_add(u64::try_from(key_bytes(closure)).unwrap_or(u64::MAX));
-                    // Parameter names are owned strings copied with the value.
-                    total = total
-                        .saturating_add(u64::try_from(param_bytes(params)).unwrap_or(u64::MAX));
-                    stack.extend(closure.values().map(|i| (i, below)));
-                }
-                _ => {}
-            }
-            if total > remaining {
+        // still costs one map/list slot, all charged up front. Nested nodes
+        // are paid for by their parent's slot count. Roots are walked last
+        // first, as the original LIFO walk did, so which limit fires first
+        // (and so the persisted incident reason) is unchanged (#2604).
+        let mut total: u64 = u64::try_from(roots.clone().count()).unwrap_or(u64::MAX);
+        for root in roots.rev() {
+            let mut within = true;
+            walk_feel(root, MAX_VALUE_DEPTH, |cur, _| {
+                total = total.saturating_add(feel_node_cost(cur));
+                within = total <= remaining;
+                within
+            })
+            .map_err(|()| {
+                // Terminal only under the #2608 stamp: older stamps keep a
+                // depth error suppressible (replica parity, #2650 review).
+                self.exhausted |= super::env::shared_eval_budget();
+                value_too_deep()
+            })?;
+            if !within {
                 break;
             }
         }
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
+}
+
+/// What copying one [`FeelVal`] node allocates beyond its own slot (which
+/// its parent pays for): its children's slots, owned key / parameter bytes,
+/// and string bytes (#2301).
+fn feel_node_cost(v: &FeelVal) -> u64 {
+    let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    match v {
+        FeelVal::List(items) => n(items.len()),
+        // Keys are owned strings copied with the context.
+        FeelVal::Context(m) => n(m.len()).saturating_add(n(key_bytes(m))),
+        FeelVal::Range(_) => 1,
+        FeelVal::Str(s) => n(s.len()),
+        // A closure's captured frame is part of the value: it nests (closures
+        // capturing closures) and is dropped recursively, so it is charged
+        // and depth-bounded like a context; parameter names are owned too.
+        FeelVal::Function(Func::Lambda {
+            params, closure, ..
+        }) => n(closure.len())
+            .saturating_add(n(key_bytes(closure)))
+            .saturating_add(n(param_bytes(params))),
+        _ => 0,
+    }
+}
+
+/// [`feel_node_cost`] for an engine [`Value`] node.
+fn base_node_cost(v: &Value) -> u64 {
+    let n = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    match v {
+        Value::List(items) => n(items.len()),
+        Value::Map(m) => n(m.len()).saturating_add(n(key_bytes(m))),
+        Value::Str(s) => n(s.len()),
+        _ => 0,
+    }
+}
+
+/// The children still to visit at one open nesting level of a [`FeelVal`].
+enum FeelKids<'a> {
+    List(std::iter::Rev<std::slice::Iter<'a, FeelVal>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, FeelVal>>),
+    Pair(Option<&'a FeelVal>, Option<&'a FeelVal>),
+}
+
+impl<'a> FeelKids<'a> {
+    fn of(v: &'a FeelVal) -> Option<Self> {
+        match v {
+            FeelVal::List(items) => Some(FeelKids::List(items.iter().rev())),
+            FeelVal::Context(m) => Some(FeelKids::Map(m.values().rev())),
+            FeelVal::Range(r) => Some(FeelKids::Pair(r.start.as_ref(), r.end.as_ref())),
+            FeelVal::Function(Func::Lambda { closure, .. }) => {
+                Some(FeelKids::Map(closure.values().rev()))
+            }
+            _ => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a FeelVal> {
+        match self {
+            FeelKids::List(it) => it.next(),
+            FeelKids::Map(it) => it.next(),
+            FeelKids::Pair(a, b) => b.take().or_else(|| a.take()),
+        }
+    }
+}
+
+/// Visits `root` and every nested value depth-first — children last first,
+/// the order of the original LIFO walk, so error precedence between the
+/// depth and element limits is preserved (#2604) — calling `visit` with each
+/// node and its depth until it returns `false`. `Err(())` once a node sits deeper than
+/// `max_depth` (the root is depth 1). The walk keeps one child iterator per
+/// open nesting level, so its scratch is bounded by `max_depth` frames
+/// whatever the value's width: a wide, shallow value costs no scratch
+/// proportional to its breadth (#2604).
+pub(crate) fn walk_feel<'a>(
+    root: &'a FeelVal,
+    max_depth: usize,
+    mut visit: impl FnMut(&'a FeelVal, usize) -> bool,
+) -> Result<(), ()> {
+    reset_peak();
+    if max_depth == 0 {
+        return Err(());
+    }
+    if !visit(root, 1) {
+        return Ok(());
+    }
+    let mut stack: Vec<FeelKids<'a>> = Vec::new();
+    stack.extend(FeelKids::of(root));
+    note_peak(stack.len());
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(child) => {
+                // The child sits at depth `stack.len() + 1`.
+                if stack.len() >= max_depth {
+                    return Err(());
+                }
+                if !visit(child, stack.len().saturating_add(1)) {
+                    return Ok(());
+                }
+                stack.extend(FeelKids::of(child));
+                note_peak(stack.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The children still to visit at one open nesting level of a [`Value`].
+enum BaseKids<'a> {
+    List(std::iter::Rev<std::slice::Iter<'a, Value>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, Value>>),
+}
+
+impl<'a> BaseKids<'a> {
+    fn of(v: &'a Value) -> Option<Self> {
+        match v {
+            Value::List(items) => Some(BaseKids::List(items.iter().rev())),
+            Value::Map(m) => Some(BaseKids::Map(m.values().rev())),
+            _ => None,
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a Value> {
+        match self {
+            BaseKids::List(it) => it.next(),
+            BaseKids::Map(it) => it.next(),
+        }
+    }
+}
+
+/// [`walk_feel`] over an engine [`Value`]: same order, depth rule and
+/// depth-bounded scratch (#2604).
+fn walk_base<'a>(
+    root: &'a Value,
+    max_depth: usize,
+    mut visit: impl FnMut(&'a Value, usize) -> bool,
+) -> Result<(), ()> {
+    reset_peak();
+    if max_depth == 0 {
+        return Err(());
+    }
+    if !visit(root, 1) {
+        return Ok(());
+    }
+    let mut stack: Vec<BaseKids<'a>> = Vec::new();
+    stack.extend(BaseKids::of(root));
+    note_peak(stack.len());
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            None => {
+                stack.pop();
+            }
+            Some(child) => {
+                if stack.len() >= max_depth {
+                    return Err(());
+                }
+                if !visit(child, stack.len().saturating_add(1)) {
+                    return Ok(());
+                }
+                stack.extend(BaseKids::of(child));
+                note_peak(stack.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Peak scratch frames of the last value walk on this thread, so tests
+    /// can pin that the walk's scratch tracks depth, not width (#2604).
+    static WALK_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_peak(frames: usize) {
+    WALK_PEAK.with(|p| p.set(p.get().max(frames)));
+}
+
+#[cfg(not(test))]
+fn note_peak(_frames: usize) {}
+
+#[cfg(test)]
+fn reset_peak() {
+    WALK_PEAK.with(|p| p.set(0));
+}
+
+#[cfg(not(test))]
+fn reset_peak() {}
+
+/// Peak scratch frames of the last value walk on this thread (#2604).
+#[cfg(test)]
+pub(crate) fn last_walk_peak() -> usize {
+    WALK_PEAK.with(std::cell::Cell::get)
 }
 
 /// Total bytes of a map's owned keys.
@@ -257,25 +425,11 @@ pub(crate) fn value_too_deep() -> FeelError {
 /// and its cost is bounded by the size of the value it inspects.
 pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
     let mut max = 0usize;
-    let mut stack: Vec<(&FeelVal, usize)> = vec![(v, 1)];
-    while let Some((cur, depth)) = stack.pop() {
-        if depth > limit {
-            return None;
-        }
-        max = max.max(depth);
-        let below = depth.saturating_add(1);
-        match cur {
-            FeelVal::List(items) => stack.extend(items.iter().map(|i| (i, below))),
-            FeelVal::Context(m) => stack.extend(m.values().map(|i| (i, below))),
-            FeelVal::Range(r) => {
-                stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)))
-            }
-            FeelVal::Function(Func::Lambda { closure, .. }) => {
-                stack.extend(closure.values().map(|i| (i, below)))
-            }
-            _ => {}
-        }
-    }
+    walk_feel(v, limit, |_, d| {
+        max = max.max(d);
+        true
+    })
+    .ok()?;
     Some(max)
 }
 
@@ -346,10 +500,213 @@ pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
     budget.charge(src.len())
 }
 
+/// [`check_source_len`] plus the cumulative charge of `src` to the shared
+/// pool. Called exactly once per expression, from `feel::lex` — never from
+/// the lexer, which re-checks the stripped source and would double-charge it.
+pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
+    if let Err(e) = check_source_len(src) {
+        mark_shared_exhausted();
+        return Err(e);
+    }
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    // Under a shared budget the sources of all its evaluations are charged
+    // cumulatively: a unary-test list split into many short fragments, or
+    // the wrapper expressions built around them, cannot each pass the
+    // per-expression check alone (#2608).
+    charge_shared_source(u64::try_from(src.len()).unwrap_or(u64::MAX))
+}
+
+/// Charges `n` source bytes scanned outside the lexer (e.g. the skipped tail
+/// of a split unary-test list) to the shared source budget, if one is
+/// installed (#2608).
+pub(crate) fn charge_shared_source(n: u64) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.source = pool.source.saturating_add(n);
+            s.set(Some(pool));
+            if pool.source > MAX_EVAL_ELEMENTS {
+                pool.exhausted = true;
+                s.set(Some(pool));
+                return Err(FeelError(format!(
+                    "the expressions of one evaluation exceeded the budget of \
+                     {MAX_EVAL_ELEMENTS} source bytes"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// The budget shared by every FEEL evaluation run inside
+/// [`with_shared_budget`] (#2608).
+#[derive(Clone, Copy, Default)]
+struct SharedPool {
+    /// Steps spent so far by the evaluations of the shared scope.
+    steps: u64,
+    /// Expression source bytes lexed so far.
+    source: u64,
+    /// Elements allocated or copied so far (variable reads, built values).
+    /// Shared like `steps`, so re-reading a large variable in every rule
+    /// cannot copy unbounded data while spending only a few steps (#2608).
+    elements: u64,
+    /// Sticky: set once any budget limit (steps, source bytes, allocation,
+    /// depth) fired inside the shared scope, so a caller that falls back on
+    /// ordinary evaluation errors can tell a budget failure apart even when
+    /// it did not exhaust the cumulative counters (#2608).
+    exhausted: bool,
+}
+
+/// Marks the installed shared budget (if any) as spent.
+pub(crate) fn mark_shared_exhausted() {
+    SHARED.with(|s| {
+        if let Some(mut pool) = s.get() {
+            pool.exhausted = true;
+            s.set(Some(pool));
+        }
+    });
+}
+
+/// Refuses a raw entry that would not fit in the shared source budget still
+/// available, *before* the caller copies or splits it. Charges nothing: the
+/// pieces are charged as they are lexed, so the entry is not counted twice
+/// (#2608).
+pub(crate) fn check_shared_source_headroom(len: usize) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    let fits = SHARED.with(|s| match s.get() {
+        Some(pool) => pool.source.saturating_add(len) <= MAX_EVAL_ELEMENTS,
+        None => len <= MAX_EVAL_ELEMENTS,
+    });
+    if fits {
+        return Ok(());
+    }
+    mark_shared_exhausted();
+    Err(FeelError(format!(
+        "the expressions of one evaluation exceeded the budget of \
+         {MAX_EVAL_ELEMENTS} source bytes"
+    )))
+}
+
+thread_local! {
+    static SHARED: std::cell::Cell<Option<SharedPool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with one step budget and one source-length budget shared by all
+/// the FEEL evaluations it makes (#2608). A decision evaluation runs many
+/// independent expressions (inputs, every rule's unary tests and outputs,
+/// output value lists); without this each would get a fresh
+/// [`MAX_EVAL_STEPS`], so the total work grew with the number of rules.
+/// Only `SharedEvalBudget` environments install it: under an older stamp
+/// (an entry the previous release may also apply) no pool exists, so every
+/// shared charge is a no-op and the evaluation keeps that release's
+/// semantics exactly.
+pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<SharedPool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED.with(|s| s.set(self.0));
+        }
+    }
+    if !super::env::shared_eval_budget() {
+        return f();
+    }
+    let prev = SHARED.with(|s| s.replace(Some(SharedPool::default())));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Charges `n` steps of work done outside FEEL (e.g. a DMN hit policy's
+/// priority comparisons) to the shared step budget, if one is installed.
+/// Steps left in the shared pool (`u64::MAX` when none is installed), so a
+/// caller can cap a sizing walk before charging it (#2608).
+pub(crate) fn shared_steps_remaining() -> u64 {
+    if !super::env::shared_eval_budget() {
+        return u64::MAX;
+    }
+    SHARED.with(|s| match s.get() {
+        Some(pool) => MAX_EVAL_STEPS.saturating_sub(pool.steps),
+        None => u64::MAX,
+    })
+}
+
+pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.steps = pool.steps.saturating_add(n);
+            s.set(Some(pool));
+            if pool.steps > MAX_EVAL_STEPS {
+                pool.exhausted = true;
+                s.set(Some(pool));
+                return Err(FeelError(format!(
+                    "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// Whether the shared budget installed by [`with_shared_budget`] is spent,
+/// so a caller that otherwise falls back on an evaluation error can
+/// propagate it instead of suppressing a budget error (#2608).
+pub(crate) fn shared_budget_exhausted() -> bool {
+    SHARED.with(|s| {
+        s.get().is_some_and(|p| {
+            p.exhausted
+                || p.steps > MAX_EVAL_STEPS
+                || p.source > MAX_EVAL_ELEMENTS
+                || p.elements > MAX_EVAL_ELEMENTS
+        })
+    })
+}
+
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);
-    eval_node(node, &mut ctx)
+    let shared = if super::env::shared_eval_budget() {
+        SHARED.with(|s| s.get())
+    } else {
+        None
+    };
+    let Some(pool) = shared else {
+        return eval_node(node, &mut ctx);
+    };
+    // Continue from the steps the shared scope has already spent, and hand
+    // the total back, so the step limit applies to the whole scope (#2608).
+    ctx.budget.steps = pool.steps;
+    ctx.budget.elements = pool.elements;
+    let result = eval_node(node, &mut ctx);
+    let steps = ctx.budget.steps;
+    let elements = ctx.budget.elements;
+    let exhausted = ctx.budget.is_exhausted();
+    SHARED.with(|s| {
+        if let Some(mut cur) = s.get() {
+            cur.steps = cur.steps.max(steps);
+            cur.elements = cur.elements.max(elements);
+            cur.exhausted |= exhausted;
+            s.set(Some(cur));
+        }
+    });
+    // Fail closed: a success that left the shared pool spent (e.g. a nested
+    // probe that suppressed a budget error) must not escape (#2608).
+    if result.is_ok() && shared_budget_exhausted() {
+        return Err(FeelError(
+            "evaluation exceeded its shared resource budget".to_string(),
+        ));
+    }
+    result
 }
 
 /// Evaluates one node under the evaluation [`Budget`]: every visit costs a

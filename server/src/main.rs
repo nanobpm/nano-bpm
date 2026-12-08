@@ -4739,6 +4739,12 @@ pub struct ServerImpl {
     /// `NANOBPMN_SECRET_RESOLUTION_ENABLED` (#2303): references then stay
     /// unresolved in activated jobs.
     secret_store: Option<Arc<dyn secrets::SecretStore>>,
+    /// Wall-clock bound on one local resource-deletion copy proposal
+    /// (#2279 review), including its durability wait. Production derives it
+    /// from [`write_forward_timeout`]; it is a field so tests that run on a
+    /// real fsync-backed log can widen it instead of racing host fsync
+    /// latency under load (#2657).
+    resource_deletion_proposal_limit: std::time::Duration,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -5405,6 +5411,7 @@ impl ServerImpl {
             batch_operations: BatchOperationStore::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
+            resource_deletion_proposal_limit: write_forward_timeout(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -6721,10 +6728,12 @@ impl ReadExporterCfg {
     /// exporter refuses unauthenticated batches, so a missing secret is logged
     /// as an error. A clear-text `http://` endpoint off loopback is warned
     /// about: batches and the secret would cross the network unencrypted.
-    fn transport_secret(endpoint: &str) -> Option<String> {
+    /// `who` names the caller and `endpoint_var` the env var that configured
+    /// `endpoint`, so diagnostics point at the variable the operator set.
+    fn transport_secret(endpoint: &str, who: &str, endpoint_var: &str) -> Option<String> {
         if remote_sink::endpoint_is_insecure(endpoint) {
             tracing::warn!(
-                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
+                "{who}: {endpoint_var} {} is plain http to a non-loopback host; batches and the exporter secret travel unencrypted — use https://",
                 ReadExporterCfg::endpoint_for_log(Some(endpoint))
             );
         }
@@ -6733,13 +6742,13 @@ impl ReadExporterCfg {
             Some(Ok(s)) => Some(s.to_string()),
             Some(Err(e)) => {
                 tracing::error!(
-                    "read-model exporter: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
+                    "{who}: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
                 );
                 None
             }
             None => {
                 tracing::error!(
-                    "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+                    "{who}: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
                 );
                 None
             }
@@ -6750,7 +6759,7 @@ impl ReadExporterCfg {
         match endpoint {
             Some(ep) => std::sync::Arc::new(remote_sink::HttpBatchTransport::new(
                 ep.clone(),
-                Self::transport_secret(ep),
+                Self::transport_secret(ep, "read-model exporter", "NANOBPMN_EXPORTER_ENDPOINT"),
                 Self::transport_capacity(),
                 Self::transport_concurrency(),
             )),
@@ -6862,7 +6871,7 @@ fn build_server(
     // journal off), so the rail never judges one volume and then another.
     observe_disk_pressure(disk_pressure, protected_disk_free());
     spawn_disk_pressure_sampler();
-    let mut archive_dir: Option<std::path::PathBuf> = None;
+    let mut archive_target: Option<ArchiveTarget> = None;
     let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
         RetentionCfg::Fixed(cap) => ShardRetention::Fixed((cap / shard_count).max(1)),
@@ -6874,16 +6883,16 @@ fn build_server(
         }
         RetentionCfg::Archive {
             total_high_bytes,
-            dir,
+            target,
         } => {
             nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
-            archive_dir = Some(dir);
+            archive_target = Some(target);
             ShardRetention::Adaptive {
                 high_bytes: (total_high_bytes / shard_count as u64).max(1),
             }
         }
     };
-    match (&shard_retention, &archive_dir) {
+    match (&shard_retention, &archive_target) {
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
              once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
@@ -6898,7 +6907,7 @@ fn build_server(
             "read-model retention: archive, {} MiB/shard budget ({shard_count} shard(s)), \
              archiving to {} before eviction",
             mib(*high_bytes),
-            dir.display()
+            dir
         ),
         (ShardRetention::Adaptive { high_bytes }, None) => tracing::warn!(
             "read-model retention: drop, {} MiB/shard budget ({shard_count} shard(s)) — \
@@ -6950,7 +6959,7 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_dir.as_deref());
+            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
         spawn_exporter(
@@ -6972,7 +6981,67 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
+    spawn_correlation_orphan_gc(Arc::downgrade(&server.store));
     server
+}
+
+/// Archived instances examined per shard per GC page (#2291).
+const CORRELATION_GC_BATCH: usize = 512;
+
+/// Pages read per shard per GC pass (#2291 review): a pass stops early once
+/// the shard's sweep wraps, and otherwise keeps pace with archive growth of up
+/// to `CORRELATION_GC_BATCH * CORRELATION_GC_MAX_PAGES` instances per interval.
+const CORRELATION_GC_MAX_PAGES: usize = 64;
+
+/// How often the archived-correlation orphan GC runs (#2291):
+/// `NANOBPMN_CORRELATION_GC_INTERVAL_SECS` (default 300 s; `0` disables it).
+fn correlation_gc_interval() -> Option<std::time::Duration> {
+    let secs = std::env::var("NANOBPMN_CORRELATION_GC_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// Spawns the bounded archived-correlation orphan GC (#2291): every interval,
+/// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
+/// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
+/// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
+/// weak reference and exits once the read model is dropped.
+fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
+    let Some(interval) = correlation_gc_interval() else {
+        tracing::info!("archived-correlation orphan GC: disabled");
+        return;
+    };
+    // #2291: every boot path catches the read model up with the journal
+    // before `build_server`, so the GC floor fixed here covers any pre-upgrade
+    // correlation that catch-up archived.
+    if let Some(s) = store.upgrade() {
+        s.establish_correlation_gc_floors();
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nanobpmn-corr-gc".into())
+        .spawn(move || {
+            let mut cursors = Vec::new();
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else { break };
+                let deleted = store.gc_orphaned_archived_correlations(
+                    &mut cursors,
+                    CORRELATION_GC_BATCH,
+                    CORRELATION_GC_MAX_PAGES,
+                );
+                if deleted > 0 {
+                    tracing::info!(
+                        deleted,
+                        "archived-correlation orphan GC removed orphaned history rows (#2291)"
+                    );
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("archived-correlation orphan GC not started: {e}");
+    }
 }
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
@@ -7103,6 +7172,24 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
+                // #2291 review: a runtime snapshot adoption marker disables the
+                // shard's correlation GC BEFORE this batch's (later) events are
+                // projected. Retried like an export: it must not be dropped.
+                if batch.iter().any(|b| b.disable_correlation_gc) {
+                    retry_until_ok(
+                        || store.disable_correlation_gc(),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "disabling the correlation GC after snapshot \
+                                     adoption failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                }
                 // Signal liveness to the idle-purge tick: a batch means at least
                 // one durable command was applied since the last check.
                 activity.fetch_add(1, Ordering::Relaxed);
@@ -7370,8 +7457,9 @@ fn unix_now_ms() -> u64 {
 /// connection to the same shard file and evicts on its own timer; its small
 /// delete transactions interleave with the exporter's inserts at SQLite's
 /// write-lock granularity. Exits when the store is dropped. With an
-/// `archive_dir` (archive-then-prune, #1781) every eviction batch is durably
-/// appended to the shard's [`DirArchive`] before it is deleted; an archive
+/// `archive` target (archive-then-prune, #1781) every eviction batch is durably
+/// appended to the shard's [`DirArchive`], or acknowledged by nano-exporter
+/// (#2271), before it is deleted; an archive
 /// failure rolls the batch back, so the store keeps the history (and, if the
 /// disk keeps filling, disk-pressure degradation takes over).
 #[allow(
@@ -7382,9 +7470,11 @@ fn spawn_adaptive_pruner(
     store: Arc<ReadStore>,
     partition: u64,
     high_bytes: u64,
-    archive_dir: Option<&std::path::Path>,
+    archive_target: Option<&ArchiveTarget>,
 ) {
-    use nano_server_storage::history_archive::{BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive};
+    use nano_server_storage::history_archive::{
+        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive,
+    };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -7393,18 +7483,31 @@ fn spawn_adaptive_pruner(
     const BATCH: usize = 4_096;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
-    let mut archive = match archive_dir {
+    let mut archive = match archive_target {
         None => None,
-        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
-            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms))
-        {
+        Some(target) => match match target {
+            ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+                .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
+            ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
+                endpoint.clone(),
+                ReadExporterCfg::transport_secret(
+                    endpoint,
+                    "history archive",
+                    "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                ),
+                partition,
+                history_archive_timeout(),
+            )
+            .map(|a| a.with_max_body(history_archive_max_body()))
+            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout())),
+        } {
             Ok(a) => Some(a),
             Err(e) => {
                 // Fail closed: no archive, no pruning. Disk-pressure degradation
                 // bounds growth instead.
                 tracing::error!(
                     partition,
-                    dir = %dir.display(),
+                    target = %target,
                     "history archive unavailable ({e}); retention disabled for this shard — \
                      nothing will be deleted"
                 );
@@ -7538,6 +7641,39 @@ fn parse_history_archive_timeout(raw: Option<&str>) -> std::time::Duration {
         nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT,
         |secs| std::time::Duration::from_secs(secs.max(1)),
     )
+}
+
+/// Per-POST byte budget for the nano-exporter archive target
+/// (`NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES`). Must not exceed nano-exporter's
+/// `NANO_EXPORTER_MAX_BODY_BYTES`, or every chunk is answered `413`.
+fn history_archive_max_body() -> usize {
+    parse_history_archive_max_body(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_MAX_BODY_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_history_archive_max_body(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(nano_server_storage::history_archive::DEFAULT_EXPORTER_ARCHIVE_MAX_BODY)
+}
+
+#[cfg(test)]
+mod history_archive_max_body_tests {
+    use nano_server_storage::history_archive::DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
+
+    use super::parse_history_archive_max_body;
+
+    #[test]
+    fn parses_bytes_with_default_for_absent_invalid_or_zero() {
+        let d = DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
+        assert_eq!(parse_history_archive_max_body(None), d);
+        assert_eq!(parse_history_archive_max_body(Some("x")), d);
+        assert_eq!(parse_history_archive_max_body(Some("0")), d);
+        assert_eq!(parse_history_archive_max_body(Some(" 1048576 ")), 1_048_576);
+    }
 }
 
 #[cfg(test)]
@@ -9366,12 +9502,37 @@ enum RetentionCfg {
     /// and counted.
     Drop { total_high_bytes: u64 },
     /// Archive-then-prune (#1781): disk-pressure pruning where every batch is
-    /// durably written to `dir` before it is deleted. The default whenever
-    /// `NANOBPMN_HISTORY_ARCHIVE_DIR` is set.
+    /// durably acknowledged by `target` before it is deleted. The default
+    /// whenever `NANOBPMN_HISTORY_ARCHIVE_DIR` or
+    /// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set.
     Archive {
         total_high_bytes: u64,
-        dir: std::path::PathBuf,
+        target: ArchiveTarget,
     },
+}
+
+/// Where archive-then-prune retention sends evicted history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchiveTarget {
+    /// A local or mounted directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`, #1781).
+    Dir(std::path::PathBuf),
+    /// nano-exporter's `POST /archive` URL
+    /// (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`, #2271): a batch is deleted only
+    /// once nano-exporter acknowledges it.
+    Exporter(String),
+}
+
+impl std::fmt::Display for ArchiveTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArchiveTarget::Dir(d) => write!(f, "{}", d.display()),
+            ArchiveTarget::Exporter(ep) => write!(
+                f,
+                "nano-exporter {}",
+                ReadExporterCfg::endpoint_for_log(Some(ep))
+            ),
+        }
+    }
 }
 
 impl RetentionCfg {
@@ -9413,6 +9574,10 @@ const PRUNE_BATCH_MAX: usize = 16_384;
 /// - `NANOBPMN_HISTORY_ARCHIVE_DIR=<dir>`: a local or mounted directory that
 ///   evicted history is archived to (gzip NDJSON segments + manifest). When set,
 ///   `archive` is the default mode.
+/// - `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT=<url>` (#2271): nano-exporter's
+///   `POST /archive` URL (authenticated with `NANOBPMN_EXPORTER_SECRET`); a
+///   batch is deleted only once nano-exporter acknowledges it. An archive
+///   target like the directory; if both are set the directory wins.
 /// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
 ///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
 ///   an archive directory it resolves to `off` (nothing is deleted).
@@ -9434,6 +9599,10 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
             .ok()
             .as_deref()
             .map(str::trim),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref()
+            .map(str::trim),
         high_bytes,
     )
 }
@@ -9444,15 +9613,18 @@ fn resolve_retention(
     retention: Option<&str>,
     max_instances: usize,
     archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    let archive = archive_dir
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from);
-    let archive_cfg = |dir: std::path::PathBuf| RetentionCfg::Archive {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    let archive = non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
-        dir,
+        target,
     };
     match retention.map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("none") | Some("disabled") | Some("0") => RetentionCfg::Off,
@@ -9464,7 +9636,7 @@ fn resolve_retention(
         // Unset (or unrecognised): archive when a target exists, then the
         // explicit legacy fixed cap, else off — never a silent drop.
         _ => match (archive, max_instances) {
-            (Some(dir), _) => archive_cfg(dir),
+            (Some(target), _) => archive_cfg(target),
             (None, 0) => RetentionCfg::Off,
             (None, cap) => RetentionCfg::Fixed(cap),
         },
@@ -9475,23 +9647,26 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{RetentionCfg, resolve_retention};
+    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
 
     const BUDGET: u64 = 4096;
 
     fn archive(dir: &str) -> RetentionCfg {
         RetentionCfg::Archive {
             total_high_bytes: BUDGET,
-            dir: PathBuf::from(dir),
+            target: ArchiveTarget::Dir(PathBuf::from(dir)),
         }
     }
 
     #[test]
     fn unset_without_archive_target_never_deletes() {
         // #1781: the old default (adaptive) silently deleted history.
-        assert_eq!(resolve_retention(None, 0, None, BUDGET), RetentionCfg::Off);
         assert_eq!(
-            resolve_retention(None, 0, Some("  "), BUDGET),
+            resolve_retention(None, 0, None, None, BUDGET),
+            RetentionCfg::Off
+        );
+        assert_eq!(
+            resolve_retention(None, 0, Some("  "), None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -9499,12 +9674,12 @@ mod retention_policy_tests {
     #[test]
     fn unset_with_archive_target_defaults_to_archive() {
         assert_eq!(
-            resolve_retention(None, 0, Some("/nas/history"), BUDGET),
+            resolve_retention(None, 0, Some("/nas/history"), None, BUDGET),
             archive("/nas/history")
         );
         // The archive target wins over a legacy drop cap when the mode is unset.
         assert_eq!(
-            resolve_retention(None, 500, Some("/nas/history"), BUDGET),
+            resolve_retention(None, 500, Some("/nas/history"), None, BUDGET),
             archive("/nas/history")
         );
     }
@@ -9512,11 +9687,42 @@ mod retention_policy_tests {
     #[test]
     fn archive_without_target_resolves_to_off_not_drop() {
         assert_eq!(
-            resolve_retention(Some("archive"), 0, None, BUDGET),
+            resolve_retention(Some("archive"), 0, None, None, BUDGET),
             RetentionCfg::Off
         );
         assert_eq!(
-            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), BUDGET),
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), None, BUDGET),
+            archive("/a")
+        );
+    }
+
+    fn exporter(ep: &str) -> RetentionCfg {
+        RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            target: ArchiveTarget::Exporter(ep.to_string()),
+        }
+    }
+
+    #[test]
+    fn exporter_endpoint_is_an_archive_target() {
+        // #2271: nano-exporter as the archive target.
+        let ep = "https://exporter:9700/archive";
+        assert_eq!(
+            resolve_retention(None, 0, None, Some(ep), BUDGET),
+            exporter(ep)
+        );
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, Some(ep), BUDGET),
+            exporter(ep)
+        );
+        // Blank endpoint is no target: never a silent drop.
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, Some("  "), BUDGET),
+            RetentionCfg::Off
+        );
+        // Both set: the directory wins.
+        assert_eq!(
+            resolve_retention(None, 0, Some("/a"), Some(ep), BUDGET),
             archive("/a")
         );
     }
@@ -9525,7 +9731,7 @@ mod retention_policy_tests {
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
             assert_eq!(
-                resolve_retention(Some(v), 500, Some("/a"), BUDGET),
+                resolve_retention(Some(v), 500, Some("/a"), None, BUDGET),
                 RetentionCfg::Off
             );
         }
@@ -9535,7 +9741,7 @@ mod retention_policy_tests {
     fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
         for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, Some("/a"), BUDGET),
+                resolve_retention(Some(v), 0, Some("/a"), None, BUDGET),
                 RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
@@ -9546,7 +9752,7 @@ mod retention_policy_tests {
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
         assert_eq!(
-            resolve_retention(None, 500, None, BUDGET),
+            resolve_retention(None, 500, None, None, BUDGET),
             RetentionCfg::Fixed(500)
         );
     }
@@ -9554,7 +9760,7 @@ mod retention_policy_tests {
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, None, BUDGET),
+            resolve_retention(Some("bogus"), 0, None, None, BUDGET),
             RetentionCfg::Off
         );
     }
@@ -22831,7 +23037,7 @@ impl ServerImpl {
             }
             Ok(evs)
         };
-        bounded_deletion_copy(0, write_forward_timeout(), apply).await
+        bounded_deletion_copy(0, self.resource_deletion_proposal_limit, apply).await
     }
 
     /// Installs the cross-partition start fence of deletion `attempt`
@@ -23565,7 +23771,7 @@ impl ServerImpl {
         // local proposal identically (#2279 review), so a partition that lost
         // quorum yields a retryable 503 — the fence is then released and the
         // deletion fails — instead of parking the request indefinitely.
-        bounded_deletion_copy(p, write_forward_timeout(), attempt).await
+        bounded_deletion_copy(p, self.resource_deletion_proposal_limit, attempt).await
     }
 
     async fn apply_resource_deletion_copy_peer(
@@ -29949,6 +30155,9 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
+        // #2277: while the start-admission shed is active, held start timers
+        // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
+        let start_timers_held = part.start_admission_shed_active().await;
         let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
@@ -29964,7 +30173,7 @@ impl ServerImpl {
                 // invisible in `state.timers`, and `TriggerTimers` is the only
                 // path that rehydrates it — gating on hot timers alone never
                 // proposes the command, so those timers never fire.
-                let timers_due = journal.has_due_timers(now);
+                let timers_due = journal.timer_tick_due(now, start_timers_held);
                 // Only `Activated` jobs hold a lease deadline, and `ExpireJobs`
                 // reclaims exactly that set (it iterates `activated_jobs`). Gate on
                 // the same index rather than scanning every job: this pre-check runs
@@ -36370,7 +36579,8 @@ fn observe_disk_pressure(
             reserve_mib = pressure.reserve() / 1024 / 1024,
             "DISK PRESSURE: free disk below the history reserve — rejecting new process \
              instances (in-flight work continues). Add disk, configure \
-             NANOBPMN_HISTORY_ARCHIVE_DIR, or opt in to NANOBPMN_HISTORY_RETENTION=drop"
+             NANOBPMN_HISTORY_ARCHIVE_DIR or NANOBPMN_HISTORY_ARCHIVE_ENDPOINT, or opt in to \
+             NANOBPMN_HISTORY_RETENTION=drop"
         ),
         Some(false) => tracing::info!(
             free_mib = pressure.free() / 1024 / 1024,
@@ -38335,6 +38545,16 @@ async fn main() {
     nano_server_net::cluster_tls::spawn_rotation();
     #[cfg(feature = "console")]
     if obs_config.is_standalone_console() {
+        // The standalone console serves plaintext only; refuse native TLS
+        // rather than silently leave the public console on http (#2627).
+        if security_config.public_tls.is_some() {
+            eprintln!(
+                "native TLS (NANOBPMN_TLS_CERT/KEY or [server.tls]) is not supported in \
+                 standalone-console mode (NANOBPMN_CONSOLE_STANDALONE); terminate TLS at a \
+                 reverse proxy or unset the TLS settings"
+            );
+            std::process::exit(2);
+        }
         // A security config file applies here too: build (and validate) the
         // configured gate before branching, or its providers would be
         // silently bypassed. Env-only keeps the console's own remote auth.
@@ -39247,6 +39467,16 @@ async fn main() {
             (None, None)
         }
     };
+    // Native public TLS and auto-mode cluster mTLS on the same public port
+    // would both take over TLS with different certs/auth: refuse (#2627).
+    if nano_server_net::public_tls::listener_plan(
+        security_config.public_tls.is_some(),
+        sniffed_cluster_router.is_some(),
+    ) == nano_server_net::public_tls::ListenerPlan::Conflict
+    {
+        eprintln!("{}", nano_server_net::public_tls::CONFLICT_MESSAGE);
+        std::process::exit(2);
+    }
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
@@ -40524,8 +40754,15 @@ async fn main() {
     #[cfg(feature = "console")]
     nano_server_console::workers::set_gateway_port(local_port);
 
+    let public_tls = security_config.public_tls.clone();
+    let scheme = if public_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     tracing::info!(
-        "NanoBPM gateway REST stub server listening on http://{addr}{}",
+        tls = public_tls.is_some(),
+        "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
         nanobpm_gateway_rest::BASE_PATH
     );
 
@@ -40535,6 +40772,8 @@ async fn main() {
     // self-contained distribution.
     #[cfg(feature = "console")]
     {
+        // Always http: loopback plaintext is served on the TLS listener and
+        // the loopback companion is plaintext, so this link works either way.
         let base = format!("http://127.0.0.1:{local_port}");
         println!("\nNano BPM is up:");
         println!("  Landing page   {base}/");
@@ -40680,6 +40919,38 @@ async fn main() {
         if let Err(e) = tls_side.await {
             tracing::error!("cluster TLS listener task on {addr} failed: {e}");
         }
+        await_companion(companion_task).await;
+        return;
+    }
+    if let Some(tls) = public_tls {
+        // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
+        // on this one port. Loopback clients that dial plaintext (in-process
+        // workers, trigger drivers, console proxies) are still served. The
+        // sniffed cluster-mTLS case was refused at startup.
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
+        )]
+        let tls_listener =
+            nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
+                .expect("public TLS listener");
+        // Marker so served documents advertise https to remote clients.
+        // Added after the companion cloned `app`: it stays plaintext-only.
+        let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        #[allow(
+            clippy::expect_used,
+            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
+        )]
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await
+        .expect("server error");
         await_companion(companion_task).await;
         return;
     }
@@ -80009,6 +80280,23 @@ mod resource_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Deadline for local resource-deletion proposals in tests on a real
+    /// fsync-backed log (#2657): generous enough that suite load cannot trip
+    /// it, still finite so a genuine hang fails rather than parks.
+    const TEST_DURABLE_PROPOSAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// #2657: production keeps the fast-forward deadline for local deletion
+    /// proposals; only tests widen it through the field.
+    #[test]
+    fn resource_deletion_proposal_limit_defaults_to_write_forward_timeout() {
+        let server = ServerImpl::default();
+        assert_eq!(
+            server.resource_deletion_proposal_limit,
+            write_forward_timeout()
+        );
+        assert!(TEST_DURABLE_PROPOSAL_LIMIT > write_forward_timeout());
+    }
+
     /// #1954 review: the request's `operationReference` is stamped on the
     /// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
     /// request produces carries it). Disk-backed: asserts the persisted
@@ -80042,7 +80330,11 @@ mod resource_deletion_tests {
                 Journal::from_engine_shared(p, engine, true, &writer)
             })
             .collect();
-        let server = build_server_in_memory(journals, topology);
+        let mut server = build_server_in_memory(journals, topology);
+        // #2657: this log fsyncs for real, so the production 2.5s proposal
+        // deadline is a race against host fsync latency under suite load.
+        // The test asserts the journaled reference, not the deadline.
+        server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
         deploy(&server, model("refd", false, "e")).await;
         let def = definition_key(&server, "refd", 1).await;
 

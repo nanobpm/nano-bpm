@@ -14,9 +14,13 @@
 //!
 //! The projection contract (idempotent, never-drop-a-batch, per-shard order) is
 //! documented on [`ProjectionSink`]; both sinks uphold it. Remote **delivery**
-//! is currently best-effort with respect to durability: the watermark advances
-//! once a batch is enqueued for the transport, not once the remote target has
-//! acknowledged it. Ack-gated advancement is a later milestone (#133).
+//! is **ack-gated** for [`RemoteSink`] (#2271): the compaction watermark
+//! advances only once the transport reports the batch acknowledged by the
+//! remote target (see [`AckTracker`]), and only through the contiguous prefix of
+//! acknowledged batches, so the journal never compacts past a batch the
+//! exporter has not durably accepted, except one it permanently rejected (a
+//! non-retryable 4xx), which is counted as dropped and resolved. [`TeeSink`] keeps its local sink as the
+//! watermark owner, so its remote mirror is not ack-gated.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -131,8 +135,9 @@ fn max_body_bytes() -> usize {
 /// event larger than `budget` is emitted alone (it cannot be split further — the
 /// exporter body limit must accommodate the largest single event). The
 /// concatenation of the chunks' element sequences equals the input order, so
-/// per-shard delivery order is preserved.
-fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<u8>>> {
+/// per-shard delivery order is preserved. Each chunk is paired with the number
+/// of events it carries (the unit the ack-gated watermark advances by).
+fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec<u8>, usize)>> {
     let mut chunks = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut count = 0usize;
@@ -146,7 +151,7 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<
         // an oversized single event still goes out on its own.
         if count > 0 && cur.len() + add + 1 > budget {
             cur.push(b']');
-            chunks.push(std::mem::take(&mut cur));
+            chunks.push((std::mem::take(&mut cur), count));
             count = 0;
         }
         cur.push(if count == 0 { b'[' } else { b',' });
@@ -155,7 +160,7 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<Vec<
     }
     if count > 0 {
         cur.push(b']');
-        chunks.push(cur);
+        chunks.push((cur, count));
     }
     Ok(chunks)
 }
@@ -220,14 +225,137 @@ impl InflightIndex {
     }
 }
 
+/// Ack-gated advancement of a shard's compaction watermark (#2271).
+///
+/// Every batch handed to a [`BatchTransport`] is issued a sequence number and
+/// its event count. Acknowledgements may arrive out of order (pipelined
+/// delivery), but the watermark only ever advances through the *contiguous*
+/// prefix of acknowledged batches: batch `n` is committed only once every batch
+/// before it is acknowledged too. A batch whose [`Ack`] is dropped without
+/// being acknowledged (transport shut down) therefore holds the watermark back
+/// forever, which is the fail-safe direction: compaction stalls, nothing is
+/// lost.
+pub struct AckTracker {
+    state: Mutex<AckState>,
+    commit: Box<dyn Fn(usize) -> anyhow::Result<()> + Send + Sync>,
+}
+
+#[derive(Default)]
+struct AckState {
+    /// Next sequence number to issue.
+    next: u64,
+    /// Lowest sequence number not yet acknowledged.
+    floor: u64,
+    /// Acknowledged batches above `floor` (out-of-order acks), coalesced into
+    /// disjoint, non-adjacent ranges keyed by start: `start -> (end_exclusive,
+    /// events)`. Coalescing bounds the map by the number of *gaps* (batches
+    /// still unacknowledged), not by the number of acks behind a stalled batch.
+    early: std::collections::BTreeMap<u64, (u64, usize)>,
+    /// Events acknowledged contiguously but not yet committed (a commit failed).
+    uncommitted: usize,
+}
+
+impl AckTracker {
+    /// A tracker that commits contiguous acknowledged event counts through
+    /// `commit` (e.g. [`ReadStore::advance_exported`]).
+    pub fn new(commit: impl Fn(usize) -> anyhow::Result<()> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AckState::default()),
+            commit: Box::new(commit),
+        })
+    }
+
+    /// Issues the ack handle for the next batch, carrying `events` events.
+    pub fn issue(self: &Arc<Self>, events: usize) -> Ack {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = st.next;
+        st.next = st.next.saturating_add(1);
+        Ack {
+            inner: Some((self.clone(), seq, events)),
+        }
+    }
+
+    /// Batches issued but not yet committed to the watermark.
+    pub fn outstanding(&self) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.next.saturating_sub(st.floor)
+    }
+
+    fn acknowledge(&self, seq: u64, events: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if seq >= st.floor {
+            let mut start = seq;
+            let mut end = seq.saturating_add(1);
+            let mut n = events;
+            // Merge with the range ending exactly at `seq`.
+            let prev = st
+                .early
+                .range(..seq)
+                .next_back()
+                .map(|(s, (e, c))| (*s, *e, *c));
+            if let Some((ps, _, pc)) = prev.filter(|(_, pe, _)| *pe == seq) {
+                st.early.remove(&ps);
+                start = ps;
+                n = n.saturating_add(pc);
+            }
+            // Merge with the range starting right after `seq`.
+            if let Some((ne, nc)) = st.early.remove(&end) {
+                end = ne;
+                n = n.saturating_add(nc);
+            }
+            st.early.insert(start, (end, n));
+        }
+        let floor = st.floor;
+        if let Some((end, n)) = st.early.remove(&floor) {
+            st.uncommitted = st.uncommitted.saturating_add(n);
+            st.floor = end;
+        }
+        if st.uncommitted == 0 {
+            return;
+        }
+        // Committed under the lock so concurrent acks never reorder commits.
+        match (self.commit)(st.uncommitted) {
+            Ok(()) => st.uncommitted = 0,
+            // Kept and retried on the next ack; the watermark only lags.
+            Err(e) => tracing::warn!("remote exporter: watermark advance failed (will retry): {e}"),
+        }
+    }
+}
+
+/// Acknowledgement handle for one transported batch. Call [`Ack::ack`] once
+/// the remote target has durably accepted the batch. Dropping it unacked keeps
+/// the watermark from passing the batch.
+#[must_use = "an unacknowledged batch holds the compaction watermark back"]
+pub struct Ack {
+    inner: Option<(Arc<AckTracker>, u64, usize)>,
+}
+
+impl Ack {
+    /// An ack that gates nothing (a transport mirror whose watermark is owned
+    /// elsewhere, e.g. [`TeeSink`]).
+    pub fn detached() -> Self {
+        Self { inner: None }
+    }
+
+    /// Reports the batch acknowledged by the remote target.
+    pub fn ack(mut self) {
+        if let Some((tracker, seq, events)) = self.inner.take() {
+            tracker.acknowledge(seq, events);
+        }
+    }
+}
+
 /// Ships a serialized, log-ordered event batch for one shard to a central
 /// exporter. Implementations MUST preserve per-shard ordering and MUST apply
 /// backpressure (block or bounded-buffer) rather than silently dropping — the
 /// record stream must not lose a batch. `partition` is the shard's global
 /// partition id (the ordering/routing key downstream).
 pub trait BatchTransport: Send + Sync {
-    /// Enqueue one shard batch (already serialized) for delivery.
-    fn send(&self, partition: u64, payload: Vec<u8>);
+    /// Enqueue one shard batch (already serialized) for delivery. The
+    /// transport MUST call [`Ack::ack`] only once the remote target has
+    /// acknowledged the batch (or it was resolved as a counted permanent drop),
+    /// never on enqueue.
+    fn send(&self, partition: u64, payload: Vec<u8>, ack: Ack);
 
     /// Best-effort count of batches still buffered, for metrics/backpressure.
     /// Consumed by the remote-exporter metrics wiring (M3, issue #133).
@@ -239,16 +367,18 @@ pub trait BatchTransport: Send + Sync {
 
 /// A transport that discards batches — used when remote export is selected but
 /// no endpoint is configured (or in tests). Counts drops so misconfiguration is
-/// visible rather than silent.
+/// visible rather than silent. It acknowledges every batch (discarding is its
+/// explicit, logged contract), so the watermark does not wedge compaction.
 #[derive(Default)]
 pub struct NullTransport {
     dropped: std::sync::atomic::AtomicU64,
 }
 
 impl BatchTransport for NullTransport {
-    fn send(&self, _partition: u64, _payload: Vec<u8>) {
+    fn send(&self, _partition: u64, _payload: Vec<u8>, ack: Ack) {
         self.dropped
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ack.ack();
     }
 }
 
@@ -263,6 +393,7 @@ impl NullTransport {
 struct HttpBatch {
     partition: u64,
     payload: Vec<u8>,
+    ack: Ack,
 }
 
 /// Ships shard batches to a central exporter over HTTP `POST {endpoint}`.
@@ -284,9 +415,9 @@ struct HttpBatch {
 /// **Ordering.** With `concurrency > 1`, batches for this shard may be delivered
 /// out of order (and a retried batch may land after a later one). That is safe
 /// for the reference append-only target: each event is an independent document,
-/// and remote delivery is already best-effort — the journal-compaction watermark
-/// advances on *enqueue*, not on remote ack (ack-gated ordering is a later
-/// milestone, #133). `concurrency = 1` restores strictly-ordered, one-at-a-time
+/// and the journal-compaction watermark advances on remote *ack*, only through
+/// the contiguous acknowledged prefix ([`AckTracker`], #2271), so out-of-order
+/// delivery never lets compaction pass an unacknowledged batch. `concurrency = 1` restores strictly-ordered, one-at-a-time
 /// delivery for a future order-sensitive target. Failed POSTs (5xx / network)
 /// are retried with a capped backoff; a permanent 4xx (except 401/403, which are retried) is dropped (counted) so a
 /// poison batch cannot head-of-line-block the pipeline.
@@ -356,6 +487,12 @@ impl HttpBatchTransport {
                         let depth_task = depth_bg.clone();
                         tokio::spawn(async move {
                             deliver_batch(&client, &endpoint, secret.as_deref(), &batch).await;
+                            // The ack commits the watermark (a synchronous
+                            // SQLite write): run it on the blocking pool so it
+                            // never stalls this current-thread runtime's other
+                            // deliveries and retry timers.
+                            let ack = batch.ack;
+                            let _ = tokio::task::spawn_blocking(move || ack.ack()).await;
                             depth_task.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             drop(permit);
                         });
@@ -402,9 +539,9 @@ async fn deliver_batch(
                 // PERMANENT for this exact body: retrying the identical bytes can
                 // never succeed and would hold a delivery slot forever, throttling
                 // the pipeline (and, at concurrency 1, freezing it — the M2
-                // wedge). Drop it (loud), count it, and move on — remote delivery
-                // is best-effort (the compaction watermark already advanced on
-                // enqueue), so a poison batch must not wedge the node.
+                // wedge). Drop it (loud), count it, and resolve it as acked so
+                // the watermark (and journal compaction) is not wedged forever
+                // behind a body no retry can ever deliver.
                 tracing::error!(
                     "remote exporter: partition {} POST -> {} (permanent; dropping {}-byte batch)",
                     batch.partition,
@@ -431,7 +568,7 @@ async fn deliver_batch(
 
 /// The exporter HTTP client: redirects disabled so the batch and the
 /// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
-fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
+pub(crate) fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
     nano_tls::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -444,7 +581,7 @@ fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
 }
 
 impl BatchTransport for HttpBatchTransport {
-    fn send(&self, partition: u64, payload: Vec<u8>) {
+    fn send(&self, partition: u64, payload: Vec<u8>, ack: Ack) {
         self.depth
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Called from the exporter's plain OS thread (never inside a tokio
@@ -452,10 +589,15 @@ impl BatchTransport for HttpBatchTransport {
         // channel is full, which is the intended backpressure.
         if self
             .tx
-            .blocking_send(HttpBatch { partition, payload })
+            .blocking_send(HttpBatch {
+                partition,
+                payload,
+                ack,
+            })
             .is_err()
         {
-            // Receiver gone (shutdown): undo the depth bump.
+            // Receiver gone (shutdown): undo the depth bump. The ack is dropped
+            // unacknowledged, so the watermark never passes this batch.
             self.depth
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -467,8 +609,9 @@ impl BatchTransport for HttpBatchTransport {
 }
 
 /// Remote-only projection sink: derive the engine-facing outcome locally from
-/// the in-flight index, hand the batch to the transport, and advance only the
-/// local shard's compaction watermark. See the module docs.
+/// the in-flight index, hand the batch to the transport, and advance the local
+/// shard's compaction watermark once the remote target acknowledges it
+/// (ack-gated, #2271). See the module docs.
 pub struct RemoteSink {
     partition: u64,
     index: InflightIndex,
@@ -477,6 +620,8 @@ pub struct RemoteSink {
     /// offloaded to the remote target — so its per-batch disk cost is a single
     /// integer `UPDATE`.
     watermark: Arc<ReadStore>,
+    /// Advances `watermark` through the contiguous acknowledged prefix.
+    acks: Arc<AckTracker>,
     transport: Arc<dyn BatchTransport>,
 }
 
@@ -486,10 +631,13 @@ impl RemoteSink {
         watermark: Arc<ReadStore>,
         transport: Arc<dyn BatchTransport>,
     ) -> Self {
+        let store = watermark.clone();
+        let acks = AckTracker::new(move |n| Ok(store.advance_exported(n)?));
         Self {
             partition,
             index: InflightIndex::new(),
             watermark,
+            acks,
             transport,
         }
     }
@@ -499,6 +647,16 @@ impl RemoteSink {
     #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.index.active_count()
+    }
+
+    /// Batches shipped but not yet acknowledged into the watermark.
+    pub fn unacked_batches(&self) -> u64 {
+        self.acks.outstanding()
+    }
+
+    /// The shard store keeping the compaction watermark.
+    pub fn watermark_store(&self) -> &Arc<ReadStore> {
+        &self.watermark
     }
 }
 
@@ -511,13 +669,14 @@ impl ProjectionSink for RemoteSink {
         // Serialize as one or more JSON arrays, each under the body budget, so a
         // large drained batch is split across several POSTs instead of being
         // rejected `413 Payload Too Large`. Order is preserved across chunks.
-        for chunk in serialize_chunks(events, max_body_bytes())? {
-            self.transport.send(self.partition, chunk);
+        // Each chunk's ack advances the compaction watermark by its event count
+        // once the remote target acknowledged it (never on enqueue), so the
+        // journal cannot compact past an undelivered batch. Cheap integer write
+        // — the payload never touches this shard.
+        for (chunk, n) in serialize_chunks(events, max_body_bytes())? {
+            self.transport
+                .send(self.partition, chunk, self.acks.issue(n));
         }
-        // Advance the compaction watermark by the batch's event count so the
-        // journal can still compact past a handed-off prefix. Cheap integer
-        // write — the payload never touches this shard.
-        self.watermark.advance_exported(events.len())?;
         Ok(outcome)
     }
 
@@ -561,8 +720,8 @@ impl ProjectionSink for TeeSink {
         let outcome = self.local.export(events)?;
         match serialize_chunks(events, max_body_bytes()) {
             Ok(chunks) => {
-                for chunk in chunks {
-                    self.transport.send(self.partition, chunk);
+                for (chunk, _) in chunks {
+                    self.transport.send(self.partition, chunk, Ack::detached());
                 }
             }
             Err(e) => {
@@ -581,6 +740,10 @@ impl ProjectionSink for TeeSink {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
         self.local.prune_terminal(max_keep, max_delete)
+    }
+
+    fn disable_correlation_gc(&self) -> anyhow::Result<()> {
+        self.local.disable_correlation_gc()
     }
 }
 
@@ -756,6 +919,162 @@ mod tests {
         assert_eq!(transport.dropped(), 1);
     }
 
+    /// A transport that holds every batch's ack until the test releases it.
+    #[derive(Default)]
+    struct HoldingTransport {
+        held: Mutex<Vec<Ack>>,
+    }
+
+    impl BatchTransport for HoldingTransport {
+        fn send(&self, _partition: u64, _payload: Vec<u8>, ack: Ack) {
+            self.held.lock().unwrap().push(ack);
+        }
+    }
+
+    #[test]
+    fn remote_sink_watermark_waits_for_remote_ack() {
+        // #2271: the watermark advanced on enqueue, so a crash could compact the
+        // journal past a batch the exporter never accepted.
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let transport = Arc::new(HoldingTransport::default());
+        let sink = RemoteSink::new(0, store.clone(), transport.clone());
+        let start = store.exported_position();
+        let a = [created(1), created(2)];
+        let b = [completed(1)];
+        sink.export(&a.iter().collect::<Vec<_>>()).unwrap();
+        sink.export(&b.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.exported_position(), start, "nothing acked yet");
+        assert_eq!(sink.unacked_batches(), 2);
+        let mut held = std::mem::take(&mut *transport.held.lock().unwrap());
+        let second = held.pop().unwrap();
+        let first = held.pop().unwrap();
+        // Out-of-order ack: the later batch alone must not move the watermark.
+        second.ack();
+        assert_eq!(store.exported_position(), start);
+        first.ack();
+        assert_eq!(store.exported_position(), start + 3);
+        assert_eq!(sink.unacked_batches(), 0);
+    }
+
+    #[test]
+    fn acks_behind_a_stalled_batch_coalesce_into_bounded_state() {
+        let committed = Arc::new(Mutex::new(0usize));
+        let c = committed.clone();
+        let tracker = AckTracker::new(move |n| {
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        let stalled = tracker.issue(1);
+        // Ack later batches in a scrambled order behind the stalled one.
+        let mut later: Vec<Ack> = (0..1000).map(|_| tracker.issue(2)).collect();
+        let mut odd = Vec::new();
+        let mut i = 0;
+        while let Some(a) = later.pop() {
+            if i % 2 == 0 {
+                a.ack();
+            } else {
+                odd.push(a);
+            }
+            i += 1;
+        }
+        for a in odd {
+            a.ack();
+        }
+        assert_eq!(tracker.state.lock().unwrap().early.len(), 1);
+        assert_eq!(*committed.lock().unwrap(), 0);
+        stalled.ack();
+        assert_eq!(*committed.lock().unwrap(), 2001);
+        assert_eq!(tracker.outstanding(), 0);
+        assert!(tracker.state.lock().unwrap().early.is_empty());
+    }
+
+    #[test]
+    fn dropped_ack_holds_the_watermark_forever() {
+        let committed = Arc::new(Mutex::new(0usize));
+        let c = committed.clone();
+        let tracker = AckTracker::new(move |n| {
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        let lost = tracker.issue(5);
+        let later = tracker.issue(7);
+        drop(lost);
+        later.ack();
+        assert_eq!(*committed.lock().unwrap(), 0);
+        assert_eq!(tracker.outstanding(), 2);
+    }
+
+    #[test]
+    fn failed_commit_is_retried_on_the_next_ack() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let committed = Arc::new(Mutex::new(0usize));
+        let (f, c) = (fail.clone(), committed.clone());
+        let tracker = AckTracker::new(move |n| {
+            if f.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected");
+            }
+            *c.lock().unwrap() += n;
+            Ok(())
+        });
+        tracker.issue(2).ack();
+        assert_eq!(*committed.lock().unwrap(), 0);
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracker.issue(3).ack();
+        assert_eq!(*committed.lock().unwrap(), 5);
+    }
+
+    #[test]
+    fn http_transport_acks_only_after_a_2xx() {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = spawn_status_then_ok(
+            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let committed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_at_commit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (c, h, seen) = (committed.clone(), hits.clone(), hits_at_commit.clone());
+        let tracker = AckTracker::new(move |n| {
+            seen.store(h.load(Ordering::SeqCst), Ordering::SeqCst);
+            c.fetch_add(n, Ordering::SeqCst);
+            Ok(())
+        });
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(1, b"[]".to_vec(), tracker.issue(4));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while committed.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(committed.load(Ordering::SeqCst), 4);
+        // The first POST was refused (503): acking before the retry succeeded
+        // would be the enqueue-time advance this guards against.
+        assert!(
+            hits_at_commit.load(Ordering::SeqCst) >= 2,
+            "acked only after the retried POST succeeded"
+        );
+    }
+
+    /// The watermark commit is a synchronous SQLite write; run on the sender's
+    /// current-thread runtime it would stall every other in-flight delivery and
+    /// retry timer, so it must run off that thread.
+    #[test]
+    fn http_transport_commits_off_the_sender_runtime_thread() {
+        let (addr, _hits) = spawn_status_then_ok(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let tx = std::sync::Mutex::new(tx);
+        let tracker = AckTracker::new(move |_| {
+            let name = std::thread::current().name().map(str::to_owned);
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(name);
+            Ok(())
+        });
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(1, b"[]".to_vec(), tracker.issue(1));
+        let name = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("commit ran");
+        assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
+    }
+
     #[test]
     fn tee_returns_local_outcome_and_mirrors() {
         let local = Arc::new(ReadStore::open(None).unwrap());
@@ -782,7 +1101,7 @@ mod tests {
         let chunks = serialize_chunks(&refs, 4 * 1024 * 1024).unwrap();
         assert_eq!(chunks.len(), 1);
         // Round-trips as a JSON array of exactly the input events, in order.
-        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0]).unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0].0).unwrap();
         assert_eq!(parsed.len(), 3);
     }
 
@@ -798,9 +1117,10 @@ mod tests {
         let chunks = serialize_chunks(&refs, budget).unwrap();
         assert!(chunks.len() > 1, "expected the batch to split");
         let mut total = 0usize;
-        for chunk in &chunks {
+        for (chunk, n) in &chunks {
             let parsed: Vec<serde_json::Value> = serde_json::from_slice(chunk).unwrap();
             assert!(!parsed.is_empty());
+            assert_eq!(*n, parsed.len(), "chunk event count matches its payload");
             total += parsed.len();
             // A multi-element chunk must respect the budget.
             if parsed.len() > 1 {
@@ -825,7 +1145,7 @@ mod tests {
         let refs: Vec<&Event> = evs.iter().collect();
         let chunks = serialize_chunks(&refs, 1).unwrap();
         assert_eq!(chunks.len(), 1);
-        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0]).unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0].0).unwrap();
         assert_eq!(parsed.len(), 1);
     }
 
@@ -890,7 +1210,7 @@ mod tests {
         let endpoint = format!("http://{addr}/ingest");
         let transport = HttpBatchTransport::new(endpoint, None, 64, 4);
         for i in 0..8u64 {
-            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
+            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes(), Ack::detached());
         }
         // Serial (concurrency 1) would take ~8*150ms=1.2s; concurrency 4 ~300ms.
         // Poll for full delivery AND drain with generous slack for CI scheduling.
@@ -922,7 +1242,7 @@ mod tests {
         let endpoint = format!("http://{addr}/ingest");
         let transport = HttpBatchTransport::new(endpoint, None, 64, 1);
         for i in 0..5u64 {
-            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
+            transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes(), Ack::detached());
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while delivered.load(Ordering::SeqCst) < 5 && std::time::Instant::now() < deadline {
@@ -1002,7 +1322,7 @@ mod tests {
             4,
             1,
         );
-        transport.send(7, b"[]".to_vec());
+        transport.send(7, b"[]".to_vec(), Ack::detached());
         let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(
             req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
@@ -1094,7 +1414,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, hits) = spawn_status_then_ok(first);
         let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
-        transport.send(3, b"[]".to_vec());
+        transport.send(3, b"[]".to_vec(), Ack::detached());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (hits.load(Ordering::SeqCst) < 2 || transport.queued() != 0)
             && std::time::Instant::now() < deadline

@@ -1,0 +1,70 @@
+// Every demo scenario must run to completion on the real wasm engine (#2689).
+//
+// The page drives each scenario with scripted agents, people and webhooks; the
+// engine underneath is real. A scenario whose script no longer matches its BPMN
+// (a renamed step, a signal nobody publishes, an answer for the wrong user task)
+// would stall silently in the browser, and nothing else catches that: the
+// snippet drift guard (website/demo-flows.test.mjs) only checks that the BPMN
+// matches the snippet. This runs each scenario headless, through the same
+// `drive()` the page calls, and fails if any does not complete.
+//
+//   npm test   (in website/demo, after npm ci)
+//
+// scenarios.ts imports BPMN with Vite's `?raw`, so it is loaded through Vite's
+// SSR module loader rather than plain Node.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { createBojtosSession, dispatchRound } from "@nanobpm/bojtos-kit";
+import { createServer } from "vite";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+// The lean engine the page loads (the package's "." entry is lean/nanobpmn_engine.js).
+const wasm = readFileSync(join(dirname(require.resolve("@nanobpm/engine-wasm")), "nanobpmn_engine_bg.wasm"));
+
+const vite = await createServer({ root: here, logLevel: "silent", server: { middlewareMode: true }, appType: "custom" });
+const { SCENARIOS } = await vite.ssrLoadModule("/src/scenarios.ts");
+
+test.after(() => vite.close());
+
+/** The subset of the React `BojtosControls` the scenario drivers use, over a headless session. */
+function controls(session) {
+  return {
+    createInstance: (id, vars) => session.createInstance(id, vars),
+    stepWorkers: async (workers) => dispatchRound(session, workers),
+    completeUserTask: (key, vars) => session.completeUserTask(key, vars),
+    correlateMessage: (name, key, vars) => session.correlateMessage(name, key, vars),
+  };
+}
+
+test("there is at least one scenario", () => {
+  assert.ok(SCENARIOS.length > 0);
+});
+
+for (const scenario of SCENARIOS) {
+  test(`scenario "${scenario.id}" runs to completion on the wasm engine`, async () => {
+    const session = await createBojtosSession({ wasm });
+    const [processId] = session.deploy(scenario.bpmn).processIds;
+    assert.ok(processId, `${scenario.id}: deployed no process`);
+    const logs = [];
+    await scenario.drive({
+      bojtos: controls(session),
+      processId,
+      log: (kind, text) => logs.push({ kind, text }),
+      noteVars: () => {},
+      beat: async () => {},
+      cancelled: () => false,
+    });
+    const last = logs.at(-1);
+    assert.equal(
+      last?.kind,
+      "done",
+      `${scenario.id} stalled. Its last log lines:\n${logs.slice(-6).map((l) => `  ${l.kind}: ${l.text}`).join("\n")}`,
+    );
+  });
+}
