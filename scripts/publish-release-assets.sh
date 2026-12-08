@@ -28,7 +28,12 @@
 #   * before the draft is published, the final asset set must be exactly
 #     SHA256SUMS and its entries, re-verified (state, digest, manifest bytes).
 # All local checks run before the release is created or touched.
-# Authenticates through GH_TOKEN. Needs gh, jq and sha256sum.
+# Authenticates through GH_TOKEN. Needs gh, jq and sha256sum. Portable across GNU
+# and BSD userlands (Linux CI, macOS): no GNU-only flags such as `find -printf`,
+# `sed -i` or `readlink -f` (guarded by scripts/release-supply-chain.test.mjs).
+# Recovery from a failed run (#2403): re-run to adopt the leftover draft; on a
+# mismatch, delete the DRAFT (never a published release) and re-run. See RELEASE.md,
+# "If something goes wrong".
 set -euo pipefail
 
 repo="$1" tag="$2" dir="$3" title="$4" notes="$5"
