@@ -262,11 +262,19 @@ jobs:
           # only for HTTP 5xx/429, a timeout or no HTTP response at all.
           # Everything else -- a token that could not be minted, 401, 403,
           # 404 -- is our configuration and blocks in enforce mode. Same rule
-          # as isOutage in scripts/security-gate.mjs, for code scanning.
+          # as isOutage in scripts/security-gate.mjs, for code scanning: with
+          # no HTTP status, only a network/timeout message is an outage (a gh
+          # usage/auth error or a parse failure blocks). OUTAGE_PATTERN must
+          # equal OUTAGE_PATTERN there (pinned by security-gate.test.mjs).
+          OUTAGE_PATTERN='time(d)? ?out|connection (reset|refused)|\bEOF\b|TLS handshake|no such host|i/o timeout|network is unreachable'
           api_error() {
             local message="$1" http infra=false
             http=$(grep -oE 'HTTP [0-9]{3}' <<<"$message" | head -n1 | cut -d' ' -f2 || true)
-            if [ -z "$http" ] || [ "$http" -ge 500 ] || [ "$http" = 429 ]; then infra=true; fi
+            if [ -n "$http" ]; then
+              if [ "$http" -ge 500 ] || [ "$http" = 429 ]; then infra=true; fi
+            elif grep -qiE "$OUTAGE_PATTERN" <<<"$message"; then
+              infra=true
+            fi
             jq -cn --arg message "$message" --argjson infra "$infra" \
               '{status: "error", message: $message, alerts: []} + (if $infra then {infra: true} else {} end)'
           }

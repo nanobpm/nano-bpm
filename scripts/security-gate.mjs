@@ -221,10 +221,15 @@ export function movedPast(analyses, sha, keys) {
  * returned by the gh helper: `status` is the HTTP status, or null when no
  * response arrived.
  */
+// Shared with api_error in .github/workflows/security-gate.yml (grep -iE);
+// security-gate.test.mjs pins the two copies equal.
+export const OUTAGE_PATTERN = "time(d)? ?out|connection (reset|refused)|\\bEOF\\b|TLS handshake|no such host|i/o timeout|network is unreachable";
+const OUTAGE_RE = new RegExp(OUTAGE_PATTERN, "i");
+
 export function isOutage(res) {
   const status = res?.status ?? null;
   if (status !== null) return status >= 500 || status === 429;
-  return /time(d)? ?out|connection (reset|refused)|\bEOF\b|TLS handshake|no such host|i\/o timeout|network is unreachable/i.test(res?.message ?? "");
+  return OUTAGE_RE.test(res?.message ?? "");
 }
 
 function severityRank(severity) {

@@ -27,6 +27,7 @@ import {
   collectCodeScanning,
   evaluate,
   isOutage,
+  OUTAGE_PATTERN,
   movedPast,
 } from "./security-gate.mjs";
 
@@ -566,5 +567,38 @@ describe("evaluate CLI", () => {
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /Not checked \(GitHub outage\): Secret scanning: the collect job did not complete/);
+  });
+});
+
+describe("api_error in security-gate.yml mirrors isOutage", () => {
+  const yml = readFileSync(path.join(__dirname, "..", ".github", "workflows", "security-gate.yml"), "utf8");
+  it("declares the same OUTAGE_PATTERN", () => {
+    const m = yml.match(/^\s*OUTAGE_PATTERN='([^']*)'$/m);
+    assert.ok(m, "OUTAGE_PATTERN missing from security-gate.yml");
+    assert.equal(m[1], OUTAGE_PATTERN);
+  });
+  it("classifies messages the same way as isOutage", () => {
+    const start = yml.indexOf("          OUTAGE_PATTERN=");
+    const end = yml.indexOf("          config_error()");
+    const fn = yml.slice(start, end).replace(/^ {10}/gm, "");
+    const cases = [
+      ["Server Error (HTTP 502)", { status: 502 }],
+      ["rate limited (HTTP 429)", { status: 429 }],
+      ["Not Found (HTTP 404)", { status: 404 }],
+      ["Forbidden (HTTP 403)", { status: 403 }],
+      ["timed out after 180 seconds", { status: null }],
+      ["dial tcp: i/o timeout", { status: null }],
+      ["read: connection reset by peer", { status: null }],
+      ["unexpected EOF", { status: null }],
+      ["gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable.", { status: null }],
+      ["jq: error: Cannot index string", { status: null }],
+      ["", { status: null }],
+    ];
+    for (const [message, res] of cases) {
+      const r = spawnSync("bash", ["-c", `${fn}\napi_error "$1"`, "x", message], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      const got = JSON.parse(r.stdout).infra === true;
+      assert.equal(got, isOutage({ ...res, message }), message);
+    }
   });
 });
