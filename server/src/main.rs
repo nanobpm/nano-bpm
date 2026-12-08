@@ -6940,11 +6940,14 @@ fn build_server(
     // Reading archived history does not depend on whether pruning is on now:
     // with retention turned off, an archive written earlier must stay
     // visible (#1783).
-    let archive_target = archive_target_from_env();
-    server.history_cold = cold_source(archive_target.as_ref(), cold_reads_from_env());
+    // A separate binding: `archive_target` is the retention-policy target the
+    // pruner below must keep (with `RETENTION=drop` it is `None` even when an
+    // archive is configured), so it must not be shadowed here.
+    let cold_target = archive_target_from_env();
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
-    if let Some(ArchiveTarget::Dir(dir)) = &archive_target {
+    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
