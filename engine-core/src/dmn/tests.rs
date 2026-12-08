@@ -753,3 +753,39 @@ fn trimmed_whitespace_is_charged_cumulatively() {
         );
     }
 }
+
+/// #2608 (#2650 review): a value-expression unary test compares the input
+/// structurally, so that comparison is charged to the shared step budget:
+/// many nonmatching rules against a huge list input must exhaust it.
+#[test]
+fn unary_value_comparisons_are_charged() {
+    let big = |last: i64| {
+        let mut items: Vec<Value> = (0..100_000).map(|_| Value::Int(0)).collect();
+        items.push(Value::Int(last));
+        Value::List(items)
+    };
+    let rules: String = (0..1000).map(|_| rule("other", "\"a\"")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", big(1)), ("other", big(2))]));
+    let failure = result
+        .failure
+        .expect("unary structural comparisons must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}
+
+/// #2608 (#2650 review): an outputValues expression whose result exceeds the
+/// stored depth is a budget failure under the shared budget, never folded
+/// into the "no priority" Null fallback.
+#[test]
+fn too_deep_output_value_fails_the_decision() {
+    let deep = format!("{}1{}", "[".repeat(60), "]".repeat(60));
+    let ov = format!("<outputValues id=\"ov\"><text>\"a\",{deep}</text></outputValues>");
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: depth failure must be terminal"));
+        assert!(failure.message.contains("depth"), "{}", failure.message);
+    }
+}

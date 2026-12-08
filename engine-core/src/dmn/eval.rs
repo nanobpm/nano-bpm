@@ -795,6 +795,11 @@ fn subtest_matches(
 
     // Otherwise it is a value expression: the input matches if it equals the value.
     let value = feel::eval(t, ctx).map_err(|e| e.0)?;
+    // The comparison is structural: charge the work it can do (the smaller
+    // operand's node count) to the shared step budget, as priority lookups
+    // do (#2608). A no-op under older stamps.
+    crate::feel::charge_shared_steps(value_nodes(input).min(value_nodes(&value)))
+        .map_err(|e| e.0)?;
     Ok(values_equal(input, &value))
 }
 

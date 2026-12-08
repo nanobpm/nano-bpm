@@ -411,7 +411,7 @@ struct SharedPool {
 }
 
 /// Marks the installed shared budget (if any) as spent.
-fn mark_shared_exhausted() {
+pub(crate) fn mark_shared_exhausted() {
     SHARED.with(|s| {
         if let Some(mut pool) = s.get() {
             pool.exhausted = true;
