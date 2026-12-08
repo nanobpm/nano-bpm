@@ -4754,11 +4754,19 @@ impl ReadStore {
     ///   below-floor reseed can never make a live instance look absent.
     ///
     /// Without an archive (in-memory store) nothing is provable: every entry is
-    /// `false`. The decision itself is `correlation_instance_provably_absent`.
+    /// `false`. Likewise when this owner's GC guard is unset or disabled
+    /// ([`Self::correlation_gc_enabled`]): after an incomplete compacted-tail
+    /// rebuild a missing pre-floor instance may still be live elsewhere in the
+    /// lost history, so absence proves nothing and a message shard must not
+    /// delete its archived correlations on this owner's say-so (#2291 review).
+    /// The decision itself is `correlation_instance_provably_absent`.
     pub fn instances_provably_absent(&self, keys: &[Key]) -> rusqlite::Result<Vec<bool>> {
         let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
             return Ok(vec![false; keys.len()]);
         };
+        if !self.correlation_gc_enabled()? {
+            return Ok(vec![false; keys.len()]);
+        }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -18385,6 +18393,51 @@ mod element_instance_tests {
             compose_key(1, 1) as i64,
             None
         ));
+    }
+
+    #[test]
+    fn disabled_owner_reports_nothing_absent_to_an_enabled_message_shard() {
+        // #2291 review: an owner rebuilt from an incomplete compacted tail
+        // disables its GC; its verdict must then be all-false even when a newer
+        // instance is projected, or an enabled message shard would delete the
+        // missing instance's sole archived correlations.
+        let base = temp_base("2291-disabled-owner");
+        let owner = ReadStore::open(Some(&base.join("owner.sqlite"))).unwrap();
+        let msg = ReadStore::open(Some(&base.join("msg.sqlite"))).unwrap();
+        owner.establish_correlation_gc_floor().unwrap();
+        msg.establish_correlation_gc_floor().unwrap();
+        owner.export(&[&deploy(), &created_key(INST + 5)]).unwrap();
+        let mut evs = remote_correlation_events(7_100_010, 70);
+        for e in &mut evs {
+            match e {
+                Event::MessageSubscriptionCreated { instance_key, .. }
+                | Event::RemoteMessageCorrelation { instance_key, .. } => *instance_key = INST,
+                _ => {}
+            }
+        }
+        msg.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        msg.reset_for_reseed().unwrap();
+        assert!(msg.correlation_gc_enabled().unwrap());
+        assert!(owner.correlation_gc_enabled().unwrap());
+        assert_eq!(
+            owner.instances_provably_absent(&[INST]).unwrap(),
+            vec![true]
+        );
+        owner.disable_correlation_gc().unwrap();
+        assert!(!owner.correlation_gc_enabled().unwrap());
+        assert_eq!(
+            owner.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        // The message shard routes its verdicts through the disabled owner.
+        let page = msg
+            .gc_orphaned_archived_correlations(None, 16, |keys| {
+                owner.instances_provably_absent(keys)
+            })
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop((owner, msg));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
