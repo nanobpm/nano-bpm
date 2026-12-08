@@ -6389,14 +6389,6 @@ impl RaftPartition {
         Ok(self.batcher.submit(command, now, None).await?.events)
     }
 
-    /// Like [`propose`](Self::propose) but returns the full per-command
-    /// [`ReplicatedItem`] so the caller can distinguish a successful apply
-    /// (events) from an engine rejection (`error`). Used by the server write path
-    /// to map 404/409 statuses through the Raft log.
-    /// Whether the batcher would stamp `feature`'s capability envelope on an
-    /// entry proposed now — the exact predicate it uses (#1986), so a caller
-    /// proposing an entry only to activate a capability never proposes one the
-    /// batcher then leaves unstamped (a perpetual no-op proposal loop).
     /// Whether the batcher would stamp the disk-pressure start-admission
     /// shed (#2277) on an engine-start entry proposed now — the exact
     /// predicate it uses ([`start_admission_shed_gate`]), so the tick can skip
@@ -6409,6 +6401,10 @@ impl RaftPartition {
         .await
     }
 
+    /// Whether the batcher would stamp `feature`'s capability envelope on an
+    /// entry proposed now — the exact predicate it uses (#1986), so a caller
+    /// proposing an entry only to activate a capability never proposes one the
+    /// batcher then leaves unstamped (a perpetual no-op proposal loop).
     pub async fn capability_gate_open(&self, feature: &'static str) -> bool {
         cluster_capability_gate(
             &self.batcher.gate_raft,
@@ -6418,6 +6414,10 @@ impl RaftPartition {
         .await
     }
 
+    /// Like [`propose`](Self::propose) but returns the full per-command
+    /// [`ReplicatedItem`] so the caller can distinguish a successful apply
+    /// (events) from an engine rejection (`error`). Used by the server write path
+    /// to map 404/409 statuses through the Raft log.
     pub async fn propose_result(
         &self,
         command: Command,
