@@ -422,12 +422,20 @@ impl ElasticsearchTarget {
         }
         // ES returns 200 even when individual items error; surface the aggregate
         // `errors` flag so a mapping problem is retried rather than lost.
-        let parsed: Value =
-            serde_json::from_str(&resp.text().await.map_err(reqwest::Error::without_url)?)?;
-        if parsed.get("errors").and_then(Value::as_bool) == Some(true) {
-            anyhow::bail!("elasticsearch _bulk reported item-level errors");
-        }
-        Ok(())
+        check_bulk_response(&resp.text().await.map_err(reqwest::Error::without_url)?)
+    }
+}
+
+/// Classifies a 2xx `_bulk` response body. Fails closed: only an explicit
+/// `"errors": false` is an acknowledgement. `errors: true`, a missing or
+/// non-boolean flag, or an unparseable body are all errors, so the archive
+/// POST is not acked and the engine never deletes history ES did not store.
+fn check_bulk_response(body: &str) -> anyhow::Result<()> {
+    let parsed: Value = serde_json::from_str(body)?;
+    match parsed.get("errors").and_then(Value::as_bool) {
+        Some(false) => Ok(()),
+        Some(true) => anyhow::bail!("elasticsearch _bulk reported item-level errors"),
+        None => anyhow::bail!("elasticsearch _bulk response lacks a boolean `errors` flag"),
     }
 }
 
@@ -806,6 +814,21 @@ mod tests {
             );
         }
         assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bulk_response_acks_only_an_explicit_errors_false() {
+        assert!(check_bulk_response(r#"{"took":3,"errors":false,"items":[]}"#).is_ok());
+        let item_error = r#"{"took":3,"errors":true,"items":[{"index":{"status":400,"error":{"type":"mapper_parsing_exception"}}}]}"#;
+        for bad in [
+            item_error,
+            r#"{"took":3}"#,
+            r#"{"errors":"false"}"#,
+            "not json",
+            "",
+        ] {
+            assert!(check_bulk_response(bad).is_err(), "must not ack: {bad:?}");
+        }
     }
 
     #[test]
