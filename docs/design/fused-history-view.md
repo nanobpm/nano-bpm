@@ -1,27 +1,63 @@
-# Fused history view — scoping notes (https://github.com/nanobpm/nano-bpm/issues/1783)
+# Fused history view (https://github.com/nanobpm/nano-bpm/issues/1783)
 
-Status: draft, awaiting a scoping decision.
+One view over the hot read model and the history archive that
+archive-then-prune (https://github.com/nanobpm/nano-bpm/pull/2272) moves
+evicted instances into.
 
-## What landed in #1781 (https://github.com/nanobpm/nano-bpm/pull/2272)
+## Decision: bounded engine reads over NDJSON.gz (replaces ATTACH + UNION ALL)
 
-The cold archive is **not** the format #1783 assumes:
+The original idea was to `ATTACH` sealed cold databases next to the hot read
+model and `UNION ALL` the two. **That design is replaced.** The archive stays
+what archive-then-prune shipped:
 
-- Segments are `history-p<partition>-<YYYYMMDD>-<seq>.ndjson.gz` (gzip members of
-  versioned JSON records), not sealed SQLite files or Parquet.
-- The manifest is `manifest-p<partition>.ndjson` in the archive directory
-  (`file, instances, minKey, maxKey, bytes, archivedAtMs`), not a table in the hot store.
-- A remote target goes through nano-exporter (`remote_sink.rs`).
-- `history_archive::read_segment` already streams a segment back through the
-  read model's versioned decoder.
+- segments `history-p<partition>-<YYYYMMDD>-<seq>.ndjson.gz`, one JSON line per
+  instance holding every read-model table row for it (`format` versioned);
+- a per-partition manifest `manifest-p<partition>.ndjson` with one line per
+  segment: `file`, `instances`, `minKey`, `maxKey`, `bytes`, `archivedAtMs`.
 
-So "read-only `ATTACH` + `UNION ALL`" is not available on the cold side without
-first changing the segment format.
+Nothing in that format can be attached or unioned, so the **engine reads cold
+data itself through a bounded read path**
+(`server/crates/nano-server-storage/src/history_cold.rs`). There is no sidecar:
+we ship one binary, and a sidecar would add a deployment and an auth surface
+for no gain at this size.
 
-## Open decisions
+### Bounded reads
 
-1. Cold format: keep NDJSON.gz (get-by-key via manifest key range + `read_segment`;
-   list/search by scan) or change the archive writer to sealed SQLite / Parquet.
-2. Engine reads cold data itself vs delegating cold lookups to a sidecar
-   (ProcessOS / nano-exporter) — the issue lists this as an open question.
-3. Slicing: the issue spans storage, REST (OpenAPI/codegen), Console and ProcessOS;
-   one PR for all of it is very large.
+Every cold read runs under a `ColdBudget` (segments, decompressed bytes,
+records and wall time per request; defaults 64 segments, 256 MiB, 10 000
+records, 5 s) on a blocking thread with an outer timeout, so a history query
+cannot stall a request handler or the engine. A read the budget stops is
+reported as truncated, together with the budget that stopped it.
+
+### Schema drift
+
+An archived record is decoded through the read model's own row mappers
+(`ArchivedInstance::{process_instance_row, variable_rows, incident_rows}` in
+`read-model/src/store.rs`), the code the live read model uses, so a hot row and
+its archived copy decode identically (pinned by
+`archived_rows_decode_identically_to_the_live_rows`). Records of an unknown
+`format` are counted as corrupt, never guessed at.
+
+## Surfaces (console API)
+
+- **Get by key**, `GET /console/api/instances/{key}`: when the hot read model
+  misses, the manifests' key ranges pick the candidate segments, which are read
+  newest first. A hit is returned with `instance.archived: {segment,
+  archivedAt}`, with variables and incidents from the archive and no live jobs or
+  tokens (an archived instance is terminal).
+- **List**, `GET /console/api/instances?include=archive`: hot and archived rows
+  merged newest first (by key) and de-duplicated with the hot row winning (the
+  two overlap until pruning commits), under the same state and incident
+  filters. The page carries an `archive` **completeness notice**: `complete`,
+  `available`/`reason`, `truncated`/`truncatedBy`, per-partition
+  `segmentsTotal`/`segmentsScanned` with the archive-time range `from`–`to`
+  scanned, unreadable segments, and corrupt records. A truncated or degraded
+  read is never presented as complete. Without `include=archive` the archive is
+  never touched.
+
+## Follow-ups
+
+- Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
+- ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
+- Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677
+- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
