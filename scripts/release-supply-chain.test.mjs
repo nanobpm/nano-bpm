@@ -892,16 +892,21 @@ test('no workflow or release script disables npm provenance', () => {
 
 // Portability (#2403): the script and its fixture tests run on macOS (BSD
 // userland) as well as Linux CI, so GNU-only constructs are banned.
+// Each pattern scans the rest of one simple command (up to `;`, `|`, `&` or a
+// newline, after backslash continuations are joined), so a banned option is
+// caught after other options, inside a combined flag group (`-Pn`) or with an
+// attached argument (`-i''`, `-i.bak`).
+const ARGS = String.raw`[^\n;|&]*\s`;
 const GNU_ONLY = [
-  [/\bfind\b[^\n]*-printf\b/, 'find -printf'],
-  [/\bsed\s+(?:-[a-zA-Z]*\s+)*-i(?:\s|$)/, 'sed -i (in-place differs between GNU and BSD)'],
-  [/\breadlink\s+-f\b/, 'readlink -f'],
-  [/\bstat\s+(?:-c|--format)\b/, 'stat -c'],
-  [/\bdate\s+-d\b/, 'date -d'],
-  [/\bgrep\s+(?:-[a-zA-Z]*P|--perl-regexp)\b/, 'grep -P'],
+  [new RegExp(String.raw`\bfind\b${ARGS}-printf\b`), 'find -printf'],
+  [new RegExp(String.raw`\bsed\b${ARGS}(?:-[a-zA-Z]*i|--in-place\b)`), 'sed -i (in-place differs between GNU and BSD)'],
+  [new RegExp(String.raw`\breadlink\b${ARGS}(?:-[a-zA-Z]*f|--canonicalize\b)`), 'readlink -f'],
+  [new RegExp(String.raw`\bstat\b${ARGS}(?:-[a-zA-Z]*c|--format\b|--printf\b)`), 'stat -c'],
+  [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
+  [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
-function gnuOnlyViolations(text) {
-  return text.split('\n').filter((l) => !/^\s*#/.test(l))
+export function gnuOnlyViolations(text) {
+  return stripComments(text).split('\n')
     .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
@@ -911,7 +916,15 @@ test('publish-release-assets.sh uses no GNU-only constructs (#2403)', () => {
 });
 
 test('gnuOnlyViolations flags each banned construct and ignores comments', () => {
-  for (const l of ["find . -printf '%f'", 'sed -i s/a/b/ f', 'readlink -f x', 'stat -c %s f', 'date -d now', 'grep -P x f']) {
+  for (const l of ['sed -e s/a/b/ f', 'date -u +%s', 'grep -nF x f', 'stat x; echo -d', 'find . -name x | grep -c y']) {
+    assert.deepEqual(gnuOnlyViolations(l), [], l);
+  }
+  for (const l of ["find . -printf '%f'", 'sed -i s/a/b/ f', 'readlink -f x', 'stat -c %s f', 'date -d now', 'grep -P x f',
+    // combined flags, attached arguments, preceding options, long forms
+    'grep -Pn pattern file', "sed -i'' 's/a/b/' file", 'sed -i.bak s/a/b/ f', 'sed -n -i s/a/b/ f', 'date -u -d now',
+    'readlink -e -f x', 'stat -L -c %s f', 'date --date=now', 'grep --perl-regexp x f', 'find . -type f -printf x',
+    // backslash continuations
+    "find . \\\n  -printf '%f'", 'grep -n \\\n  -P x f']) {
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
