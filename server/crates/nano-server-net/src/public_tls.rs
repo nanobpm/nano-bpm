@@ -227,9 +227,13 @@ impl ReloadingCert {
     ) -> Result<Self, ConfigError> {
         let cert = files.watch(cert, parse_certs)?;
         let key = files.watch(key, parse_key)?;
+        // Read the generations BEFORE the snapshots (as `current()` does): the
+        // watchers are already running, so a rotation landing in between then
+        // leaves the cache tagged with an older generation and the next
+        // handshake rebuilds, instead of pinning the stale pair indefinitely.
+        let generations = (cert.generation(), key.generation());
         let ck = certified_key(&provider, &cert.snapshot(), &key.snapshot())
             .map_err(|detail| ConfigError::Invalid(format!("public TLS: {detail}")))?;
-        let generations = (cert.generation(), key.generation());
         Ok(Self {
             cert,
             key,
