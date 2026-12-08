@@ -11740,11 +11740,6 @@ mod tests {
         assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
     }
 
-    /// #2390 previous-release decoder regression: v0.17.0 (`SUPPORTED_CLUSTER_VERSION`
-    /// = 1) ignores the unknown `stored_value_bounds` flag, so a marked entry
-    /// must carry a cluster version past it — the old decoder then refuses the
-    /// entry (downgrade error) instead of replaying it under legacy semantics.
-    /// Unmarked entries keep the previous release's wire shape.
     /// #2277 previous-release decoder regression: a release supporting at
     /// most `CLUSTER_VERSION_STORED_VALUE_BOUNDS` ignores the unknown
     /// `start_admission_shed` flag, so a stamped entry must carry a cluster
@@ -11781,6 +11776,11 @@ mod tests {
         assert!(err.contains("does not match its latch flags"), "{err}");
     }
 
+    /// #2390 previous-release decoder regression: v0.17.0 (`SUPPORTED_CLUSTER_VERSION`
+    /// = 1) ignores the unknown `stored_value_bounds` flag, so a marked entry
+    /// must carry a cluster version past it — the old decoder then refuses the
+    /// entry (downgrade error) instead of replaying it under legacy semantics.
+    /// Unmarked entries keep the previous release's wire shape.
     #[test]
     fn bounds_marked_entry_is_rejected_by_previous_release_decoder() {
         const V0_17_0_SUPPORTED_CLUSTER_VERSION: u32 = 1;

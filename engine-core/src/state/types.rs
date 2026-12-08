@@ -4368,10 +4368,6 @@ pub struct InstanceSnapshot {
 }
 
 impl State {
-    /// Whether any deferred message start (#2137) has passed its TTL at
-    /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
-    /// expires on. Hosts that gate `TriggerTimers` on due work must include
-    /// this, or expired payloads accumulate behind a long-running holder.
     /// Process-level start timers due at `now` (#1712), ascending by key: the
     /// single due filter `TriggerTimers` fires and the host's tick precheck
     /// gates on (#2277), so a start held under shedding is never stranded.
@@ -4390,6 +4386,10 @@ impl State {
             .any(|t| t.due_at.is_some_and(|d| d <= now))
     }
 
+    /// Whether any deferred message start (#2137) has passed its TTL at
+    /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
+    /// expires on. Hosts that gate `TriggerTimers` on due work must include
+    /// this, or expired payloads accumulate behind a long-running holder.
     pub fn has_expired_deferred_start(&self, now: u64) -> bool {
         self.deferred_starts_by_deadline
             .first_key_value()
