@@ -1104,6 +1104,12 @@ jobs:
       - uses: ./.github/actions/site-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Every demo scenario runs to completion (#2689)
+        # site-build installed website/demo's deps; this drives each scripted
+        # scenario headless on the real wasm engine, so a script that no longer
+        # matches its BPMN fails here instead of stalling on the live page.
+        run: npm test
+        working-directory: website/demo
       - name: TypeScript toolchain guard (#2458)
         # Website-only dependency bumps skip engine-wasm-ffi-dist; run the guard here too.
         run: node --test scripts/typescript-toolchain.test.mjs
@@ -1118,7 +1124,7 @@ jobs:
           node-version: '24'
       - name: Typecheck landing snippets against the published @nanobpm packages
         # The landing page (website/build.mjs) renders regions of
-        # website/snippets/*.ts VERBATIM: nage-review.ts and publish-video.ts (the
+        # website/snippets/*.ts VERBATIM: nage-review.ts, ship-sequence.ts and publish-video.ts (the
         # Nano Agent Graph Engine example flows, also compiled to the demo's BPMN)
         # and hero-pr-review.ts (the Nano server's defineFlow). This
         # job compiles them against the published @nanobpm/nano-agent-graph-engine
