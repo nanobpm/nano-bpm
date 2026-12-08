@@ -326,6 +326,19 @@ impl Admission {
                 let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX);
                 kernel::admit_handshake(*tokens, elapsed, rate, burst).1 < full
             });
+            // Refilled buckets may be few: a client cycling sources faster than the
+            // refill window keeps every bucket partly drained. Evict the least
+            // recently seen source so `len() <= MAX_TRACKED_SOURCES` always holds.
+            while buckets.len() >= MAX_TRACKED_SOURCES {
+                let Some(oldest) = buckets
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                buckets.remove(&oldest);
+            }
         }
         let (tokens, at) = buckets.get(&source).copied().unwrap_or((full, now));
         let elapsed =
@@ -400,6 +413,23 @@ fn host_port(url: &str) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_sources_stay_bounded_within_refill_window() {
+        let filter = Admission::rate_limit_only(20, 100);
+        let now = Instant::now();
+        for i in 0..(MAX_TRACKED_SOURCES as u32 + 500) {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1));
+            // Drain each bucket a little so none is refilled to `burst`.
+            assert!(filter.take_token(ip, now));
+        }
+        let len = filter
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(len <= MAX_TRACKED_SOURCES, "tracked {len} sources");
+    }
 
     #[test]
     fn host_port_parsing() {
