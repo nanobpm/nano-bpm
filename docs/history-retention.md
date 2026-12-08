@@ -130,6 +130,14 @@ before evicting, the pruner re-captures each candidate and keeps live any
 terminal instance the archive still does not hold (or every candidate, if the
 archive cannot be read). A persistently failing archive therefore stops
 eviction rather than letting the GC delete an instance's last history.
+A below-floor reseed likewise archives every terminal instance before it wipes
+the live tables, and fails if it cannot.
+
+Archives written before this gate existed may lack instances an older binary
+pruned unarchived. So the first time a binary with the GC opens an archive, it
+records a per-partition floor: the highest instance key with archived
+correlation history. The GC never deletes rows at or below that floor, and
+deletes nothing if no floor was recorded.
 
 ## Observability (Prometheus)
 

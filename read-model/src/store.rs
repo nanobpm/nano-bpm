@@ -957,6 +957,100 @@ pub(crate) const fn correlation_instance_provably_absent(
     !live && !archived && newer_projected
 }
 
+/// Legacy-gap guard of the archived-correlation GC (#2291 review): an archive
+/// written before the eviction gate existed may lack instances pruned
+/// unarchived, so archive absence proves nothing for rows that were already
+/// archived when the GC floor was established. `floor` is the highest
+/// same-partition instance key archived at that time (`None`: the partition
+/// had no archived rows then). Same-partition keys order correctly as `i64`.
+pub(crate) const fn above_correlation_gc_floor(key: i64, floor: Option<i64>) -> bool {
+    match floor {
+        Some(f) => key > f,
+        None => true,
+    }
+}
+
+/// Archive `meta` key marking that the correlation-GC floor was established.
+const CORRELATION_GC_FLOOR_SET: &str = "correlation_gc_floor_set";
+/// Archive `meta` key prefix of the per-partition correlation-GC floors.
+const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
+
+/// Records, once per archive, the per-partition GC floor (see
+/// [`above_correlation_gc_floor`]): every correlation row already archived
+/// when this binary first opens the archive is protected from the GC.
+fn establish_correlation_gc_floor(archive: &Path) -> rusqlite::Result<()> {
+    let mut conn = Connection::open(archive)?;
+    let tx = conn.transaction()?;
+    let set = tx
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_FLOOR_SET],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if set {
+        return Ok(());
+    }
+    let mut floors: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
+    {
+        let mut stmt =
+            tx.prepare("SELECT DISTINCT instance_key FROM correlated_message_subscriptions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        for k in rows {
+            let k = k?;
+            let f = floors.entry(partition_of(k as Key)).or_insert(k);
+            if k > *f {
+                *f = k;
+            }
+        }
+    }
+    for (p, f) in &floors {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![format!("{CORRELATION_GC_FLOOR_PREFIX}{p}"), f],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+        params![CORRELATION_GC_FLOOR_SET],
+    )?;
+    tx.commit()
+}
+
+/// Reads the correlation-GC floors from an archive connection; `None` when the
+/// floor was never established (the GC then deletes nothing: fail closed).
+fn read_correlation_gc_floors(
+    conn: &Connection,
+) -> rusqlite::Result<Option<std::collections::BTreeMap<u64, i64>>> {
+    let set = conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![CORRELATION_GC_FLOOR_SET],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !set {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT k, v FROM meta WHERE k LIKE ?1")?;
+    let rows = stmt.query_map(params![format!("{CORRELATION_GC_FLOOR_PREFIX}%")], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut floors = std::collections::BTreeMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        if let Some(p) = k
+            .strip_prefix(CORRELATION_GC_FLOOR_PREFIX)
+            .and_then(|p| p.parse::<u64>().ok())
+        {
+            floors.insert(p, v);
+        }
+    }
+    Ok(Some(floors))
+}
+
 /// Creates (idempotently) the connection-local TEMP table that records the
 /// keys of every correlation history row projected in the current export
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
@@ -2949,6 +3043,8 @@ fn prune_oldest_terminal_gated(
             rows.map(|r| r.map(|k| k as Key))
                 .collect::<rusqlite::Result<Vec<Key>>>()?
         };
+        // Serialize the SQLite archive copy with every other writer.
+        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
         rearchive_eviction_candidates(conn, terminal_archive, &candidates);
     }
     let Some(hook) = archive else {
@@ -3136,6 +3232,15 @@ impl ReadStore {
         // it is durable from the first boot of this fix (issue #831).
         if with_archive && path.is_some() {
             store.backfill_terminal_archive();
+            if let Some(archive) = store.archive_path.as_deref()
+                && let Err(e) = establish_correlation_gc_floor(archive)
+            {
+                tracing::warn!(
+                    error = %e,
+                    "failed to establish the archived-correlation GC floor (#2291); \
+                     the GC deletes nothing until it is established"
+                );
+            }
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = drain_archive_retractions(&conn, store.archive_path.as_deref()) {
@@ -3437,6 +3542,19 @@ impl ReadStore {
         // since rows missing from the archive could not be reconstructed.
         if let Some(archive) = &self.archive_path {
             copy_correlations_to_archive(&conn, archive, false)?;
+            // #2291 review: a terminal instance whose best-effort capture
+            // failed lives only here; archive it before the wipe, so the
+            // correlation GC's archive-absence proof stays sound.
+            let terminal: Vec<Key> = {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT key FROM process_instances WHERE {}",
+                    terminal_state_predicate("state")
+                ))?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.map(|r| r.map(|k| k as Key))
+                    .collect::<rusqlite::Result<Vec<Key>>>()?
+            };
+            copy_terminal_to_archive(&conn, archive, &terminal)?;
         }
         rebuild_schema_preserving_retractions(&conn, RebuildKeep::ReseedState)
     }
@@ -4473,15 +4591,16 @@ impl ReadStore {
             return Ok(CorrelationGcPage::default());
         }
         let after = cursor.map(|c| c.0).unwrap_or(i64::MIN);
-        let raw: Vec<i64> = {
+        let (raw, floors): (Vec<i64>, Option<std::collections::BTreeMap<u64, i64>>) = {
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let floors = read_correlation_gc_floors(&conn)?;
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT instance_key FROM correlated_message_subscriptions \
                  WHERE instance_key > ?1 ORDER BY instance_key LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            (rows.collect::<rusqlite::Result<Vec<i64>>>()?, floors)
         };
         let next = if raw.len() < limit {
             None
@@ -4502,6 +4621,11 @@ impl ReadStore {
             .iter()
             .enumerate()
             .filter(|(i, _)| verdicts.get(*i).copied().unwrap_or(false))
+            .filter(|&(_, &k)| {
+                floors.as_ref().is_some_and(|f| {
+                    above_correlation_gc_floor(k, f.get(&partition_of(k as Key)).copied())
+                })
+            })
             .map(|(_, &k)| k)
             .collect();
         let mut deleted = 0usize;
@@ -17610,6 +17734,109 @@ mod element_instance_tests {
         assert!(archived_sub_keys(&shard).is_empty());
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reseed_archives_unarchived_terminal_instances_before_wiping_them() {
+        // #2291 review: a terminal instance whose capture failed is still live
+        // only; a reseed must archive it before wiping the live tables, or the
+        // owner would later report it provably absent while its history was
+        // never deleted.
+        let base = temp_base("2291-reseed-capture");
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+            ])
+            .unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        // Simulate a failed best-effort capture.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute(
+                "DELETE FROM process_instances WHERE key = ?1",
+                [INST as i64],
+            )
+            .unwrap();
+        shard.reset_for_reseed().unwrap();
+        shard.export(&[&created_key(INST + 5)]).unwrap();
+        assert!(shard.process_instance(INST).is_none());
+        assert_eq!(
+            shard.instances_provably_absent(&[INST]).unwrap(),
+            vec![false]
+        );
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_rows_archived_before_the_gc_floor_was_established() {
+        // #2291 review: an archive written by an older binary (no eviction
+        // gate) may lack instances that were pruned unarchived, so archive
+        // absence proves nothing for its rows. Every row present when the GC
+        // floor is first established is kept, even under an absent verdict.
+        let base = temp_base("2291-legacy");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_020, 80);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Pretend the archive predates this binary: no floor recorded.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_020]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_keeps_every_row_when_the_floor_is_missing() {
+        // #2291 review: fail closed when the floor marker is absent (e.g. it
+        // could not be established at open).
+        let base = temp_base("2291-nofloor");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_021, 81);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        rusqlite::Connection::open(shard.archive_path.as_ref().unwrap())
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_floor_decision_is_partition_scoped() {
+        use nanobpmn_engine_core::compose_key;
+        let floor = compose_key(1, 10) as i64;
+        assert!(!super::above_correlation_gc_floor(
+            compose_key(1, 10) as i64,
+            Some(floor)
+        ));
+        assert!(super::above_correlation_gc_floor(
+            compose_key(1, 11) as i64,
+            Some(floor)
+        ));
+        assert!(super::above_correlation_gc_floor(
+            compose_key(1, 1) as i64,
+            None
+        ));
     }
 
     #[test]
