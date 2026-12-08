@@ -39,7 +39,6 @@ impl Engine {
         keys
     }
 
-    /// Whether `instance_key` is mid-way through a chunked cancel (#2578).
     /// Whether `instance_key` is under a chunked cancel (#2578). Signal
     /// chunks skip such recipients, so hosts must not page them in either.
     pub fn cancel_is_pending(&self, instance_key: Key) -> bool {
