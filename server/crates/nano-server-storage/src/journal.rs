@@ -2946,11 +2946,8 @@ impl Journal {
                     }) {
                         continue;
                     }
-                    // #2578 review: a signal chunk skips a recipient under a
-                    // chunked cancel, so its tree needs no preparation.
                     if sub.state == MessageSubscriptionState::Open
                         && &sub.signal_name == signal_name
-                        && !self.engine.cancel_is_pending(sub.instance_key)
                     {
                         keys.insert(sub.instance_key);
                     }
@@ -2958,7 +2955,11 @@ impl Journal {
             }
             _ => {}
         }
+        // #2578 review: the engine drives no recipient under a chunked cancel
+        // (no timer fires, no message or signal correlates), so its tree
+        // needs no preparation for any trigger kind.
         keys.into_iter()
+            .filter(|k| !self.engine.cancel_is_pending(*k))
             .filter(|k| {
                 state.instances.get(k).is_some_and(|i| match i.state {
                     ProcessInstanceState::Completed | ProcessInstanceState::Terminated => false,
@@ -13411,6 +13412,69 @@ mod tests {
         journal
             .apply_synced(Command::ContinueFanout { key: fanout })
             .expect("the chunk applies");
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    // Timer, message and job waits in parallel, so a cap-1 cancel is chunked
+    // with the timer and the message subscription still open.
+    fn timer_message_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("tmtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .service_task("wait", "tmtask-work")
+            .timer_intermediate_catch_event("t", 1_000)
+            .message_intermediate_catch_event("m", "ping", "=\"k\"")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "wait")
+            .connect("fork", "t")
+            .connect("fork", "m")
+            .connect("wait", "e1")
+            .connect("t", "e2")
+            .connect("m", "e3")
+            .build()
+            .expect("valid timer-message-task process")
+    }
+
+    // #2578 review: timer ticks and message publications skip a recipient
+    // under a chunked cancel, so residency preparation must skip it too.
+    #[test]
+    fn timer_and_message_do_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("tm-cancel-2578", timer_message_task_model, 3);
+        // replica_pair spills every instance cold; a fresh one stays resident
+        // as the live control recipient.
+        let (live_events, _) = journal
+            .apply_command_at(Command::create_instance("tmtask"), 0)
+            .unwrap();
+        let live = live_events.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        for command in [
+            Command::TriggerTimers { now: u64::MAX },
+            Command::correlate_message("ping", "k"),
+        ] {
+            let prepared = journal.resident_trigger_instances(&command);
+            assert!(
+                prepared.contains(&live),
+                "a live recipient is prepared for {command:?}"
+            );
+            assert!(
+                !prepared.contains(&keys[2]),
+                "the pending-cancel recipient is not prepared for {command:?}"
+            );
+        }
         drop(journal);
         for p in paths {
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
