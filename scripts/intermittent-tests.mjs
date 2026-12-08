@@ -484,6 +484,31 @@ export function actionUsedBy(f, workflowSource) {
   return new RegExp(`\\.github/actions/${escapeRe(m[1])}(?=$|[\\s'"/@])`, "m").test(workflowSource);
 }
 
+/**
+ * The workflow text plus the text of every composite action it reaches,
+ * directly or through other actions (`site-build` -> `engine-wasm-pkg` ->
+ * `build-tools`). `readAction(name)` returns an action's `action.yml` text or
+ * null. An unreadable action makes the closure unknown, so this returns
+ * undefined and every action ties (fail closed).
+ */
+export function harnessSource(workflowText, readAction) {
+  if (typeof workflowText !== "string") return undefined;
+  const re = /\.github\/actions\/([\w.-]+)/g;
+  const seen = new Set();
+  const queue = [...workflowText.matchAll(re)].map((m) => m[1]);
+  let text = workflowText;
+  while (queue.length > 0) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const src = readAction(name);
+    if (typeof src !== "string") return undefined;
+    text += `\n${src}`;
+    for (const m of src.matchAll(re)) if (!seen.has(m[1])) queue.push(m[1]);
+  }
+  return text;
+}
+
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source }) {
   for (const f of changedFiles) {
     // The change edited the harness that ran the test (the run's own workflow,
@@ -773,7 +798,9 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const known = issues ?? trackedIssues(repo);
   const actions = [];
   let repoFiles = null;
-  const workflowSource = run.path ? fileAt(repo, run.path, run.head_sha) ?? undefined : undefined;
+  const workflowSource = run.path
+    ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
+    : undefined;
   if (!dryRun) ensureLabel(repo);
   for (const t of failures.values()) {
     const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, [...failures.values()]) };

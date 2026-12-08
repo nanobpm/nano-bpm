@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  harnessSource,
   changeSource,
   classify,
   drainRuns,
@@ -635,4 +636,21 @@ test("classify: a plain cargo-test failure that panics in tests/<x>.rs is an int
   assert.equal(classify(t, ["server/src/main.rs"]).intermittent, false, "no evidence: any crate root still counts");
   assert.equal(classify(t, ["server/src/main.rs"], { excerpt }).intermittent, true);
   assert.equal(classify(t, ["server/tests/upgrade_e2e.rs"], { excerpt }).intermittent, false);
+});
+
+test("classify: a composite action reached only through another action ties the run", () => {
+  const t = { name: "latch", framework: "nextest", binary: "nano-server::latch", test: "latch_holds" };
+  const wf = "jobs:\n  t:\n    steps:\n      - uses: ./.github/actions/site-build\n";
+  const actions = {
+    "site-build": "runs:\n  steps:\n    - uses: ./.github/actions/engine-wasm-pkg\n",
+    "engine-wasm-pkg": "runs:\n  steps:\n    - uses: ./.github/actions/build-tools\n    - uses: ./.github/actions/site-build\n",
+    "build-tools": "runs:\n  steps: []\n",
+  };
+  const src = harnessSource(wf, (n) => actions[n] ?? null);
+  const ctx = { workflowPath: ".github/workflows/ci.yml", workflowSource: src };
+  assert.equal(classify(t, [".github/actions/build-tools/action.yml"], ctx).intermittent, false, "transitive action");
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], ctx).intermittent, true, "unreached action");
+  // An unreadable action leaves the closure unknown: every action ties.
+  assert.equal(harnessSource(wf, () => null), undefined);
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: harnessSource(wf, () => null) }).intermittent, false);
 });
