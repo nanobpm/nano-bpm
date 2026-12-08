@@ -10479,8 +10479,16 @@ mod writability_tests {
         let on_disk = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
         let bytes = store.terminal_archive_bytes();
         assert!(bytes >= on_disk, "{bytes} < {on_disk}");
+        // Pin the exact accounting: main file + `-wal` sidecar, so omitting
+        // either half (the WAL in particular) fails this test.
+        let mut wal = archive.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
         std::fs::write(&archive, vec![0u8; 8192]).unwrap();
-        assert!(store.terminal_archive_bytes() >= 8192);
+        std::fs::write(&wal, vec![0u8; 4096]).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192 + 4096);
+        std::fs::remove_file(&wal).unwrap();
+        assert_eq!(store.terminal_archive_bytes(), 8192);
     }
 
     #[test]
