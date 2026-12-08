@@ -48,11 +48,26 @@ test("the guard sees the TypeScript packages", () => {
 test("every package depends on TypeScript 7 and its lockfile resolves 7", () => {
   for (const { path, dir, pkg } of tsPackages) {
     assert.equal(major(deps(pkg).typescript), TS_MAJOR, `${path}: typescript ${deps(pkg).typescript}`);
+    // A missing lockfile leaves the compiler unpinned: fail, never skip.
     const l = lock(dir);
-    if (l) {
-      const v = l.packages?.["node_modules/typescript"]?.version;
-      assert.equal(major(v ?? ""), TS_MAJOR, `${dir}/package-lock.json: typescript ${v}`);
-    }
+    assert.ok(l, `${dir}: missing package-lock.json`);
+    const v = l.packages?.["node_modules/typescript"]?.version;
+    assert.equal(major(v ?? ""), TS_MAJOR, `${dir}/package-lock.json: typescript ${v}`);
+  }
+});
+
+test("an installed node_modules/.bin/tsc reports TypeScript 7", () => {
+  // The lockfile cannot show which package's `tsc` bin npm linked. Where a
+  // package is installed (CI runs this guard after `npm ci` in console and
+  // engine-wasm/readmodel-types, the @typescript/typescript6 users), ask the
+  // linked binary itself. Uninstalled packages are covered by the lockfile test.
+  for (const { dir } of tsPackages) {
+    const bin = join(root, dir, "node_modules", ".bin", "tsc");
+    if (!existsSync(bin)) continue;
+    const r = spawnSync(bin, ["--version"], { cwd: join(root, dir), encoding: "utf8" });
+    assert.equal(r.status, 0, `${dir}: tsc --version failed: ${r.stderr}`);
+    const v = /Version (\d+)/.exec(r.stdout)?.[1];
+    assert.equal(Number(v), TS_MAJOR, `${dir}: linked tsc is ${r.stdout.trim()}`);
   }
 });
 
