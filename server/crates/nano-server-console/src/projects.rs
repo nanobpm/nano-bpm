@@ -8034,6 +8034,20 @@ impl ProjectInner {
         }
     }
 
+    /// Records a run's final lifecycle line (and error) and only THEN
+    /// publishes the terminal phase. `forget` evicts an entry and closes its
+    /// on-disk sink as soon as the phase is terminal, so publishing the phase
+    /// first would let a concurrent `forget` close the sink before the exit
+    /// diagnostics were written (#962). Every exit path goes through here.
+    async fn finish_run(&self, phase: Phase, line: String, error: Option<String>) {
+        debug_assert!(phase.is_terminal());
+        if let Some(e) = error {
+            *self.last_error.lock().await = Some(e);
+        }
+        self.push_log("sys", line).await;
+        *self.phase.lock().await = phase;
+    }
+
     async fn push_log(&self, stream: &str, text: String) {
         let line = LogLine {
             ts_ms: now_ms(),
@@ -8996,20 +9010,24 @@ impl ProjectSupervisor {
             let desired = inner.desired_running.load(Ordering::Relaxed);
             let code = status.and_then(|s| s.code());
             if !desired {
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application stopped".into()).await;
+                inner
+                    .finish_run(Phase::Stopped, "application stopped".into(), None)
+                    .await;
             } else if code == Some(0) {
                 // Finite apps (e.g. the Throughput Explorer) exit 0 when their
                 // work is done — a clean completion, not a crash.
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
@@ -9117,14 +9135,17 @@ impl ProjectSupervisor {
             let code = status.and_then(|s| s.code());
             if !desired || code == Some(0) {
                 inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.phase.lock().await = Phase::Stopped;
-                inner.push_log("sys", "application finished".into()).await;
-            } else {
-                *inner.phase.lock().await = Phase::Crashed;
-                inner.desired_running.store(false, Ordering::Relaxed);
-                *inner.last_error.lock().await = Some(format!("exited with code {code:?}"));
                 inner
-                    .push_log("sys", format!("application exited (code {code:?})"))
+                    .finish_run(Phase::Stopped, "application finished".into(), None)
+                    .await;
+            } else {
+                inner.desired_running.store(false, Ordering::Relaxed);
+                inner
+                    .finish_run(
+                        Phase::Crashed,
+                        format!("application exited (code {code:?})"),
+                        Some(format!("exited with code {code:?}")),
+                    )
                     .await;
             }
         });
@@ -10538,6 +10559,37 @@ mod tests {
         assert!(inner.file_sink.get().is_none());
         inner.push_log("out", "hi".to_string()).await;
         assert!(inner.file_sink.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn finish_run_logs_before_publishing_terminal_phase() {
+        // #962: `forget` closes the sink once the phase is terminal, so the
+        // final lifecycle line must be accepted while the phase is still live.
+        let inner = ProjectInner::build(None);
+        *inner.phase.lock().await = Phase::Running;
+        let held = inner.phase.lock().await;
+        let fut = inner.finish_run(
+            Phase::Crashed,
+            "application exited".into(),
+            Some("boom".into()),
+        );
+        tokio::pin!(fut);
+        // While the phase lock is held the helper must already have logged.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
+        assert!(
+            inner
+                .log_ring
+                .lock()
+                .await
+                .iter()
+                .any(|l| l.text == "application exited"),
+            "exit line must be recorded before the terminal phase is published"
+        );
+        assert_eq!(inner.last_error.lock().await.as_deref(), Some("boom"));
+        assert!(!held.is_terminal());
+        drop(held);
+        fut.await;
+        assert!(inner.phase.lock().await.is_terminal());
     }
 
     #[tokio::test]
