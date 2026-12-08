@@ -89,6 +89,7 @@ ALL_HARNESSES=(
   cluster_tls_expiry_is_total
   cluster_tls_signature_cap_is_sound
   cluster_tls_handshake_bucket_is_bounded
+  cluster_tls_pq_node_trusts_no_classical_ca_by_default
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -100,7 +101,8 @@ harness_crate() {
     chain_decide_first_non_abstain | authorizer_decide_sound_and_complete | \
       cluster_tls_select_mode_is_fail_closed | cluster_tls_scalar_check_is_sound | \
       cluster_tls_expiry_is_total | cluster_tls_signature_cap_is_sound | \
-      cluster_tls_handshake_bucket_is_bounded) echo server/crates/nano-server-net ;;
+      cluster_tls_handshake_bucket_is_bounded | \
+      cluster_tls_pq_node_trusts_no_classical_ca_by_default) echo server/crates/nano-server-net ;;
     *) echo engine-core ;;
   esac
 }
