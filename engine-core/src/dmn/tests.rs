@@ -669,3 +669,42 @@ fn cumulative_rule_computation_is_charged() {
     let failure = result.failure.expect("cumulative steps must be charged");
     assert!(failure.message.contains("steps"), "{}", failure.message);
 }
+
+/// #2608: equality scans string bytes, so strings sharing a long common
+/// prefix must be charged per byte, not as one node.
+#[test]
+fn long_common_prefix_string_comparisons_are_charged() {
+    let prefix = "x".repeat(2_000);
+    let s = |i: usize| format!("\"{prefix}{i}\"");
+    let values: Vec<String> = (1..=1000).map(s).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", &s(0))).collect();
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rules, &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = result
+            .failure
+            .unwrap_or_else(|| panic!("{policy}: string byte comparisons must be charged"));
+        assert!(failure.message.contains("steps"), "{}", failure.message);
+    }
+}
+
+/// #2608: splitting scans and copies the whole raw entry, including tails
+/// skipped because the first fragment matched, so that work is charged
+/// cumulatively across rules.
+#[test]
+fn skipped_split_tails_are_charged_cumulatively() {
+    let entry = format!("10,\"{}\"", "y".repeat(1_100_000));
+    let rules: String = (0..10).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("split tails must be charged");
+    assert!(
+        failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}

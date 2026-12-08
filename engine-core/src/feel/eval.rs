@@ -363,11 +363,19 @@ pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
     // cumulatively: a unary-test list split into many short fragments, or
     // the wrapper expressions built around them, cannot each pass the
     // per-expression check alone (#2608).
+    charge_shared_source(u64::try_from(src.len()).unwrap_or(u64::MAX))
+}
+
+/// Charges `n` source bytes scanned outside the lexer (e.g. the skipped tail
+/// of a split unary-test list) to the shared source budget, if one is
+/// installed (#2608).
+pub(crate) fn charge_shared_source(n: u64) -> Result<(), FeelError> {
+    if !super::env::bounded() {
+        return Ok(());
+    }
     SHARED.with(|s| match s.get() {
         Some(mut pool) => {
-            pool.source = pool
-                .source
-                .saturating_add(u64::try_from(src.len()).unwrap_or(u64::MAX));
+            pool.source = pool.source.saturating_add(n);
             s.set(Some(pool));
             if pool.source > MAX_EVAL_ELEMENTS {
                 pool.exhausted = true;

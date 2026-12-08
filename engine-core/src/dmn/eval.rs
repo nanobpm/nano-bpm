@@ -659,17 +659,25 @@ fn priority_keys(
     Ok(keys)
 }
 
-/// The number of nodes in `v` (the value itself plus every nested list item
-/// and map entry): an upper bound on the steps one structural equality
-/// against it can take. Iterative, so a deep value cannot overflow the stack.
+/// The work one structural equality against `v` can do: one per node (the
+/// value itself plus every nested list item and map entry) plus every string
+/// and map-key byte, since equality scans those bytes too. Iterative, so a
+/// deep value cannot overflow the stack.
 fn value_nodes(v: &Value) -> u64 {
+    let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut count: u64 = 0;
     let mut stack = vec![v];
     while let Some(cur) = stack.pop() {
         count = count.saturating_add(1);
         match cur {
+            Value::Str(s) => count = count.saturating_add(bytes(s.len())),
             Value::List(items) => stack.extend(items.iter()),
-            Value::Map(m) => stack.extend(m.values()),
+            Value::Map(m) => {
+                for (k, item) in m {
+                    count = count.saturating_add(bytes(k.len()));
+                    stack.push(item);
+                }
+            }
             _ => {}
         }
     }
@@ -708,8 +716,17 @@ fn positive_list_matches(
     // the shared source budget before copying it; the fragments are charged
     // as they are lexed (#2608).
     crate::feel::check_shared_source_headroom(list.len()).map_err(|e| e.0)?;
+    // Splitting scans and copies the whole entry, but only the fragments
+    // actually tested are lexed (and so charged). When an earlier fragment
+    // matches, charge the skipped tail to the shared source budget, so the
+    // split work is accounted cumulatively without double-charging (#2608).
+    let mut tested: usize = 0;
     for test in split_top_level_commas(list) {
+        tested = tested.saturating_add(test.len()).saturating_add(1);
         if subtest_matches(&test, input, ctx)? {
+            let skipped = list.len().saturating_sub(tested);
+            crate::feel::charge_shared_source(u64::try_from(skipped).unwrap_or(u64::MAX))
+                .map_err(|e| e.0)?;
             return Ok(true);
         }
     }
