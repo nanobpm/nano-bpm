@@ -50,7 +50,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "bpmn-moddle": "^9.0.4",
+    "bpmn-moddle": "^10.4.0",
     "dmn-moddle": "^12.2.1",
     "zeebe-bpmn-moddle": "^2.0.1"
   }
