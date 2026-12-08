@@ -89,6 +89,8 @@ pub struct FileConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub server: ServerSection,
 }
 
 /// A provider name in `[security] providers`.
@@ -290,6 +292,52 @@ pub struct ClusterMtlsSection {
     pub key: Option<PathBuf>,
     #[serde(default)]
     pub ca: Option<PathBuf>,
+}
+
+/// `[server]`: the public client-facing listener (issue #2627).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ServerSection {
+    #[serde(default)]
+    pub tls: ServerTlsSection,
+}
+
+/// `[server.tls]`: native TLS on the public listener (REST, Falcon `wss://`,
+/// MCP, console). Off unless `cert` and `key` are set.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ServerTlsSection {
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// PEM CA bundle client certificates are verified against.
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
+    /// `optional` (default when `client-ca` is set) or `required`.
+    #[serde(default)]
+    pub client_auth: Option<ClientAuthMode>,
+}
+
+/// Whether the public listener demands a client certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientAuthMode {
+    /// A client may present a certificate (it must verify if it does).
+    Optional,
+    /// A client without a valid certificate is refused at the handshake.
+    Required,
+}
+
+impl ClientAuthMode {
+    /// Parses the configuration spelling.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "optional" => Some(Self::Optional),
+            "required" => Some(Self::Required),
+            _ => None,
+        }
+    }
 }
 
 impl FileConfig {

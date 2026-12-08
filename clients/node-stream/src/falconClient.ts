@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 
 import {
+  clampHeartbeatMs,
   type ClientFrame,
   type CommandResultFrame,
   type InstanceCompletedFrame,
@@ -634,9 +635,10 @@ export class FalconClient extends EventEmitter {
     while (this.submissionWaiters.length > 0) this.submissionWaiters.shift()?.();
   }
 
-  private startHeartbeat(ms: number): void {
+  private startHeartbeat(requestedMs: number): void {
     this.stopHeartbeat();
-    if (!ms || ms <= 0) return;
+    const ms = clampHeartbeatMs(requestedMs);
+    if (ms === 0) return;
     this.heartbeatTimer = setInterval(() => {
       try {
         this.sendRaw({ type: 'heartbeat' });
@@ -664,13 +666,20 @@ function toCreateResult(body: unknown): CreateInstanceResult {
   };
 }
 
+/** Drop trailing `/`s with a linear scan (no backtracking regex). */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x2f) end--;
+  return s.slice(0, end);
+}
+
 /**
  * Builds the `/falcon` WebSocket URL from a REST or WS base. Strips a
  * trailing `/v2` (the REST prefix) and maps http(s) → ws(s).
  */
 export function falconUrl(baseUrl: string, worker?: string): string {
-  let base = baseUrl.replace(/\/+$/, '');
-  base = base.replace(/\/v2$/, '');
+  let base = trimTrailingSlashes(baseUrl);
+  if (base.endsWith('/v2')) base = base.slice(0, -'/v2'.length);
   if (base.startsWith('http://')) base = `ws://${base.slice('http://'.length)}`;
   else if (base.startsWith('https://')) base = `wss://${base.slice('https://'.length)}`;
   const url = new URL(`${base}/falcon`);

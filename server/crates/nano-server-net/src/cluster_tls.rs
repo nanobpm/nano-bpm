@@ -45,9 +45,9 @@ pub const CLUSTER_TLS_CA_ENV: &str = "NANOBPMN_CLUSTER_TLS_CA";
 
 /// A TLS handshake that has not finished within this bound is dropped, so a
 /// silent client cannot hold a handshake slot forever.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent in-progress handshakes on the internal listener.
-const MAX_CONCURRENT_HANDSHAKES: usize = 256;
+pub(crate) const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 
 /// Why the cluster TLS configuration could not be loaded.
 #[derive(Debug)]
@@ -952,14 +952,7 @@ impl ClusterTlsPaths {
         let Some(ca) = &self.ca else {
             return Ok(None);
         };
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in load_certs(ca)? {
-            roots.add(cert).map_err(|e| ClusterTlsError::Pem {
-                path: ca.clone(),
-                detail: e.to_string(),
-            })?;
-        }
-        Ok(Some(roots))
+        load_roots(ca).map(Some)
     }
 }
 
@@ -1000,7 +993,7 @@ pub fn no_p256_algorithms(
     })
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
+pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsError> {
     let certs = CertificateDer::pem_file_iter(path)
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())
         .map_err(|e| ClusterTlsError::Pem {
@@ -1016,7 +1009,7 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterTlsErr
     Ok(certs)
 }
 
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterTlsError> {
+pub(crate) fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterTlsError> {
     PrivateKeyDer::from_pem_file(path).map_err(|e| ClusterTlsError::Pem {
         path: path.to_path_buf(),
         detail: e.to_string(),
@@ -1061,25 +1054,62 @@ pub fn server_config_with_mode(
         }
         return Ok(None);
     };
-    let builder = rustls::ServerConfig::builder_with_provider(provider(mode))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-    let builder = match paths.ca_roots()? {
-        Some(roots) => {
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider(mode),
-            )
-            .build()
-            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
-            builder.with_client_cert_verifier(verifier)
-        }
-        None => builder.with_no_client_auth(),
-    };
+    let builder = server_builder(mode, paths.ca_roots()?, true)?;
     let config = builder
         .with_single_cert(certs, key)
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
     Ok(Some(Arc::new(config)))
+}
+
+/// THE single server-side rustls builder (issue #2627): the cluster listener
+/// and the public client listener ([`crate::public_tls`]) both start here, so
+/// the post-quantum key-exchange policy (`NANOBPMN_TLS_PQ`, #2451) and the
+/// P-256 denial (#2581) come from one place and cannot drift apart.
+///
+/// `client_roots` turns on client-certificate verification against those
+/// roots; `client_cert_required = false` makes it optional (an anonymous
+/// client is accepted, a presented certificate must still verify).
+pub(crate) fn server_builder(
+    mode: nano_tls::PqMode,
+    client_roots: Option<rustls::RootCertStore>,
+    client_cert_required: bool,
+) -> Result<
+    rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
+    ClusterTlsError,
+> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider(mode))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    Ok(match client_roots {
+        Some(roots) => {
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(mode),
+            );
+            let verifier = if client_cert_required {
+                verifier
+            } else {
+                verifier.allow_unauthenticated()
+            };
+            let verifier = verifier
+                .build()
+                .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    })
+}
+
+/// Loads every certificate of a PEM CA bundle into a root store.
+pub(crate) fn load_roots(path: &Path) -> Result<rustls::RootCertStore, ClusterTlsError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in load_certs(path)? {
+        roots.add(cert).map_err(|e| ClusterTlsError::Pem {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
+    }
+    Ok(roots)
 }
 
 /// The peer uplink's TLS configuration for dialling `wss://` peers. Trusts the
@@ -1115,6 +1145,118 @@ pub fn client_config_with_mode(
     Ok(Arc::new(config))
 }
 
+/// The first byte of every TLS connection: a handshake record (RFC 8446 §5.1).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// A connection a [`TlsListener`] hands to axum: TLS-terminated, or (only on a
+/// listener built with [`TlsListener::with_loopback_plaintext`], and only from
+/// a loopback peer) plaintext.
+pub enum ServedStream {
+    Tls(Box<TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl ServedStream {
+    /// The verified client certificate chain, when the client presented one.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        match self {
+            Self::Tls(tls) => tls.get_ref().1.peer_certificates(),
+            Self::Plain(_) => None,
+        }
+    }
+
+    /// Whether the connection is TLS-terminated.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+}
+
+impl tokio::io::AsyncRead for ServedStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for ServedStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.is_write_vectored(),
+            Self::Plain(s) => s.is_write_vectored(),
+        }
+    }
+}
+
+/// Whether a connection whose first byte is `first` (from `peer`) is served:
+/// as TLS (`Some(true)`), as plaintext (`Some(false)`), or dropped (`None`).
+/// Plaintext is only ever admitted from a loopback peer, and only when the
+/// listener opted in. An IPv4-mapped IPv6 peer (`::ffff:127.0.0.1`, how a
+/// dual-stack `::` listener sees IPv4 loopback) counts as loopback. The single classification rule of [`TlsListener`].
+pub fn classify_first_byte(first: u8, peer: SocketAddr, loopback_plaintext: bool) -> Option<bool> {
+    if first == TLS_HANDSHAKE_RECORD {
+        Some(true)
+    } else if plaintext_eligible(peer, loopback_plaintext) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `peer` may ever be served plaintext by a [`TlsListener`]: only a
+/// loopback peer (IPv4-mapped included) on a listener that opted in. The
+/// single source for both admission (slot before spawn) and classification.
+fn plaintext_eligible(peer: SocketAddr, loopback_plaintext: bool) -> bool {
+    loopback_plaintext && peer.ip().to_canonical().is_loopback()
+}
+
 /// An [`axum::serve::Listener`] that terminates TLS on every accepted
 /// connection (with `TCP_NODELAY`, like [`crate::NoDelayListener`]).
 ///
@@ -1123,7 +1265,7 @@ pub fn client_config_with_mode(
 /// example, a client certificate from another CA) drops the connection before
 /// any HTTP is read.
 pub struct TlsListener {
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    rx: mpsc::Receiver<(ServedStream, SocketAddr)>,
     local_addr: SocketAddr,
     _acceptor_task: Arc<AcceptorGuard>,
 }
@@ -1143,6 +1285,26 @@ impl TlsListener {
     /// Wraps `listener`, terminating TLS with `config`. Must be called inside a
     /// tokio runtime.
     pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
+        Self::build(listener, config, false)
+    }
+
+    /// Like [`Self::new`], but a connection from a loopback peer that does not
+    /// open with a TLS handshake is served as plaintext on the same port
+    /// (issue #2627: in-process workers, trigger drivers and console proxies
+    /// dial `http://127.0.0.1:<port>`). Any other non-TLS connection is
+    /// dropped before HTTP is read.
+    pub fn with_loopback_plaintext(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        Self::build(listener, config, true)
+    }
+
+    fn build(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        loopback_plaintext: bool,
+    ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let (tx, rx) = mpsc::channel(64);
@@ -1156,19 +1318,51 @@ impl TlsListener {
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-                    return;
-                };
                 let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let conn_tx = tx.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Ok(Ok(tls)) =
-                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-                    {
-                        let _ = conn_tx.send((tls, addr)).await;
+                let slots = Arc::clone(&slots);
+                // A peer that can never be served plaintext takes its handshake
+                // slot before a task is spawned, so the cap bounds its socket
+                // and task (a silent remote flood cannot pile up behind the
+                // peek). A loopback-plaintext-eligible peer is classified first
+                // and only takes a slot for TLS, so idle or stalled remote
+                // clients holding every slot never delay loopback plaintext.
+                let early_permit = if plaintext_eligible(addr, loopback_plaintext) {
+                    None
+                } else {
+                    match Arc::clone(&slots).try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => continue,
                     }
+                };
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    let peeked =
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
+                    if !matches!(peeked, Ok(Ok(1))) {
+                        return;
+                    }
+                    let served = match classify_first_byte(first[0], addr, loopback_plaintext) {
+                        None => return,
+                        Some(false) => ServedStream::Plain(stream),
+                        Some(true) => {
+                            let _permit = match early_permit {
+                                Some(permit) => permit,
+                                None => match slots.try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => return,
+                                },
+                            };
+                            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls)) => ServedStream::Tls(Box::new(tls)),
+                                _ => return,
+                            }
+                        }
+                    };
+                    let _ = conn_tx.send((served, addr)).await;
                 });
                 if tx.is_closed() {
                     return;
@@ -1183,9 +1377,6 @@ impl TlsListener {
         })
     }
 }
-
-/// The first byte of a TLS record carrying a handshake (RFC 8446 §5.1).
-const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 /// Whether a connection whose first byte is `first` speaks TLS. Plaintext
 /// HTTP starts with an ASCII method letter, never `0x16`.
@@ -1275,7 +1466,9 @@ pub fn split_public_listener(
                 if let Ok(Ok(tls)) =
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                 {
-                    let _ = conn_tls.send((tls, addr)).await;
+                    let _ = conn_tls
+                        .send((ServedStream::Tls(Box::new(tls)), addr))
+                        .await;
                 }
             });
             if plain_tx.is_closed() && tls_tx.is_closed() {
@@ -1309,7 +1502,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = ServedStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -2179,6 +2372,72 @@ mod tests {
             held.push(s);
         }
         plain_roundtrip(addr, &mut plain).await;
+    }
+
+    /// Issue #2627 review: on a `0.0.0.0` bind loopback workers share the
+    /// TLS listener, so idle and stalled-TLS floods must not delay their
+    /// plaintext connections.
+    #[tokio::test]
+    async fn loopback_plaintext_survives_idle_and_stalled_tls_floods() {
+        use axum::serve::Listener as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut tls =
+            TlsListener::with_loopback_plaintext(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[TLS_HANDSHAKE_RECORD]).await.unwrap();
+            held.push(s);
+        }
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (served, _) = tokio::time::timeout(Duration::from_secs(5), tls.accept())
+            .await
+            .expect("loopback plaintext must be yielded despite the flood");
+        let ServedStream::Plain(mut served) = served else {
+            panic!("expected plaintext stream");
+        };
+        let mut buf = [0u8; 3];
+        served.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET");
+    }
+
+    /// Issue #2627 review: a peer that can never be served plaintext must take
+    /// its handshake slot before a task is spawned, so a silent flood beyond
+    /// the cap is dropped at once instead of holding a socket and task for the
+    /// whole handshake timeout.
+    #[tokio::test]
+    async fn tls_only_listener_drops_silent_flood_beyond_the_cap_immediately() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _tls = TlsListener::new(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf))
+            .await
+            .expect("a connection beyond the cap must be dropped, not parked");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+
+    #[test]
+    fn plaintext_eligibility_is_loopback_and_opt_in_only() {
+        let lo: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:1".parse().unwrap();
+        let remote: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        assert!(plaintext_eligible(lo, true));
+        assert!(plaintext_eligible(mapped, true));
+        assert!(!plaintext_eligible(lo, false));
+        assert!(!plaintext_eligible(remote, true));
     }
 
     /// Dropping the TLS half (its `serve` ending) must not stop the plain half.

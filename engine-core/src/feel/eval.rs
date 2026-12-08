@@ -57,9 +57,12 @@ impl Budget {
         self.elements
     }
 
-    /// Whether a budget limit has fired during this evaluation.
+    /// Whether a budget limit has fired during this evaluation, or (under
+    /// the #2608 stamp) a builtin marked the shared pool spent, so every
+    /// caller that suppresses errors propagates at once instead of letting
+    /// an enclosing loop re-run the over-limit work (#2650 review).
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted || shared_budget_exhausted()
     }
 
     fn leave(&mut self) {
@@ -121,7 +124,12 @@ impl Budget {
             total = total.saturating_add(base_node_cost(cur));
             total <= remaining
         })
-        .map_err(|()| value_too_deep())?;
+        .map_err(|()| {
+            // Terminal only under the #2608 stamp: older stamps keep a
+            // depth error suppressible (replica parity, #2650 review).
+            self.exhausted |= super::env::shared_eval_budget();
+            value_too_deep()
+        })?;
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
 
@@ -179,7 +187,12 @@ impl Budget {
                 within = total <= remaining;
                 within
             })
-            .map_err(|()| value_too_deep())?;
+            .map_err(|()| {
+                // Terminal only under the #2608 stamp: older stamps keep a
+                // depth error suppressible (replica parity, #2650 review).
+                self.exhausted |= super::env::shared_eval_budget();
+                value_too_deep()
+            })?;
             if !within {
                 break;
             }
@@ -487,10 +500,213 @@ pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
     budget.charge(src.len())
 }
 
+/// [`check_source_len`] plus the cumulative charge of `src` to the shared
+/// pool. Called exactly once per expression, from `feel::lex` — never from
+/// the lexer, which re-checks the stripped source and would double-charge it.
+pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
+    if let Err(e) = check_source_len(src) {
+        mark_shared_exhausted();
+        return Err(e);
+    }
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    // Under a shared budget the sources of all its evaluations are charged
+    // cumulatively: a unary-test list split into many short fragments, or
+    // the wrapper expressions built around them, cannot each pass the
+    // per-expression check alone (#2608).
+    charge_shared_source(u64::try_from(src.len()).unwrap_or(u64::MAX))
+}
+
+/// Charges `n` source bytes scanned outside the lexer (e.g. the skipped tail
+/// of a split unary-test list) to the shared source budget, if one is
+/// installed (#2608).
+pub(crate) fn charge_shared_source(n: u64) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.source = pool.source.saturating_add(n);
+            s.set(Some(pool));
+            if pool.source > MAX_EVAL_ELEMENTS {
+                pool.exhausted = true;
+                s.set(Some(pool));
+                return Err(FeelError(format!(
+                    "the expressions of one evaluation exceeded the budget of \
+                     {MAX_EVAL_ELEMENTS} source bytes"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// The budget shared by every FEEL evaluation run inside
+/// [`with_shared_budget`] (#2608).
+#[derive(Clone, Copy, Default)]
+struct SharedPool {
+    /// Steps spent so far by the evaluations of the shared scope.
+    steps: u64,
+    /// Expression source bytes lexed so far.
+    source: u64,
+    /// Elements allocated or copied so far (variable reads, built values).
+    /// Shared like `steps`, so re-reading a large variable in every rule
+    /// cannot copy unbounded data while spending only a few steps (#2608).
+    elements: u64,
+    /// Sticky: set once any budget limit (steps, source bytes, allocation,
+    /// depth) fired inside the shared scope, so a caller that falls back on
+    /// ordinary evaluation errors can tell a budget failure apart even when
+    /// it did not exhaust the cumulative counters (#2608).
+    exhausted: bool,
+}
+
+/// Marks the installed shared budget (if any) as spent.
+pub(crate) fn mark_shared_exhausted() {
+    SHARED.with(|s| {
+        if let Some(mut pool) = s.get() {
+            pool.exhausted = true;
+            s.set(Some(pool));
+        }
+    });
+}
+
+/// Refuses a raw entry that would not fit in the shared source budget still
+/// available, *before* the caller copies or splits it. Charges nothing: the
+/// pieces are charged as they are lexed, so the entry is not counted twice
+/// (#2608).
+pub(crate) fn check_shared_source_headroom(len: usize) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    let fits = SHARED.with(|s| match s.get() {
+        Some(pool) => pool.source.saturating_add(len) <= MAX_EVAL_ELEMENTS,
+        None => len <= MAX_EVAL_ELEMENTS,
+    });
+    if fits {
+        return Ok(());
+    }
+    mark_shared_exhausted();
+    Err(FeelError(format!(
+        "the expressions of one evaluation exceeded the budget of \
+         {MAX_EVAL_ELEMENTS} source bytes"
+    )))
+}
+
+thread_local! {
+    static SHARED: std::cell::Cell<Option<SharedPool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with one step budget and one source-length budget shared by all
+/// the FEEL evaluations it makes (#2608). A decision evaluation runs many
+/// independent expressions (inputs, every rule's unary tests and outputs,
+/// output value lists); without this each would get a fresh
+/// [`MAX_EVAL_STEPS`], so the total work grew with the number of rules.
+/// Only `SharedEvalBudget` environments install it: under an older stamp
+/// (an entry the previous release may also apply) no pool exists, so every
+/// shared charge is a no-op and the evaluation keeps that release's
+/// semantics exactly.
+pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<SharedPool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED.with(|s| s.set(self.0));
+        }
+    }
+    if !super::env::shared_eval_budget() {
+        return f();
+    }
+    let prev = SHARED.with(|s| s.replace(Some(SharedPool::default())));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Charges `n` steps of work done outside FEEL (e.g. a DMN hit policy's
+/// priority comparisons) to the shared step budget, if one is installed.
+/// Steps left in the shared pool (`u64::MAX` when none is installed), so a
+/// caller can cap a sizing walk before charging it (#2608).
+pub(crate) fn shared_steps_remaining() -> u64 {
+    if !super::env::shared_eval_budget() {
+        return u64::MAX;
+    }
+    SHARED.with(|s| match s.get() {
+        Some(pool) => MAX_EVAL_STEPS.saturating_sub(pool.steps),
+        None => u64::MAX,
+    })
+}
+
+pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
+    if !super::env::shared_eval_budget() {
+        return Ok(());
+    }
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.steps = pool.steps.saturating_add(n);
+            s.set(Some(pool));
+            if pool.steps > MAX_EVAL_STEPS {
+                pool.exhausted = true;
+                s.set(Some(pool));
+                return Err(FeelError(format!(
+                    "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// Whether the shared budget installed by [`with_shared_budget`] is spent,
+/// so a caller that otherwise falls back on an evaluation error can
+/// propagate it instead of suppressing a budget error (#2608).
+pub(crate) fn shared_budget_exhausted() -> bool {
+    SHARED.with(|s| {
+        s.get().is_some_and(|p| {
+            p.exhausted
+                || p.steps > MAX_EVAL_STEPS
+                || p.source > MAX_EVAL_ELEMENTS
+                || p.elements > MAX_EVAL_ELEMENTS
+        })
+    })
+}
+
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);
-    eval_node(node, &mut ctx)
+    let shared = if super::env::shared_eval_budget() {
+        SHARED.with(|s| s.get())
+    } else {
+        None
+    };
+    let Some(pool) = shared else {
+        return eval_node(node, &mut ctx);
+    };
+    // Continue from the steps the shared scope has already spent, and hand
+    // the total back, so the step limit applies to the whole scope (#2608).
+    ctx.budget.steps = pool.steps;
+    ctx.budget.elements = pool.elements;
+    let result = eval_node(node, &mut ctx);
+    let steps = ctx.budget.steps;
+    let elements = ctx.budget.elements;
+    let exhausted = ctx.budget.is_exhausted();
+    SHARED.with(|s| {
+        if let Some(mut cur) = s.get() {
+            cur.steps = cur.steps.max(steps);
+            cur.elements = cur.elements.max(elements);
+            cur.exhausted |= exhausted;
+            s.set(Some(cur));
+        }
+    });
+    // Fail closed: a success that left the shared pool spent (e.g. a nested
+    // probe that suppressed a budget error) must not escape (#2608).
+    if result.is_ok() && shared_budget_exhausted() {
+        return Err(FeelError(
+            "evaluation exceeded its shared resource budget".to_string(),
+        ));
+    }
+    result
 }
 
 /// Evaluates one node under the evaluation [`Budget`]: every visit costs a

@@ -573,6 +573,36 @@ are not served — Nano has no physical tenants.
 }
 ```
 
+## Serve the API over TLS
+
+By default the public port (REST, Falcon, MCP, console) is plain HTTP, so
+worker tokens cross the network in the clear. To encrypt it, give the server a
+certificate and key:
+
+```sh
+NANOBPMN_TLS_CERT=/etc/nanobpm/server.pem \
+NANOBPMN_TLS_KEY=/etc/nanobpm/server.key \
+nanobpm-gateway-rest-server
+```
+
+or, in the security config file:
+
+```toml
+[server.tls]
+cert = "/etc/nanobpm/server.pem"
+key = "/etc/nanobpm/server.key"
+# client-ca = "/etc/nanobpm/clients-ca.pem"   # verify client certificates
+# client-auth = "required"                    # optional (default) | required
+```
+
+Clients then use `https://host:8080` and Falcon workers `wss://host:8080/falcon`
+on the same port. The key exchange follows `NANOBPMN_TLS_PQ` (hybrid
+post-quantum by default). Replace the certificate files in place to rotate them:
+the server picks them up within a few seconds, with no restart. A certificate
+without its key refuses to start. Plaintext is still accepted from loopback
+only, so local workers on `http://127.0.0.1` keep working. See
+[TLS and post-quantum key exchange](README.md#tls-and-post-quantum-key-exchange).
+
 ## Deploy processes and run instances
 
 These are the everyday operations against the v2 REST API (all also available over

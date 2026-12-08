@@ -42,8 +42,8 @@ export const FAMILIES = {
 // require a generated module to stay inside its family's descriptor glob, and
 // the --check orphan scan uses the SAME rule to spot stray generated models —
 // one source of truth, so the two can never drift (#1258 review).
-const globToRe = (glob) =>
-  new RegExp('^' + glob.replace(/[.]/g, '\\$&').replace(/\*/g, '.*') + '$')
+export const globToRe = (glob) =>
+  new RegExp('^' + glob.replace(/[.+?^${}()|[\]\\/]/g, '\\$&').replace(/\*/g, '.*') + '$')
 
 // The document-wide BPMN ids bpmnFor synthesises AROUND the per-node/flow ids:
 // the definitions id, the two constant BPMNDI container ids, and a `${id}_di`

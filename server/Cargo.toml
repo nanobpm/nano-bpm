@@ -149,7 +149,7 @@ nanobpmn-engine-wasm = { path = "../engine-wasm", features = ["read-model"] }
 # certificates for cluster mTLS, JWT minting for the in-process mock IdP.
 tracing-test = "0.2"
 rcgen = "0.13"
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 tempfile = "3"
 
 # The self-contained single-node distribution: bundle the web console (cluster
