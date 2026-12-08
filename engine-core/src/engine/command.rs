@@ -61,6 +61,7 @@ impl Engine {
         now: u64,
         operation_reference: Option<i64>,
     ) -> Result<Vec<crate::Record>, EngineError> {
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, None)?;
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
@@ -85,6 +86,7 @@ impl Engine {
         } else {
             Some(terminal_deadlines)
         };
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, stamps)?;
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
@@ -100,7 +102,8 @@ impl Engine {
         // `IncidentResolved` of a `ResolveIncident` or `JobCanceled` of a
         // `CancelInstance`). Cleared on every exit so neither a reference nor
         // a deadline stamp can ever leak into a later command.
-        self.operation_reference = operation_reference;
+        self.operation_reference =
+            self.effective_operation_reference(&command, operation_reference);
         let result =
             self.plan_command_at(command, now, terminal_deadlines)
                 .map(|(mut log, queue)| {

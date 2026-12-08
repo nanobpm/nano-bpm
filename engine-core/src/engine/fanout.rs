@@ -237,6 +237,7 @@ impl Engine {
                         variables: variables.clone(),
                         watermark,
                         cursor: next,
+                        operation_reference: self.operation_reference,
                     },
                 },
             ),
@@ -319,7 +320,10 @@ impl Engine {
                     Event::FanoutContinuationRecorded {
                         partition: self.partition_id,
                         key: instance_key,
-                        continuation: state::FanoutContinuation::CancelInstance { instance_key },
+                        continuation: state::FanoutContinuation::CancelInstance {
+                            instance_key,
+                            operation_reference: self.operation_reference,
+                        },
                     },
                 );
                 return;
@@ -361,6 +365,7 @@ impl Engine {
                 variables,
                 watermark,
                 cursor,
+                ..
             }) => self.broadcast_signal_chunk(
                 log,
                 queue,
@@ -370,7 +375,7 @@ impl Engine {
                 Some(watermark),
                 Some(cursor),
             ),
-            Some(state::FanoutContinuation::CancelInstance { instance_key }) => {
+            Some(state::FanoutContinuation::CancelInstance { instance_key, .. }) => {
                 // A teardown that finished outside this chain (e.g. a parent
                 // cancel cascading into this terminating child) leaves the
                 // continuation stale: clear it, never terminate twice.
@@ -385,6 +390,33 @@ impl Engine {
                 }
                 self.cancel_instance_chunk(log, instance_key);
             }
+        }
+    }
+
+    /// The `operationReference` a command runs under: its own, or — for a
+    /// `ContinueFanout` chunk proposed by the tick (which carries none) —
+    /// the originating command's, recorded on the continuation, so every
+    /// chunk of a chunked cascade stays auditable to one operation.
+    pub(super) fn effective_operation_reference(
+        &self,
+        command: &crate::Command,
+        operation_reference: Option<i64>,
+    ) -> Option<i64> {
+        if operation_reference.is_some() {
+            return operation_reference;
+        }
+        let crate::Command::ContinueFanout { key } = command else {
+            return None;
+        };
+        match self.state.pending_fanouts.get(key)? {
+            state::FanoutContinuation::SignalBroadcast {
+                operation_reference,
+                ..
+            }
+            | state::FanoutContinuation::CancelInstance {
+                operation_reference,
+                ..
+            } => *operation_reference,
         }
     }
 
@@ -410,7 +442,7 @@ impl Engine {
                 variables: BTreeMap::new(),
                 signal_key: Some(*signal_key),
             }),
-            state::FanoutContinuation::CancelInstance { instance_key } => {
+            state::FanoutContinuation::CancelInstance { instance_key, .. } => {
                 Some(crate::Command::CancelInstance {
                     instance_key: *instance_key,
                     terminate_suspended: true,

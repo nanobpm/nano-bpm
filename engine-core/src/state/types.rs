@@ -2316,11 +2316,21 @@ pub enum FanoutContinuation {
         watermark: Key,
         /// The last subscription key already delivered (exclusive bound).
         cursor: Key,
+        /// The caller's `operationReference` (#1556) of the originating
+        /// command, stamped on every later chunk's records so the whole
+        /// cascade stays auditable to one operation.
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
     },
     /// An instance cancellation with records left to cancel. The instance is
     /// `TERMINATING` from the first chunk; each chunk recomputes what is
     /// still live, so no cursor is needed.
-    CancelInstance { instance_key: Key },
+    CancelInstance {
+        instance_key: Key,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+    },
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or

@@ -346,7 +346,10 @@ fn mark_cancel_pending(engine: &mut Engine, inst: Key) {
     engine.state.instances.get_mut(&inst).unwrap().state = ProcessInstanceState::Terminating;
     engine.state.pending_fanouts.insert(
         inst,
-        crate::state::FanoutContinuation::CancelInstance { instance_key: inst },
+        crate::state::FanoutContinuation::CancelInstance {
+            instance_key: inst,
+            operation_reference: None,
+        },
     );
 }
 
@@ -575,4 +578,61 @@ fn agent_create_and_update_are_rejected_while_cancel_is_pending() {
         "got {err:?}"
     );
     assert!(engine.state().instances[&pi].agent_instances.is_empty());
+}
+
+/// #2578 review: every chunk of a chunked cancel or signal broadcast carries
+/// the originating command's `operationReference`, not only the first.
+#[test]
+fn continuation_chunks_inherit_the_operation_reference() {
+    const OP: i64 = 4242;
+    // Cancel chain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    let first = engine
+        .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+        .unwrap();
+    assert!(first.iter().all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the cancel must actually chunk");
+
+    // Signal chain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..7 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command_records_at(
+            Command::BroadcastSignal {
+                signal_name: "all-clear".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            },
+            0,
+            Some(OP),
+        )
+        .unwrap();
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the broadcast must actually chunk");
 }
