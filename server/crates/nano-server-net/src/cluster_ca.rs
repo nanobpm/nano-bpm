@@ -880,7 +880,7 @@ mod tests {
         );
     }
 
-    /// The classical escape hatch: `--alg ecdsa-p384` CA and leaf, and an
+    /// The classical default: `--alg ecdsa-p384` CA and leaf, and an
     /// ML-DSA leaf under a P-384 CA, both load as files-mode identities.
     #[test]
     fn cli_ecdsa_escape_hatch_and_mixed_chain() {

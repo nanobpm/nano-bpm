@@ -209,8 +209,8 @@ pub fn should_rotate(secrets_changed: bool, age_secs: u64, lifetime_secs: u64) -
 }
 
 /// The signature algorithm of auto-mode and `cluster-tls` material (issue
-/// #2454): ML-DSA-65 (FIPS 204, NIST category 3) by default, ECDSA P-384 as
-/// the classical escape hatch for a peer that cannot verify ML-DSA.
+/// #2454): ECDSA P-384 by default in this release, ML-DSA-65 (FIPS 204, NIST
+/// category 3) opt-in for a post-quantum cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SigAlg {
     MlDsa65,
@@ -251,8 +251,8 @@ pub fn parse_sig_alg(v: &[u8]) -> Option<SigAlg> {
 /// `ca` (issue #2454). An `mldsa65` node trusts only ML-DSA-65 CAs unless the
 /// operator sets `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` for a rolling upgrade:
 /// trusting a P-384 CA alongside would leave a classical authentication path
-/// and cancel the post-quantum claim. An `ecdsa-p384` node (the classical
-/// escape hatch) trusts both, unchanged.
+/// and cancel the post-quantum claim. An `ecdsa-p384` node (the default)
+/// trusts both, unchanged.
 pub fn trusts_ca_alg(node: SigAlg, ca: SigAlg, trust_legacy: bool) -> bool {
     match (node, ca) {
         (SigAlg::MlDsa65, SigAlg::EcdsaP384) => trust_legacy,
