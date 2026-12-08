@@ -7091,7 +7091,7 @@ const BOOT_TAIL_WINDOW: usize = 1024;
 
 fn redeliver_boot_tail_windowed(
     pid: u64,
-    mut tail: Vec<Event>,
+    tail: Vec<Event>,
     sink: &dyn ProjectionSink,
     window: usize,
 ) -> ExportOutcome {
@@ -7103,6 +7103,10 @@ fn redeliver_boot_tail_windowed(
         return total;
     }
     let window = window.max(1);
+    // A VecDeque drains its front in O(window) without relocating the
+    // untouched suffix (a Vec front-drain would make redelivery quadratic).
+    // `From<Vec>` reuses the allocation, so the conversion is O(1).
+    let mut tail: std::collections::VecDeque<Event> = tail.into();
     tracing::info!(
         partition = pid,
         events = tail.len(),
