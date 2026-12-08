@@ -3289,37 +3289,42 @@ impl ReadStore {
             }
             // #2147: the write-through queue is TEMP, so a crash between the
             // projection commit and the archive copy drops it; reconcile.
-            let reconciled = match store.archive_path.as_deref() {
-                Some(archive) => match copy_correlations_to_archive(&conn, archive, false) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "failed to reconcile correlation history into the durable \
-                             audit archive at open (#2147)"
-                        );
-                        false
-                    }
-                },
-                None => false,
-            };
-            drop(conn);
-            // #2291: the GC floor protects every row already in the archive, so it
-            // is fixed only AFTER reconciliation has copied any legacy main-only
-            // correlation (lost write-through) into it. A failed reconcile leaves
-            // the floor unset (GC deletes nothing) and retries on the next open.
-            if reconciled
-                && let Some(archive) = store.archive_path.as_deref()
-                && let Err(e) = establish_correlation_gc_floor(archive)
+            if let Some(archive) = store.archive_path.as_deref()
+                && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
             {
                 tracing::warn!(
                     error = %e,
-                    "failed to establish the archived-correlation GC floor (#2291); \
-                     the GC deletes nothing until it is established"
+                    "failed to reconcile correlation history into the durable \
+                     audit archive at open (#2147)"
                 );
             }
+            drop(conn);
+            // #2291: the archived-correlation GC floor is NOT fixed here. The
+            // journal catch-up that follows open may still project (and archive)
+            // pre-upgrade correlations whose owner an older binary pruned
+            // unarchived; the floor must cover them. The server fixes it via
+            // [`Self::establish_correlation_gc_floor`] once catch-up is done,
+            // and the GC deletes nothing until then (fail closed).
         }
         Ok(store)
+    }
+
+    /// Fixes this shard's archived-correlation GC floor (#2291) — the durable
+    /// upgrade boundary. Call it only once the shard has caught up with its
+    /// journal: every correlation archived by then (including legacy rows that
+    /// a lagging catch-up projected after open) is protected from the GC. It
+    /// first reconciles main-only rows (lost write-through) into the archive,
+    /// and is a no-op once the floor was recorded (it is never moved).
+    pub fn establish_correlation_gc_floor(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            copy_correlations_to_archive(&conn, archive, false)?;
+        }
+        establish_correlation_gc_floor(archive)
     }
 
     /// Performs a trivial no-op write to confirm the database (and the directory
@@ -17664,7 +17669,9 @@ mod element_instance_tests {
         // was deleted), the archived row is an orphan and is collected.
         let base = temp_base("2291-cross");
         let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a.establish_correlation_gc_floor().unwrap();
         let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b.establish_correlation_gc_floor().unwrap();
         let events = remote_correlation_events(7_100_001, 61);
         shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
         shard_b.reset_for_reseed().unwrap();
@@ -17696,7 +17703,9 @@ mod element_instance_tests {
         // its owner's terminal archive; its correlation row is NOT an orphan.
         let base = temp_base("2291-retained");
         let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a.establish_correlation_gc_floor().unwrap();
         let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b.establish_correlation_gc_floor().unwrap();
         let events = remote_correlation_events(7_100_002, 62);
         shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
         shard_b.reset_for_reseed().unwrap();
@@ -17727,6 +17736,7 @@ mod element_instance_tests {
         // and a lagging replay (nothing newer projected yet) keeps it.
         let base = temp_base("2291-discarded");
         let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
         let mut events = vec![deploy(), created()];
         events.extend(remote_correlation_events(7_100_003, 63));
         shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
@@ -17746,6 +17756,7 @@ mod element_instance_tests {
         // holds is not the archive's sole copy and must stay archived.
         let base = temp_base("2291-live");
         let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
         let events = remote_correlation_events(7_100_004, 64);
         shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
@@ -17764,6 +17775,7 @@ mod element_instance_tests {
         // walks the whole archive across pages.
         let base = temp_base("2291-pages");
         let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
         for i in 0..3u64 {
             let mut evs = remote_correlation_events(7_100_010 + i, 70 + i);
             for e in &mut evs {
@@ -17883,6 +17895,7 @@ mod element_instance_tests {
             .unwrap();
         drop(a);
         let shard = ReadStore::open(Some(&path)).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
         shard.reset_for_reseed().unwrap();
         assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
         let page = shard
@@ -17890,6 +17903,58 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!((page.scanned, page.deleted), (1, 0));
         assert_eq!(archived_sub_keys(&shard), vec![7_100_022]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_floor_covers_legacy_rows_projected_by_catch_up_after_open() {
+        // #2291 review: the journal catch-up runs AFTER open, so a lagging
+        // shard may project (and archive) a pre-upgrade correlation whose
+        // owner an older binary pruned unarchived. The floor is fixed only
+        // once catch-up is done, so that row is protected even when a later
+        // rebuild leaves it archive-only and its owner reports it absent.
+        let base = temp_base("2291-legacy-catch-up");
+        let path = base.join("b.sqlite");
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        drop(shard);
+        // Legacy archive: written by an older binary, no floor recorded.
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM meta WHERE k LIKE 'correlation_gc_floor%'", [])
+            .unwrap();
+        // Upgrade boot: open, then the journal catch-up projects the lagging
+        // pre-upgrade correlation, then the server fixes the floor.
+        let shard = ReadStore::open(Some(&path)).unwrap();
+        let events = remote_correlation_events(7_100_023, 83);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        // A later rebuild leaves the correlation archive-only.
+        shard.reset_for_reseed().unwrap();
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_023]);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
+        assert_eq!(archived_sub_keys(&shard), vec![7_100_023]);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_deletes_nothing_until_the_floor_is_established_after_catch_up() {
+        // #2291 review: open alone never fixes the floor; until the server
+        // signals catch-up is done, the GC fails closed.
+        let base = temp_base("2291-floor-unset-at-open");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_100_024, 84);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        shard.reset_for_reseed().unwrap();
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 0));
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }

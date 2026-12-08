@@ -270,6 +270,22 @@ impl ReadModel {
         deleted
     }
 
+    /// Fixes every shard's archived-correlation GC floor (#2291) — the durable
+    /// upgrade boundary. Call only after boot catch-up, so pre-upgrade rows a
+    /// lagging catch-up archived are protected. A failure is logged and leaves
+    /// that shard's GC fail-closed until the next boot.
+    pub fn establish_correlation_gc_floors(&self) {
+        for shard in &self.shards {
+            if let Err(e) = shard.establish_correlation_gc_floor() {
+                tracing::warn!(
+                    error = %e,
+                    "failed to establish the archived-correlation GC floor (#2291); \
+                     the GC deletes nothing on this shard until it is established"
+                );
+            }
+        }
+    }
+
     fn shard_for(&self, key: Key) -> Option<&ReadStore> {
         self.slot_by_partition
             .get(&partition_of(key))
@@ -1075,6 +1091,8 @@ mod tests {
         let open = |n: &str| Arc::new(ReadStore::open(Some(&dir.join(n))).unwrap());
         let (msg, owner) = (open("p0.sqlite"), open("p1.sqlite"));
         let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        // Boot catch-up is done (nothing to project): fix the GC floors.
+        model.establish_correlation_gc_floors();
         let remote = |inst: Key, sub: Key| {
             let kind = MessageSubscriptionKind::NonInterruptingBoundary {
                 boundary_element_id: "b".to_string(),

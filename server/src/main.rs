@@ -6988,6 +6988,12 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
         tracing::info!("archived-correlation orphan GC: disabled");
         return;
     };
+    // #2291: every boot path catches the read model up with the journal
+    // before `build_server`, so the GC floor fixed here covers any pre-upgrade
+    // correlation that catch-up archived.
+    if let Some(s) = store.upgrade() {
+        s.establish_correlation_gc_floors();
+    }
     let spawned = std::thread::Builder::new()
         .name("nanobpmn-corr-gc".into())
         .spawn(move || {
