@@ -671,10 +671,20 @@ fn priority_keys(
 /// and map-key byte, since equality scans those bytes too. Iterative, so a
 /// deep value cannot overflow the stack.
 fn value_nodes(v: &Value) -> u64 {
+    value_nodes_capped(v, u64::MAX)
+}
+
+/// [`value_nodes`], but stops walking once the count reaches `cap`, so
+/// sizing a large operand against a small one visits at most `cap` nodes
+/// (#2608). Returns a value `>= cap` when the walk was cut short.
+fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
     let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut count: u64 = 0;
     let mut stack = vec![v];
     while let Some(cur) = stack.pop() {
+        if count >= cap {
+            break;
+        }
         count = count.saturating_add(1);
         match cur {
             Value::Str(s) => count = count.saturating_add(bytes(s.len())),
@@ -798,8 +808,14 @@ fn subtest_matches(
     // The comparison is structural: charge the work it can do (the smaller
     // operand's node count) to the shared step budget, as priority lookups
     // do (#2608). A no-op under older stamps.
-    crate::feel::charge_shared_steps(value_nodes(input).min(value_nodes(&value)))
-        .map_err(|e| e.0)?;
+    // Size the evaluated value first and walk the input only up to that
+    // bound, so a huge input against many scalar rules is never fully
+    // re-scanned per rule; skip sizing entirely under older stamps.
+    if crate::feel::env::shared_eval_budget() {
+        let small = value_nodes(&value);
+        crate::feel::charge_shared_steps(value_nodes_capped(input, small).min(small))
+            .map_err(|e| e.0)?;
+    }
     Ok(values_equal(input, &value))
 }
 
@@ -901,5 +917,19 @@ fn number_value(n: f64) -> Value {
         Value::Int(n as i64)
     } else {
         Value::Double(n)
+    }
+}
+
+#[cfg(test)]
+mod value_nodes_capped_tests {
+    use super::*;
+
+    #[test]
+    fn capped_walk_stops_at_cap_on_asymmetric_operands() {
+        let big = Value::List((0..100_000).map(Value::Int).collect());
+        assert_eq!(value_nodes_capped(&big, 1), 1);
+        assert_eq!(value_nodes_capped(&big, 10), 10);
+        assert_eq!(value_nodes_capped(&big, u64::MAX), value_nodes(&big));
+        assert_eq!(value_nodes(&big), 100_001);
     }
 }
