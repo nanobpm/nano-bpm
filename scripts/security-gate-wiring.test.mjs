@@ -1,0 +1,96 @@
+// Guard (#2673): no job publishes a release without passing the security gate.
+// Rule and rationale: scripts/security-gate-wiring.mjs.
+//
+// Run: npm ci --prefix scripts && node --test scripts/security-gate-wiring.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { allViolations, violations } from './security-gate-wiring.mjs';
+import { jobsOf, publishes, readWorkflow, workflowFiles } from './lib-publish-jobs.mjs';
+
+const gate = (extra = '') => [
+  '  security-gate:',
+  "    if: startsWith(github.ref, 'refs/tags/v')",
+  '    permissions:',
+  '      contents: read',
+  '      security-events: read',
+  '    uses: ./.github/workflows/security-gate.yml',
+  '    with:',
+  '      mode: report',
+  '      ref: refs/heads/main',
+  '      sha: ${{ github.sha }}',
+  '      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}',
+  '      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}',
+  extra,
+  '    secrets:',
+  '      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}',
+].filter(Boolean);
+const wf = (...jobs) => ['on:', '  push:', "    tags: ['v*']", 'jobs:', ...jobs.flat()].join('\n');
+const publish = (needs, cond = "startsWith(github.ref, 'refs/tags/v')") => [
+  '  publish:',
+  `    needs: ${needs}`,
+  `    if: ${cond}`,
+  '    runs-on: ubuntu-24.04',
+  '    steps:',
+  '      - run: npm publish --access public',
+];
+const build = (needs) => ['  build:', ...(needs ? [`    needs: ${needs}`] : []), '    runs-on: ubuntu-24.04', '    steps:', '      - run: make'];
+
+test('a publish job that does not need the gate is flagged', () => {
+  const v = violations('x.yml', wf(gate(), build(), publish('build')));
+  assert.equal(v.length, 1);
+  assert.match(v[0], /x\.yml:publish publishes without/);
+});
+
+test('a publish job without any gate in the workflow is flagged', () => {
+  assert.equal(violations('x.yml', wf(build(), publish('build'))).length, 1);
+});
+
+test('direct and transitive needs both satisfy the rule', () => {
+  assert.deepEqual(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]'))), []);
+  assert.deepEqual(violations('x.yml', wf(gate(), build('security-gate'), publish('build'))), []);
+});
+
+test('a status-function `if:` must require the gate result explicitly', () => {
+  assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', '${{ !cancelled() }}'))).length, 1);
+  assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', '${{ always() }}'))).length, 1);
+  assert.deepEqual(
+    violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', "${{ !cancelled() && needs.security-gate.result == 'success' }}"))),
+    [],
+  );
+});
+
+test('the gate call must pass mode, overrides, key, permissions and the main ref for tags', () => {
+  const bad = wf(
+    [
+      '  security-gate:',
+      '    uses: ./.github/workflows/security-gate.yml',
+      '    with:',
+      '      mode: reprot',
+    ],
+    publish('security-gate'),
+  );
+  const v = violations('x.yml', bad).join('\n');
+  for (const want of [/mode/, /override-reason/, /override-expires/, /RELEASE_APP_PRIVATE_KEY/, /security-events/, /refs\/heads\/main/, /github\.sha/]) {
+    assert.match(v, want);
+  }
+});
+
+test('every publishing job in every workflow passes the security gate', () => {
+  assert.deepEqual(allViolations(), []);
+});
+
+test('the guard is not vacuous: the known release workflows are seen as publishing', () => {
+  const publishing = workflowFiles().flatMap((f) => jobsOf(readWorkflow(f)).filter(publishes).map((j) => `${f}:${j.id}`));
+  for (const f of [
+    'publish-c8ctl-binaries.yml',
+    'publish-processos-binaries.yml',
+    'release-ai-assert-npm.yml',
+    'release-bojtos-npm.yml',
+    'release-engine-testkit-npm.yml',
+    'release-nano-app-schema-npm.yml',
+    'release-nano-bernd-jvm.yml',
+    'release-nano-bernd-npm.yml',
+  ]) {
+    assert.ok(publishing.includes(`${f}:publish`), f);
+  }
+});

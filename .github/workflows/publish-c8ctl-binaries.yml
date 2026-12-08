@@ -539,12 +539,33 @@ jobs:
           # for the bot), the PR still exists and a human can queue it.
           gh pr comment "$pr" --body "@mergifyio queue" || true
 
+  # Release security gate (#2673): open Dependabot (runtime, high+), secret
+  # scanning and code scanning alerts. Report mode until the M21 switch to
+  # enforce; see RELEASE.md "Security gate". Code scanning does not analyse
+  # tags, so the gate checks main at the tagged commit (assert-release-ref
+  # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
+  # if a publishing job stops needing it.
+  security-gate:
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: report
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
   publish:
     name: Upload binaries + trigger plugin release
     # A manual run builds (the `build` legs keep their artifacts) but never
     # publishes: a branch build once shipped in the plugin for seven weeks (#1830).
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, security-gate]
     runs-on: ubuntu-24.04
     # The plugin-release App key lives only in this protected environment.
     environment: gateway-release

@@ -165,10 +165,31 @@ jobs:
           path: dist/${{ matrix.asset }}
           retention-days: 1
 
+  # Release security gate (#2673): open Dependabot (runtime, high+), secret
+  # scanning and code scanning alerts. Report mode until the M21 switch to
+  # enforce; see RELEASE.md "Security gate". Code scanning does not analyse
+  # tags, so the gate checks main at the tagged commit (assert-release-ref
+  # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
+  # if a publishing job stops needing it.
+  security-gate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: report
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     name: Attach binaries to the release
-    needs: build
+    needs: [build, security-gate]
     runs-on: ubuntu-24.04
     # Protected environment (#2288): the S3 role's trust policy is scoped to
     # `environment:release`, so only this job can assume it.
