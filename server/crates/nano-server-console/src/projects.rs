@@ -8034,11 +8034,6 @@ impl ProjectInner {
         }
     }
 
-    /// Records a run's final lifecycle line (and error) and only THEN
-    /// publishes the terminal phase. `forget` evicts an entry and closes its
-    /// on-disk sink as soon as the phase is terminal, so publishing the phase
-    /// first would let a concurrent `forget` close the sink before the exit
-    /// diagnostics were written (#962). Every exit path goes through here.
     /// Records the compile's final line, then releases the compile guard.
     /// `forget` only evicts (and closes the sink) once `compiling` is clear,
     /// so logging first means the last build line can never be dropped.
@@ -8050,6 +8045,11 @@ impl ProjectInner {
         self.compiling.store(false, Ordering::Relaxed);
     }
 
+    /// Records a run's final lifecycle line (and error) and only THEN
+    /// publishes the terminal phase. `forget` evicts an entry and closes its
+    /// on-disk sink as soon as the phase is terminal, so publishing the phase
+    /// first would let a concurrent `forget` close the sink before the exit
+    /// diagnostics were written (#962). Every exit path goes through here.
     async fn finish_run(&self, phase: Phase, line: String, error: Option<String>) {
         debug_assert!(phase.is_terminal());
         if let Some(e) = error {
