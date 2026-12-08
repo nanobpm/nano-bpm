@@ -161,6 +161,14 @@ describe("movedPast", () => {
     assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [] });
     assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"] });
   });
+
+  it("breaks created_at ties by id, whatever the input order", () => {
+    const mine = { ...analysis(SHA, "js", 30), id: 100 };
+    const next = { ...analysis(NEXT, "js", 30), id: 101 };
+    for (const analyses of [[mine, next], [next, mine]]) {
+      assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js"]), { moved: NEXT, unresolved: [] });
+    }
+  });
 });
 
 describe("evaluate", () => {

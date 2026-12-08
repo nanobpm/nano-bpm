@@ -146,6 +146,11 @@ const createdAt = (a) => Date.parse(a.created_at);
 // No analysis of a commit can predate the commit; this allows for committer
 // clocks running ahead of GitHub's.
 const CLOCK_SKEW_MS = 60 * 60_000;
+// The single "newer analysis" order: created_at, ties broken by id. Every
+// "newest analysis" selection must use it so input order never decides.
+const isNewer = (a, prev) => !prev
+  || createdAt(a) > createdAt(prev)
+  || (createdAt(a) === createdAt(prev) && (a.id ?? 0) > (prev.id ?? 0));
 
 /**
  * Decides whether code scanning has analysed `sha` with every tool/category
@@ -168,11 +173,7 @@ export function analysisCoverage(analyses, sha, ancestors) {
   const newest = new Map();
   for (const a of mine) {
     const k = analysisKey(a);
-    const prev = newest.get(k);
-    const later = !prev
-      || createdAt(a) > createdAt(prev)
-      || (createdAt(a) === createdAt(prev) && (a.id ?? 0) > (prev.id ?? 0));
-    if (later) newest.set(k, a);
+    if (isNewer(a, newest.get(k))) newest.set(k, a);
   }
   const present = new Set();
   const failures = new Map();
@@ -233,7 +234,7 @@ export function movedPast(analyses, sha, keys) {
   for (const a of analyses) {
     if (a.error) continue;
     const k = analysisKey(a);
-    if (!newest.has(k) || createdAt(a) > createdAt(newest.get(k))) newest.set(k, a);
+    if (isNewer(a, newest.get(k))) newest.set(k, a);
   }
   const unresolved = keys.filter((k) => !newest.has(k));
   const moved = keys.map((k) => newest.get(k)).find((a) => a && a.commit_sha !== sha)?.commit_sha ?? null;
