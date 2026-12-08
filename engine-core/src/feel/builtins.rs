@@ -284,7 +284,16 @@ pub fn call(
         "duration" => Ok(parse_duration(&want_str(&arg(&args, 0), "duration")?).unwrap_or(Null)),
         "years and months duration" => years_months_between(&arg(&args, 0), &arg(&args, 1)),
         "cycle" => Ok(cycle_builtin(&args)),
-        "from json" => Ok(from_json(&want_str(&arg(&args, 0), "from json")?).unwrap_or(Null)),
+        "from json" => {
+            let s = want_str(&arg(&args, 0), "from json")?;
+            if super::env::bounded() {
+                // The decoder copies the text into a char buffer (at most one
+                // char per byte) before scanning it: charge both (#2604).
+                ctx.budget.charge(s.len())?;
+            }
+            charge_scan(ctx, &s)?;
+            Ok(from_json(&s).unwrap_or(Null))
+        }
         "to json" => Ok(Str(to_json(&arg(&args, 0)))),
 
         // --- boolean ---
@@ -366,7 +375,11 @@ pub fn call(
             ))
         }
         "string join" => string_join(&args, ctx),
-        "trim" => Ok(Str(want_str(&arg(&args, 0), "trim")?.trim().to_string())),
+        "trim" => {
+            let s = want_str(&arg(&args, 0), "trim")?;
+            charge_scan(ctx, &s)?;
+            Ok(Str(s.trim().to_string()))
+        }
         "extract" => {
             let input = want_str(&arg(&args, 0), "extract")?;
             let pattern = want_str(&arg(&args, 1), "extract")?;
@@ -650,7 +663,10 @@ pub fn call(
 
         // --- misc ---
         "is blank" => Ok(Bool(match arg(&args, 0) {
-            Str(s) => s.trim().is_empty(),
+            Str(s) => {
+                charge_scan(ctx, &s)?;
+                s.trim().is_empty()
+            }
             Null => true,
             _ => false,
         })),
@@ -757,6 +773,17 @@ fn bool_reduce(items: &[FeelVal], all: bool) -> Result<FeelVal, FeelError> {
     Ok(FeelVal::Bool(result))
 }
 
+/// Charges a linear scan of `s` (a whitespace strip or a parse) to the step
+/// budget under the #2390 bounds, so a large whitespace-padded string cannot
+/// be rescanned for free by a builtin whose result is a scalar or a short
+/// string (#2604).
+fn charge_scan(ctx: &mut super::eval::Ctx, s: &str) -> Result<(), FeelError> {
+    if super::env::bounded() {
+        ctx.budget.work(s.len())?;
+    }
+    Ok(())
+}
+
 fn median(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::Null);
@@ -829,6 +856,24 @@ fn mode(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelEr
         }
     }
     let max = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    if super::env::bounded() {
+        // The modes buffer (up to one per distinct value) and its sort
+        // scratch are charged before allocating either (#2604); the result
+        // list itself is charged by the caller.
+        let distinct = counts.iter().filter(|(_, c)| *c == max).count();
+        ctx.budget
+            .charge(distinct.saturating_add(sort_scratch(distinct)))?;
+        let modes: Vec<f64> = counts
+            .into_iter()
+            .filter(|(_, c)| *c == max)
+            .map(|(v, _)| v)
+            .collect();
+        let modes = merge_sort(modes, |a, b| {
+            ctx.budget.work(1)?;
+            Ok(a.partial_cmp(b) == Some(std::cmp::Ordering::Less))
+        })?;
+        return Ok(FeelVal::List(modes.into_iter().map(FeelVal::num).collect()));
+    }
     let mut modes: Vec<f64> = counts
         .into_iter()
         .filter(|(_, c)| *c == max)

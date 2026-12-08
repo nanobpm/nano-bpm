@@ -929,3 +929,107 @@ fn whitespace_padding_is_charged_with_the_source() {
         assert!(err.contains("allocated elements"), "{err}");
     }
 }
+
+/// A fresh evaluation context over no variables, for driving builtins and
+/// budget charges directly (#2604).
+fn with_ctx<T>(f: impl FnOnce(&mut super::eval::Ctx) -> T) -> T {
+    let base = BTreeMap::new();
+    let mut ctx = super::eval::Ctx::new(&base);
+    f(&mut ctx)
+}
+
+#[test]
+fn mode_result_buffer_and_sort_scratch_are_charged() {
+    // #2604: with all-distinct values every value is a mode, so `mode` also
+    // allocates a modes buffer (n) and its merge-sort scratch (2n). Leave
+    // room for the up-front 2n charge only: the modes charge must trip.
+    use super::value::FeelVal;
+    let n = 200usize;
+    let items: Vec<FeelVal> = (0..n).rev().map(|i| FeelVal::num(i as f64)).collect();
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 2 * n - 10)
+            .unwrap();
+        let err =
+            super::builtins::call("mode", vec![FeelVal::List(items.clone())], ctx).unwrap_err();
+        assert!(err.0.contains("allocated elements"), "{}", err.0);
+    });
+    // With the budget available, the modes come back sorted ascending.
+    with_ctx(|ctx| {
+        let r = super::builtins::call("mode", vec![FeelVal::List(items)], ctx).unwrap();
+        let FeelVal::List(modes) = r else {
+            panic!("expected a list");
+        };
+        let want: Vec<FeelVal> = (0..n).map(|i| FeelVal::num(i as f64)).collect();
+        assert_eq!(modes, want);
+    });
+}
+
+#[test]
+fn whitespace_padded_string_scans_are_charged() {
+    // #2604: `trim`, `is blank` and `from json` scan their whole input even
+    // when the result is a scalar or a short string. With the step budget
+    // nearly spent, a padded input must trip it through the scan alone.
+    use super::value::FeelVal;
+    let padded = format!("{}1{}", " ".repeat(5_000), " ".repeat(5_000));
+    for name in ["trim", "is blank", "from json"] {
+        with_ctx(|ctx| {
+            ctx.budget.work(MAX_EVAL_STEPS as usize - 1_000).unwrap();
+            let err =
+                super::builtins::call(name, vec![FeelVal::Str(padded.clone())], ctx).unwrap_err();
+            assert!(err.0.contains("steps"), "{name}: {}", err.0);
+        });
+        // Unconstrained, the result is unchanged.
+        with_ctx(|ctx| {
+            super::builtins::call(name, vec![FeelVal::Str(padded.clone())], ctx).unwrap();
+        });
+    }
+}
+
+#[test]
+fn from_json_char_buffer_is_charged_before_allocation() {
+    // #2604: the decoder's char buffer is charged to the element budget.
+    use super::value::FeelVal;
+    let padded = format!("{}1", " ".repeat(10_000));
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 1_000)
+            .unwrap();
+        let err = super::builtins::call("from json", vec![FeelVal::Str(padded)], ctx).unwrap_err();
+        assert!(err.0.contains("allocated elements"), "{}", err.0);
+    });
+}
+
+#[test]
+fn wide_shallow_value_walks_use_depth_bounded_scratch() {
+    // #2604: charging a copy of a wide, shallow value walks it with one
+    // frame per open nesting level, never a scratch entry per item.
+    use super::value::FeelVal;
+    let wide = FeelVal::List(vec![FeelVal::Int(1); 100_000]);
+    let nested = FeelVal::List(vec![wide.clone(), FeelVal::Str("ab".into())]);
+    with_ctx(|ctx| {
+        ctx.budget.charge_copy(&nested).unwrap();
+        // root slot + 2 outer items + 100_000 inner items + 2 string bytes
+        assert_eq!(ctx.budget.elements(), 1 + 2 + 100_000 + 2);
+        assert!(
+            super::eval::last_walk_peak() <= 2,
+            "{}",
+            super::eval::last_walk_peak()
+        );
+    });
+    let base = Value::List(vec![
+        Value::List(vec![Value::Int(1); 100_000]),
+        Value::Str("ab".into()),
+    ]);
+    with_ctx(|ctx| {
+        ctx.budget.charge_base(&base).unwrap();
+        assert_eq!(ctx.budget.elements(), 1 + 2 + 100_000 + 2);
+        assert!(
+            super::eval::last_walk_peak() <= 2,
+            "{}",
+            super::eval::last_walk_peak()
+        );
+    });
+    assert_eq!(super::eval::value_depth_within(&nested, 8), Some(3));
+    assert_eq!(super::eval::value_depth_within(&nested, 2), None);
+}
