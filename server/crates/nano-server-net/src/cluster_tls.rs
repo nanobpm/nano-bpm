@@ -1311,33 +1311,36 @@ impl TlsListener {
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-                    return;
-                };
                 let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let conn_tx = tx.clone();
+                let slots = Arc::clone(&slots);
+                // Classify before taking a handshake slot (like
+                // `split_public_listener`): idle or stalled remote clients
+                // holding every slot must not delay loopback plaintext.
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let served = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                        let mut first = [0u8; 1];
-                        match stream.peek(&mut first).await {
-                            Ok(1) => {}
-                            _ => return None,
-                        }
-                        match classify_first_byte(first[0], addr, loopback_plaintext)? {
-                            true => acceptor
-                                .accept(stream)
-                                .await
-                                .ok()
-                                .map(|tls| ServedStream::Tls(Box::new(tls))),
-                            false => Some(ServedStream::Plain(stream)),
-                        }
-                    })
-                    .await;
-                    if let Ok(Some(served)) = served {
-                        let _ = conn_tx.send((served, addr)).await;
+                    let mut first = [0u8; 1];
+                    let peeked =
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
+                    if !matches!(peeked, Ok(Ok(1))) {
+                        return;
                     }
+                    let served = match classify_first_byte(first[0], addr, loopback_plaintext) {
+                        None => return,
+                        Some(false) => ServedStream::Plain(stream),
+                        Some(true) => {
+                            let Ok(_permit) = slots.try_acquire_owned() else {
+                                return;
+                            };
+                            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls)) => ServedStream::Tls(Box::new(tls)),
+                                _ => return,
+                            }
+                        }
+                    };
+                    let _ = conn_tx.send((served, addr)).await;
                 });
                 if tx.is_closed() {
                     return;
@@ -2347,6 +2350,39 @@ mod tests {
             held.push(s);
         }
         plain_roundtrip(addr, &mut plain).await;
+    }
+
+    /// Issue #2627 review: on a `0.0.0.0` bind loopback workers share the
+    /// TLS listener, so idle and stalled-TLS floods must not delay their
+    /// plaintext connections.
+    #[tokio::test]
+    async fn loopback_plaintext_survives_idle_and_stalled_tls_floods() {
+        use axum::serve::Listener as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut tls =
+            TlsListener::with_loopback_plaintext(listener, sniff_fixture_config()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[TLS_HANDSHAKE_RECORD]).await.unwrap();
+            held.push(s);
+        }
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (served, _) = tokio::time::timeout(Duration::from_secs(5), tls.accept())
+            .await
+            .expect("loopback plaintext must be yielded despite the flood");
+        let ServedStream::Plain(mut served) = served else {
+            panic!("expected plaintext stream");
+        };
+        let mut buf = [0u8; 3];
+        served.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET");
     }
 
     /// Dropping the TLS half (its `serve` ending) must not stop the plain half.
