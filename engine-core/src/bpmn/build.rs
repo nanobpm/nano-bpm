@@ -1445,8 +1445,13 @@ impl ProcessAcc {
                 .boundaries
                 .iter()
                 .any(|b| b.compensation && b.attached_to.as_deref() == Some(activity_ref));
-            let is_subprocess = (matches!(referenced.kind, NodeKind::SubProcess)
-                || referenced.is_adhoc)
+            // An ad-hoc sub-process is NOT accepted on the "is a subprocess"
+            // leg: it lowers to a job-backed task whose completion registers
+            // no container subscription, so a boundaryless ad-hoc target
+            // could never reach its nested handlers (#2720 review). It stays
+            // valid with its own compensation boundary.
+            let is_subprocess = matches!(referenced.kind, NodeKind::SubProcess)
+                && !referenced.is_adhoc
                 && !referenced.is_event_subprocess;
             if !has_compensation_boundary && !is_subprocess {
                 return Err(invalid(format!(

@@ -1520,11 +1520,23 @@ impl Engine {
                             scope,
                         ));
                     }
+                    // Subscriptions consumed but no handler to run (a
+                    // targeted multi-instance body that completed zero
+                    // instances): nothing will route back to this throw, so
+                    // it completes now instead of waiting forever (#2720).
+                    let no_handlers = handlers.is_empty();
                     for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
                         let (handler_events, handler_followups) =
                             self.activate_with_key(instance_key, handler, scope, handler_key);
                         events.extend(handler_events);
                         followups.extend(handler_followups);
+                    }
+                    if no_handlers {
+                        followups.push(Step::Complete {
+                            instance_key,
+                            element_instance_key,
+                            element_id,
+                        });
                     }
                 }
             }

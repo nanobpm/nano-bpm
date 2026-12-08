@@ -347,3 +347,43 @@ fn targeted_throw_in_an_event_subprocess_compensates_the_enclosing_scope_activit
     assert_eq!(complete_all(&mut engine, "hold"), 1);
     assert!(engine.is_completed(instance_key));
 }
+
+/// A referenced multi-instance task over an EMPTY input collection completed
+/// zero instances, so a targeted throw runs no handler (the body's own
+/// subscription is consumed silently) and the throw completes.
+#[test]
+fn targeted_throw_on_an_empty_multi_instance_runs_no_handler() {
+    for sequential in [false, true] {
+        let def = ProcessBuilder::new("comp-ref-mi-empty")
+            .start_event("start")
+            .service_task("each", "book-each")
+            .with_multi_instance("each", mi(sequential))
+            .compensation_boundary_event("compEach", "each", "cancelEach")
+            .service_task("cancelEach", "cancel-each")
+            .compensation_throw_event_for("throw", "each")
+            .end_event("done")
+            .connect("start", "each")
+            .connect("each", "throw")
+            .connect("throw", "done")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let created = engine
+            .apply_command(Command::create_instance_with(
+                "comp-ref-mi-empty",
+                BTreeMap::from([("items".to_string(), Value::List(vec![]))]),
+            ))
+            .unwrap();
+        let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+        assert_eq!(
+            complete_all(&mut engine, "cancel-each"),
+            0,
+            "sequential={sequential}: zero completed instances, zero handlers"
+        );
+        assert!(engine.is_completed(instance_key), "sequential={sequential}");
+        let inst = engine.instance(instance_key).unwrap();
+        assert!(inst.compensation_waits.is_empty());
+        assert!(inst.compensable.is_empty(), "body subscription consumed");
+    }
+}

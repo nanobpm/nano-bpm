@@ -7745,3 +7745,36 @@ fn should_accept_an_event_subprocess_throw_referencing_its_enclosing_scope() {
     let end = def.elements.get(&ElementId::from("EspEnd")).unwrap();
     assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
 }
+
+/// An ad-hoc sub-process lowers to a job-backed task whose completion paths
+/// register no container (scope) subscription, so a boundaryless ad-hoc
+/// container can never reach its nested handlers: a targeted throw at it
+/// would silently compensate nothing. Reject it at deploy (#2720 review)
+/// until container subscriptions are supported for ad-hoc containers.
+#[test]
+fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="comp" isExecutable="true">
+    <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="Agent"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+      <bpmn:serviceTask id="Tool"><bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements></bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:intermediateThrowEvent id="Throw"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:compensateEventDefinition activityRef="Agent" /></bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="Throw" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="End" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    match parse_bpmn(xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => assert_eq!(
+            reason,
+            "The referenced compensation activity 'Agent' must have either a compensation \
+             boundary event or be a subprocess"
+        ),
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}

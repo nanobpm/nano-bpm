@@ -305,15 +305,22 @@ impl Engine {
             .iter()
             .map(|c| activity_ref.is_some_and(|r| c.element_id == r))
             .collect();
+        // A referenced multi-instance activity's BODY subscription is
+        // identified from the model (the element carries loop
+        // characteristics), never from whether completed inner instances
+        // exist: an empty input collection completes zero instances, and its
+        // body subscription must then be consumed without running a handler
+        // (#2720 review) rather than falling back to `Trigger`.
+        let process = self.process_of_instance(instance_key);
         let has_instances: Vec<bool> = direct
             .iter()
             .map(|c| {
                 !c.scope_subscription
                     && activity_ref.is_some_and(|r| c.element_id == r)
-                    && by_scope.get(&c.element_instance_key).is_some_and(|inner| {
-                        inner
-                            .iter()
-                            .any(|i| !i.scope_subscription && i.element_id == c.element_id)
+                    && process.as_ref().is_some_and(|p| {
+                        p.elements
+                            .get(c.element_id.as_str())
+                            .is_some_and(|e| e.multi_instance.is_some())
                     })
             })
             .collect();

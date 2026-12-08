@@ -25,8 +25,9 @@ pub enum Selection {
     /// Triggered through its completed inner instances instead of itself: a
     /// referenced multi-instance activity whose body recorded an explicit
     /// handler subscription over per-instance subscriptions of the same
-    /// activity. Every completed instance is compensated (and the body's own
-    /// subscription is consumed without running its handler a second time).
+    /// activity. Every completed instance (possibly none, for an empty input
+    /// collection) is compensated, and the body's own subscription is consumed
+    /// without running its handler.
     ExpandInstances,
 }
 
@@ -34,9 +35,9 @@ pub enum Selection {
 ///
 /// * `targeted` — the throw carries an `activityRef`;
 /// * `matches[i]` — subscription `i` belongs to the referenced activity;
-/// * `has_instances[i]` — subscription `i` is an explicit (non-scope)
-///   subscription whose own scope holds explicit subscriptions of the same
-///   activity (its completed multi-instance inner instances).
+/// * `has_instances[i]` — subscription `i` is the explicit (non-scope)
+///   subscription of a multi-instance BODY; its completed inner instances (zero
+///   or more) are triggered in its place.
 ///
 /// A whole-scope throw triggers everything. Total: a missing flag reads as
 /// `false`, and the result always has `matches.len()` entries.
