@@ -957,6 +957,9 @@ fn mode_result_buffer_and_sort_scratch_are_charged() {
     // With the budget available, the modes come back sorted ascending.
     with_ctx(|ctx| {
         let r = super::builtins::call("mode", vec![FeelVal::List(items)], ctx).unwrap();
+        // Pin the exact charge: 2n up front + n modes + 2n sort scratch, so
+        // dropping either buffer charge fails here.
+        assert_eq!(ctx.budget.elements(), 5 * n as u64);
         let FeelVal::List(modes) = r else {
             panic!("expected a list");
         };
@@ -1125,5 +1128,38 @@ fn number_decimal_only_replacement_is_charged() {
     with_ctx(|ctx| {
         let v = super::builtins::call("number", args(), ctx).unwrap();
         assert_eq!(v, FeelVal::num(1.0));
+    });
+}
+
+#[test]
+fn legacy_error_precedence_depth_before_elements() {
+    // #2604: the depth-bounded walkers must keep the original LIFO walk's
+    // order, so a value that breaks both the depth and the element limit
+    // reports the same (persisted) incident reason as before.
+    use super::eval::MAX_VALUE_DEPTH;
+    use super::value::FeelVal;
+    let mut deep = FeelVal::num(0.0);
+    for _ in 0..=MAX_VALUE_DEPTH {
+        deep = FeelVal::List(vec![deep]);
+    }
+    let v = FeelVal::List(vec![FeelVal::Str("a".repeat(5_000)), deep]);
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 2_000)
+            .unwrap();
+        let err = ctx.budget.charge_copy(&v).unwrap_err();
+        assert!(err.0.contains("maximum depth"), "{}", err.0);
+    });
+    let mut deep = Value::Int(0);
+    for _ in 0..=MAX_VALUE_DEPTH {
+        deep = Value::List(vec![deep]);
+    }
+    let v = Value::List(vec![Value::Str("a".repeat(5_000)), deep]);
+    with_ctx(|ctx| {
+        ctx.budget
+            .charge(MAX_EVAL_ELEMENTS as usize - 2_000)
+            .unwrap();
+        let err = ctx.budget.charge_base(&v).unwrap_err();
+        assert!(err.0.contains("maximum depth"), "{}", err.0);
     });
 }

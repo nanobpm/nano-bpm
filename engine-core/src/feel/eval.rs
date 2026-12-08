@@ -162,16 +162,17 @@ impl Budget {
     /// [`Budget::charge_copy`] over several roots (a scope frame's values).
     pub(crate) fn charge_copies<'v>(
         &mut self,
-        roots: impl Iterator<Item = &'v FeelVal>,
+        roots: impl DoubleEndedIterator<Item = &'v FeelVal> + Clone,
     ) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
         // Every copied root is itself an allocated element (a frame or
         // closure entry), whatever its payload — a scalar or function root
-        // still costs one map/list slot. Nested nodes are paid for by their
-        // parent's slot count.
-        let mut total: u64 = 0;
-        for root in roots {
-            total = total.saturating_add(1);
+        // still costs one map/list slot, all charged up front. Nested nodes
+        // are paid for by their parent's slot count. Roots are walked last
+        // first, as the original LIFO walk did, so which limit fires first
+        // (and so the persisted incident reason) is unchanged (#2604).
+        let mut total: u64 = u64::try_from(roots.clone().count()).unwrap_or(u64::MAX);
+        for root in roots.rev() {
             let mut within = true;
             walk_feel(root, MAX_VALUE_DEPTH, |cur, _| {
                 total = total.saturating_add(feel_node_cost(cur));
@@ -223,19 +224,19 @@ fn base_node_cost(v: &Value) -> u64 {
 
 /// The children still to visit at one open nesting level of a [`FeelVal`].
 enum FeelKids<'a> {
-    List(std::slice::Iter<'a, FeelVal>),
-    Map(std::collections::btree_map::Values<'a, String, FeelVal>),
+    List(std::iter::Rev<std::slice::Iter<'a, FeelVal>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, FeelVal>>),
     Pair(Option<&'a FeelVal>, Option<&'a FeelVal>),
 }
 
 impl<'a> FeelKids<'a> {
     fn of(v: &'a FeelVal) -> Option<Self> {
         match v {
-            FeelVal::List(items) => Some(FeelKids::List(items.iter())),
-            FeelVal::Context(m) => Some(FeelKids::Map(m.values())),
+            FeelVal::List(items) => Some(FeelKids::List(items.iter().rev())),
+            FeelVal::Context(m) => Some(FeelKids::Map(m.values().rev())),
             FeelVal::Range(r) => Some(FeelKids::Pair(r.start.as_ref(), r.end.as_ref())),
             FeelVal::Function(Func::Lambda { closure, .. }) => {
-                Some(FeelKids::Map(closure.values()))
+                Some(FeelKids::Map(closure.values().rev()))
             }
             _ => None,
         }
@@ -245,12 +246,14 @@ impl<'a> FeelKids<'a> {
         match self {
             FeelKids::List(it) => it.next(),
             FeelKids::Map(it) => it.next(),
-            FeelKids::Pair(a, b) => a.take().or_else(|| b.take()),
+            FeelKids::Pair(a, b) => b.take().or_else(|| a.take()),
         }
     }
 }
 
-/// Visits `root` and every nested value depth-first, calling `visit` with each
+/// Visits `root` and every nested value depth-first — children last first,
+/// the order of the original LIFO walk, so error precedence between the
+/// depth and element limits is preserved (#2604) — calling `visit` with each
 /// node and its depth until it returns `false`. `Err(())` once a node sits deeper than
 /// `max_depth` (the root is depth 1). The walk keeps one child iterator per
 /// open nesting level, so its scratch is bounded by `max_depth` frames
@@ -294,15 +297,15 @@ pub(crate) fn walk_feel<'a>(
 
 /// The children still to visit at one open nesting level of a [`Value`].
 enum BaseKids<'a> {
-    List(std::slice::Iter<'a, Value>),
-    Map(std::collections::btree_map::Values<'a, String, Value>),
+    List(std::iter::Rev<std::slice::Iter<'a, Value>>),
+    Map(std::iter::Rev<std::collections::btree_map::Values<'a, String, Value>>),
 }
 
 impl<'a> BaseKids<'a> {
     fn of(v: &'a Value) -> Option<Self> {
         match v {
-            Value::List(items) => Some(BaseKids::List(items.iter())),
-            Value::Map(m) => Some(BaseKids::Map(m.values())),
+            Value::List(items) => Some(BaseKids::List(items.iter().rev())),
+            Value::Map(m) => Some(BaseKids::Map(m.values().rev())),
             _ => None,
         }
     }
