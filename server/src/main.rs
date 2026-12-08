@@ -4739,6 +4739,12 @@ pub struct ServerImpl {
     /// `NANOBPMN_SECRET_RESOLUTION_ENABLED` (#2303): references then stay
     /// unresolved in activated jobs.
     secret_store: Option<Arc<dyn secrets::SecretStore>>,
+    /// Wall-clock bound on one local resource-deletion copy proposal
+    /// (#2279 review), including its durability wait. Production derives it
+    /// from [`write_forward_timeout`]; it is a field so tests that run on a
+    /// real fsync-backed log can widen it instead of racing host fsync
+    /// latency under load (#2657).
+    resource_deletion_proposal_limit: std::time::Duration,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -5405,6 +5411,7 @@ impl ServerImpl {
             batch_operations: BatchOperationStore::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
+            resource_deletion_proposal_limit: write_forward_timeout(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -22952,7 +22959,7 @@ impl ServerImpl {
             }
             Ok(evs)
         };
-        bounded_deletion_copy(0, write_forward_timeout(), apply).await
+        bounded_deletion_copy(0, self.resource_deletion_proposal_limit, apply).await
     }
 
     /// Installs the cross-partition start fence of deletion `attempt`
@@ -23686,7 +23693,7 @@ impl ServerImpl {
         // local proposal identically (#2279 review), so a partition that lost
         // quorum yields a retryable 503 — the fence is then released and the
         // deletion fails — instead of parking the request indefinitely.
-        bounded_deletion_copy(p, write_forward_timeout(), attempt).await
+        bounded_deletion_copy(p, self.resource_deletion_proposal_limit, attempt).await
     }
 
     async fn apply_resource_deletion_copy_peer(
@@ -80126,6 +80133,23 @@ mod resource_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Deadline for local resource-deletion proposals in tests on a real
+    /// fsync-backed log (#2657): generous enough that suite load cannot trip
+    /// it, still finite so a genuine hang fails rather than parks.
+    const TEST_DURABLE_PROPOSAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// #2657: production keeps the fast-forward deadline for local deletion
+    /// proposals; only tests widen it through the field.
+    #[test]
+    fn resource_deletion_proposal_limit_defaults_to_write_forward_timeout() {
+        let server = ServerImpl::default();
+        assert_eq!(
+            server.resource_deletion_proposal_limit,
+            write_forward_timeout()
+        );
+        assert!(TEST_DURABLE_PROPOSAL_LIMIT > write_forward_timeout());
+    }
+
     /// #1954 review: the request's `operationReference` is stamped on the
     /// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
     /// request produces carries it). Disk-backed: asserts the persisted
@@ -80159,7 +80183,11 @@ mod resource_deletion_tests {
                 Journal::from_engine_shared(p, engine, true, &writer)
             })
             .collect();
-        let server = build_server_in_memory(journals, topology);
+        let mut server = build_server_in_memory(journals, topology);
+        // #2657: this log fsyncs for real, so the production 2.5s proposal
+        // deadline is a race against host fsync latency under suite load.
+        // The test asserts the journaled reference, not the deadline.
+        server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
         deploy(&server, model("refd", false, "e")).await;
         let def = definition_key(&server, "refd", 1).await;
 
