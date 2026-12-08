@@ -6933,8 +6933,11 @@ fn build_server(
     // Reading archived history does not depend on whether pruning is on now:
     // with retention turned off, an archive written earlier must stay
     // visible (#1783).
-    server.history_cold = cold_source(archive_target_from_env().as_ref());
-    if let nano_server_storage::history_cold::ColdSource::Dir(dir) = &server.history_cold {
+    let archive_target = archive_target_from_env();
+    server.history_cold = cold_source(archive_target.as_ref(), cold_reads_from_env());
+    // Tombstones are recorded whether or not cold reads are on, so they are
+    // reclaimed against a readable archive either way.
+    if let Some(ArchiveTarget::Dir(dir)) = &archive_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
@@ -9588,12 +9591,32 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
     }
 }
 
+/// `NANOBPMN_HISTORY_COLD_READS` (default off): serve archived history on
+/// get-by-key and `include=archive`. Experimental: deletion coverage is
+/// incomplete (#1783), so it stays off until that is closed.
+fn cold_reads_from_env() -> bool {
+    parse_cold_reads(std::env::var("NANOBPMN_HISTORY_COLD_READS").ok().as_deref())
+}
+
+/// Only an explicit `1`/`true`/`on`/`yes` enables cold reads (fail closed).
+fn parse_cold_reads(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
 /// Where this node reads archived history (#1783): derived from the archive
-/// target alone, never from the retention mode.
-fn cold_source(target: Option<&ArchiveTarget>) -> nano_server_storage::history_cold::ColdSource {
+/// target and the experimental cold-read flag, never from the retention mode.
+fn cold_source(
+    target: Option<&ArchiveTarget>,
+    cold_reads: bool,
+) -> nano_server_storage::history_cold::ColdSource {
     use nano_server_storage::history_cold::ColdSource;
     match target {
         None => ColdSource::Off,
+        // Off: hot-only for every target, so a hot miss is a plain 404.
+        Some(_) if !cold_reads => ColdSource::Disabled,
         Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
         Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
             "the history archive is held by nano-exporter ({target}); this node cannot read it"
@@ -9637,7 +9660,8 @@ mod retention_policy_tests {
     use std::path::PathBuf;
 
     use super::{
-        ArchiveTarget, RetentionCfg, cold_source, resolve_archive_target, resolve_retention,
+        ArchiveTarget, RetentionCfg, cold_source, parse_cold_reads, resolve_archive_target,
+        resolve_retention,
     };
 
     #[test]
@@ -9651,14 +9675,48 @@ mod retention_policy_tests {
         // …but what was archived before stays readable.
         let target = resolve_archive_target(Some("/arch"), None);
         assert_eq!(
-            cold_source(target.as_ref()),
+            cold_source(target.as_ref(), true),
             ColdSource::Dir(PathBuf::from("/arch"))
         );
-        assert_eq!(cold_source(None), ColdSource::Off);
+        assert_eq!(cold_source(None, true), ColdSource::Off);
         assert!(matches!(
-            cold_source(resolve_archive_target(None, Some("http://x")).as_ref()),
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                true
+            ),
             ColdSource::Unreadable(_)
         ));
+    }
+
+    #[test]
+    fn cold_reads_are_off_by_default() {
+        use nano_server_storage::history_cold::ColdSource;
+        let target = resolve_archive_target(Some("/arch"), None);
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("bogus"),
+        ] {
+            assert!(!parse_cold_reads(v), "{v:?} must not enable cold reads");
+            assert_eq!(
+                cold_source(target.as_ref(), parse_cold_reads(v)),
+                ColdSource::Disabled
+            );
+        }
+        // An exporter-held archive is hot-only too (404, not 503) while off.
+        assert_eq!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                false
+            ),
+            ColdSource::Disabled
+        );
+        for v in ["1", "true", "ON", " yes "] {
+            assert!(parse_cold_reads(Some(v)), "{v:?} enables cold reads");
+        }
     }
 
     const BUDGET: u64 = 4096;

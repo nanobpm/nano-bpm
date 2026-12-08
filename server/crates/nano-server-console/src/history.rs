@@ -187,6 +187,10 @@ impl Drop for ColdSlot {
 
 static COLD_READS: ColdAdmission = ColdAdmission::new(MAX_COLD_READS);
 
+/// The notice served for `include=archive` while cold reads are switched off.
+pub(crate) const COLD_READS_DISABLED: &str = "archive reads are disabled (experimental: deletion \
+     coverage incomplete); set NANOBPMN_HISTORY_COLD_READS=1 to enable them";
+
 /// Why a cold read produced no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColdFailure {
@@ -329,7 +333,8 @@ fn instance_history_deleted(
 /// cannot read it — a hot miss then says nothing about the archive. Pure.
 fn lookup_dir(source: ColdSource) -> Result<Option<std::path::PathBuf>, ArchiveLookupIncomplete> {
     match source {
-        ColdSource::Off => Ok(None),
+        // Disabled: hot-only, exactly as with no archive (#1783).
+        ColdSource::Off | ColdSource::Disabled => Ok(None),
         ColdSource::Unreadable(reason) => Err(ArchiveLookupIncomplete(reason)),
         ColdSource::Dir(dir) => Ok(Some(dir)),
     }
@@ -514,6 +519,12 @@ pub async fn instances_with_archive(
             ),
             None,
         ),
+        ColdSource::Disabled => (
+            Vec::new(),
+            Vec::new(),
+            ArchiveCompletenessDto::not_available(COLD_READS_DISABLED.to_string()),
+            None,
+        ),
         ColdSource::Unreadable(reason) => (
             Vec::new(),
             Vec::new(),
@@ -602,10 +613,14 @@ pub async fn instances_with_archive(
     // is in neither read. Retention appends to a manifest before it prunes,
     // so an unchanged generation proves no such move happened.
     if let Some((dir, before)) = handoff {
-        let after = tokio::task::spawn_blocking(move || history_cold::archive_generation(&dir))
-            .await
-            .ok()
-            .flatten();
+        // Same admitted, timed path as the scan: a wedged mount must not hang
+        // the request. A failed snapshot reads as a move (incomplete).
+        let after = run_cold(ColdBudget::default(), move |_| {
+            history_cold::archive_generation(&dir)
+        })
+        .await
+        .ok()
+        .flatten();
         if archive_moved(before.as_ref(), after.as_ref()) {
             notice.complete = false;
             notice.reason.get_or_insert_with(|| {

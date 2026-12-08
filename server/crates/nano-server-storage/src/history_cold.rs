@@ -40,6 +40,11 @@ pub enum ColdSource {
     /// An archive exists but this node cannot read it (e.g. it is held by
     /// nano-exporter); the string says where it is, for the notice.
     Unreadable(String),
+    /// A readable archive is configured but cold reads are switched off
+    /// (`NANOBPMN_HISTORY_COLD_READS`, the default). Experimental: deletion
+    /// coverage is incomplete, so reads stay hot-only and a deleted
+    /// instance can never come back from the archive (#1783).
+    Disabled,
 }
 
 /// Per-request limits on a cold read.

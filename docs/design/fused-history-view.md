@@ -40,6 +40,15 @@ its archived copy decode identically (pinned by
 
 ## Surfaces (console API)
 
+> **Experimental: deletion coverage incomplete.** Cold reads (both surfaces
+> below) are off unless `NANOBPMN_HISTORY_COLD_READS=1` is set. With the flag
+> off, reads are hot-only (get-by-key misses answer 404, `include=archive`
+> returns hot rows with an `available: false` notice), so deleted history can
+> never come back from the archive. Turning it on by default is gated on
+> https://github.com/nanobpm/nano-bpm/issues/2715,
+> https://github.com/nanobpm/nano-bpm/issues/2716 and
+> https://github.com/nanobpm/nano-bpm/issues/2717.
+
 - **Get by key**, `GET /console/api/instances/{key}`: when the hot read model
   misses, the manifests' key ranges pick the candidate segments, which are read
   newest first. A hit is returned with `instance.archived: {segment,
@@ -75,3 +84,6 @@ nothing. The archive format is unchanged.
 - ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
 - Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677
 - Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
+- Backfill deletion tombstones on the v31->v32 upgrade: https://github.com/nanobpm/nano-bpm/issues/2715
+- Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
+- Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717

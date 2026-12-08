@@ -80,6 +80,15 @@ disk is full. It then sets `nanobpm_disk_pressure_unmeasurable` to `1` and logs
 five minutes after. Alert on that gauge: while it is `1`, nothing stops the
 disk from filling.
 
+## Reading archived history (experimental)
+
+The console API can serve archived instances (get-by-key fallback and
+`GET /console/api/instances?include=archive`, see
+[the design](design/fused-history-view.md)). This is **experimental:
+deletion coverage is incomplete**, so it is off by default. Set
+`NANOBPMN_HISTORY_COLD_READS=1` to turn it on. With it off, reads are
+hot-only and deleted history can never reappear from the archive.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)

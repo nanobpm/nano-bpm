@@ -2279,6 +2279,49 @@ mod tests {
         assert_eq!(keys, vec![kept.to_string()]);
         assert_eq!(page.total, 1);
         assert!(page.archive.unwrap().complete);
+
+        // Cold reads switched off (NANOBPMN_HISTORY_COLD_READS, the default):
+        // hot-only on every path. Not even an archived instance whose deletion
+        // tombstone is missing (e.g. deleted before a v31->v32 upgrade, `kept`
+        // here) can come back from the archive.
+        let mut off = srv.clone();
+        off.history_cold = ColdSource::Disabled;
+        for key in [deleted, kept] {
+            assert!(matches!(
+                apis::instances::Instances::get_instance(
+                    &off,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+                .unwrap(),
+                apis::instances::GetInstanceResponse::Status404_NotFound(_)
+            ));
+        }
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &off,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        let notice = page.archive.unwrap();
+        assert!(!notice.available && !notice.complete);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
