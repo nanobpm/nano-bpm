@@ -343,13 +343,115 @@ pub(crate) fn check_source_len(src: &str) -> Result<(), FeelError> {
         return Ok(());
     }
     let mut budget = Budget::default();
-    budget.charge(src.len())
+    budget.charge(src.len())?;
+    // Under a shared budget the sources of all its evaluations are charged
+    // cumulatively: a unary-test list split into many short fragments, or
+    // the wrapper expressions built around them, cannot each pass the
+    // per-expression check alone (#2608).
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.source = pool
+                .source
+                .saturating_add(u64::try_from(src.len()).unwrap_or(u64::MAX));
+            s.set(Some(pool));
+            if pool.source > MAX_EVAL_ELEMENTS {
+                return Err(FeelError(format!(
+                    "the expressions of one evaluation exceeded the budget of \
+                     {MAX_EVAL_ELEMENTS} source bytes"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// The budget shared by every FEEL evaluation run inside
+/// [`with_shared_budget`] (#2608).
+#[derive(Clone, Copy, Default)]
+struct SharedPool {
+    /// Steps spent so far by the evaluations of the shared scope.
+    steps: u64,
+    /// Expression source bytes lexed so far.
+    source: u64,
+}
+
+thread_local! {
+    static SHARED: std::cell::Cell<Option<SharedPool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with one step budget and one source-length budget shared by all
+/// the FEEL evaluations it makes (#2608). A decision evaluation runs many
+/// independent expressions (inputs, every rule's unary tests and outputs,
+/// output value lists); without this each would get a fresh
+/// [`MAX_EVAL_STEPS`], so the total work grew with the number of rules.
+/// Only `Bounded` environments enforce it.
+pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<SharedPool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED.with(|s| s.set(self.0));
+        }
+    }
+    let prev = SHARED.with(|s| s.replace(Some(SharedPool::default())));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Charges `n` steps of work done outside FEEL (e.g. a DMN hit policy's
+/// priority comparisons) to the shared step budget, if one is installed.
+pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
+    if !super::env::bounded() {
+        return Ok(());
+    }
+    SHARED.with(|s| match s.get() {
+        Some(mut pool) => {
+            pool.steps = pool.steps.saturating_add(n);
+            s.set(Some(pool));
+            if pool.steps > MAX_EVAL_STEPS {
+                return Err(FeelError(format!(
+                    "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// Whether the shared budget installed by [`with_shared_budget`] is spent,
+/// so a caller that otherwise falls back on an evaluation error can
+/// propagate it instead of suppressing a budget error (#2608).
+pub(crate) fn shared_budget_exhausted() -> bool {
+    SHARED.with(|s| {
+        s.get()
+            .is_some_and(|p| p.steps > MAX_EVAL_STEPS || p.source > MAX_EVAL_ELEMENTS)
+    })
 }
 
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);
-    eval_node(node, &mut ctx)
+    let shared = if super::env::bounded() {
+        SHARED.with(|s| s.get())
+    } else {
+        None
+    };
+    let Some(pool) = shared else {
+        return eval_node(node, &mut ctx);
+    };
+    // Continue from the steps the shared scope has already spent, and hand
+    // the total back, so the step limit applies to the whole scope (#2608).
+    ctx.budget.steps = pool.steps;
+    let result = eval_node(node, &mut ctx);
+    let steps = ctx.budget.steps;
+    SHARED.with(|s| {
+        if let Some(mut cur) = s.get() {
+            cur.steps = cur.steps.max(steps);
+            s.set(Some(cur));
+        }
+    });
+    result
 }
 
 /// Evaluates one node under the evaluation [`Budget`]: every visit costs a

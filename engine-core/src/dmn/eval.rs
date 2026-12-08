@@ -46,15 +46,20 @@ pub fn evaluate(
     let mut on_stack = BTreeSet::new();
     let mut retained = Retained::default();
 
-    match eval_decision(
-        drg,
-        decision_id,
-        &mut ctx,
-        &mut evaluated,
-        &mut done,
-        &mut on_stack,
-        &mut retained,
-    ) {
+    // One step and source budget for every FEEL expression of this
+    // evaluation, so its total work does not grow with the rule count (#2608).
+    let outcome = crate::feel::with_shared_budget(|| {
+        eval_decision(
+            drg,
+            decision_id,
+            &mut ctx,
+            &mut evaluated,
+            &mut done,
+            &mut on_stack,
+            &mut retained,
+        )
+    });
+    match outcome {
         Ok(output) => DecisionEvaluationResult {
             decision_id: decision_id.to_string(),
             decision_output: output,
@@ -382,7 +387,7 @@ fn eval_table(
     }
 
     // 3. Apply the hit policy.
-    let (output, selected) = apply_hit_policy(table, &matched, &fail)?;
+    let (output, selected) = apply_hit_policy(decision, table, &matched, &fail, retained)?;
     // The aggregated output, its audit copy and the context binding.
     retained.charge(&output, 3, decision)?;
     // The selected rules' audit clones.
@@ -453,9 +458,11 @@ fn row_value(outputs: &[OutputClause], per_output: &[Value]) -> Value {
 /// Applies the hit policy, returning the decision-table output and the indices
 /// (into `matched`) of the rules the policy selects, in result order.
 fn apply_hit_policy(
+    decision: &Decision,
     table: &DecisionTable,
     matched: &[RuleMatch],
     fail: &impl Fn(String) -> EvaluationFailure,
+    retained: &mut Retained,
 ) -> Result<(Value, Vec<usize>), EvaluationFailure> {
     let all: Vec<usize> = (0..matched.len()).collect();
     match table.hit_policy {
@@ -497,7 +504,8 @@ fn apply_hit_policy(
             }
         }
         HitPolicy::Priority => {
-            let priorities = output_priorities(&table.outputs);
+            let priorities =
+                output_priorities(decision, &table.outputs, matched.len(), fail, retained)?;
             let best = matched.iter().enumerate().min_by(|(_, a), (_, b)| {
                 priority_key(&a.per_output, &priorities)
                     .cmp(&priority_key(&b.per_output, &priorities))
@@ -519,7 +527,8 @@ fn apply_hit_policy(
             all,
         )),
         HitPolicy::OutputOrder => {
-            let priorities = output_priorities(&table.outputs);
+            let priorities =
+                output_priorities(decision, &table.outputs, matched.len(), fail, retained)?;
             let mut order: Vec<usize> = all;
             order.sort_by(|&a, &b| {
                 priority_key(&matched[a].per_output, &priorities)
@@ -572,16 +581,43 @@ fn aggregate(
 
 /// The parsed `<outputValues>` of each output column, as [`Value`]s, defining
 /// priority order (earlier = higher priority).
-fn output_priorities(outputs: &[OutputClause]) -> Vec<Vec<Value>> {
-    outputs
-        .iter()
-        .map(|o| {
-            o.output_values
-                .iter()
-                .map(|t| feel::eval(t, &BTreeMap::new()).unwrap_or(Value::Null))
-                .collect()
-        })
-        .collect()
+///
+/// The lists are retained for the whole hit-policy pass, so they are charged
+/// to the decision's retained-bytes budget, and the `rules × values`
+/// comparisons the priority keys make are charged to the shared step budget
+/// (#2608).
+fn output_priorities(
+    decision: &Decision,
+    outputs: &[OutputClause],
+    rules: usize,
+    fail: &impl Fn(String) -> EvaluationFailure,
+    retained: &mut Retained,
+) -> Result<Vec<Vec<Value>>, EvaluationFailure> {
+    let mut all = Vec::with_capacity(outputs.len());
+    let mut values_total: u64 = 0;
+    for o in outputs {
+        let mut list = Vec::with_capacity(o.output_values.len());
+        for t in &o.output_values {
+            // An unparseable value keeps its old meaning (no priority), but
+            // a spent budget is terminal, never suppressed.
+            let v = match feel::eval(t, &BTreeMap::new()) {
+                Ok(v) => v,
+                Err(e) if crate::feel::shared_budget_exhausted() => {
+                    return Err(fail(format!("in decision '{}': {}", decision.id, e.0)));
+                }
+                Err(_) => Value::Null,
+            };
+            retained.charge(&v, 1, decision)?;
+            list.push(v);
+        }
+        values_total = values_total.saturating_add(list.len() as u64);
+        all.push(list);
+    }
+    // Two keys per comparison, each scanning every column's value list.
+    let work = values_total.saturating_mul(rules as u64).saturating_mul(2);
+    crate::feel::charge_shared_steps(work)
+        .map_err(|e| fail(format!("in decision '{}': {}", decision.id, e.0)))?;
+    Ok(all)
 }
 
 /// A comparable priority key for a rule's outputs: the index of each output value

@@ -460,3 +460,108 @@ fn large_output_metadata_is_charged_under_count() {
         failure.message
     );
 }
+
+/// #2608: PRIORITY keeps every matched rule's outputs until it picks one, so
+/// those outputs are charged to the retained budget like COLLECT's.
+#[test]
+fn priority_rule_outputs_are_charged() {
+    let rules: String = (0..100).map(|_| rule("&gt; 1", "big")).collect();
+    let ov = "<outputValues id=\"ov\"><text>\"a\"</text></outputValues>";
+    let drg = parse_dmn(&single_input_table("PRIORITY", &rules, ov)).unwrap();
+    let big = Value::Str("x".repeat(1_000_000));
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big)]),
+    );
+    let failure = result.failure.expect("PRIORITY retention must be charged");
+    assert!(
+        failure.message.contains("retained bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: the evaluated `<outputValues>` priority lists are retained for the
+/// whole hit-policy pass and must be charged too.
+#[test]
+fn priority_output_value_lists_are_charged() {
+    let literal = format!("\"{}\"", "v".repeat(1_000_000));
+    let values: Vec<String> = (0..11).map(|_| literal.clone()).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let drg = parse_dmn(&single_input_table(
+        "PRIORITY",
+        &rule("&gt; 1", "\"a\""),
+        &ov,
+    ))
+    .unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("priority lists must be charged");
+    assert!(
+        failure.message.contains("retained bytes") || failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: the `rules × values` comparisons PRIORITY makes are charged to the
+/// decision's shared step budget.
+#[test]
+fn priority_comparisons_are_charged_to_the_step_budget() {
+    let values: Vec<String> = (0..50_000).map(|i| format!("\"v{i}\"")).collect();
+    let ov = format!(
+        "<outputValues id=\"ov\"><text>{}</text></outputValues>",
+        values.join(",")
+    );
+    let rules: String = (0..200).map(|_| rule("&gt; 1", "\"z\"")).collect();
+    let drg = parse_dmn(&single_input_table("PRIORITY", &rules, &ov)).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result
+        .failure
+        .expect("priority comparisons must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}
+
+/// #2608: every expression is lexed separately, so the raw source of all the
+/// entries one evaluation lexes is charged cumulatively: many rules whose
+/// entries each pass the per-expression source check still exceed it together.
+#[test]
+fn cumulative_expression_source_length_is_charged() {
+    let entry = format!("\"{}\"", "y".repeat(110_000));
+    let rules: String = (0..100).map(|_| rule(&entry, "1")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("cumulative source must be charged");
+    assert!(
+        failure.message.contains("source bytes"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #2608: computation is charged across all rules of one decision: each
+/// output entry stays under the per-expression step budget, but together
+/// they exceed it.
+#[test]
+fn cumulative_rule_computation_is_charged() {
+    let rules: String = (0..20)
+        .map(|_| rule("&gt; 1", "count(for i in 1..300000 return i)"))
+        .collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let one = parse_dmn(&single_input_table(
+        "COLLECT",
+        &rule("&gt; 1", "count(for i in 1..300000 return i)"),
+        "",
+    ))
+    .unwrap();
+    // One rule alone is well inside the budget.
+    assert!(evaluate(&one, "dec", &ctx(&[("score", Value::Int(10))]))
+        .failure
+        .is_none());
+    let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+    let failure = result.failure.expect("cumulative steps must be charged");
+    assert!(failure.message.contains("steps"), "{}", failure.message);
+}

@@ -36,7 +36,9 @@ mod builtins;
 pub(crate) mod env;
 mod error;
 mod eval;
-pub(crate) use eval::MAX_EVAL_ELEMENTS;
+pub(crate) use eval::{
+    charge_shared_steps, shared_budget_exhausted, with_shared_budget, MAX_EVAL_ELEMENTS,
+};
 mod lexer;
 mod parser;
 mod regex;
