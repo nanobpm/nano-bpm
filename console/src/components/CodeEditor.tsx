@@ -404,53 +404,64 @@ export default function CodeEditor({
   }, [path, isCode, value, sdkProject]);
 
   return (
-    <div className="relative h-full w-full">
-      {ataStatus === "unavailable" && isCode && (
-        <div
-          role="status"
-          className="absolute right-2 top-1 z-10 rounded px-2 py-0.5 text-xs text-fg-faint bg-bg-subtle"
-          title="Failed to load the TypeScript compiler for npm type acquisition; see the browser console."
-        >
-          type acquisition unavailable
-        </div>
-      )}
-      <Editor
-        value={value}
-        language={language}
-        path={path}
-        theme={appearance === "light" ? "light" : "vs-dark"}
-        onChange={(v) => {
-          const next = v ?? "";
-          onChange(next);
-          scheduleAta(next);
-        }}
-        onMount={(editor) => {
-          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () =>
-            saveRef.current?.(),
-          );
-          // Monaco measures monospace glyph widths at init; if the JetBrains Mono
-          // webfont is still loading it measures the fallback and the caret/columns
-          // misalign. Remeasure once the font is ready so glyphs line up.
-          void document.fonts.ready.then(() => monaco.editor.remeasureFonts());
-        }}
-        loading={
-          <div className="p-4 text-sm text-fg-faint">Loading editor…</div>
-        }
-        options={{
-          readOnly,
-          fontFamily:
-            '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-          fontSize: 13,
-          tabSize: 2,
-          insertSpaces: true,
-          minimap: { enabled: false },
-          scrollBeyondLastLine: false,
-          automaticLayout: true,
-          smoothScrolling: true,
-          renderWhitespace: "none",
-          fixedOverflowWidgets: true,
-        }}
-      />
+    <div className="flex h-full w-full flex-col">
+      {/* Always-mounted live region above the editor: it never overlaps the
+          editing area, and screen readers announce text filled in later. */}
+      <div
+        role="status"
+        aria-live="polite"
+        className="shrink-0 text-xs text-fg-faint"
+      >
+        {ataStatus === "unavailable" && isCode ? (
+          <div
+            className="bg-bg-subtle px-2 py-0.5"
+            title="Failed to load the TypeScript compiler for npm type acquisition; see the browser console."
+          >
+            type acquisition unavailable
+          </div>
+        ) : null}
+      </div>
+      <div className="min-h-0 flex-1">
+        <Editor
+          value={value}
+          language={language}
+          path={path}
+          theme={appearance === "light" ? "light" : "vs-dark"}
+          onChange={(v) => {
+            const next = v ?? "";
+            onChange(next);
+            scheduleAta(next);
+          }}
+          onMount={(editor) => {
+            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () =>
+              saveRef.current?.(),
+            );
+            // Monaco measures monospace glyph widths at init; if the JetBrains Mono
+            // webfont is still loading it measures the fallback and the caret/columns
+            // misalign. Remeasure once the font is ready so glyphs line up.
+            void document.fonts.ready.then(() =>
+              monaco.editor.remeasureFonts(),
+            );
+          }}
+          loading={
+            <div className="p-4 text-sm text-fg-faint">Loading editor…</div>
+          }
+          options={{
+            readOnly,
+            fontFamily:
+              '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+            fontSize: 13,
+            tabSize: 2,
+            insertSpaces: true,
+            minimap: { enabled: false },
+            scrollBeyondLastLine: false,
+            automaticLayout: true,
+            smoothScrolling: true,
+            renderWhitespace: "none",
+            fixedOverflowWidgets: true,
+          }}
+        />
+      </div>
     </div>
   );
 }

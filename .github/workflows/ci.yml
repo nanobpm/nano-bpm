@@ -2080,6 +2080,12 @@ jobs:
         # @typescript/typescript6 hoists a 6.x tsc bin; assert npm linked 7.
         working-directory: .
         run: node --test scripts/typescript-toolchain.test.mjs
+      - name: Production console build (#2458)
+        # PR jobs otherwise only run `npm run dev`; build for real so a bundling
+        # failure (e.g. the browser TypeScript compiler import used for type
+        # acquisition) is caught on the PR, not at release.
+        working-directory: console
+        run: npm run build
       - name: Typecheck + unit-test the server console TS (ADR 0040)
         # server/crates/nano-server-console/src/*.ts is the JS half of the console
         # gateway — the fuse composition algebra (`resolveShapes`), the typed
