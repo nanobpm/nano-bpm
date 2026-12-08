@@ -606,7 +606,11 @@ fn output_priorities(
                 }
                 Err(_) => Value::Null,
             };
-            retained.charge(&v, 1, decision)?;
+            // Charged only under the #2608 stamp: an older stamp keeps the
+            // previous release's (uncharged) priority lists.
+            if crate::feel::env::shared_eval_budget() {
+                retained.charge(&v, 1, decision)?;
+            }
             list.push(v);
         }
         all.push(list);

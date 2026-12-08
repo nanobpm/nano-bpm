@@ -356,7 +356,7 @@ pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
         mark_shared_exhausted();
         return Err(e);
     }
-    if !super::env::bounded() {
+    if !super::env::shared_eval_budget() {
         return Ok(());
     }
     // Under a shared budget the sources of all its evaluations are charged
@@ -370,7 +370,7 @@ pub(crate) fn charge_source(src: &str) -> Result<(), FeelError> {
 /// of a split unary-test list) to the shared source budget, if one is
 /// installed (#2608).
 pub(crate) fn charge_shared_source(n: u64) -> Result<(), FeelError> {
-    if !super::env::bounded() {
+    if !super::env::shared_eval_budget() {
         return Ok(());
     }
     SHARED.with(|s| match s.get() {
@@ -421,7 +421,7 @@ fn mark_shared_exhausted() {
 /// pieces are charged as they are lexed, so the entry is not counted twice
 /// (#2608).
 pub(crate) fn check_shared_source_headroom(len: usize) -> Result<(), FeelError> {
-    if !super::env::bounded() {
+    if !super::env::shared_eval_budget() {
         return Ok(());
     }
     let len = u64::try_from(len).unwrap_or(u64::MAX);
@@ -448,13 +448,19 @@ thread_local! {
 /// independent expressions (inputs, every rule's unary tests and outputs,
 /// output value lists); without this each would get a fresh
 /// [`MAX_EVAL_STEPS`], so the total work grew with the number of rules.
-/// Only `Bounded` environments enforce it.
+/// Only `SharedEvalBudget` environments install it: under an older stamp
+/// (an entry the previous release may also apply) no pool exists, so every
+/// shared charge is a no-op and the evaluation keeps that release's
+/// semantics exactly.
 pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(Option<SharedPool>);
     impl Drop for Restore {
         fn drop(&mut self) {
             SHARED.with(|s| s.set(self.0));
         }
+    }
+    if !super::env::shared_eval_budget() {
+        return f();
     }
     let prev = SHARED.with(|s| s.replace(Some(SharedPool::default())));
     let _restore = Restore(prev);
@@ -464,7 +470,7 @@ pub(crate) fn with_shared_budget<R>(f: impl FnOnce() -> R) -> R {
 /// Charges `n` steps of work done outside FEEL (e.g. a DMN hit policy's
 /// priority comparisons) to the shared step budget, if one is installed.
 pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
-    if !super::env::bounded() {
+    if !super::env::shared_eval_budget() {
         return Ok(());
     }
     SHARED.with(|s| match s.get() {
@@ -498,7 +504,7 @@ pub(crate) fn shared_budget_exhausted() -> bool {
 /// Evaluates a parsed expression against the engine's variables.
 pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, FeelError> {
     let mut ctx = Ctx::new(base);
-    let shared = if super::env::bounded() {
+    let shared = if super::env::shared_eval_budget() {
         SHARED.with(|s| s.get())
     } else {
         None

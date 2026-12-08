@@ -120,15 +120,20 @@ pub(crate) fn missing_env_error(builtin: &str) -> FeelError {
 }
 
 /// The input bounds of the installed environment (#2390). Without one (an
-/// off-apply evaluation) the current [`crate::model::InputBounds::Bounded`]
-/// limits apply.
+/// off-apply evaluation) the current (newest) limits apply.
 pub(crate) fn input_bounds() -> crate::model::InputBounds {
     ENV.with(|e| e.get().map(|env| env.bounds).unwrap_or_default())
 }
 
 /// Whether the installed environment applies the #2390 bounds.
 pub(crate) fn bounded() -> bool {
-    input_bounds() == crate::model::InputBounds::Bounded
+    input_bounds().audit_bounds()
+}
+
+/// Whether the installed environment applies the #2608 shared DMN
+/// evaluation budget (the `SharedEvalBudget` stamp).
+pub(crate) fn shared_eval_budget() -> bool {
+    input_bounds().shared_eval_budget()
 }
 
 /// The installed clock reading, if any.

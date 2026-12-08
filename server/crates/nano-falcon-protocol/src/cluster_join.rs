@@ -151,6 +151,16 @@ pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
 /// does not advertise it.
 pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
 
+/// The #2608 DMN evaluation limits: one step and source budget shared by
+/// every FEEL expression of a decision evaluation, with the hit-policy
+/// priority work charged to it. v0.18.0 advertises
+/// [`FEATURE_STORED_VALUE_BOUNDS`] but evaluates decisions without these
+/// limits, so the Raft leader marks an entry `stored_value_bounds_v2` only
+/// while every member advertises this, every replica applies the entry under
+/// its marks, and a v2-marked entry never ships to a peer that does not
+/// advertise it.
+pub const FEATURE_STORED_VALUE_BOUNDS_V2: &str = "stored-value-bounds-v2";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
@@ -277,6 +287,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
+    FEATURE_STORED_VALUE_BOUNDS_V2,
     FEATURE_FAIL_JOB_VARIABLES,
 ];
 

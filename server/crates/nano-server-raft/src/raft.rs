@@ -164,6 +164,19 @@ pub struct ReplicatedCommand {
     /// previous release's limits; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stored_value_bounds: bool,
+    /// Whether this entry is applied under the #2608 shared DMN evaluation
+    /// budget ([`InputBounds::SharedEvalBudget`](nanobpmn_engine_core::InputBounds)).
+    /// Decided once by the proposing leader — `true` only while every
+    /// cluster member advertises
+    /// [`FEATURE_STORED_VALUE_BOUNDS_V2`](nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2),
+    /// and only on an entry also marked [`Self::stored_value_bounds`] — and
+    /// applied as written on every replica; an entry carrying it never ships
+    /// to a peer without the capability. v0.18.0 already applies
+    /// `stored_value_bounds` entries, so the #2608 limits need this second
+    /// mark to keep a mixed-version cluster from diverging. Additive: absent
+    /// decodes as `false`; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored_value_bounds_v2: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -223,6 +236,8 @@ struct ReplicatedCommandWireOut<'a> {
     start_dispatch_ack: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stored_value_bounds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stored_value_bounds_v2: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -255,7 +270,12 @@ impl Serialize for ReplicatedCommand {
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
-            cluster_version: cluster_version_for(self.start_dispatch_ack, self.stored_value_bounds),
+            stored_value_bounds_v2: self.stored_value_bounds_v2,
+            cluster_version: cluster_version_for(
+                self.start_dispatch_ack,
+                self.stored_value_bounds,
+                self.stored_value_bounds_v2,
+            ),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -372,6 +392,17 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS: u32 = 2;
 /// Serialized size of `,"cluster_version":2` when the bounds mark is the
 /// only latch that stamps a version (#2390).
 const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+/// Serialized size of `,"stored_value_bounds_v2":true` (#2608). The entry
+/// is always also marked `stored_value_bounds`, whose charge already counts
+/// the one-digit cluster version.
+const STORED_VALUE_BOUNDS_V2_FIELD_BYTES: u64 = 30;
+/// The cluster version of an entry marked for the #2608 shared DMN
+/// evaluation budget. v0.18.0 supports at most
+/// [`CLUSTER_VERSION_STORED_VALUE_BOUNDS`] and ignores the unknown
+/// `stored_value_bounds_v2` flag, so without this stamp it would replay a
+/// committed-but-unapplied v2 entry under v1 semantics and diverge. Stamping
+/// past that release makes the old decoder fail closed instead.
+pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 3;
 /// The newest committed cluster version this build can apply (#2404).
 ///
 /// Once a cluster-version transition commits, rolling back to an older binary
@@ -381,7 +412,7 @@ const STORED_VALUE_BOUNDS_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -390,8 +421,14 @@ fn is_base_cluster_version(version: &u32) -> bool {
 /// The cluster version an entry with these one-way latch flags is stamped
 /// with (#2404): the single derivation used when encoding an entry and when
 /// validating a decoded one, so the stamp cannot drift from the flags.
-pub fn cluster_version_for(start_dispatch_ack: bool, stored_value_bounds: bool) -> u32 {
-    if stored_value_bounds {
+pub fn cluster_version_for(
+    start_dispatch_ack: bool,
+    stored_value_bounds: bool,
+    stored_value_bounds_v2: bool,
+) -> u32 {
+    if stored_value_bounds_v2 {
+        CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
+    } else if stored_value_bounds {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS
     } else if start_dispatch_ack {
         CLUSTER_VERSION_START_DISPATCH_ACK
@@ -449,6 +486,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let bounds_v2 = if self.stored_value_bounds_v2 {
+            STORED_VALUE_BOUNDS_V2_FIELD_BYTES
+        } else {
+            0
+        };
         let version = if is_legacy_entry_version(&self.entry_version) {
             0
         } else {
@@ -466,6 +508,7 @@ impl ReplicatedCommand {
             + ack_v2
             + start_ack
             + bounds
+            + bounds_v2
             + version
             + budget
     }
@@ -542,10 +585,20 @@ impl ReplicatedCommand {
         self.stored_value_bounds = true;
     }
 
-    /// The engine input bounds this entry is applied under (#2390): the
-    /// single mapping from the wire mark, used by every apply path.
+    /// Marks this command for the #2608 shared DMN evaluation budget: called
+    /// by the propose batcher only once every member advertises
+    /// [`FEATURE_STORED_VALUE_BOUNDS_V2`](nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2).
+    /// The v2 bounds extend v1, so an entry not marked for v1 is left as is.
+    fn enable_stored_value_bounds_v2(&mut self) {
+        if self.stored_value_bounds {
+            self.stored_value_bounds_v2 = true;
+        }
+    }
+
+    /// The engine input bounds this entry is applied under (#2390, #2608):
+    /// the single mapping from the wire marks, used by every apply path.
     pub fn input_bounds(&self) -> nanobpmn_engine_core::InputBounds {
-        input_bounds_for(self.stored_value_bounds)
+        input_bounds_for(self.stored_value_bounds, self.stored_value_bounds_v2)
     }
 }
 
@@ -574,6 +627,8 @@ struct ReplicatedCommandWire {
     start_dispatch_ack: bool,
     #[serde(default)]
     stored_value_bounds: bool,
+    #[serde(default)]
+    stored_value_bounds_v2: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -638,8 +693,18 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
-        let expected_cluster_version =
-            cluster_version_for(wire.start_dispatch_ack, wire.stored_value_bounds);
+        // #2608: the v2 bounds extend v1; a v2 mark without v1 is a shape
+        // no leader writes, so refuse it rather than guess its semantics.
+        if wire.stored_value_bounds_v2 && !wire.stored_value_bounds {
+            return Err("replicated entry carries `stored_value_bounds_v2` without \
+                        `stored_value_bounds`"
+                .to_string());
+        }
+        let expected_cluster_version = cluster_version_for(
+            wire.start_dispatch_ack,
+            wire.stored_value_bounds,
+            wire.stored_value_bounds_v2,
+        );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
@@ -668,6 +733,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
+            stored_value_bounds_v2: wire.stored_value_bounds_v2,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -688,16 +754,23 @@ impl ReplicatedCommand {
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
             stored_value_bounds: false,
+            stored_value_bounds_v2: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
 }
 
-/// The engine input bounds a replicated entry's `stored_value_bounds` mark
-/// selects (#2390): unmarked entries (every previous release's) keep the
-/// legacy limits on every replica.
-pub fn input_bounds_for(stored_value_bounds: bool) -> nanobpmn_engine_core::InputBounds {
-    if stored_value_bounds {
+/// The engine input bounds a replicated entry's marks select (#2390,
+/// #2608): unmarked entries (every pre-v0.18.0 release's) keep the legacy
+/// limits on every replica, and `stored_value_bounds`-only entries (what
+/// v0.18.0 writes and applies) keep its limits.
+pub fn input_bounds_for(
+    stored_value_bounds: bool,
+    stored_value_bounds_v2: bool,
+) -> nanobpmn_engine_core::InputBounds {
+    if stored_value_bounds && stored_value_bounds_v2 {
+        nanobpmn_engine_core::InputBounds::SharedEvalBudget
+    } else if stored_value_bounds {
         nanobpmn_engine_core::InputBounds::Bounded
     } else {
         nanobpmn_engine_core::InputBounds::Legacy
@@ -3166,6 +3239,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
                                 stored_value_bounds,
+                                stored_value_bounds_v2,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3188,7 +3262,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // applied as written, so an entry written
                                 // before every member supported them keeps
                                 // the previous release's limits everywhere.
-                                journal.set_input_bounds(input_bounds_for(stored_value_bounds));
+                                journal.set_input_bounds(input_bounds_for(
+                                    stored_value_bounds,
+                                    stored_value_bounds_v2,
+                                ));
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4944,6 +5021,22 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds);
                 }
+                // Rolling-upgrade boundary of the #2608 shared DMN evaluation
+                // budget: v0.18.0 already applies `stored_value_bounds`
+                // entries, so the new limits need their own cluster-wide
+                // decision. Until every member advertises v2, every replica
+                // evaluates with the v1 semantics.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_stored_value_bounds_v2);
+                }
                 // Refuse a too-deep payload BEFORE it reaches the log (#2390
                 // review): its tagged Raft encoding nests deeper than the
                 // decoder's recursion limit, so once persisted it would wedge
@@ -5101,8 +5194,9 @@ impl Batcher {
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
                 start_dispatch_ack: false,
-                // Decided by the batcher at proposal time (#2390).
+                // Decided by the batcher at proposal time (#2390, #2608).
                 stored_value_bounds: false,
+                stored_value_bounds_v2: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -7715,13 +7809,18 @@ mod tests {
                 .contains("cluster_version")
         );
 
-        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":3,"some_future_latch":true}"#;
-        let err = serde_json::from_str::<ReplicatedCommand>(future)
+        // Derived from this build's ceiling, so a future latch bump keeps
+        // the probe one past it.
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = format!(
+            r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"start_dispatch_ack":true,"cluster_version":{future_version},"some_future_latch":true}}"#
+        );
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains("committed cluster version 3")
+            err.contains(&format!("committed cluster version {future_version}"))
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
@@ -11586,6 +11685,83 @@ mod tests {
         );
         let both_json = serde_json::to_string(&both).unwrap();
         assert!(serde_json::from_str::<ReplicatedCommand>(&both_json).is_ok());
+    }
+
+    /// #2608 wire shape of the v2 mark: omitted when unset, set only on an
+    /// entry also marked v1, round-trips to `SharedEvalBudget`, stamps
+    /// cluster version 3 and is counted by `approx_bytes`.
+    #[test]
+    fn stored_value_bounds_v2_mark_wire_shape() {
+        use nanobpmn_engine_core::InputBounds;
+        let plain = ReplicatedCommand::new(Command::create_instance("p"), 1);
+        // v2 extends v1: an entry not marked for v1 is left unmarked.
+        let mut unmarked = plain.clone();
+        unmarked.enable_stored_value_bounds_v2();
+        assert!(!unmarked.stored_value_bounds_v2);
+
+        let mut v1 = plain.clone();
+        v1.enable_stored_value_bounds();
+        let v1_json = serde_json::to_string(&v1).unwrap();
+        assert!(!v1_json.contains("stored_value_bounds_v2"), "{v1_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&v1_json).unwrap();
+        assert_eq!(back.input_bounds(), InputBounds::Bounded);
+
+        let mut v2 = v1.clone();
+        v2.enable_stored_value_bounds_v2();
+        let v2_json = serde_json::to_string(&v2).unwrap();
+        assert!(
+            v2_json.contains(r#","stored_value_bounds_v2":true"#),
+            "{v2_json}"
+        );
+        assert!(v2_json.contains(r#""cluster_version":3"#), "{v2_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&v2_json).unwrap();
+        assert!(back.stored_value_bounds_v2);
+        assert_eq!(back.input_bounds(), InputBounds::SharedEvalBudget);
+        assert_eq!(
+            STORED_VALUE_BOUNDS_V2_FIELD_BYTES,
+            r#","stored_value_bounds_v2":true"#.len() as u64
+        );
+        assert_eq!(
+            v2.approx_bytes() - v1.approx_bytes(),
+            STORED_VALUE_BOUNDS_V2_FIELD_BYTES
+        );
+        // A v2 mark without v1 is a shape no leader writes: fail closed.
+        let err = serde_json::from_str::<ReplicatedCommand>(
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"stored_value_bounds_v2":true,"cluster_version":3}"#,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(err.contains("without"), "{err}");
+    }
+
+    /// #2608 previous-release decoder regression: v0.18.0
+    /// (`SUPPORTED_CLUSTER_VERSION` = 2) applies `stored_value_bounds` entries
+    /// but ignores the unknown `stored_value_bounds_v2` flag, so a v2-marked
+    /// entry must carry a cluster version past it — the old decoder then
+    /// refuses the entry instead of replaying it under v1 semantics. A
+    /// v1-only entry keeps the version v0.18.0 accepts.
+    #[test]
+    fn bounds_v2_marked_entry_is_rejected_by_previous_release_decoder() {
+        const V0_18_0_SUPPORTED_CLUSTER_VERSION: u32 = 2;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for start_dispatch_ack in [false, true] {
+            let mut entry = ReplicatedCommand::new(Command::cancel_instance(1), 1);
+            entry.start_dispatch_ack = start_dispatch_ack;
+            entry.enable_stored_value_bounds();
+            let v1 = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&v1) <= V0_18_0_SUPPORTED_CLUSTER_VERSION);
+            entry.enable_stored_value_bounds_v2();
+            let v2 = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&v2) > V0_18_0_SUPPORTED_CLUSTER_VERSION,
+                "{v2}"
+            );
+        }
     }
 
     /// #2390 previous-release decoder regression: v0.17.0 (`SUPPORTED_CLUSTER_VERSION`
