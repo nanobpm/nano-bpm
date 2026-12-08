@@ -12,7 +12,7 @@
 #   * Java (JRE 17)   — runs the pinned openapi-generator-cli JAR (needs Java 11+)
 #   * Rust (rustup)   — cargo/rustc toolchain for the gateway + generated crate
 #   * uv              — locked Python env (PyYAML) for the spec-preprocessing helpers
-#   * Node.js 20 + npm — builds the console SPA (console/ -> console/dist via Vite)
+#   * Node.js 24 + npm (console engines: ^22.18.0 || >=24, for module.registerHooks) — builds the console SPA (console/ -> console/dist via Vite)
 #   * wasm-pack       — builds the in-browser engine, engine-wasm/pkg (needed by `make console-wasm`)
 #
 # After this, `make setup && make release` (or scripts/build-tagged.sh) works from a clean clone.
@@ -20,7 +20,7 @@
 # Usage: scripts/bootstrap-build-host.sh [--no-node] [--no-wasm-pack]
 set -euo pipefail
 
-NODE_MAJOR=20
+NODE_MAJOR=24
 WANT_NODE=1
 WANT_WASM_PACK=1
 while [ $# -gt 0 ]; do
@@ -125,8 +125,16 @@ fi
 if [ "$WANT_NODE" = 1 ]; then
   node_ok=0
   if have node; then
-    cur=$(node --version | sed 's/^v//; s/\..*//')
-    [ "${cur:-0}" -ge 18 ] && node_ok=1
+    # Must satisfy console/package.json engines (^22.18.0 || >=24): the API
+    # generation preload uses module.registerHooks.
+    ver=$(node --version | sed 's/^v//')
+    major=${ver%%.*}; rest=${ver#*.}; minor=${rest%%.*}
+    case "$major$minor" in *[!0-9]*|'') major=0; minor=0 ;; esac
+    if [ "$major" -ge 24 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 18 ]; }; then
+      node_ok=1
+    else
+      log "node $(node --version) is outside the console's supported range (^22.18.0 || >=24); installing ${NODE_MAJOR}.x"
+    fi
   fi
   if [ "$node_ok" = 1 ]; then
     log "node present: $(node --version) (npm $(npm --version 2>/dev/null))"
