@@ -198,6 +198,9 @@ pub(super) struct NodeAcc {
     /// `compensateEventDefinition`, making it a
     /// [`CompensationThrowEvent`](crate::model::ElementKind::CompensationThrowEvent).
     pub(super) is_compensation_throw: bool,
+    /// The `activityRef` of this node's compensation throw (#2709), when
+    /// set: the throw compensates only that activity.
+    pub(super) compensation_activity_ref: Option<String>,
     /// True when this `intermediateThrowEvent`/`endEvent` carries an
     /// `escalationEventDefinition`, making it an
     /// [`EscalationThrowEvent`](crate::model::ElementKind::EscalationThrowEvent).
@@ -498,6 +501,7 @@ impl ProcessAcc {
             properties: std::collections::BTreeMap::new(),
             is_message_throw: false,
             is_compensation_throw: false,
+            compensation_activity_ref: None,
             is_escalation_throw: false,
             escalation_throw_dup: false,
             escalation_ref: None,
@@ -1414,6 +1418,59 @@ impl ProcessAcc {
         // intermediate throw (#1173).
         let flow_source_ids: std::collections::BTreeSet<String> =
             self.flows.iter().filter_map(|f| f.source.clone()).collect();
+        // #2709: deploy-time validation of a targeted compensation throw's
+        // `activityRef` (Zeebe `CompensationEventDefinitionValidator`, same
+        // messages): the referenced activity must exist, must carry a
+        // compensation boundary event or be an embedded (non-event)
+        // sub-process, and must be in the throw's scope — or, for a throw
+        // inside an event sub-process, in the event sub-process's scope.
+        for throw in self.nodes.iter().filter(|n| n.is_compensation_throw) {
+            let Some(activity_ref) = throw.compensation_activity_ref.as_deref() else {
+                continue;
+            };
+            let invalid = |reason: String| ParseError::InvalidProcess {
+                process_id: self.id.clone(),
+                reason,
+            };
+            let Some(referenced) = self
+                .nodes
+                .iter()
+                .find(|n| n.id == activity_ref && n.kind.is_activity())
+            else {
+                return Err(invalid(format!(
+                    "The referenced compensation activity '{activity_ref}' doesn't exist"
+                )));
+            };
+            let has_compensation_boundary = self
+                .boundaries
+                .iter()
+                .any(|b| b.compensation && b.attached_to.as_deref() == Some(activity_ref));
+            let is_subprocess = (matches!(referenced.kind, NodeKind::SubProcess)
+                || referenced.is_adhoc)
+                && !referenced.is_event_subprocess;
+            if !has_compensation_boundary && !is_subprocess {
+                return Err(invalid(format!(
+                    "The referenced compensation activity '{activity_ref}' must have either a \
+                     compensation boundary event or be a subprocess"
+                )));
+            }
+            let throw_scope = throw.parent.as_deref();
+            let throw_in_event_subprocess_of = throw_scope.and_then(|p| {
+                self.nodes
+                    .iter()
+                    .find(|n| n.id == p && n.is_event_subprocess)
+                    .map(|esp| esp.parent.as_deref())
+            });
+            let same_scope = referenced.parent.as_deref() == throw_scope
+                || throw_in_event_subprocess_of
+                    .is_some_and(|esp_scope| referenced.parent.as_deref() == esp_scope);
+            if !same_scope {
+                return Err(invalid(format!(
+                    "The referenced compensation activity '{activity_ref}' must be in the same \
+                     scope as the compensation throw event"
+                )));
+            }
+        }
         // Ids of the event sub-processes (`subProcess triggeredByEvent="true"`),
         // used to recognise a start event nested directly inside one (its
         // trigger) and to reject a flow into/out of the event sub-process.
@@ -1766,7 +1823,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.error_end_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if node.is_terminate {
                         builder.terminate_end_event(node.id)
                     } else {
@@ -1782,7 +1844,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.escalation_throw_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if let Some(link_name) = node.link_name.clone() {
                         builder.link_intermediate_throw_event(node.id, link_name)
                     } else {

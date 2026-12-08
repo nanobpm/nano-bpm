@@ -6390,6 +6390,7 @@ fn definition_element_rows(
 fn element_type_name(element: &nanobpmn_engine_core::Element) -> &'static str {
     match element.kind {
         nanobpmn_engine_core::ElementKind::CompensationThrowEvent
+        | nanobpmn_engine_core::ElementKind::CompensationActivityThrowEvent { .. }
         | nanobpmn_engine_core::ElementKind::EscalationThrowEvent { .. }
             if element.outgoing.is_empty() =>
         {

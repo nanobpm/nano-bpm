@@ -27,6 +27,7 @@ mod boundary;
 mod call_activity;
 mod command;
 mod compensation_escalation;
+pub(crate) mod compensation_target;
 pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;

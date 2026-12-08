@@ -241,6 +241,10 @@ impl Engine {
     /// * `consumed` — every subscription the trigger removes (boundary and
     ///   scope subscriptions alike).
     ///
+    /// With `activity_ref` (a targeted throw, #2709) only the referenced
+    /// activity's subscriptions in `scope` are triggered — see
+    /// [`select_targets`](super::compensation_target::select_targets).
+    ///
     /// A subscription already consumed by an earlier throw is gone from
     /// `compensable`, so it is never re-triggered (Zeebe's
     /// `notTriggeredSubscriptions` filter).
@@ -252,6 +256,7 @@ impl Engine {
         &mut self,
         instance_key: Key,
         scope: Key,
+        activity_ref: Option<&str>,
         handlers: &mut Vec<ElementId>,
         handler_keys: &mut Vec<Key>,
         handler_scopes: &mut Vec<Key>,
@@ -292,13 +297,56 @@ impl Engine {
             BTreeMap::new();
         // Explicit stack (no recursion) so a deeply nested scope chain cannot
         // overflow; LIFO of per-scope cursors reproduces depth-first order.
+        // #2709: which direct subscriptions of the throw scope this throw
+        // triggers. The collector gathers the per-subscription flags; the pure
+        // kernel (`compensation_target::select_targets`) decides.
+        let direct = by_scope.remove(&scope).unwrap_or_default();
+        let matches: Vec<bool> = direct
+            .iter()
+            .map(|c| activity_ref.is_some_and(|r| c.element_id == r))
+            .collect();
+        let has_instances: Vec<bool> = direct
+            .iter()
+            .map(|c| {
+                !c.scope_subscription
+                    && activity_ref.is_some_and(|r| c.element_id == r)
+                    && by_scope.get(&c.element_instance_key).is_some_and(|inner| {
+                        inner
+                            .iter()
+                            .any(|i| !i.scope_subscription && i.element_id == c.element_id)
+                    })
+            })
+            .collect();
+        let selections = super::compensation_target::select_targets(
+            activity_ref.is_some(),
+            &matches,
+            &has_instances,
+        );
+        let mut selected: Vec<crate::state::CompensationSubscription> = Vec::new();
+        for (sub, selection) in direct.into_iter().zip(selections) {
+            match selection {
+                super::compensation_target::Selection::Skip => {}
+                super::compensation_target::Selection::Trigger => selected.push(sub),
+                super::compensation_target::Selection::ExpandInstances => {
+                    // The body's own subscription is consumed (it must never
+                    // run again) and every completed inner instance of the
+                    // referenced activity is triggered in its place.
+                    consumed.push(sub.element_instance_key);
+                    let inner = by_scope
+                        .remove(&sub.element_instance_key)
+                        .unwrap_or_default();
+                    selected.extend(
+                        inner
+                            .into_iter()
+                            .filter(|i| !i.scope_subscription && i.element_id == sub.element_id),
+                    );
+                }
+            }
+        }
         let mut stack: Vec<(
             Key,
             std::vec::IntoIter<crate::state::CompensationSubscription>,
-        )> = vec![(
-            scope,
-            by_scope.remove(&scope).unwrap_or_default().into_iter(),
-        )];
+        )> = vec![(scope, selected.into_iter())];
         while let Some((current, iter)) = stack.last_mut() {
             let current = *current;
             let Some(target) = iter.next() else {

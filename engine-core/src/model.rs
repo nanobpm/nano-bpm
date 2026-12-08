@@ -1222,6 +1222,21 @@ pub enum ElementKind {
     /// compensating a whole sub-process, `cancelRemainingInstances`, strictly
     /// ordered nested multi-activity compensation — are follow-ups.)
     CompensationThrowEvent,
+    /// A **targeted** compensation throw event (#2709): a
+    /// `compensateEventDefinition` carrying `activityRef` on an
+    /// `intermediateThrowEvent` or an `endEvent`. Like
+    /// [`CompensationThrowEvent`](ElementKind::CompensationThrowEvent), but it
+    /// compensates only the completed instances of `activity_ref` in its scope
+    /// (Zeebe `ExecutableCompensation.referenceCompensationActivity`): every
+    /// completed instance of a referenced multi-instance activity, and — for a
+    /// referenced sub-process without its own compensation boundary — the
+    /// handlers nested inside it. A separate variant (rather than a field on
+    /// `CompensationThrowEvent`) keeps the persisted unit-variant shape of
+    /// existing definitions replay-compatible.
+    CompensationActivityThrowEvent {
+        /// Id of the activity whose completed instances this throw compensates.
+        activity_ref: ElementId,
+    },
     /// Legacy persisted model shape, retained so old deployment events and
     /// snapshots remain readable. New models use `ServiceTask.agent_type`.
     /// [`ProcessDefinition::normalize_legacy_agent_tasks`] lowers this shape to
@@ -1293,6 +1308,7 @@ impl ElementKind {
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::AgentTask { .. } => false,
         }
     }
@@ -1307,6 +1323,24 @@ impl ElementKind {
             self,
             ElementKind::SubProcess { .. } | ElementKind::EventSubProcess { .. }
         )
+    }
+
+    /// True for a compensation throw event, whole-scope or targeted (#2709).
+    pub fn is_compensation_throw(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }
+        )
+    }
+
+    /// The `activityRef` of a targeted compensation throw (#2709); `None` for a
+    /// whole-scope compensation throw and every other kind.
+    pub fn compensation_activity_ref(&self) -> Option<&str> {
+        match self {
+            ElementKind::CompensationActivityThrowEvent { activity_ref } => Some(activity_ref),
+            _ => None,
+        }
     }
 
     /// Whether this is a start-event kind (none, message, timer or conditional start). A
@@ -1357,6 +1391,7 @@ impl ElementKind {
             | ElementKind::IntermediateThrowEvent
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::Task
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
@@ -1406,6 +1441,7 @@ impl ElementKind {
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::ExclusiveGateway
             | ElementKind::ParallelGateway
@@ -1432,6 +1468,7 @@ impl ElementKind {
             ElementKind::IntermediateThrowEvent => "INTERMEDIATE_THROW_EVENT",
             ElementKind::LinkIntermediateThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::CompensationThrowEvent => "INTERMEDIATE_THROW_EVENT",
+            ElementKind::CompensationActivityThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::EscalationThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::Task => "TASK",
             ElementKind::TimerIntermediateCatchEvent { .. }
@@ -2280,6 +2317,11 @@ fn remap_kind_ids(kind: &ElementKind, pfx: &impl Fn(&str) -> String) -> ElementK
             attached_to: pfx(attached_to),
             handler: pfx(handler),
         },
+        ElementKind::CompensationActivityThrowEvent { activity_ref } => {
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: pfx(activity_ref),
+            }
+        }
         ElementKind::EscalationBoundaryEvent {
             attached_to,
             escalation_code,
@@ -2529,6 +2571,21 @@ impl ProcessBuilder {
     /// [`ElementKind::CompensationThrowEvent`]).
     pub fn compensation_throw_event(self, id: impl Into<String>) -> Self {
         self.add(id, ElementKind::CompensationThrowEvent)
+    }
+
+    /// Adds a targeted compensation throw event (`compensateEventDefinition`
+    /// with `activityRef`; see [`ElementKind::CompensationActivityThrowEvent`]).
+    pub fn compensation_throw_event_for(
+        self,
+        id: impl Into<String>,
+        activity_ref: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: activity_ref.into(),
+            },
+        )
     }
 
     /// Adds an abstract `task` (a pass-through; see [`ElementKind::Task`]).

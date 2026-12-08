@@ -13,6 +13,7 @@ mod boundary;
 mod bounds_fuzz;
 mod call_activity;
 mod cluster_variables;
+mod compensation_activity_ref;
 mod compensation_escalation;
 mod completion_variables;
 mod conditional_start;

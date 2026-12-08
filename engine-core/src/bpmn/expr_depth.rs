@@ -239,7 +239,8 @@ impl Check {
                 attached_to: _,
                 handler: _,
             }
-            | ElementKind::CompensationThrowEvent => {}
+            | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. } => {}
         }
     }
 

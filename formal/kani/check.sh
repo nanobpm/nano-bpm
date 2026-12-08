@@ -73,6 +73,7 @@ ALL_HARNESSES=(
   mi_start_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  compensation_target_total_and_exact
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe

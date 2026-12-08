@@ -1433,7 +1433,29 @@ impl Engine {
             // (`triggerCompensationFromTopToBottom`), recursively. The throw
             // rests until every triggered handler instance AND every triggered
             // scope subscription has drained.
-            Some(ElementKind::CompensationThrowEvent) => {
+            //
+            // #2709 (Zeebe `ExecutableCompensation.referenceCompensationActivity`):
+            // a throw with `activityRef` compensates only the referenced
+            // activity's completed instances in that scope.
+            Some(
+                ref throw_kind @ (ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }),
+            ) => {
+                let activity_ref: Option<ElementId> =
+                    throw_kind.compensation_activity_ref().map(str::to_string);
+                // A targeted throw inside an event sub-process may reference an
+                // activity of the event sub-process's enclosing scope (Zeebe
+                // `CompensationEventDefinitionValidator.hasCompensationActivityInSameScope`):
+                // gather that activity's subscriptions there.
+                let fanout_scope = match activity_ref.as_deref().and_then(|r| {
+                    let process = self.process_of_instance(instance_key)?;
+                    let throw_parent = process.element(&element_id)?.parent.clone();
+                    let ref_parent = process.element(r)?.parent.clone();
+                    Some(ref_parent != throw_parent && scope != 0)
+                }) {
+                    Some(true) => self.scope_of(instance_key, scope),
+                    _ => scope,
+                };
                 // The whole fan-out, computed up front: `(handler element id,
                 // minted handler key)` for every handler to activate and
                 // `scope_subs` for the triggered scope subscriptions, in
@@ -1448,7 +1470,8 @@ impl Engine {
                 let mut consumed: Vec<Key> = Vec::new();
                 self.plan_compensation_fanout(
                     instance_key,
-                    scope,
+                    fanout_scope,
+                    activity_ref.as_deref(),
                     &mut handlers,
                     &mut handler_keys,
                     &mut handler_scopes,
