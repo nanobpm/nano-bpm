@@ -703,3 +703,54 @@ fn mid_chain_snapshot_round_trips_and_resumes() {
         assert_eq!(restored.state().instances, original.state().instances);
     }
 }
+
+/// Replica parity (#2578): the first-chunk watermark of an above-cap
+/// broadcast derives from the MATCHING open subscriptions only. A cold
+/// replica hydrates matching signal names only, so a newer non-matching
+/// subscription resident on a hot replica must not change the recorded
+/// `FanoutContinuationRecorded` watermark.
+#[test]
+fn signal_broadcast_watermark_ignores_non_matching_subscriptions() {
+    let other = ProcessBuilder::new("await-other")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "other")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "end")
+        .build()
+        .unwrap();
+    let run = |with_other: bool| {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(CAP);
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        engine
+            .apply_command(Command::DeployProcess(other.clone()))
+            .unwrap();
+        for _ in 0..5 {
+            engine
+                .apply_command(Command::create_instance("await-signal"))
+                .unwrap();
+        }
+        if with_other {
+            engine
+                .apply_command(Command::create_instance("await-other"))
+                .unwrap();
+        }
+        let events = engine
+            .apply_command(Command::BroadcastSignal {
+                signal_name: "all-clear".into(),
+                variables: BTreeMap::new(),
+                signal_key: Some(9_999_999),
+            })
+            .unwrap();
+        events
+            .into_iter()
+            .filter(|e| matches!(e, Event::FanoutContinuationRecorded { .. }))
+            .collect::<Vec<_>>()
+    };
+    let hot = run(true);
+    assert_eq!(hot.len(), 1);
+    assert_eq!(hot, run(false), "watermark must not depend on residency");
+}

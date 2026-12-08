@@ -160,8 +160,20 @@ impl Engine {
         watermark: Option<Key>,
         cursor: Option<Key>,
     ) {
-        let watermark =
-            watermark.or_else(|| self.state.signal_subscriptions.keys().next_back().copied());
+        // Derive the first-chunk watermark from the open subscriptions that
+        // MATCH this signal only: a cold-hydrating replica loads matching
+        // signal names only, so a key from any other subscription would make
+        // the recorded continuation residency-dependent (replica drift).
+        let watermark = watermark.or_else(|| {
+            self.state
+                .signal_subscriptions
+                .iter()
+                .rev()
+                .find(|(_, s)| {
+                    s.state == state::MessageSubscriptionState::Open && s.signal_name == signal_name
+                })
+                .map(|(k, _)| *k)
+        });
         let Some(watermark) = watermark else {
             // No subscription at all: nothing to deliver (signals are not
             // buffered).
