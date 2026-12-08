@@ -1335,12 +1335,12 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     .map(|r| r.is_some())
 }
 
-/// Every instance-history deletion tombstone on `conn` (#1783), read so a
-/// schema rebuild can carry them over.
 /// Tombstones deleted per lock acquisition by
 /// [`ReadStore::prune_instance_history_tombstones`] (#1783).
 const TOMBSTONE_PRUNE_BATCH: usize = 512;
 
+/// Every instance-history deletion tombstone on `conn` (#1783), read so a
+/// schema rebuild can carry them over.
 fn instance_history_tombstones(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut stmt = conn.prepare("SELECT key, deleted_at_ms FROM deleted_process_instances")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
