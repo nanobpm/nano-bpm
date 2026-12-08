@@ -378,7 +378,14 @@ export function namesPath(text, f) {
  * result. A guard test that scans the whole tree (lint matrix, TLS provider
  * guard) names the offending file there, which ties it to the change (#2680).
  */
-export function failureExcerpt(log, t) {
+export function failureExcerpt(log, t, others = []) {
+  // node:test prints only the leaf name: when another failure of this run
+  // shares the leaf, a line cannot be attributed to either, so no excerpt
+  // (an excerpt only adds ties; a misattributed one hides a real suspect).
+  if (t.framework !== "nextest" && t.framework !== "cargo") {
+    const lf = String(t.name).split(" > ").pop();
+    if (others.some((o) => o !== t && o.name !== t.name && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
+  }
   const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
   const out = [];
   const leaf = String(t.name).split(" > ").pop();
@@ -444,6 +451,7 @@ export function testSourcePath(t, repoFiles) {
  * `changedFiles` are the paths changed by the run's change (the whole PR diff,
  * else the head commit). `ctx` carries optional evidence beyond the names:
  * - `workflowPath`: the workflow file of the failing run;
+ * - `workflowSource`: that workflow's text (ties only the composite actions it uses);
  * - `excerpt`: the test's failure output (see failureExcerpt);
  * - `repoFiles`: the repository's file list at the run's head;
  * - `source`: the test's source text (see testSourcePath).
@@ -465,11 +473,22 @@ export function classify(t, changedFiles, ctx = {}) {
  * The ties that need more than the test's name (#2680): each is a class of
  * real red the name-only rules filed as intermittent.
  */
-function classifyByContext(t, changedFiles, { workflowPath, excerpt, repoFiles, source }) {
+/**
+ * Whether a changed composite-action file belongs to an action the workflow
+ * uses. An unknown workflow text ties every action (no evidence of disuse).
+ */
+export function actionUsedBy(f, workflowSource) {
+  const m = f.match(/^\.github\/actions\/([^/]+)\//);
+  if (!m) return false;
+  if (typeof workflowSource !== "string") return true;
+  return new RegExp(`\\.github/actions/${escapeRe(m[1])}(?=$|[\\s'"/@])`, "m").test(workflowSource);
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source }) {
   for (const f of changedFiles) {
     // The change edited the harness that ran the test (the run's own workflow,
     // or a composite action it uses): the failure is the change's own.
-    if ((workflowPath && f === workflowPath) || f.startsWith(".github/actions/"))
+    if ((workflowPath && f === workflowPath) || actionUsedBy(f, workflowSource))
       return `change touches ${f}, the CI harness that ran the test`;
     // A whole-tree guard names the offending file in its failure output.
     if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
@@ -481,6 +500,9 @@ function classifyByContext(t, changedFiles, { workflowPath, excerpt, repoFiles, 
       if (t.file && (d === "" || t.file.startsWith(`${d}/`) || (repoFiles ?? []).includes(`${d}/${t.file}`)))
         return `change touches ${f}, a dependency manifest of the test's package`;
       if (crate && d !== "" && crateDirMatches(d, crate)) return `change touches ${f}, a dependency manifest of the test's crate`;
+      // A workspace manifest/lockfile covers every member crate under it.
+      if (crate && (repoFiles ?? []).some((g) => g.endsWith("/Cargo.toml") && (d === "" || g.startsWith(`${d}/`)) && dirOf(g) !== d && crateDirMatches(dirOf(g), crate)))
+        return `change touches ${f}, a dependency manifest of the test's workspace`;
     }
   }
   // A guard over a named surface: the test's source mentions a path in the
@@ -668,10 +690,16 @@ export function changeSource(run, pulls = []) {
   const pr = run.pull_requests?.[0];
   if (pr?.base?.sha) return { compare: `${pr.base.sha}...${run.head_sha}` };
   if (!PR_EVENTS.has(run.event)) return { commit: run.head_sha };
-  const list = (Array.isArray(pulls) ? pulls : []).filter((p) => p?.state === "open");
-  const own = list.find((p) => p?.head?.sha === run.head_sha) ?? list.find((p) => p?.head?.ref === run.head_branch);
+  const all = Array.isArray(pulls) ? pulls : [];
+  const open = all.filter((p) => p?.state === "open");
+  const own = open.find((p) => p?.head?.sha === run.head_sha) ?? open.find((p) => p?.head?.ref === run.head_branch);
   if (own?.base?.ref) return { compare: `${own.base.ref}...${run.head_sha}` };
-  return { commit: run.head_sha };
+  // A closed PR whose head is exactly this run's: its recorded base sha pins
+  // the whole-PR diff (the base ref may now contain the merged head).
+  const closed = all.find((p) => p?.state !== "open" && p?.head?.sha === run.head_sha && p?.base?.sha);
+  if (closed) return { compare: `${closed.base.sha}...${run.head_sha}` };
+  // No recoverable PR diff: refuse rather than classify against one commit.
+  return { unknown: true };
 }
 
 function changedFiles(repo, run) {
@@ -679,6 +707,7 @@ function changedFiles(repo, run) {
   // unrelated, so the run fails loudly instead of classifying everything.
   const pulls = run.pull_requests?.[0]?.base?.sha || !PR_EVENTS.has(run.event) ? [] : ghJson(["api", `repos/${repo}/commits/${run.head_sha}/pulls`]);
   const src = changeSource(run, pulls);
+  if (src.unknown) throw new Error(`run ${run.id}: pull_request run whose PR diff cannot be recovered; refusing to classify`);
   if (src.compare) return ghJson(["api", `repos/${repo}/compare/${src.compare}`, "--jq", FILES_JQ]);
   return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
 }
@@ -744,9 +773,10 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const known = issues ?? trackedIssues(repo);
   const actions = [];
   let repoFiles = null;
+  const workflowSource = run.path ? fileAt(repo, run.path, run.head_sha) ?? undefined : undefined;
   if (!dryRun) ensureLabel(repo);
   for (const t of failures.values()) {
-    const ctx = { workflowPath: run.path, excerpt: failureExcerpt(logText, t) };
+    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, [...failures.values()]) };
     let c = classify(t, changed, ctx);
     if (c.intermittent) {
       // Only a suspect costs the tree and source lookups.

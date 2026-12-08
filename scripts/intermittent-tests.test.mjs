@@ -482,10 +482,37 @@ test("changeSource: a push/merge_group/schedule run on main is its head commit, 
   for (const event of ["push", "merge_group", "schedule", undefined]) {
     assert.deepEqual(changeSource({ head_sha: sha, head_branch: "main", event, pull_requests: [] }, merged), { commit: sha });
   }
-  // A pull_request run never falls back to an unrelated or closed PR.
-  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, merged), { commit: sha });
-  const closedOwn = [{ head: { sha, ref: "feat/y" }, base: { ref: "main" }, state: "closed" }];
-  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, closedOwn), { commit: sha });
+  // A pull_request run never falls back to an unrelated PR, nor to its head commit alone.
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, merged), { unknown: true });
+  // A closed PR with exactly this head: the whole-PR diff from its pinned base sha.
+  const closedOwn = [{ head: { sha, ref: "feat/y" }, base: { ref: "main", sha: "base0" }, state: "closed" }];
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, closedOwn), { compare: `base0...${sha}` });
+  // Without a pinned base, the diff is unrecoverable: refuse, never one commit.
+  const noBase = [{ head: { sha, ref: "feat/y" }, base: { ref: "main" }, state: "closed" }];
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, noBase), { unknown: true });
+});
+
+test("classify: a composite action ties only a run whose workflow uses it", () => {
+  const t = { name: "latch", framework: "nextest", binary: "nano-server::latch", test: "latch_holds" };
+  const wf = "jobs:\n  test:\n    steps:\n      - uses: ./.github/actions/rust-setup\n";
+  assert.equal(classify(t, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, true);
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, false);
+  assert.equal(classify(t, [".github/actions/rust/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, true, "prefix of a used action");
+});
+
+test("classify: a workspace lockfile ties its member crates", () => {
+  const t = { name: "guard", framework: "nextest", binary: "nano-tls::provider_guard", test: "g" };
+  const repoFiles = ["server/Cargo.toml", "server/crates/nano-tls/Cargo.toml", "engine-core/Cargo.toml"];
+  assert.equal(classify(t, ["server/Cargo.lock"], { repoFiles }).intermittent, false);
+  assert.equal(classify(t, ["engine-core/Cargo.lock"], { repoFiles }).intermittent, true);
+});
+
+test("failureExcerpt: a leaf shared by two failing node tests yields no excerpt", () => {
+  const log = ["\u2716 leaf (1ms)", "  a/changed.mjs broke", "\u2714 other"].join("\n");
+  const a = { name: "A > leaf", framework: "node", file: "a.test.mjs" };
+  const b = { name: "B > leaf", framework: "node", file: "b.test.mjs" };
+  assert.equal(failureExcerpt(log, b, [a, b]), "");
+  assert.match(failureExcerpt(log, b, [b]), /changed/);
 });
 
 test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {
@@ -496,7 +523,7 @@ test("classify: a change to the run's own workflow or a composite action is the 
   assert.equal(classify(t, changed, { workflowPath: ".github/workflows/ci.yml" }).intermittent, false);
   // https://github.com/nanobpm/nano-bpm/actions/runs/47723397376 (#2597, #2598): a composite action.
   const g = { name: "cache-bearing composite actions gate every cache step on the ci scope and forward it", framework: "node", file: "scripts/workflow-hardening.test.mjs" };
-  assert.equal(classify(g, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml" }).intermittent, false);
+  assert.equal(classify(g, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: "      - uses: ./.github/actions/site-build\n" }).intermittent, false);
   assert.equal(classify(g, ["docs/x.md"], { workflowPath: ".github/workflows/ci.yml" }).intermittent, true);
 });
 
