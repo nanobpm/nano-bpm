@@ -977,8 +977,11 @@ const CORRELATION_GC_FLOOR_PREFIX: &str = "correlation_gc_floor:";
 
 /// Records, once per archive, the per-partition GC floor (see
 /// [`above_correlation_gc_floor`]): every correlation row already archived
-/// when this binary first opens the archive is protected from the GC.
-fn establish_correlation_gc_floor(archive: &Path) -> rusqlite::Result<()> {
+/// when this binary first opens the archive is protected from the GC, and so is
+/// every `pending` instance key (an outstanding pre-upgrade delivery or open
+/// subscription whose consumed acknowledgement may first create its row after
+/// the floor is fixed, #2291 review).
+fn establish_correlation_gc_floor(archive: &Path, pending: &[i64]) -> rusqlite::Result<()> {
     let mut conn = Connection::open(archive)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     // IMMEDIATE: take the write lock up front so the read-then-write cannot
@@ -1000,8 +1003,11 @@ fn establish_correlation_gc_floor(archive: &Path) -> rusqlite::Result<()> {
         let mut stmt =
             tx.prepare("SELECT DISTINCT instance_key FROM correlated_message_subscriptions")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let rows = rows
+            .collect::<rusqlite::Result<Vec<i64>>>()?
+            .into_iter()
+            .chain(pending.iter().copied());
         for k in rows {
-            let k = k?;
             let f = floors.entry(partition_of(k as Key)).or_insert(k);
             if k > *f {
                 *f = k;
@@ -2955,6 +2961,7 @@ fn decode_archive_record_v1(
 /// [`retain_archived_evictions`] gates the delete. Must run outside any open
 /// transaction (it `ATTACH`es). A failure is logged: the gate then keeps the
 /// unarchived instances live.
+#[cfg(feature = "native")]
 fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys: &[Key]) {
     let Some(archive) = archive else {
         return;
@@ -2976,6 +2983,7 @@ fn rearchive_eviction_candidates(conn: &Connection, archive: Option<&Path>, keys
 /// GC ([`ReadStore::instances_provably_absent`]) relies on. Fails closed: an
 /// unreadable or missing archive file evicts nothing. Without an archive
 /// (in-memory store) eviction is ungated.
+#[cfg(feature = "native")]
 fn retain_archived_evictions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
     let Some(archive) = archive else {
         return Ok(());
@@ -3327,11 +3335,20 @@ impl ReadStore {
         // archive capture racing the floor transaction would fail it with
         // `database is locked`, leaving GC disabled until the next boot.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        {
+        let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             copy_correlations_to_archive(&conn, archive, false)?;
-        }
-        establish_correlation_gc_floor(archive)
+            // Deliveries still in flight (and open subscriptions) at the
+            // boundary may be acknowledged later, creating a first row above a
+            // floor derived from archived rows alone: protect their owners too.
+            let mut stmt = conn.prepare(
+                "SELECT instance_key FROM paced_message_correlations \
+                 UNION SELECT instance_key FROM message_subscriptions",
+            )?;
+            stmt.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        establish_correlation_gc_floor(archive, &pending)
     }
 
     /// Performs a trivial no-op write to confirm the database (and the directory
@@ -17648,6 +17665,37 @@ mod element_instance_tests {
             .collect();
         keys.sort_unstable();
         keys
+    }
+
+    #[test]
+    fn gc_floor_covers_an_outstanding_pre_upgrade_delivery() {
+        // #2291 review: a delivery in flight at the upgrade boundary may be
+        // acknowledged later, creating its first correlation row then. The
+        // floor must already cover its owner, or the GC could delete the sole
+        // copy of a pre-upgrade row.
+        let base = temp_base("2291-delayed-ack");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let pending: i64 = 7_100_777;
+        shard
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO paced_message_correlations (subscription_key, message_key, \
+                 instance_key, element_instance_key, element_id, message_name, \
+                 correlation_key) VALUES (1, 2, ?1, 3, 'e', 'm', 'c')",
+                super::params![pending],
+            )
+            .unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let archive = super::Connection::open(shard.archive_path.as_deref().unwrap()).unwrap();
+        let floors = super::read_correlation_gc_floors(&archive)
+            .unwrap()
+            .unwrap();
+        let floor = floors.get(&super::partition_of(pending as Key)).copied();
+        assert!(!super::above_correlation_gc_floor(pending, floor));
+        drop((archive, shard));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
