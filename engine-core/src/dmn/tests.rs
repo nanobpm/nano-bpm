@@ -505,8 +505,11 @@ fn priority_output_value_lists_are_charged() {
     .unwrap();
     let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
     let failure = result.failure.expect("priority lists must be charged");
+    // Either the retention charge or the shared allocation budget (which
+    // now meters the cumulative string building) rejects it.
     assert!(
-        failure.message.contains("retained bytes"),
+        failure.message.contains("retained bytes")
+            || failure.message.contains("allocated elements"),
         "{}",
         failure.message
     );
@@ -788,4 +791,41 @@ fn too_deep_output_value_fails_the_decision() {
             .unwrap_or_else(|| panic!("{policy}: depth failure must be terminal"));
         assert!(failure.message.contains("depth"), "{}", failure.message);
     }
+}
+
+/// #2608: variable copies are charged to the shared element budget, so many
+/// rules re-reading one large variable cannot copy unbounded data while
+/// spending only a few shared steps — in outputs and in unary tests alike.
+#[test]
+fn repeated_variable_copies_share_the_element_budget() {
+    let big = Value::List((0..100_000).map(Value::Int).collect());
+    let cases = [
+        (0..200)
+            .map(|_| rule("&gt; 1", "count(big)"))
+            .collect::<String>(),
+        (0..200).map(|_| rule("big", "1")).collect::<String>(),
+    ];
+    for rules in cases {
+        let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+        let result = evaluate(
+            &drg,
+            "dec",
+            &ctx(&[("score", Value::Int(10)), ("big", big.clone())]),
+        );
+        let failure = result.failure.expect("cumulative copies must exhaust");
+        assert!(
+            failure.message.contains("allocated elements"),
+            "{}",
+            failure.message
+        );
+    }
+    // A few reads stay within the budget.
+    let rules: String = (0..3).map(|_| rule("&gt; 1", "count(big)")).collect();
+    let drg = parse_dmn(&single_input_table("COLLECT", &rules, "")).unwrap();
+    let result = evaluate(
+        &drg,
+        "dec",
+        &ctx(&[("score", Value::Int(10)), ("big", big)]),
+    );
+    assert!(result.failure.is_none(), "{:?}", result.failure);
 }

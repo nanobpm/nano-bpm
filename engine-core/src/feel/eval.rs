@@ -403,6 +403,10 @@ struct SharedPool {
     steps: u64,
     /// Expression source bytes lexed so far.
     source: u64,
+    /// Elements allocated or copied so far (variable reads, built values).
+    /// Shared like `steps`, so re-reading a large variable in every rule
+    /// cannot copy unbounded data while spending only a few steps (#2608).
+    elements: u64,
     /// Sticky: set once any budget limit (steps, source bytes, allocation,
     /// depth) fired inside the shared scope, so a caller that falls back on
     /// ordinary evaluation errors can tell a budget failure apart even when
@@ -500,7 +504,10 @@ pub(crate) fn charge_shared_steps(n: u64) -> Result<(), FeelError> {
 pub(crate) fn shared_budget_exhausted() -> bool {
     SHARED.with(|s| {
         s.get().is_some_and(|p| {
-            p.exhausted || p.steps > MAX_EVAL_STEPS || p.source > MAX_EVAL_ELEMENTS
+            p.exhausted
+                || p.steps > MAX_EVAL_STEPS
+                || p.source > MAX_EVAL_ELEMENTS
+                || p.elements > MAX_EVAL_ELEMENTS
         })
     })
 }
@@ -519,12 +526,15 @@ pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, 
     // Continue from the steps the shared scope has already spent, and hand
     // the total back, so the step limit applies to the whole scope (#2608).
     ctx.budget.steps = pool.steps;
+    ctx.budget.elements = pool.elements;
     let result = eval_node(node, &mut ctx);
     let steps = ctx.budget.steps;
+    let elements = ctx.budget.elements;
     let exhausted = ctx.budget.is_exhausted();
     SHARED.with(|s| {
         if let Some(mut cur) = s.get() {
             cur.steps = cur.steps.max(steps);
+            cur.elements = cur.elements.max(elements);
             cur.exhausted |= exhausted;
             s.set(Some(cur));
         }

@@ -678,6 +678,13 @@ fn value_nodes(v: &Value) -> u64 {
 /// sizing a large operand against a small one visits at most `cap` nodes
 /// (#2608). Returns a value `>= cap` when the walk was cut short.
 fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
+    value_nodes_capped_work(v, cap).0
+}
+
+/// [`value_nodes_capped`] plus the number of references it queued, so a
+/// test can pin that expansion work, not just the result, is bounded.
+fn value_nodes_capped_work(v: &Value, cap: u64) -> (u64, u64) {
+    let mut queued: u64 = 1;
     let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut count: u64 = 0;
     let mut stack = vec![v];
@@ -689,20 +696,30 @@ fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
         // Every queued child costs at least one node, so queue no more than
         // the remaining budget: expansion work stays bounded by `cap`, not
         // by the container's width (#2608).
-        let room = usize::try_from(cap.saturating_sub(count)).unwrap_or(usize::MAX);
+        // Already-queued children count too, so nested lists cannot enqueue
+        // more references than the cap they are sized against.
+        let pending = u64::try_from(stack.len()).unwrap_or(u64::MAX);
+        let room = usize::try_from(cap.saturating_sub(count).saturating_sub(pending))
+            .unwrap_or(usize::MAX);
         match cur {
             Value::Str(s) => count = count.saturating_add(bytes(s.len())),
-            Value::List(items) => stack.extend(items.iter().take(room)),
+            Value::List(items) => {
+                for item in items.iter().take(room) {
+                    queued = queued.saturating_add(1);
+                    stack.push(item);
+                }
+            }
             Value::Map(m) => {
                 for (k, item) in m.iter().take(room) {
                     count = count.saturating_add(bytes(k.len()));
+                    queued = queued.saturating_add(1);
                     stack.push(item);
                 }
             }
             _ => {}
         }
     }
-    count
+    (count, queued)
 }
 
 /// `min(value_nodes(a), value_nodes(b))`, walking each operand only up to a
@@ -960,5 +977,22 @@ mod value_nodes_capped_tests {
         assert_eq!(min_value_nodes(&wide, &one), 1);
         assert_eq!(min_value_nodes(&one, &wide), 1);
         assert_eq!(min_value_nodes(&wide, &wide), value_nodes(&wide));
+    }
+
+    /// Nested wide lists: queued children count against the cap, so the
+    /// references enqueued stay within `cap + 1` (#2608 review).
+    #[test]
+    fn capped_walk_bounds_enqueued_references_for_nested_lists() {
+        let mut v = Value::List((0..64).map(Value::Int).collect());
+        for _ in 0..47 {
+            let mut items: Vec<Value> = (0..63).map(Value::Int).collect();
+            items.push(v);
+            v = Value::List(items);
+        }
+        for cap in [1u64, 2, 8, 64, 1000] {
+            let (count, queued) = value_nodes_capped_work(&v, cap);
+            assert!(count >= cap.min(value_nodes(&v)));
+            assert!(queued <= cap + 1, "cap {cap}: queued {queued}");
+        }
     }
 }
