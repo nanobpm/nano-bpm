@@ -371,7 +371,8 @@ impl ExporterArchive {
             .rt
             // Built inside the runtime: the request timeout arms a tokio timer.
             .block_on(async move { req.body(body).send().await })
-            .map_err(io::Error::other)?
+            // Strip the URL: it may carry query credentials, and callers log this error.
+            .map_err(|e| io::Error::other(e.without_url()))?
             .status();
         if status.is_success() {
             Ok(())

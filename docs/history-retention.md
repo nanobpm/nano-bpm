@@ -115,7 +115,7 @@ target instead of a directory. If both are set, the directory wins.
   differing snapshots of one instance become separate documents, so readers
   must pick the latest per `instanceKey`. nano-exporter creates the archive
   index on first use with `instanceKey` mapped as `unsigned_long` (keys exceed
-  the signed `long` range); a pre-existing index keeps its own mapping. A
+  the signed `long` range) and date detection off (a date-looking business id must not pin a `date` mapping); a pre-existing index keeps its own mapping. A
   malformed batch is rejected whole with `400`.
 - The timeout and stall behaviour below applies unchanged.
 

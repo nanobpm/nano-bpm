@@ -355,7 +355,12 @@ struct ElasticsearchTarget {
 /// mapping would pick signed `long` and reject those records forever.
 fn archive_index_mapping() -> Value {
     serde_json::json!({
-        "mappings": { "properties": { "instanceKey": { "type": "unsigned_long" } } }
+        "mappings": {
+            // Business ids and variable values are free text: a date-looking first
+            // value must not pin a `date` mapping that rejects later ordinary ones.
+            "date_detection": false,
+            "properties": { "instanceKey": { "type": "unsigned_long" } }
+        }
     })
 }
 
@@ -384,7 +389,8 @@ impl ElasticsearchTarget {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(archive_index_mapping().to_string())
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -408,7 +414,8 @@ impl ElasticsearchTarget {
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
             .body(body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !resp.status().is_success() {
             let status = resp.status();
             anyhow::bail!("elasticsearch _bulk returned {status}");
@@ -807,6 +814,7 @@ mod tests {
             m["mappings"]["properties"]["instanceKey"]["type"],
             "unsigned_long"
         );
+        assert_eq!(m["mappings"]["date_detection"], false);
         // A high-partition key (> i64::MAX) parses and gets an id.
         let big = (4096u64 << 51) | 7;
         assert!(big > i64::MAX as u64);
