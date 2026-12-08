@@ -357,15 +357,23 @@ impl VarStore {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if views.any_live() {
             // Copy-on-write (#1893): every key whose current payload this
-            // checkpoint may change — promoted pending rows (a promotion can
-            // only change it when the deleted pending row is not the newest,
-            // but preserving is always safe), upserts and forgets.
+            // checkpoint changes — upserts, forgets, and only those promoted
+            // keys whose `select_current` actually moves. Promotion copies the
+            // newest deleted row into `vars`, so the current payload is
+            // unchanged unless that key's newest pending row is deleted while
+            // an older pending row (another partition's) survives and would
+            // then shadow `vars`. Preserving every promoted key would copy a
+            // whole spilled backlog into RAM for no reason.
             let mut touched: BTreeSet<Key> = upserts.iter().map(|(k, _)| *k).collect();
             touched.extend(forgets.iter().copied());
             if let Some(mark) = watermark {
                 touched.extend(Self::pending_keys(
                     &conn,
-                    "SELECT DISTINCT key FROM pending WHERE partition = ?1 AND seq <= ?2",
+                    "SELECT DISTINCT p.key FROM pending p \
+                     WHERE p.partition = ?1 AND p.seq <= ?2 \
+                       AND p.seq = (SELECT MAX(q.seq) FROM pending q WHERE q.key = p.key) \
+                       AND EXISTS (SELECT 1 FROM pending r \
+                         WHERE r.key = p.key AND NOT (r.partition = ?1 AND r.seq <= ?2))",
                     params![partition as i64, mark],
                 )?);
             }
@@ -878,5 +886,33 @@ mod tests {
         assert!(store.views.lock().unwrap().views.is_empty(), "view freed");
         assert_eq!(store.try_get(4).unwrap(), None);
         assert_eq!(store.try_get(3).unwrap(), Some(vars("c2")));
+    }
+
+    /// #1893 review: a promotion-only checkpoint leaves every current payload
+    /// unchanged, so it must not copy promoted payloads into a live pin; the
+    /// one case where promotion does move the current payload (an older
+    /// other-partition pending row resurfaces) is still preserved.
+    #[test]
+    fn promotion_only_checkpoint_preserves_only_changed_keys() {
+        let store = Arc::new(VarStore::open(None).unwrap());
+        store.put_current(0, 1, &vars("a1")).unwrap();
+        store.put_current(0, 2, &vars("b1")).unwrap();
+        store.put_current(1, 3, &vars("c-old")).unwrap();
+        store.put_current(0, 3, &vars("c1")).unwrap();
+        let pin = store.pin_view([1, 2, 3]);
+        store.mark_capture(0).unwrap();
+        store.checkpoint(0, 1, &[], &[]).unwrap();
+        {
+            let views = store.views.lock().unwrap();
+            let kept: Vec<Key> = views
+                .views
+                .iter()
+                .flat_map(|(_, v)| v.lock().unwrap().rows.keys().copied().collect::<Vec<_>>())
+                .collect();
+            assert_eq!(kept, vec![3], "only the key whose payload moved");
+        }
+        assert_eq!(pin.try_get(1).unwrap(), Some(vars("a1")));
+        assert_eq!(pin.try_get(3).unwrap(), Some(vars("c1")));
+        assert_eq!(store.try_get(3).unwrap(), Some(vars("c-old")));
     }
 }
