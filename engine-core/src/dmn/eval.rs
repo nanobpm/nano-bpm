@@ -705,6 +705,22 @@ fn value_nodes_capped(v: &Value, cap: u64) -> u64 {
     count
 }
 
+/// `min(value_nodes(a), value_nodes(b))`, walking each operand only up to a
+/// doubling bound, so the work is `O(min)` whichever side is large: neither a
+/// huge input nor a huge evaluated expression value is ever fully scanned to
+/// size a comparison against a small partner (#2608).
+fn min_value_nodes(a: &Value, b: &Value) -> u64 {
+    let mut cap: u64 = 1;
+    loop {
+        let na = value_nodes_capped(a, cap);
+        let nb = value_nodes_capped(b, cap);
+        if na < cap || nb < cap || cap == u64::MAX {
+            return na.min(nb);
+        }
+        cap = cap.saturating_mul(2);
+    }
+}
+
 /// Evaluates whether a decision-table input entry (a DMN unary test) matches the
 /// input value.
 fn unary_test_matches(
@@ -816,9 +832,7 @@ fn subtest_matches(
     // bound, so a huge input against many scalar rules is never fully
     // re-scanned per rule; skip sizing entirely under older stamps.
     if crate::feel::env::shared_eval_budget() {
-        let small = value_nodes(&value);
-        crate::feel::charge_shared_steps(value_nodes_capped(input, small).min(small))
-            .map_err(|e| e.0)?;
+        crate::feel::charge_shared_steps(min_value_nodes(input, &value)).map_err(|e| e.0)?;
     }
     Ok(values_equal(input, &value))
 }
@@ -941,5 +955,10 @@ mod value_nodes_capped_tests {
                 .collect(),
         );
         assert_eq!(value_nodes_capped(&wide, 5), 5);
+        // Symmetric sizing: either side may be the large one (#2608).
+        let one = Value::Int(1);
+        assert_eq!(min_value_nodes(&wide, &one), 1);
+        assert_eq!(min_value_nodes(&one, &wide), 1);
+        assert_eq!(min_value_nodes(&wide, &wide), value_nodes(&wide));
     }
 }
