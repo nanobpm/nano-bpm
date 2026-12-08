@@ -57,9 +57,12 @@ impl Budget {
         self.elements
     }
 
-    /// Whether a budget limit has fired during this evaluation.
+    /// Whether a budget limit has fired during this evaluation, or (under
+    /// the #2608 stamp) a builtin marked the shared pool spent, so every
+    /// caller that suppresses errors propagates at once instead of letting
+    /// an enclosing loop re-run the over-limit work (#2650 review).
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted || shared_budget_exhausted()
     }
 
     fn leave(&mut self) {

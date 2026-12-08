@@ -847,6 +847,26 @@ fn regex_resource_limit_in_output_value_fails_the_decision() {
     }
 }
 
+/// #2650 review: a resource-limit failure suppressed by a nested index probe
+/// must stop the enclosing loop at once, not only fail the expression after
+/// every iteration re-ran the over-limit work.
+#[test]
+fn suppressed_resource_limit_stops_the_enclosing_loop() {
+    let template = "$1".repeat(2001);
+    let big = "string join(for i in 1..5000 return \"x\")";
+    let expr = format!("for i in 1..20 return [][replace({big}, \"(.+)\", \"{template}\")]");
+    let ov = format!("<outputValues id=\"ov\"><text>\"a\",{expr}</text></outputValues>");
+    for policy in ["PRIORITY", "OUTPUT ORDER"] {
+        let drg = parse_dmn(&single_input_table(policy, &rule("&gt; 1", "\"a\""), &ov)).unwrap();
+        let result = evaluate(&drg, "dec", &ctx(&[("score", Value::Int(10))]));
+        let failure = format!("{:?}", result.failure);
+        assert!(
+            failure.contains("replacement output exceeds"),
+            "{policy}: the first resource-limit error must propagate, got {failure}"
+        );
+    }
+}
+
 /// #2608: variable copies are charged to the shared element budget, so many
 /// rules re-reading one large variable cannot copy unbounded data while
 /// spending only a few shared steps — in outputs and in unary tests alike.
