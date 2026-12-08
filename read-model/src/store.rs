@@ -3253,10 +3253,9 @@ impl ReadStore {
     /// so it removes the read model's dominant disk cost while keeping the
     /// compaction watermark honest. `n == 0` is a no-op.
     ///
-    /// NOTE: like `export`, the watermark advances once the batch has been
-    /// handed to the sink, not once a remote target has durably acknowledged it;
-    /// ack-gated advancement (so a crash cannot compact past an un-acked batch)
-    /// is a later milestone (see issue #133).
+    /// The remote sink calls this only once the remote target has
+    /// acknowledged the batch (ack-gated, #2271), so a crash cannot compact the
+    /// journal past an unacknowledged batch.
     pub fn advance_exported(&self, n: usize) -> rusqlite::Result<()> {
         if n == 0 {
             return Ok(());

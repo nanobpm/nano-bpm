@@ -24,9 +24,22 @@
 //! requests get 503 so the node retries). The secret travels in clear text on a
 //! plain-http listener: terminate TLS in front of a non-loopback bind.
 //!
+//! History archive (issue #2271): `POST /archive` (same secret, admission and
+//! partition header) receives a node's read-model eviction batch as NDJSON,
+//! one versioned archive record per line. It answers 2xx only once the target
+//! has durably accepted every record, and the node deletes the batch only on
+//! that ack (any other status rolls the eviction back and it is retried), so
+//! nano-exporter can be the node's archive-then-prune target
+//! (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`). Each record becomes an ES document
+//! with `_id` `p<partition>-<instanceKey>-<fnv64(record)>`: a redelivered
+//! identical record dedupes onto itself (a retried batch may arrive twice),
+//! while differing snapshots of one instance become separate documents, so
+//! readers must pick the latest per `instanceKey`.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
-//! * [`StdoutTarget`] — logs batch summaries; the default when no ES URL is set,
+//! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
+//!   durable); the default when no ES URL is set,
 //!   so the service runs standalone for smoke tests.
 
 use std::sync::Arc;
@@ -37,6 +50,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use nano_server_storage::history_archive::PARTITION_HEADER;
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
 };
@@ -68,6 +82,10 @@ fn app(state: AppState, max_body: usize) -> Router {
         .route(
             "/ingest",
             post(ingest).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive",
+            post(archive).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
@@ -169,13 +187,17 @@ fn build_target() -> Arc<dyn RemoteTarget> {
         Some(url) => {
             let index = std::env::var("NANO_EXPORTER_ES_INDEX")
                 .unwrap_or_else(|_| "nano-events".to_string());
-            Arc::new(ElasticsearchTarget::new(url, index))
+            let archive_index = std::env::var("NANO_EXPORTER_ES_ARCHIVE_INDEX")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{index}-history"));
+            Arc::new(ElasticsearchTarget::new(url, index, archive_index))
         }
         None => Arc::new(StdoutTarget),
     }
 }
 
-/// Admission for `/ingest`, run BEFORE the body is read: rejects a missing or
+/// Admission for `/ingest` and `/archive`, run BEFORE the body is read: rejects a missing or
 /// wrong secret (401) and sheds over the concurrency cap (503), holding the
 /// permit for the whole request. Running ahead of body extraction means an
 /// unauthenticated or over-cap client can never make the service buffer a body,
@@ -193,11 +215,13 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Bound the permit's lifetime: a stalled target must not pin it forever.
+    let path = req.uri().path().to_owned();
     match tokio::time::timeout(state.request_timeout, next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => {
             tracing::warn!(
-                "nano-exporter: /ingest exceeded {:?}; shedding with 503",
+                "nano-exporter: {} exceeded {:?}; shedding with 503",
+                path,
                 state.request_timeout
             );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -214,11 +238,7 @@ async fn ingest(
     body: axum::body::Bytes,
 ) -> StatusCode {
     let target = &state.target;
-    let partition = headers
-        .get("x-nano-partition")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(u64::MAX);
+    let partition = partition_of(&headers);
 
     let events: Vec<Value> = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -242,6 +262,66 @@ async fn ingest(
     }
 }
 
+/// The `x-nano-partition` header (`u64::MAX` when absent or malformed).
+fn partition_of(headers: &HeaderMap) -> u64 {
+    headers
+        .get(PARTITION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// `POST /archive` handler (behind [`admit`]): a node's history eviction batch
+/// as NDJSON archive records. 204 is the archive acknowledgement — the node
+/// deletes the batch only then — so it is returned only once the target has
+/// accepted every record. A malformed body is 400 (no retry can fix it; the
+/// node keeps the history and keeps reporting the failure), a target failure
+/// is 503 (the node rolls back and retries).
+async fn archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let partition = partition_of(&headers);
+    let records = match parse_archive_records(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("nano-exporter: partition {partition} malformed archive batch: {e}");
+            return StatusCode::BAD_REQUEST;
+        }
+    };
+    match state.target.write_archive(partition, &records).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive write failed ({} records): {e}",
+                records.len()
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+/// Parses an NDJSON archive body: every non-blank line must be a JSON object
+/// carrying a numeric `instanceKey` (the required instance identifier;
+/// dedup is by full record content, see [`archive_bulk_body`]). One bad line rejects the
+/// whole batch, so an ack always covers every record the node sent.
+fn parse_archive_records(body: &[u8]) -> Result<Vec<Value>, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("not UTF-8: {e}"))?;
+    let mut records = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1))?;
+        if v.get("instanceKey").and_then(Value::as_u64).is_none() {
+            return Err(format!("line {}: no numeric instanceKey", i + 1));
+        }
+        records.push(v);
+    }
+    Ok(records)
+}
+
 /// A downstream sink for projected read-model event batches. Implementations
 /// MUST be idempotent-friendly (batches may be re-delivered under the node's
 /// at-least-once retry) and MUST return `Err` on a transient failure so the node
@@ -249,6 +329,10 @@ async fn ingest(
 #[async_trait::async_trait]
 trait RemoteTarget: Send + Sync {
     async fn write_batch(&self, partition: u64, events: &[Value]) -> anyhow::Result<()>;
+    /// Durably stores a history archive batch (#2271). `Ok` is the archive
+    /// acknowledgement the node deletes on, so it MUST mean every record was
+    /// accepted. Records may be redelivered and should be stored idempotently.
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()>;
     fn name(&self) -> &'static str;
 }
 
@@ -258,17 +342,139 @@ trait RemoteTarget: Send + Sync {
 struct ElasticsearchTarget {
     url: String,
     index: String,
+    /// Index for archived history (`NANO_EXPORTER_ES_ARCHIVE_INDEX`, default
+    /// `<index>-history`).
+    archive_index: String,
+    /// Set once the archive index exists with its explicit mapping.
+    archive_mapped: std::sync::atomic::AtomicBool,
     client: reqwest::Client,
 }
 
+/// Explicit archive-index mapping. `instanceKey` is a full `u64` (partition ids
+/// of 4096 and up put it above `i64::MAX`), so it must be `unsigned_long`: ES's dynamic
+/// mapping would pick signed `long` and reject those records forever.
+fn archive_index_mapping() -> Value {
+    serde_json::json!({
+        "mappings": {
+            // Business ids and variable values are free text: a date-looking first
+            // value must not pin a `date` mapping that rejects later ordinary ones.
+            "date_detection": false,
+            "properties": { "instanceKey": { "type": "unsigned_long" } }
+        }
+    })
+}
+
 impl ElasticsearchTarget {
-    fn new(url: String, index: String) -> Self {
+    fn new(url: String, index: String, archive_index: String) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
             index,
+            archive_index,
+            archive_mapped: std::sync::atomic::AtomicBool::new(false),
             client: nano_tls::reqwest_client(),
         }
     }
+
+    /// Creates the archive index with [`archive_index_mapping`] before the first
+    /// archive write. An index that already exists is accepted as-is (an
+    /// operator-managed template or index owns its mapping then).
+    async fn ensure_archive_index(&self) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.archive_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let resp = self
+            .client
+            .put(format!("{}/{}", self.url, self.archive_index))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(archive_index_mapping().to_string())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if !(status == reqwest::StatusCode::BAD_REQUEST
+                && text.contains("resource_already_exists_exception"))
+            {
+                anyhow::bail!("elasticsearch archive index create returned {status}");
+            }
+        }
+        self.archive_mapped.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// POSTs an NDJSON `_bulk` body to `index`, failing on a non-2xx or on any
+    /// item-level error so nothing is acknowledged that ES did not accept.
+    async fn bulk(&self, index: &str, body: String) -> anyhow::Result<()> {
+        let bulk_url = format!("{}/{}/_bulk", self.url, index);
+        let resp = self
+            .client
+            .post(&bulk_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            anyhow::bail!("elasticsearch _bulk returned {status}");
+        }
+        // ES returns 200 even when individual items error; surface the aggregate
+        // `errors` flag so a mapping problem is retried rather than lost.
+        check_bulk_response(&resp.text().await.map_err(reqwest::Error::without_url)?)
+    }
+}
+
+/// Classifies a 2xx `_bulk` response body. Fails closed: only an explicit
+/// `"errors": false` is an acknowledgement. `errors: true`, a missing or
+/// non-boolean flag, or an unparseable body are all errors, so the archive
+/// POST is not acked and the engine never deletes history ES did not store.
+fn check_bulk_response(body: &str) -> anyhow::Result<()> {
+    let parsed: Value = serde_json::from_str(body)?;
+    match parsed.get("errors").and_then(Value::as_bool) {
+        Some(false) => Ok(()),
+        Some(true) => anyhow::bail!("elasticsearch _bulk reported item-level errors"),
+        None => anyhow::bail!("elasticsearch _bulk response lacks a boolean `errors` flag"),
+    }
+}
+
+/// The ES `_bulk` body for an archive batch: one `index` action per record with
+/// a content-qualified `_id` (`p<partition>-<instanceKey>-<fnv64(record)>`).
+/// A redelivered identical record overwrites itself (idempotent), while a
+/// differing snapshot of the same instance (a terminal instance can still take
+/// variable updates between retries) gets its own immutable document, so a
+/// stale write completing late can never overwrite an acknowledged one.
+/// The digest is key-order independent: records are parsed into
+/// `serde_json::Value`, whose maps are sorted (`BTreeMap`; this crate does not
+/// enable serde_json's `preserve_order`), so re-serialization is canonical.
+fn archive_bulk_body(partition: u64, records: &[Value]) -> anyhow::Result<String> {
+    let mut body = String::with_capacity(records.len() * 256);
+    for record in records {
+        let key = record
+            .get("instanceKey")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("archive record without instanceKey"))?;
+        let source = serde_json::to_string(record)?;
+        let digest = fnv1a64(source.as_bytes());
+        let action =
+            serde_json::json!({ "index": { "_id": format!("p{partition}-{key}-{digest:016x}") } });
+        body.push_str(&action.to_string());
+        body.push('\n');
+        body.push_str(&source);
+        body.push('\n');
+    }
+    Ok(body)
+}
+
+/// FNV-1a 64-bit: a stable (toolchain-independent) content digest for ids.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[async_trait::async_trait]
@@ -284,25 +490,16 @@ impl RemoteTarget for ElasticsearchTarget {
             body.push_str(&serde_json::to_string(event)?);
             body.push('\n');
         }
-        let bulk_url = format!("{}/{}/_bulk", self.url, self.index);
-        let resp = self
-            .client
-            .post(&bulk_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
-            .body(body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            anyhow::bail!("elasticsearch _bulk returned {status}");
+        self.bulk(&self.index, body).await
+    }
+
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+        if records.is_empty() {
+            return Ok(());
         }
-        // ES returns 200 even when individual items error; surface the aggregate
-        // `errors` flag so a mapping problem is retried rather than lost.
-        let parsed: Value = serde_json::from_str(&resp.text().await?)?;
-        if parsed.get("errors").and_then(Value::as_bool) == Some(true) {
-            anyhow::bail!("elasticsearch _bulk reported item-level errors");
-        }
-        Ok(())
+        self.ensure_archive_index().await?;
+        self.bulk(&self.archive_index, archive_bulk_body(partition, records)?)
+            .await
     }
 
     fn name(&self) -> &'static str {
@@ -322,6 +519,17 @@ impl RemoteTarget for StdoutTarget {
             events.len()
         );
         Ok(())
+    }
+
+    /// The stdout target stores nothing, so it must never acknowledge an
+    /// archive batch: a 204 would let the node permanently evict history that
+    /// exists nowhere. Rejecting keeps eviction fail-closed.
+    async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "nano-exporter[stdout]: partition {partition}: refusing to archive {} history \
+             record(s) — the stdout target is not durable; set NANO_EXPORTER_ES_URL",
+            records.len()
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -401,6 +609,11 @@ mod tests {
     #[async_trait::async_trait]
     impl RemoteTarget for StallTarget {
         async fn write_batch(&self, _partition: u64, _events: &[Value]) -> anyhow::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn write_archive(&self, _partition: u64, _records: &[Value]) -> anyhow::Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }
@@ -506,5 +719,173 @@ mod tests {
             .unwrap();
         let status = app(state(4), 1024).oneshot(req).await.unwrap().status();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// Records archive writes; fails them while `fail` is set.
+    #[derive(Default)]
+    struct RecordingTarget {
+        fail: std::sync::atomic::AtomicBool,
+        archived: std::sync::Mutex<Vec<(u64, Vec<Value>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteTarget for RecordingTarget {
+        async fn write_batch(&self, _partition: u64, _events: &[Value]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected target failure");
+            }
+            self.archived
+                .lock()
+                .unwrap()
+                .push((partition, records.to_vec()));
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+    }
+
+    async fn post_archive(
+        target: Arc<RecordingTarget>,
+        secret: Option<&str>,
+        body: &str,
+    ) -> StatusCode {
+        let st = AppState { target, ..state(4) };
+        let mut req = Request::post("/archive").header("x-nano-partition", "3");
+        if let Some(s) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, s);
+        }
+        app(st, 1 << 20)
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    const ARCHIVE_BODY: &str =
+        "{\"format\":1,\"instanceKey\":11}\n{\"format\":1,\"instanceKey\":12}\n";
+
+    #[tokio::test]
+    async fn archive_acks_only_after_the_target_accepted_every_record() {
+        let target = Arc::new(RecordingTarget::default());
+        assert_eq!(
+            post_archive(target.clone(), Some("s3cret"), ARCHIVE_BODY).await,
+            StatusCode::NO_CONTENT
+        );
+        let archived = target.archived.lock().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].0, 3);
+        assert_eq!(archived[0].1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn archive_target_failure_is_not_an_ack() {
+        let target = Arc::new(RecordingTarget::default());
+        target.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            post_archive(target, Some("s3cret"), ARCHIVE_BODY).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_requires_the_secret() {
+        let target = Arc::new(RecordingTarget::default());
+        assert_eq!(
+            post_archive(target.clone(), None, ARCHIVE_BODY).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_archive_batch_is_rejected_whole() {
+        let target = Arc::new(RecordingTarget::default());
+        for body in ["{\"instanceKey\":1}\nnot json\n", "{\"noKey\":1}\n"] {
+            assert_eq!(
+                post_archive(target.clone(), Some("s3cret"), body).await,
+                StatusCode::BAD_REQUEST,
+                "{body:?}"
+            );
+        }
+        assert!(target.archived.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bulk_response_acks_only_an_explicit_errors_false() {
+        assert!(check_bulk_response(r#"{"took":3,"errors":false,"items":[]}"#).is_ok());
+        let item_error = r#"{"took":3,"errors":true,"items":[{"index":{"status":400,"error":{"type":"mapper_parsing_exception"}}}]}"#;
+        for bad in [
+            item_error,
+            r#"{"took":3}"#,
+            r#"{"errors":"false"}"#,
+            "not json",
+            "",
+        ] {
+            assert!(check_bulk_response(bad).is_err(), "must not ack: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn archive_index_maps_instance_key_as_unsigned_long() {
+        let m = archive_index_mapping();
+        assert_eq!(
+            m["mappings"]["properties"]["instanceKey"]["type"],
+            "unsigned_long"
+        );
+        assert_eq!(m["mappings"]["date_detection"], false);
+        // A high-partition key (> i64::MAX) parses and gets an id.
+        let big = (4096u64 << 51) | 7;
+        assert!(big > i64::MAX as u64);
+        let recs =
+            parse_archive_records(format!("{{\"instanceKey\":{big}}}\n").as_bytes()).unwrap();
+        let body = archive_bulk_body(4096, &recs).unwrap();
+        assert!(body.contains(&format!("p4096-{big}-")));
+    }
+
+    #[test]
+    fn archive_bulk_body_uses_deterministic_ids_for_idempotent_redelivery() {
+        let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
+        let body = archive_bulk_body(3, &records).unwrap();
+        let lines: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        let id0 = lines[0]["index"]["_id"].as_str().unwrap().to_string();
+        assert!(id0.starts_with("p3-11-"), "{id0}");
+        assert_eq!(lines[1]["instanceKey"], 11);
+        assert!(
+            lines[2]["index"]["_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("p3-12-")
+        );
+        // Same batch again yields the same ids: a retry overwrites, never duplicates.
+        assert_eq!(archive_bulk_body(3, &records).unwrap(), body);
+    }
+
+    #[test]
+    fn differing_snapshots_of_one_instance_never_share_an_archive_id() {
+        // An older snapshot completing after a newer one must not overwrite it.
+        let old = parse_archive_records(b"{\"format\":1,\"instanceKey\":11,\"v\":1}\n").unwrap();
+        let new = parse_archive_records(b"{\"format\":1,\"instanceKey\":11,\"v\":2}\n").unwrap();
+        let id = |r: &[Value]| {
+            let b = archive_bulk_body(3, r).unwrap();
+            let first: Value = serde_json::from_str(b.lines().next().unwrap()).unwrap();
+            first["index"]["_id"].as_str().unwrap().to_string()
+        };
+        assert_ne!(id(&old), id(&new));
+    }
+
+    #[tokio::test]
+    async fn stdout_target_never_acknowledges_an_archive() {
+        let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
+        assert!(StdoutTarget.write_archive(3, &records).await.is_err());
     }
 }
