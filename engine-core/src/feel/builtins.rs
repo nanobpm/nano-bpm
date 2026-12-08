@@ -1167,10 +1167,10 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
             // The key path drives `put_nested`'s recursion and the nesting of
             // the result: bound it like any other evaluation depth (#2301).
             if keys.len() > super::eval::MAX_EVAL_DEPTH {
-                return Err(FeelError(format!(
+                return Err(resource_limit(FeelError(format!(
                     "context put: key path longer than {} entries",
                     super::eval::MAX_EVAL_DEPTH
-                )));
+                ))));
             }
             check_put_depth(keys.len(), v)?;
             put_nested(&mut map, &keys, v.clone());
@@ -1188,8 +1188,20 @@ fn check_put_depth(path_len: usize, v: &FeelVal) -> Result<(), FeelError> {
     let limit = super::eval::MAX_VALUE_DEPTH.saturating_sub(path_len);
     match super::eval::value_depth_within(v, limit) {
         Some(_) => Ok(()),
-        None => Err(super::eval::value_too_deep()),
+        None => Err(resource_limit(super::eval::value_too_deep())),
     }
+}
+
+/// A builtin's resource-limit error (a depth limit, or a regex step or
+/// replacement-output limit). Under the #2608 stamp it is a budget failure —
+/// terminal, never folded into a caller's Null fallback (#2650 review) — so
+/// it marks the shared budget spent. Older stamps keep it an ordinary
+/// (suppressible) error for replica parity.
+fn resource_limit(e: FeelError) -> FeelError {
+    if super::env::shared_eval_budget() {
+        super::eval::mark_shared_exhausted();
+    }
+    e
 }
 
 fn put_nested(map: &mut BTreeMap<String, FeelVal>, keys: &[FeelVal], value: FeelVal) {
@@ -2032,7 +2044,9 @@ fn regex_run<T>(
     };
     ctx.budget
         .work(usize::try_from(charge).unwrap_or(usize::MAX))?;
-    out.map_err(|e| regex_error(pattern, e))
+    // Every run-time regex failure is a resource limit (the per-call step
+    // budget or `MAX_REPLACE_OUTPUT`); pattern errors fail in `compile_regex`.
+    out.map_err(|e| resource_limit(regex_error(pattern, e)))
 }
 
 /// Compiles a FEEL regex, charging its parse (pattern characters) and its

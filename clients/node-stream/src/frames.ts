@@ -153,6 +153,23 @@ export type ClientFrame =
 
 // ---------------------------------------------------------------- server → client
 
+/** Lower bound on a server-requested client heartbeat cadence (ms). */
+export const HEARTBEAT_MIN_MS = 100;
+/** Upper bound on a server-requested client heartbeat cadence (ms). */
+export const HEARTBEAT_MAX_MS = 10 * 60 * 1000;
+
+/**
+ * Bound the `welcome.heartbeatMs` the server asks for before it drives a timer:
+ * a non-positive / non-finite value disables heartbeats, anything else is
+ * clamped to `[HEARTBEAT_MIN_MS, HEARTBEAT_MAX_MS]` so a hostile or buggy peer
+ * cannot spin a near-zero interval or overflow the timer.
+ */
+export function clampHeartbeatMs(ms: unknown): number {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(HEARTBEAT_MAX_MS, Math.max(HEARTBEAT_MIN_MS, Math.floor(n)));
+}
+
 /** Sent once on connect: initial submission window and heartbeat cadence. */
 export interface WelcomeFrame {
   type: 'welcome';

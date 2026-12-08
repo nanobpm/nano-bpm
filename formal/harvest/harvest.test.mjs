@@ -1674,3 +1674,19 @@ test('a lambda arrow returning a name is not a declaration of it (#2305 review)'
     }
   }
 });
+
+// CodeQL js/incomplete-sanitization (nanobpm/nano-bpm#2679): the shared RegExp
+// escaper must neutralise every metacharacter, backslash included.
+test('esc escapes every RegExp metacharacter, including backslash', async () => {
+  const { esc } = await import('./harvest.mjs');
+  for (const s of ['a$b', 'a\\b', 'x.*+?^${}()|[]/y', '\\$']) {
+    assert.ok(new RegExp(`^${esc(s)}$`).test(s), s);
+  }
+  // Literal, not merely self-matching: each metacharacter must reject a stand-in.
+  for (const ch of '.*+?^${}()|[]/\\') {
+    assert.equal(esc(ch), `\\${ch}`, ch);
+    const re = new RegExp(`^a${esc(ch)}b$`);
+    assert.ok(re.test(`a${ch}b`), ch);
+    assert.ok(!re.test('aXb') && !re.test('ab') && !re.test(`a${ch}${ch}b`), ch);
+  }
+});

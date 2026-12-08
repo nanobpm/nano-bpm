@@ -389,6 +389,9 @@ mod tests {
 
     #[test]
     fn brief_is_actionable_for_this_node() {
+        // `render` and the assertion both read NANOBPMN_PROJECTS_DIR; hold the
+        // crate-wide env lock so a concurrent test flipping it can't race us.
+        let _env = projects::env_lock();
         let base = "https://nano.example.test";
         let md = render(base);
         // The base URL threads through to the URLs an agent must actually hit.

@@ -12,6 +12,7 @@ import {
   classify,
   drainRuns,
   failureExcerpt,
+  nextestBlockMask,
   namesPath,
   referencedPaths,
   testSourcePath,
@@ -30,6 +31,12 @@ import {
   parseNodeTapLog,
   planUpsert,
   trackedName,
+  gateOutcome,
+  gatePrNumbers,
+  parseEnforce,
+  isMergifyBatch,
+  planGate,
+  runGate,
 } from "./intermittent-tests.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -717,4 +724,212 @@ test("a nextest block ends at a job/step section change (#2680)", () => {
   const found = parseLog(log);
   assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
   assert.doesNotMatch(failureExcerpt(log, found[0], found), /tests::u/);
+});
+
+// ---------------------------------------------------------------------------
+// Age gate (#2531)
+// ---------------------------------------------------------------------------
+
+const NOW = Date.parse("2026-12-10T12:00:00Z");
+const daysAgo = (d) => new Date(NOW - d * 86400000).toISOString();
+const gateIo = (issues, closing = {}, metas = {}) => ({
+  openIssues: () => issues,
+  prMeta: (_r, n) => metas[n] ?? null,
+  closingIssues: (_r, n) => closing[n] ?? [],
+});
+const mergifyMeta = (over = {}) => ({
+  body: MERGIFY_BODY,
+  authorLogin: "mergify[bot]",
+  authorType: "Bot",
+  headRepo: "o/r",
+  headRef: "mergify/merge-queue/abc",
+  ...over,
+});
+
+test("gate: no overdue intermittent-test issue passes", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "t", createdAt: daysAgo(1) }]) });
+  assert.equal(plan.ok, true);
+  assert.match(report, /^ok:/m);
+  assert.equal(runGate({ repo: "o/r", now: NOW, io: gateIo([]) }).plan.ok, true);
+});
+
+test("gate: an issue older than 3 days fails, listing its URL and age and saying not to retry", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "Intermittent test: x", createdAt: daysAgo(3.5) }]) });
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.overdue.map((o) => o.number), [7]);
+  assert.match(report, /https:\/\/github\.com\/o\/r\/issues\/7 \(3\.5 days\)/);
+  assert.match(report, /Fix the test or the code/);
+  assert.match(report, /Do NOT retry/);
+});
+
+test("gate: an issue exactly at the 3-day boundary still passes; one millisecond later fails", () => {
+  const at = new Date(NOW - 3 * 86400000).toISOString();
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: at }], now: NOW }).ok, true);
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: at }], now: NOW + 1 }).ok, false);
+});
+
+test("gate: a PR that closes the overdue issue is exempt for that issue only", () => {
+  const issues = [
+    { number: 7, title: "a", createdAt: daysAgo(5) },
+    { number: 8, title: "b", createdAt: daysAgo(5) },
+  ];
+  const fix = runGate({ repo: "o/r", pr: 42, now: NOW, io: gateIo(issues.slice(0, 1), { 42: [7] }) });
+  assert.equal(fix.plan.ok, true);
+  assert.deepEqual(fix.plan.exempted, [7]);
+  assert.match(fix.report, /issues\/7 is closed by this PR/);
+  const partial = runGate({ repo: "o/r", pr: 42, now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(partial.plan.ok, false);
+  assert.deepEqual(partial.plan.overdue.map((o) => o.number), [8]);
+});
+
+const MERGIFY_BODY = [
+  "- [#42](/o/r/pull/42) fix: the test \\(\\#2423\\)",
+  "- [#43](/o/r/pull/43) other (#77)",
+  "```yaml",
+  "---",
+  "checking_base_sha: abc",
+  "pull_requests:",
+  "  - number: 42",
+  "    scopes: []",
+  "  - number: 43",
+  "    scopes: []",
+  "queue_base_sha: abc",
+  "...",
+  "```",
+].join("\n");
+
+test("gate: the exemption follows a fix PR into the merge queue (native and Mergify batch)", () => {
+  const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
+  const native = runGate({ repo: "o/r", event: "merge_group", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(native.plan.ok, true);
+  const mergify = runGate({
+    repo: "o/r",
+    pr: 99,
+    event: "pull_request",
+    headRef: "mergify/merge-queue/abc",
+    now: NOW,
+    io: gateIo(issues, { 42: [7] }, { 99: mergifyMeta() }),
+  });
+  assert.equal(mergify.plan.ok, true);
+  // Only the structured metadata names members: a `#N` in a queued PR's title is not one.
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta() }).sort(), [42, 43, 99]);
+  // Missing or empty metadata fails closed.
+  assert.throws(() => gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta({ body: "batch #42" }) }), /failing closed/);
+  assert.throws(() => gatePrNumbers({ repo: "o/r", pr: 99, meta: mergifyMeta({ body: "pull_requests: []\n" }) }), /failing closed/);
+  // An ordinary PR merely mentioning #42 in its body gets no exemption.
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", pr: 5, headRef: "feat/x", meta: null }), [5]);
+});
+
+test("gate: an ordinary PR cannot spoof a merge-queue exemption via its branch name or body", () => {
+  const issues = [{ number: 7, title: "a", createdAt: daysAgo(5) }];
+  // Native prefix on an ordinary pull_request event: the ref is user-controlled.
+  const spoofNative = runGate({ repo: "o/r", pr: 5, event: "pull_request", headRef: "gh-readonly-queue/main/pr-42-0123abcd", now: NOW, io: gateIo(issues, { 42: [7] }) });
+  assert.equal(spoofNative.plan.ok, false);
+  // Native ref without the merge_group event (e.g. no PR number, other event) is not trusted either.
+  assert.deepEqual(gatePrNumbers({ repo: "o/r", event: "push", headRef: "gh-readonly-queue/main/pr-42-0123abcd" }), []);
+  // Mergify prefix + forged metadata body, but authored by a human.
+  for (const over of [
+    { authorLogin: "mallory", authorType: "User" },
+    { authorLogin: "mergify[bot]", authorType: "User" },
+    { headRepo: "mallory/r" },
+    { headRef: "feat/x" },
+  ]) {
+    const r = runGate({ repo: "o/r", pr: 5, event: "pull_request", headRef: "mergify/merge-queue/x", now: NOW, io: gateIo(issues, { 42: [7] }, { 5: mergifyMeta(over) }) });
+    assert.equal(r.plan.ok, false, JSON.stringify(over));
+    assert.equal(isMergifyBatch("o/r", mergifyMeta(over)), false);
+  }
+  assert.equal(isMergifyBatch("o/r", null), false);
+});
+
+test("gate: an unreadable issue list fails closed, never a silent pass", () => {
+  const io = { ...gateIo([]), openIssues: () => { throw new Error("HTTP 502"); } };
+  assert.throws(() => runGate({ repo: "o/r", pr: 1, now: NOW, io }), /cannot read the open intermittent-test issues.*failing closed.*HTTP 502/);
+  assert.throws(() => planGate({ issues: undefined, now: NOW }), /refusing to pass/);
+  // An unreadable creation time counts as overdue.
+  assert.equal(planGate({ issues: [{ number: 1, createdAt: "garbage" }], now: NOW }).ok, false);
+  // A failing closing-reference lookup propagates too.
+  const io2 = { ...gateIo([]), closingIssues: () => { throw new Error("graphql down"); } };
+  assert.throws(() => runGate({ repo: "o/r", pr: 1, now: NOW, io: io2 }), /graphql down/);
+});
+
+test("gate: CI runs it as a required, never change-gated check (#2531)", () => {
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  const job = ci.match(/\n  intermittent-tests-gate:\n([\s\S]*?)(?=\n  [\w-]+:\n)/);
+  assert.ok(job, "ci.yml must define the intermittent-tests-gate job");
+  assert.match(job[1], /name: intermittent-tests \(age gate\)/);
+  assert.match(job[1], /scripts\/intermittent-tests\.mjs gate/);
+  assert.doesNotMatch(job[1], /needs: changes/);
+  // Report-only unless the repo variable opts in (enforcement is a separate decision).
+  assert.match(job[1], /ENFORCE: \$\{\{ vars\.INTERMITTENT_GATE_ENFORCE \}\}/);
+  assert.match(job[1], /--enforce "\$ENFORCE"/);
+  const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
+  assert.match(agents, /"name": "intermittent-tests \(age gate\)"/);
+});
+
+test("gate: report-only by default — overdue issues warn and exit 0; enforced they fail", () => {
+  const { plan, report } = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([{ number: 7, title: "t", createdAt: daysAgo(4) }]) });
+  const ro = gateOutcome({ repo: "o/r", plan, report, enforce: false });
+  assert.equal(ro.exitCode, 0);
+  assert.match(ro.annotations[0], /^::warning::.*issues\/7/);
+  assert.match(ro.summary, /report-only.*INTERMITTENT_GATE_ENFORCE=true/);
+  assert.match(ro.summary, /issues\/7/);
+  const en = gateOutcome({ repo: "o/r", plan, report, enforce: true });
+  assert.equal(en.exitCode, 1);
+  assert.match(en.annotations[0], /^::error::.*issues\/7/);
+  const okPlan = runGate({ repo: "o/r", pr: 1, now: NOW, io: gateIo([]) });
+  assert.equal(gateOutcome({ repo: "o/r", ...okPlan, enforce: true }).exitCode, 0);
+});
+
+test("gate: an unreadable issue list warns report-only and fails closed when enforced", () => {
+  const error = new Error("gate: cannot read the open intermittent-test issues of o/r; failing closed: HTTP 502");
+  assert.equal(gateOutcome({ repo: "o/r", error, enforce: false }).exitCode, 0);
+  assert.match(gateOutcome({ repo: "o/r", error, enforce: false }).annotations[0], /^::warning::.*HTTP 502/);
+  assert.equal(gateOutcome({ repo: "o/r", error, enforce: true }).exitCode, 1);
+});
+
+test("gate: --enforce accepts only true/false; unset is report-only; a typo is rejected", () => {
+  assert.equal(parseEnforce(undefined), false);
+  assert.equal(parseEnforce(""), false);
+  assert.equal(parseEnforce("false"), false);
+  assert.equal(parseEnforce("true"), true);
+  for (const bad of ["TRUE", "yes", "1", "ture"]) assert.throws(() => parseEnforce(bad), /--enforce/);
+});
+
+test("a panic in a dependency's code is attributed to the triggering test, not the dependency (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::uses_dep",
+    "thread 'tests::uses_dep' panicked at crate-dep/src/lib.rs:42:5:",
+    "called `Option::unwrap()` on a `None` value",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => [t.framework, t.binary, t.test]), [["nextest", "crate-a::bin", "tests::uses_dep"]]);
+  const excerpt = failureExcerpt(log, found[0], found);
+  assert.match(excerpt, /crate-dep\/src\/lib\.rs/);
+  // The change to the dependency ties the failure (real red, not intermittent).
+  assert.equal(classify(found[0], ["crate-dep/src/lib.rs"], { excerpt }).intermittent, false);
+  // An unrelated change leaves the test a suspect.
+  assert.equal(classify(found[0], ["website/index.md"], { excerpt }).intermittent, true);
+});
+
+test("an independent cargo compile/test failure alongside nextest failures is reported, not suppressed (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "error[E0308]: mismatched types",
+    " --> crate-b/src/b.rs:3:5",
+    "error: could not compile `crate-b` (lib test) due to 1 previous error",
+    "test tests::u ... FAILED",
+    "thread 'tests::u' panicked at crate-c/src/c.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+  // The compile error stays outside the nextest block (not swallowed into it).
+  const mask = nextestBlockMask(log);
+  const lines = log.split("\n");
+  for (let i = 0; i < lines.length; i++) if (/error|tests::u/.test(lines[i])) assert.equal(mask[i], false, lines[i]);
+  assert.doesNotMatch(failureExcerpt(log, found[0], found), /E0308|tests::u/);
 });
