@@ -2946,8 +2946,11 @@ impl Journal {
                     }) {
                         continue;
                     }
+                    // #2578 review: a signal chunk skips a recipient under a
+                    // chunked cancel, so its tree needs no preparation.
                     if sub.state == MessageSubscriptionState::Open
                         && &sub.signal_name == signal_name
+                        && !self.engine.cancel_is_pending(sub.instance_key)
                     {
                         keys.insert(sub.instance_key);
                     }
@@ -3369,6 +3372,8 @@ impl Journal {
             targets = cold
                 .index
                 .instances_for_signal_window(signal_name, cursor, watermark);
+            // Recipients under a chunked cancel are skipped by the chunk too.
+            targets.retain(|k| !self.engine.cancel_is_pending(*k));
         }
         // #2447 review: the index routes every gated command to a witness,
         // but only the engine knows whether the decision will read the live
@@ -13345,6 +13350,71 @@ mod tests {
             chunks += 1;
         }
         assert_eq!(chunks, 2, "the two remaining snapshot recipients");
+    }
+
+    // Two cancel records per instance (a job, cancelled first, and a signal
+    // subscription), so a cap-1 cancel is chunked with the subscription open.
+    fn signal_and_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .signal_intermediate_catch_event("sig", "go")
+            .service_task("wait", "sigtask-work")
+            .end_event("e1")
+            .end_event("e2")
+            .connect("s", "fork")
+            .connect("fork", "sig")
+            .connect("fork", "wait")
+            .connect("sig", "e1")
+            .connect("wait", "e2")
+            .build()
+            .expect("valid signal-and-task process")
+    }
+
+    // #2578 review: a recipient that enters a chunked cancel between
+    // broadcast chunks is skipped by the chunk, so an unreadable cold row in
+    // its tree must not reject the continuation either.
+    #[test]
+    fn signal_chunk_does_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-cancel-2578", signal_and_task_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        // The cancelling instance stays resident, so guard the selector that
+        // decides whose trees (and cold call-activity rows) get prepared.
+        journal.fanout_signal_window = journal.engine.fanout_signal_window(fanout);
+        let prepared = journal.resident_trigger_instances(&Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        });
+        journal.fanout_signal_window = None;
+        assert!(prepared.contains(&keys[1]), "a live recipient is prepared");
+        assert!(
+            !prepared.contains(&keys[2]),
+            "the pending-cancel recipient is skipped by the chunk, so not prepared"
+        );
+        journal
+            .apply_synced(Command::ContinueFanout { key: fanout })
+            .expect("the chunk applies");
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 
     fn persistent_signal_model() -> nanobpmn_engine_core::ProcessDefinition {
