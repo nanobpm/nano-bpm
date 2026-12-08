@@ -8,6 +8,13 @@
 name: Security gate (manual check)
 
 on:
+  # A PR that changes the gate runs it too (report mode, against main), so a
+  # broken gate shows up before a release depends on it.
+  pull_request:
+    paths:
+      - .github/workflows/security-gate.yml
+      - .github/workflows/security-gate-check.yml
+      - scripts/security-gate.mjs
   workflow_dispatch:
     inputs:
       ref:
@@ -36,7 +43,7 @@ jobs:
       - id: head
         env:
           GH_TOKEN: ${{ github.token }}
-          REF: ${{ inputs.ref }}
+          REF: ${{ inputs.ref || 'refs/heads/main' }}
         run: |
           set -euo pipefail
           echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${REF}" --jq .sha)" >> "$GITHUB_OUTPUT"
@@ -48,8 +55,8 @@ jobs:
       security-events: read
     uses: ./.github/workflows/security-gate.yml
     with:
-      mode: ${{ inputs.mode }}
-      ref: ${{ inputs.ref }}
+      mode: ${{ inputs.mode || 'report' }}
+      ref: ${{ inputs.ref || 'refs/heads/main' }}
       sha: ${{ needs.resolve.outputs.sha }}
       override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
       override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
