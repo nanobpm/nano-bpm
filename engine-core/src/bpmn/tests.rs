@@ -7605,3 +7605,39 @@ fn depth_check_follows_walker_capture_not_xml_shape() {
         parse_bpmn(&process_level)
     );
 }
+
+#[test]
+fn should_reject_every_unsupported_event_definition_on_an_intermediate_catch() {
+    // Regression (#2710): an `intermediateCatchEvent` whose definition Nano
+    // does not execute (error is invalid BPMN there; escalation, compensation,
+    // terminate and cancel are unsupported) must be rejected at deploy naming
+    // the element, never fall through to the zero-duration timer default.
+    for def in [
+        r#"<bpmn:errorEventDefinition errorRef="Err" />"#,
+        "<bpmn:errorEventDefinition />",
+        r#"<bpmn:escalationEventDefinition escalationRef="Esc" />"#,
+        "<bpmn:compensateEventDefinition />",
+        "<bpmn:terminateEventDefinition />",
+        "<bpmn:cancelEventDefinition />",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:escalation id="Esc" escalationCode="X" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Bad">{def}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Bad" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let err = parse_bpmn(&xml).expect_err(&format!("{def}: catch must be rejected"));
+        assert!(
+            err.to_string().contains("Bad"),
+            "{def}: rejection must name the element, got {err:?}"
+        );
+    }
+}

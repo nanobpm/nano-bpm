@@ -701,6 +701,21 @@ pub(crate) fn parse_with_captures(
                                         acc.nodes[idx].is_error_throw = true;
                                         acc.nodes[idx].error_ref =
                                             (!error_ref.is_empty()).then_some(error_ref);
+                                    } else if matches!(
+                                        acc.nodes[idx].kind,
+                                        NodeKind::IntermediateCatch
+                                    ) {
+                                        // An error intermediate catch is not valid
+                                        // BPMN (errors are caught by boundary and
+                                        // start events only) and Zeebe rejects it.
+                                        // Never let it fall through to the
+                                        // zero-duration timer default: record it
+                                        // as unmodelled so deploy rejects it
+                                        // naming the element (#2710).
+                                        acc.unmodelled.push((
+                                            "errorEventDefinition".to_string(),
+                                            acc.nodes[idx].id.clone(),
+                                        ));
                                     }
                                 }
                             }
