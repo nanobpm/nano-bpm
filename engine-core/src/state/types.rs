@@ -1332,6 +1332,7 @@ mod compensation_subscriptions_tests {
             scope,
             scope_subscription: false,
             boundary_id: String::new(),
+            multi_instance_body: Some(false),
         }
     }
 
@@ -1420,6 +1421,12 @@ pub struct CompensationSubscription {
     /// then falls back to boundary-id occurrence order).
     #[cfg_attr(feature = "serde", serde(default))]
     pub boundary_id: ElementId,
+    /// Whether the completed element instance was a multi-instance body
+    /// (#2720 review); `None` for a record that predates the field (the
+    /// targeted-throw collector then falls back to the model). Carried
+    /// unchanged through migration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub multi_instance_body: Option<bool>,
 }
 
 /// A compensation throw event's outstanding wait: the handler activities it

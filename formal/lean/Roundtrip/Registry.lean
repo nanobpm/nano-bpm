@@ -167,6 +167,8 @@ def registry : List KindSpec :=
         [ { key := "attachedTo", required := true, ty := .id }
         , { key := "handler", required := true, ty := .id } ] }
   , { keyword := "compensationThrowEvent", attrs := [] }
+  , { keyword := "compensationActivityThrowEvent"
+    , attrs := [ { key := "activityRef", required := true, ty := .id } ] }
   ]
 
 /-- Just the keywords of `registry`, in order — the supported element-kind set. -/

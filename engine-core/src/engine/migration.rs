@@ -1739,6 +1739,11 @@ pub(crate) fn plan_compensation_migration(
             target_element_id: target_activity.clone(),
             target_handler: target_handler.clone(),
             target_boundary_id: target_boundary.id.clone(),
+            multi_instance_body: Some(sub.multi_instance_body.unwrap_or_else(|| {
+                source_def
+                    .element(&sub.element_id)
+                    .is_some_and(|e| e.multi_instance.is_some())
+            })),
         });
         let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
         let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
@@ -1789,6 +1794,7 @@ pub(crate) fn plan_compensation_migration(
                 target_element_id: target.clone(),
                 target_handler: sub.handler.clone(),
                 target_boundary_id: String::new(),
+                multi_instance_body: sub.multi_instance_body,
             });
         }
     }

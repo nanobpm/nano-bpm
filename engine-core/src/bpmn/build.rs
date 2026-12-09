@@ -198,6 +198,9 @@ pub(super) struct NodeAcc {
     /// `compensateEventDefinition`, making it a
     /// [`CompensationThrowEvent`](crate::model::ElementKind::CompensationThrowEvent).
     pub(super) is_compensation_throw: bool,
+    /// The `activityRef` of this node's compensation throw (#2709), when
+    /// set: the throw compensates only that activity.
+    pub(super) compensation_activity_ref: Option<String>,
     /// True when this `intermediateThrowEvent`/`endEvent` carries an
     /// `escalationEventDefinition`, making it an
     /// [`EscalationThrowEvent`](crate::model::ElementKind::EscalationThrowEvent).
@@ -498,6 +501,7 @@ impl ProcessAcc {
             properties: std::collections::BTreeMap::new(),
             is_message_throw: false,
             is_compensation_throw: false,
+            compensation_activity_ref: None,
             is_escalation_throw: false,
             escalation_throw_dup: false,
             escalation_ref: None,
@@ -1414,6 +1418,10 @@ impl ProcessAcc {
         // intermediate throw (#1173).
         let flow_source_ids: std::collections::BTreeSet<String> =
             self.flows.iter().filter_map(|f| f.source.clone()).collect();
+        // #2709: a targeted compensation throw's `activityRef` is validated by
+        // the single model-level check `model::validate_compensation_references`,
+        // which `ProcessBuilder::build` runs below (its Zeebe message is surfaced
+        // verbatim as this process's `InvalidProcess` reason).
         // Ids of the event sub-processes (`subProcess triggeredByEvent="true"`),
         // used to recognise a start event nested directly inside one (its
         // trigger) and to reject a flow into/out of the event sub-process.
@@ -1766,7 +1774,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.error_end_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if node.is_terminate {
                         builder.terminate_end_event(node.id)
                     } else {
@@ -1782,7 +1795,12 @@ impl ProcessAcc {
                             .unwrap_or_default();
                         builder.escalation_throw_event(node.id, code)
                     } else if node.is_compensation_throw {
-                        builder.compensation_throw_event(node.id)
+                        match node.compensation_activity_ref {
+                            Some(activity_ref) => {
+                                builder.compensation_throw_event_for(node.id, activity_ref)
+                            }
+                            None => builder.compensation_throw_event(node.id),
+                        }
                     } else if let Some(link_name) = node.link_name.clone() {
                         builder.link_intermediate_throw_event(node.id, link_name)
                     } else {
@@ -2364,7 +2382,11 @@ impl ProcessAcc {
         }
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,
-            reason: e.to_string(),
+            reason: match e {
+                // Zeebe-compatible message, surfaced verbatim (#2709).
+                crate::model::BuildError::InvalidCompensationReference { reason, .. } => reason,
+                other => other.to_string(),
+            },
         })?;
         def.adhoc = adhoc_catalog;
         def.start_form_id = start_form_id;

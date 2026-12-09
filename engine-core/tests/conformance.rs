@@ -831,7 +831,10 @@ fn element_kind_family(kind: &ElementKind) -> ElementFamily {
         ElementKind::IntermediateThrowEvent
         | ElementKind::LinkIntermediateThrowEvent { .. }
         | ElementKind::EscalationThrowEvent { .. }
-        | ElementKind::CompensationThrowEvent => ElementFamily::IntermediateThrowEvent,
+        | ElementKind::CompensationThrowEvent
+        | ElementKind::CompensationActivityThrowEvent { .. } => {
+            ElementFamily::IntermediateThrowEvent
+        }
         ElementKind::MessageStartEvent { .. } => ElementFamily::MessageStartEvent,
         ElementKind::TimerStartEvent { .. } => ElementFamily::TimerStartEvent,
         ElementKind::ConditionalStartEvent { .. } => ElementFamily::ConditionalStartEvent,

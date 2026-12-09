@@ -809,6 +809,13 @@ pub(crate) fn parse_with_captures(
                                         NodeKind::IntermediateThrow | NodeKind::End
                                     ) {
                                         acc.nodes[idx].is_compensation_throw = true;
+                                        // #2709: `activityRef` targets the
+                                        // throw at one activity (validated
+                                        // against Zeebe's rules at build).
+                                        acc.nodes[idx].compensation_activity_ref =
+                                            attr(attrs, "activityRef")
+                                                .filter(|r| !r.is_empty())
+                                                .map(str::to_string);
                                     } else {
                                         acc.unmodelled.push((
                                             "compensateEventDefinition".to_string(),
