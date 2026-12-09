@@ -3085,10 +3085,26 @@ impl ArchivedInstance {
     /// a hot one. `None` when the record carries no such row or it does not
     /// decode (a column missing from an older record).
     pub fn process_instance_row(&self) -> Option<ProcessInstanceRow> {
+        // A row whose key is not the envelope's is corruption, not this
+        // instance: `None` routes it to the incomplete/503 handling instead of
+        // serving a different instance.
         self.decode_rows("process_instances", PROCESS_INSTANCE_COLS, map_instance)
             .0
             .into_iter()
             .next()
+            .filter(|row| row.key == self.instance_key)
+    }
+
+    /// Counts rows that belong to another instance as undecodable: an archive
+    /// record holds one instance's rows, so a foreign row is corruption.
+    fn owned<T>(&self, (rows, skipped): (Vec<T>, usize), key: fn(&T) -> Key) -> (Vec<T>, usize) {
+        let before = rows.len();
+        let rows: Vec<T> = rows
+            .into_iter()
+            .filter(|r| key(r) == self.instance_key)
+            .collect();
+        let foreign = before - rows.len();
+        (rows, skipped + foreign)
     }
 
     /// The archived `variables` rows, ordered by name (as
@@ -3098,7 +3114,10 @@ impl ArchivedInstance {
     pub fn variable_rows(&self) -> Result<Vec<VariableRow>, UndecodableRows> {
         let mut rows = Self::strict(
             "variables",
-            self.decode_rows("variables", VARIABLE_COLS, map_variable),
+            self.owned(
+                self.decode_rows("variables", VARIABLE_COLS, map_variable),
+                |v| v.instance_key,
+            ),
         )?;
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
@@ -3108,7 +3127,10 @@ impl ArchivedInstance {
     pub fn incident_rows(&self) -> Result<Vec<IncidentRow>, UndecodableRows> {
         Self::strict(
             "incidents",
-            self.decode_rows("incidents", INCIDENT_COLS, map_incident),
+            self.owned(
+                self.decode_rows("incidents", INCIDENT_COLS, map_incident),
+                |i| i.instance_key,
+            ),
         )
     }
 
@@ -15581,6 +15603,62 @@ mod definition_xml_tests {
                 skipped: 1
             })
         );
+    }
+
+    /// #1783: an archive record whose rows belong to a different instance than
+    /// its envelope is corruption — never served as the envelope's instance.
+    #[test]
+    fn archived_rows_of_another_instance_are_rejected() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 7;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let good: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        // The key as the archive stores it (a SQLite integer), and another.
+        let own_key = good["tables"]["variables"][0]["instance_key"].clone();
+        let other = serde_json::json!(own_key.as_i64().unwrap() - 1);
+        let with = |table: &str, col: &str| {
+            let mut v = good.clone();
+            v["tables"][table][0][col] = other.clone();
+            super::decode_archive_record(&v.to_string()).unwrap()
+        };
+        let ok = super::decode_archive_record(&good.to_string()).unwrap();
+        assert!(ok.process_instance_row().is_some());
+        assert!(!ok.variable_rows().unwrap().is_empty());
+        assert!(
+            with("process_instances", "key")
+                .process_instance_row()
+                .is_none()
+        );
+        assert!(with("variables", "instance_key").variable_rows().is_err());
+        let incident = |instance_key: serde_json::Value| {
+            let mut v = good.clone();
+            v["tables"]["incidents"] = serde_json::json!([{
+                "key": 9, "instance_key": instance_key, "element_instance_key": 1,
+                "element_id": "e", "kind": 1, "state": 0, "reason": "r",
+                "job_key": null, "created_at_ms": 1,
+                "process_definition_id": "p",
+                "process_definition_key": good["tables"]["variables"][0]["process_definition_key"].clone()
+            }]);
+            super::decode_archive_record(&v.to_string()).unwrap()
+        };
+        assert_eq!(incident(own_key.clone()).incident_rows().unwrap().len(), 1);
+        assert!(incident(other.clone()).incident_rows().is_err());
     }
 
     /// #1783: every way a child row can fail to decode — a missing column, a

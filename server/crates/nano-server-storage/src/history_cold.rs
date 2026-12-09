@@ -507,11 +507,18 @@ fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
     if file.is_empty() || file.contains(['/', '\\']) || file.starts_with('.') {
         return None;
     }
+    let lo = v.get("minKey")?.as_u64()?;
+    let hi = v.get("maxKey")?.as_u64()?;
+    // An inverted range covers no key, so accepting it would turn a point
+    // lookup into a false definitive miss: treat it as unreadable instead.
+    if lo > hi {
+        return None;
+    }
     Some((
         file.to_string(),
         Batch {
-            lo: v.get("minKey")?.as_u64()?,
-            hi: v.get("maxKey")?.as_u64()?,
+            lo,
+            hi,
             at_ms: v.get("archivedAtMs")?.as_u64()?,
             instances: v.get("instances").and_then(serde_json::Value::as_u64),
         },
@@ -1077,6 +1084,17 @@ mod tests {
             r#"{"file":"history-p1-20260101-0000.ndjson.gz","minKey":1,"maxKey":2,"archivedAtMs":3}"#
         )
         .is_some());
+    }
+
+    #[test]
+    fn an_inverted_manifest_range_is_unreadable_not_a_miss() {
+        let line = |lo: u64, hi: u64| {
+            format!(
+                r#"{{"file":"history-p1-20260101-0000.ndjson.gz","minKey":{lo},"maxKey":{hi},"archivedAtMs":3}}"#
+            )
+        };
+        assert!(parse_manifest_line(&line(20, 10)).is_none());
+        assert!(parse_manifest_line(&line(10, 10)).is_some());
     }
 
     #[test]
