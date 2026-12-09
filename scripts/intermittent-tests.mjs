@@ -73,7 +73,9 @@ export function parseNextestLog(log) {
   const out = new Map();
   const re = /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[\s*[\d.]+m?s\]\s+(?:\(\s*\d+\/\d+\)\s+)?(\S+)\s+(\S+)\s*$/;
   for (const raw of log.split("\n")) {
-    const m = stripLogPrefix(raw).match(re);
+    // CI forces colour (CARGO_TERM_COLOR): an unstripped line was never
+    // matched, so the failure lost its binary id (#2680).
+    const m = stripAnsi(stripLogPrefix(raw)).match(re);
     if (!m) continue;
     const [, binary, test] = m;
     const name = `${binary} ${test}`;
@@ -137,13 +139,35 @@ export function parseNodeTapLog(log, { repoRoot } = {}) {
 
 export const unescapeTap = (s) => s.replace(/\\([#\\])/g, "$1");
 
+// A runner checkout prefix → the repo-relative path (#2680): GitHub-hosted
+// `/home/runner/work/<r>/<r>/`, container jobs `/__w/<r>/<r>/`, self-hosted
+// `<anything>/_work/<r>/<r>/`, Windows `D:\a\<r>\<r>\`.
+const CHECKOUT_PREFIX = /^(?:\/home\/runner\/work|\/__w|.*\/_work|[A-Za-z]:\/a)\/[^/]+\/[^/]+\/(.+)$/;
+
 // `/home/runner/work/<repo>/<repo>/a/b.test.mjs` → `a/b.test.mjs`.
 export function relativeTestFile(path, repoRoot) {
-  const p = path.replace(/^file:\/\//, "");
-  if (repoRoot && p.startsWith(`${repoRoot}/`)) return p.slice(repoRoot.length + 1);
-  const gha = p.match(/^\/home\/runner\/work\/[^/]+\/[^/]+\/(.*)$/);
+  const p = String(path).replace(/^file:\/\//, "").replace(/^\/([A-Za-z]:\/)/, "$1");
+  const fwd = /^[A-Za-z]:\\/.test(p) ? p.replace(/\\/g, "/") : p;
+  if (repoRoot && fwd.startsWith(`${repoRoot}/`)) return fwd.slice(repoRoot.length + 1);
+  const gha = fwd.match(CHECKOUT_PREFIX);
   if (gha) return gha[1];
-  return p;
+  return fwd;
+}
+
+/** Whether a path (or a test-name segment) is still absolute: no repo-relative identity. */
+export const isAbsolutePath = (p) => typeof p === "string" && (/^\//.test(p) || /^[A-Za-z]:[\\/]/.test(p) || /^file:\/\//.test(p));
+
+/**
+ * A failure's ONE identity (#2680): every path in its name and file made
+ * repo-relative, so the JUnit report and the log name a whole-file failure
+ * the same way. A path that stays absolute is kept, and classify then fails
+ * closed on it (an identity it cannot tie to the change is never a suspect).
+ */
+export function canonicalTest(t) {
+  const segs = String(t.name).split(" > ").map((s) => (isAbsolutePath(s) ? relativeTestFile(s) : s));
+  const name = t.framework === "nextest" ? t.name : segs.join(" > ");
+  const file = t.file ? relativeTestFile(t.file) : t.file;
+  return { ...t, name, file };
 }
 
 const decodeXml = (s) =>
@@ -228,13 +252,14 @@ export function parseJunit(xml) {
 export function parseCargoTestLog(log) {
   const out = new Map();
   for (const raw of log.split("\n")) {
-    const m = stripLogPrefix(raw).match(/^\s*test (\S+) \.\.\. FAILED\s*$/);
+    const m = stripAnsi(stripLogPrefix(raw)).match(/^\s*test (\S+) \.\.\. FAILED\s*$/);
     if (m && !out.has(m[1])) out.set(m[1], { name: m[1], framework: "cargo", binary: null, test: m[1], file: null });
   }
   return [...out.values()];
 }
 
-const stripAnsi = (s) => s.replace(/\u001b\[[0-9;]*m/g, "");
+// GitHub's downloaded logs spell ESC as the two characters `^[` (#2680).
+const stripAnsi = (s) => s.replace(/(?:\u001b|\^\[)\[[0-9;]*m/g, "");
 
 /**
  * Failing tests in node:test's `spec` reporter output (Node 24's default on a
@@ -299,9 +324,76 @@ export function parseVitestLog(log) {
   return [...out.values()];
 }
 
+const NEXTEST_START = /^\s*(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|LEAK-FAIL)\s+\[/;
+const NEXTEST_END = (l) => /^\s*(?:PASS|FAIL|SKIP|SIG[A-Z]+|TIMEOUT|ABORT|LEAK|START|SLOW|Cancelling|Summary)\b/.test(l) || /^\s*\u2500+\s*$/.test(l);
+
+// GitHub `--log` job/step column (`<job>\t<step>\t...`): a block never spans two.
+const logSection = (raw) => {
+  const tabbed = raw.split("\t");
+  return tabbed.length >= 3 ? tabbed.slice(0, 2).join("\t") : "";
+};
+
+/**
+ * Per line of a log, whether it lies inside a nextest diagnostic block (a
+ * failing test's echoed output, the start line excluded). nextest's final
+ * `Summary [...]` repeats each `FAIL [...]` line with no output after it:
+ * those summary entries are not block starts, so a summary followed by
+ * another job's output cannot swallow it. A block also ends at a change of
+ * job/step section.
+ */
+export function nextestBlockMask(log) {
+  const lines = log.split("\n");
+  const mask = new Array(lines.length).fill(false);
+  let inBlock = false;
+  let inSummary = false;
+  let section = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const l = stripAnsi(stripLogPrefix(raw));
+    const sec = logSection(raw);
+    if (sec !== section) {
+      inBlock = false;
+      inSummary = false;
+      section = sec;
+    }
+    if (/^\s*Summary\s+\[/.test(l)) {
+      inBlock = false;
+      inSummary = true;
+      continue;
+    }
+    if (inSummary) {
+      if (NEXTEST_END(l) && !/^\s*\u2500+\s*$/.test(l)) continue;
+      inSummary = false;
+    }
+    if (NEXTEST_START.test(l)) {
+      inBlock = true;
+      continue;
+    }
+    if (inBlock && NEXTEST_END(l)) inBlock = false;
+    mask[i] = inBlock;
+  }
+  return mask;
+}
+
+/** The log with every nextest failure block (its echoed test output) removed. */
+export function withoutNextestBlocks(log) {
+  const mask = nextestBlockMask(log);
+  return log
+    .split("\n")
+    .filter((_, i) => !mask[i])
+    .join("\n");
+}
+
 /** Every failing test found in a log (nextest, cargo test, node:test TAP/spec, Vitest). */
 export function parseLog(log, opts) {
-  return [...parseNextestLog(log), ...parseCargoTestLog(log), ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
+  const nextest = parseNextestLog(log);
+  // nextest echoes each failing test's libtest output (`test x ... FAILED`):
+  // that is the same failure, not a second test (#2680 filed both).
+  // Drop only the echoes inside nextest's own failure blocks: a same-named
+  // cargo-test failure elsewhere (another job's plain `cargo test`) is a
+  // separate failure and stays visible.
+  const cargo = parseCargoTestLog(withoutNextestBlocks(log));
+  return [...nextest, ...cargo, ...parseNodeTapLog(log, opts), ...parseNodeSpecLog(log, opts), ...parseVitestLog(log)];
 }
 
 // ---------------------------------------------------------------------------
@@ -356,13 +448,244 @@ export function crateDirMatches(dir, crate) {
   return c === d || c.endsWith(`-${d}`);
 }
 
+// Dependency manifests and lockfiles: a change to one changes what every test
+// of that package runs against (a Dependabot bump that breaks an import, #2680).
+const MANIFESTS = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.toml", "Cargo.lock"]);
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Whether `text` names the repo path `f` as a whole path (repo-relative, or
+ * under a GitHub runner checkout), not as the tail of a longer path.
+ */
+export function namesPath(text, f) {
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=]|/home/runner/work/[^/\\s]+/[^/\\s]+/)${escapeRe(f)}(?=$|[\\s'"\`:),\\]])`, "m");
+  return re.test(text);
+}
+
+/**
+ * The failure output of one test in a run log: the lines after its nextest
+ * `FAIL` line, or after its node:test `✖ <leaf>` line, up to the next test
+ * result. A guard test that scans the whole tree (lint matrix, TLS provider
+ * guard) names the offending file there, which ties it to the change (#2680).
+ */
+export function failureExcerpt(log, t, others = []) {
+  // node:test prints only the leaf name: when another failure of this run
+  // shares the leaf, a line cannot be attributed to either, so no excerpt
+  // (an excerpt only adds ties; a misattributed one hides a real suspect).
+  if (t.framework !== "nextest" && t.framework !== "cargo") {
+    const lf = String(t.name).split(" > ").pop();
+    if (others.some((o) => o !== t && (o.name !== t.name || (o.file ?? null) !== (t.file ?? null)) && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
+  }
+  const raw = log.split("\n");
+  const lines = raw.map((l) => stripAnsi(stripLogPrefix(l)));
+  // The GitHub job/step a line came from (`job\tstep\t…`): a test's output
+  // never spans two sections.
+  const section = raw.map((l) => {
+    const p = l.split("\t");
+    return p.length > 2 ? p.slice(0, 2).join("\t") : "";
+  });
+  // nextest's own diagnostic blocks belong to nextest failures: a cargo
+  // failure of the same name in another job must never read them.
+  const mask = t.framework === "nextest" || t.framework === "cargo" ? nextestBlockMask(log) : null;
+  const out = [];
+  const leaf = String(t.name).split(" > ").pop();
+  const isStart =
+    t.framework === "nextest"
+      ? (l) => NEXTEST_START.test(l) && l.trimEnd().endsWith(` ${t.binary} ${t.test}`)
+      : t.framework === "cargo"
+        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. FAILED)\s*$/.test(l) && l.includes(` ${t.test} `)
+        : (l) => {
+            // The whole reported name, as the reporter prints it: `guard` must
+            // not own the block of `guard extra`. TAP escapes `#` and `\`.
+            const m = l.match(/^\s*(?:\u2716|(not ok) \d+ -) (.*?)(?: \([\d.]+m?s\))?(?:\s+#\s+(?:SKIP|TODO).*)?\s*$/);
+            return m !== null && (m[1] ? unescapeTap(m[2]) : m[2]) === leaf;
+          };
+  // libtest under --nocapture prints the panic inline, before the result line,
+  // naming the thread by the test's full path.
+  // cargo only: nextest's blocks are binary-aware, and a name-only panic
+  // match would cross-attribute same-named tests of different binaries.
+  const own = t.framework === "cargo" && t.test ? `thread '${t.test}'` : null;
+  const isOwnPanic = (l) => own !== null && l.includes(own) && l.includes("panicked at");
+  // Any libtest panic line: it starts another test's diagnostics.
+  const PANIC = /^\s*thread '[^']*'(?: \(\d+\))? panicked at /;
+  const isEnd =
+    t.framework === "nextest"
+      ? NEXTEST_END
+      : t.framework === "cargo"
+        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. (?:ok|FAILED)|failures:|test result:)/.test(l) || (PANIC.test(l) && !isOwnPanic(l))
+        : (l) => /^\s*(?:\u2714|\u2716|\u25b6|\u2139|test at |(?:not )?ok \d+ -|# Subtest:)/.test(l);
+  // Lines after `i` that still belong to the same test: same section, not
+  // inside a nextest block, up to the next result or another panic.
+  const tail = (i) => {
+    for (let j = i + 1; j < lines.length && section[j] === section[i] && !isEnd(lines[j]) && !(mask && mask[j]); j++) out.push(lines[j]);
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (t.framework === "cargo" && mask[i]) continue;
+    if (isOwnPanic(lines[i])) {
+      out.push(lines[i]);
+      tail(i);
+      continue;
+    }
+    if (!isStart(lines[i])) continue;
+    if (t.framework === "nextest") {
+      // Only a real block start owns the lines after it (not a Summary entry).
+      if (!(i + 1 < lines.length && mask[i + 1])) continue;
+      for (let j = i + 1; j < lines.length && mask[j]; j++) out.push(lines[j]);
+      continue;
+    }
+    tail(i);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Repo paths a test's source mentions (string literals and doc text with a `/`).
+ * `../` prefixes (paths relative to the crate) are dropped.
+ */
+export function referencedPaths(source) {
+  const out = new Set();
+  for (const m of String(source).matchAll(/[\w.-]+(?:\/[\w.-]+)+/g)) {
+    const p = m[0].replace(/^(?:\.\.?\/)+/, "").replace(/[.]+$/, "");
+    if (p.includes("/") && !/^(?:https?|node):?/.test(p)) out.add(p);
+  }
+  return [...out];
+}
+
+const dirOf = (f) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "");
+
+/**
+ * The repo path of a test's source, when it can be found: the test file, or a
+ * nextest integration-test binary's `<crate dir>/tests/<name>.rs`. `repoFiles`
+ * is the repository's file list at the run's head.
+ */
+export function testSourcePath(t, repoFiles) {
+  const files = repoFiles ?? [];
+  if (t.file) {
+    if (files.includes(t.file)) return t.file;
+    return files.find((f) => f.endsWith(`/${t.file}`)) ?? null;
+  }
+  const kind = t.binary?.split("::")[1];
+  if (!kind || kind.includes("/")) return null;
+  const crate = t.binary.split("::")[0];
+  return files.find((f) => f.endsWith(`/tests/${kind}.rs`) && crateDirMatches(f.slice(0, -`/tests/${kind}.rs`.length), crate)) ?? null;
+}
+
+/**
+ * A test's identity with what its failure output adds: a plain `cargo test`
+ * failure panicking inside `tests/<x>.rs` is that integration test. The ONE
+ * inference shared by classify and the source lookup (testSourcePath).
+ */
+export function inferredIdentity(t, excerpt) {
+  const panic = t.framework === "cargo" && !t.binary && !t.file ? (excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
+  return panic ? { ...t, file: panic[1], integration: true } : t;
+}
+
 /**
  * Decide whether a failure is a suspected intermittent failure.
- * `changedFiles` are the paths changed by the run's change (PR diff, else the
- * head commit). Returns { intermittent, reason }.
+ * `changedFiles` are the paths changed by the run's change (the whole PR diff,
+ * else the head commit). `ctx` carries optional evidence beyond the names:
+ * - `workflowPath`: the workflow file of the failing run;
+ * - `workflowSource`: that workflow's text (ties only the composite actions it uses);
+ * - `excerpt`: the test's failure output (see failureExcerpt);
+ * - `repoFiles`: the repository's file list at the run's head;
+ * - `source`: the test's source text (see testSourcePath).
+ * Returns { intermittent, reason }.
  */
-export function classify(t, changedFiles) {
+export function classify(t, changedFiles, ctx = {}) {
   if (!Array.isArray(changedFiles)) throw new Error("classify: the change's changed files are unknown; refusing to classify without evidence");
+  // Plain `cargo test` output names no target. A panic inside `tests/<x>.rs`
+  // shows an integration test, which no crate root holds: without this, a
+  // PR-scoped harness (upgrade_e2e runs only on PRs touching main.rs) could
+  // never surface a real intermittent failure once the whole PR diff is used.
+  // Inferred before both classifiers, so the manifest tie sees the file too.
+  const u = inferredIdentity(canonicalTest(t), ctx.excerpt);
+  // Fail closed: a path that is still absolute cannot be compared with the
+  // repo-relative diff, so no tie could ever be found.
+  if (isAbsolutePath(u.file) || String(u.name).split(" > ").some(isAbsolutePath))
+    return { intermittent: false, reason: `ambiguous identity: ${u.file ?? u.name} is an absolute path outside the checkout` };
+  const tied = classifyByContext(u, changedFiles, ctx);
+  if (tied) return { intermittent: false, reason: tied };
+  return classifyByName(u, changedFiles);
+}
+
+/**
+ * The ties that need more than the test's name (#2680): each is a class of
+ * real red the name-only rules filed as intermittent.
+ */
+/**
+ * Whether a changed composite-action file belongs to an action the workflow
+ * uses. An unknown workflow text ties every action (no evidence of disuse).
+ */
+export function actionUsedBy(f, workflowSource) {
+  const m = f.match(/^\.github\/actions\/([^/]+)\//);
+  if (!m) return false;
+  if (typeof workflowSource !== "string") return true;
+  return new RegExp(`\\.github/actions/${escapeRe(m[1])}(?=$|[\\s'"/@])`, "m").test(workflowSource);
+}
+
+/**
+ * The workflow text plus the text of every composite action it reaches,
+ * directly or through other actions (`site-build` -> `engine-wasm-pkg` ->
+ * `build-tools`). `readAction(name)` returns an action's `action.yml` text or
+ * null. An unreadable action makes the closure unknown, so this returns
+ * undefined and every action ties (fail closed).
+ */
+export function harnessSource(workflowText, readAction) {
+  if (typeof workflowText !== "string") return undefined;
+  const re = /\.github\/actions\/([\w.-]+)/g;
+  const seen = new Set();
+  const queue = [...workflowText.matchAll(re)].map((m) => m[1]);
+  let text = workflowText;
+  while (queue.length > 0) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const src = readAction(name);
+    if (typeof src !== "string") return undefined;
+    text += `\n${src}`;
+    for (const m of src.matchAll(re)) if (!seen.has(m[1])) queue.push(m[1]);
+  }
+  return text;
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source }) {
+  for (const f of changedFiles) {
+    // The change edited the harness that ran the test (the run's own workflow,
+    // or a composite action it uses): the failure is the change's own.
+    if ((workflowPath && f === workflowPath) || actionUsedBy(f, workflowSource))
+      return `change touches ${f}, the CI harness that ran the test`;
+    // A whole-tree guard names the offending file in its failure output.
+    if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
+    // A dependency bump of the test's own package (or crate).
+    const base = basename(f);
+    if (MANIFESTS.has(base)) {
+      const d = dirOf(f);
+      const crate = t.binary ? t.binary.split("::")[0] : null;
+      if (t.file && (d === "" || t.file.startsWith(`${d}/`) || (repoFiles ?? []).some((g) => g.startsWith(`${d}/`) && (g === `${d}/${t.file}` || g.endsWith(`/${t.file}`)))))
+        return `change touches ${f}, a dependency manifest of the test's package`;
+      if (crate && d !== "" && crateDirMatches(d, crate)) return `change touches ${f}, a dependency manifest of the test's crate`;
+      // A workspace manifest/lockfile covers every member crate under it.
+      if (crate && (repoFiles ?? []).some((g) => g.endsWith("/Cargo.toml") && (d === "" || g.startsWith(`${d}/`)) && dirOf(g) !== d && crateDirMatches(dirOf(g), crate)))
+        return `change touches ${f}, a dependency manifest of the test's workspace`;
+    }
+  }
+  // A guard over a named surface: the test's source mentions a path in the
+  // same directory as a changed file (`formal/kani/check.sh` → `formal/kani/README.md`).
+  if (source) {
+    const refs = referencedPaths(source);
+    for (const f of changedFiles) {
+      for (const r of refs) {
+        const rd = dirOf(r);
+        if (f === r || f.endsWith(`/${r}`) || f.startsWith(`${r}/`) || (rd.includes("/") && dirOf(f) === rd))
+          return `change touches ${f}, which the test's source references (${r})`;
+      }
+    }
+  }
+  return null;
+}
+
+function classifyByName(t, changedFiles) {
   const stems = subjectStems(t);
   const rust = t.framework === "nextest" || t.framework === "cargo";
   // A unit test (lib or bin target, or plain `cargo test` with no binary id)
@@ -371,7 +694,7 @@ export function classify(t, changedFiles) {
   // output names no crate, so any crate root counts (fail toward "not intermittent").
   const crate = rust && t.binary ? t.binary.split("::")[0] : null;
   const kind = t.binary?.includes("::") ? t.binary.split("::")[1] : t.binary ? "lib" : null;
-  const roots = !rust
+  const roots = !rust || t.integration
     ? []
     : kind === null
       ? ["src/main.rs", "src/lib.rs"]
@@ -447,24 +770,53 @@ export function trackedName(issue) {
   return m ? m[1] : null;
 }
 
+/** The test file an issue tracks, from its `Test file:` line (or null). */
+export function trackedFile(issue) {
+  const m = String(issue.body ?? "").match(/^Test file: `([^`\n]+)`$/m);
+  return m ? m[1] : null;
+}
+
 /**
  * Pure upsert decision for one failure. `issues` are the existing
  * `intermittent-test` issues (any state) as { number, state, body }.
  * Returns one of:
  *   { action: "create", title, body }
- *   { action: "update", number, body }   — the run is appended
+ *   { action: "update", number, body }   — the run is appended, or (for a
+ *     run already listed) only the Test file line is adopted
  *   { action: "noop", number, reason }   — the run is already listed
- * A closed issue for the same test is reopened by `update` (`reopen: true`):
- * the fix did not hold.
+ * A closed issue for the same test is reopened (`reopen: true`) only when a
+ * new run is appended: the fix did not hold. Adopting the file alone does
+ * not reopen.
  */
 export function planUpsert(issues, t, run) {
-  const existing = issues.find((i) => trackedName(i) === t.name);
+  // Identity is name + file: two same-named tests in different files are
+  // distinct failures and get distinct issues (#2680). Existing issues carry
+  // the file in their `Test file:` line, so no marker migration is needed.
+  // A recurrence whose reporter gave no file (log-only) is the same test as a
+  // unique same-named issue; a filed recurrence also matches a unique
+  // same-named file-less (legacy/log-only) issue. Ambiguity creates fresh.
+  const file = t.file ?? null;
+  const named = issues.filter((i) => trackedName(i) === t.name);
+  let existing = named.find((i) => trackedFile(i) === file);
+  if (!existing && named.length === 1 && (file === null || trackedFile(named[0]) === null)) existing = named[0];
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
-  const body = String(existing.body ?? "");
-  if (body.includes(run.url)) return { action: "noop", number: existing.number, reason: "run already listed" };
+  // A filed failure adopting a file-less issue records its file, so a
+  // same-named test in another file no longer matches that issue — even when
+  // the run is already listed (it gets its own issue instead of a noop).
+  let body = String(existing.body ?? "");
+  const adopt = file !== null && trackedFile(existing) === null;
+  if (adopt) {
+    const fileLine = `Test file: \`${file}\``;
+    const at = body.indexOf("## Failing runs");
+    body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
+  }
+  const listed = body.includes(run.url);
+  if (listed && !adopt) return { action: "noop", number: existing.number, reason: "run already listed" };
   const line = runLine(run);
-  const next = body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
-  return { action: "update", number: existing.number, body: next, reopen: String(existing.state).toUpperCase() === "CLOSED" };
+  const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
+  // Only a NEW failing run reopens a closed issue: drain/backfill revisits
+  // historical runs, and recording a file must not resurrect a resolved issue.
+  return { action: "update", number: existing.number, body: next, reopen: !listed && String(existing.state).toUpperCase() === "CLOSED" };
 }
 
 // ---------------------------------------------------------------------------
@@ -514,14 +866,62 @@ function junitFromArtifacts(repo, id) {
 // A rename changes both paths: a test still importing the old name breaks.
 export const FILES_JQ = "[.files[] | .filename, (.previous_filename // empty)]";
 
+/**
+ * Where the run's change is diffed from. A `pull_request` run's
+ * `pull_requests` array is often EMPTY (a PR whose base is not the default
+ * branch, a closed PR, a fork): the head commit alone then hides every earlier
+ * commit of the PR, so a guard broken in commit 1 and still red in commit 3
+ * was filed as intermittent (#2680). `pulls` are the PRs that contain the head
+ * commit (`commits/{sha}/pulls`). Only a `pull_request`/`pull_request_target`
+ * run consults them, and only an OPEN PR whose head is this commit/branch: a
+ * push to main lists the MERGED PR (base main), and `main...<main head>` is
+ * an empty diff that would file every real red on main as intermittent.
+ * Returns { compare: "<base>...<head>" } or { commit: sha }.
+ */
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
+export function changeSource(run, pulls = []) {
+  const pr = run.pull_requests?.[0];
+  if (pr?.base?.sha) return { compare: `${pr.base.sha}...${run.head_sha}` };
+  if (!PR_EVENTS.has(run.event)) return { commit: run.head_sha };
+  const all = Array.isArray(pulls) ? pulls : [];
+  const open = all.filter((p) => p?.state === "open");
+  const own = open.find((p) => p?.head?.sha === run.head_sha) ?? open.find((p) => p?.head?.ref === run.head_branch);
+  if (own?.base?.ref) return { compare: `${own.base.ref}...${run.head_sha}` };
+  // A closed PR whose head is exactly this run's: its recorded base sha pins
+  // the whole-PR diff (the base ref may now contain the merged head).
+  const closed = all.find((p) => p?.state !== "open" && p?.head?.sha === run.head_sha && p?.base?.sha);
+  if (closed) return { compare: `${closed.base.sha}...${run.head_sha}` };
+  // No recoverable PR diff: refuse rather than classify against one commit.
+  return { unknown: true };
+}
+
 function changedFiles(repo, run) {
   // No try/catch: an unavailable diff is not evidence that the change is
   // unrelated, so the run fails loudly instead of classifying everything.
-  const pr = run.pull_requests?.[0];
-  if (pr?.base?.sha) {
-    return ghJson(["api", `repos/${repo}/compare/${pr.base.sha}...${run.head_sha}`, "--jq", FILES_JQ]);
+  const pulls = run.pull_requests?.[0]?.base?.sha || !PR_EVENTS.has(run.event) ? [] : ghJson(["api", `repos/${repo}/commits/${run.head_sha}/pulls`]);
+  const src = changeSource(run, pulls);
+  if (src.unknown) throw new Error(`run ${run.id}: pull_request run whose PR diff cannot be recovered; refusing to classify`);
+  if (src.compare) return ghJson(["api", `repos/${repo}/compare/${src.compare}`, "--jq", FILES_JQ]);
+  return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
+}
+
+/** The repository's file list at `sha` (empty when unavailable: evidence only adds ties). */
+function repoFilesAt(repo, sha) {
+  try {
+    return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
+  } catch {
+    return [];
   }
-  return ghJson(["api", `repos/${repo}/commits/${run.head_sha}`, "--jq", FILES_JQ]);
+}
+
+/** A file's text at `sha`, or null. */
+function fileAt(repo, path, sha) {
+  try {
+    return gh(["api", `repos/${repo}/contents/${path}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
+  } catch {
+    return null;
+  }
 }
 
 function trackedIssues(repo) {
@@ -548,6 +948,137 @@ export function updateCommands(repo, plan) {
   return cmds;
 }
 
+/**
+ * Identity of a parsed failure (#2680). `exact` names the test fully, so two
+ * failures sharing it are the same test: a Rust `binary test` (or a plain
+ * cargo-test path, its own invocation), or a node test's `file :: suite > leaf`
+ * with its whole suite ancestry. `leaf`, `file` and `segs` let a LESS
+ * qualified alias (no file, or fewer suites) bridge to the ONE more qualified
+ * test it can be. Rust names never bridge: a nextest failure carries its
+ * binary, and a cargo-test failure outside nextest's blocks is a separate
+ * invocation (another job), never an alias of a nextest one.
+ */
+export function identityKeys(t) {
+  const c = canonicalTest(t);
+  if (c.framework === "nextest" || c.framework === "cargo") {
+    const exact = c.binary ? `rust:${c.binary} ${c.test}` : `cargo:${c.test}`;
+    return { exact, rust: true, leaf: null, file: null, segs: [] };
+  }
+  const segs = String(c.name)
+    .split(" > ")
+    .filter((s) => s !== c.file && !/[\\/].*\.[cm]?[jt]sx?$/.test(s));
+  const leaf = segs[segs.length - 1] ?? String(c.name);
+  return { exact: `node:${c.file ?? ""}::${segs.join(" > ")}`, rust: false, leaf, file: c.file ?? null, segs };
+}
+
+const isSuffix = (short, long) => short.length <= long.length && short.every((s, i) => s === long[long.length - short.length + i]);
+const qualification = (k) => (k.file ? 1 : 0) + k.segs.length;
+
+/**
+ * Whether node identity `o` can name the test `k` names, and says more about
+ * it: the same leaf, no conflicting file, nested suites agreeing on the
+ * shorter ancestry, and `o` adds suites or a file `k` lacks.
+ */
+function refines(o, k) {
+  if (o.rust || k.rust || o.exact === k.exact || o.leaf !== k.leaf) return false;
+  if (o.file && k.file && o.file !== k.file) return false;
+  if (!isSuffix(k.segs, o.segs) && !isSuffix(o.segs, k.segs)) return false;
+  return o.segs.length > k.segs.length || (!!o.file && !k.file);
+}
+
+/** Whether two node identities can name one test: same leaf, no file conflict, nested suites. */
+function compatible(a, b) {
+  if (a.rust || b.rust) return a.exact === b.exact;
+  if (a.leaf !== b.leaf) return false;
+  if (a.file && b.file && a.file !== b.file) return false;
+  return isSuffix(a.segs, b.segs) || isSuffix(b.segs, a.segs);
+}
+
+/**
+ * Merge the failures of one run into one identity per test (#2680) and
+ * classify each identity once. `classifyOne(t)` returns { intermittent,
+ * reason }. Failures sharing an exact key are one test; a less qualified
+ * alias joins the one more qualified test it can be, and when several could
+ * be it, it is ambiguous and never a suspect (fail closed). Two groups merge
+ * only when EVERY alias of one is compatible with every alias of the other,
+ * so a partial alias never bridges conflicting files or suite ancestries.
+ * A group is a suspect only when EVERY alias is: one alias tied to the change
+ * makes the whole test the change's own failure.
+ * Returns [{ t, c }], one per identity; `t` is the first alias (JUnit first).
+ */
+export function classifyFailures(failures, classifyOne) {
+  const list = [...failures].map(canonicalTest);
+  const keys = list.map(identityKeys);
+  const parent = list.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (a, b) => {
+    parent[find(a)] = find(b);
+  };
+  const byExact = new Map();
+  keys.forEach((k, i) => {
+    if (byExact.has(k.exact)) union(i, byExact.get(k.exact));
+    else byExact.set(k.exact, i);
+  });
+  const ambiguous = new Set();
+  // Most qualified first, so a candidate's own aliases are already merged.
+  const order = keys.map((_, i) => i).sort((x, y) => qualification(keys[y]) - qualification(keys[x]));
+  for (const i of order) {
+    const cands = new Set();
+    keys.forEach((o, j) => {
+      if (refines(o, keys[i]) && find(j) !== find(i)) cands.add(find(j));
+    });
+    if (cands.size === 1) {
+      const target = [...cands][0];
+      const mine = keys.filter((_, j) => find(j) === find(i));
+      const theirs = keys.filter((_, j) => find(j) === target);
+      if (mine.every((a) => theirs.every((b) => compatible(a, b)))) union(i, target);
+      else ambiguous.add(i);
+    } else if (cands.size > 1) ambiguous.add(i);
+  }
+  const groups = new Map();
+  list.forEach((t, i) => {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(t);
+  });
+  const ambiguousRoots = new Set([...ambiguous].map(find));
+  const out = [];
+  for (const [r, members] of groups) {
+    // The group's identity: the first alias, completed with a file any other
+    // alias supplied, so a log-only alias never drops a JUnit-known file.
+    const withFile = members.find((m) => m.file);
+    const t = members[0].file || !withFile ? members[0] : { ...members[0], file: withFile.file };
+    if (ambiguousRoots.has(r)) {
+      out.push({ t, c: { intermittent: false, reason: "ambiguous identity: a less qualified alias matches several tests" } });
+      continue;
+    }
+    let c = null;
+    for (const m of members) {
+      const mc = classifyOne(m);
+      if (!mc.intermittent) {
+        c = mc;
+        break;
+      }
+      c ??= mc;
+    }
+    out.push({ t, c });
+  }
+  return out;
+}
+
+/**
+ * The failures of one run, one per exact identity (JUnit first). Aliases that
+ * differ in file, suite or binary are kept so classifyFailures sees them all.
+ */
+export function collectFailures(junit, logged) {
+  const byExact = new Map();
+  for (const t of [...junit, ...logged].map(canonicalTest)) {
+    const k = identityKeys(t).exact;
+    if (!byExact.has(k)) byExact.set(k, t);
+  }
+  return [...byExact.values()];
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -555,9 +1086,11 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     log(`run ${id}: conclusion ${run.conclusion}, nothing to do`);
     return [];
   }
-  const failures = new Map();
-  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(runLogs(repo, id))]) if (!failures.has(t.name)) failures.set(t.name, t);
-  if (failures.size === 0) {
+  const logText = runLogs(repo, id);
+  // One per exact identity, not per name: file-distinct failures and richer
+  // log aliases must all reach classifyFailures (#2680).
+  const all = collectFailures(junitFromArtifacts(repo, id), parseLog(logText));
+  if (all.length === 0) {
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
   }
@@ -565,9 +1098,21 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const actions = [];
+  let repoFiles = null;
+  const workflowSource = run.path
+    ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
+    : undefined;
   if (!dryRun) ensureLabel(repo);
-  for (const t of failures.values()) {
-    const c = classify(t, changed);
+  const classifyOne = (t) => {
+    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
+    const c = classify(t, changed, ctx);
+    if (!c.intermittent) return c;
+    // Only a suspect costs the tree and source lookups.
+    repoFiles ??= repoFilesAt(repo, run.head_sha);
+    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
+    return classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
+  };
+  for (const { t, c } of classifyFailures(all, classifyOne)) {
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;
