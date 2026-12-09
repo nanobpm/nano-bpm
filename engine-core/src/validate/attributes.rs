@@ -111,7 +111,10 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
         &[
             ACTIVITY,
             IMPLEMENTED_TASK,
-            &[("messageRef", Rule::Modelled)],
+            // Zeebe runs a send task as a job worker too and ignores its
+            // `messageRef` (the worker publishes); Nano matches, so the
+            // attribute cannot change behaviour.
+            &[("messageRef", Rule::NoEffect)],
         ],
     ),
     (
@@ -476,6 +479,31 @@ mod tests {
             "{:?}",
             parse_bpmn(xml)
         );
+    }
+
+    #[test]
+    fn message_throw_without_task_definition_is_rejected_with_one_is_accepted() {
+        for tag in ["intermediateThrowEvent", "endEvent"] {
+            let bare = compensation_throw(tag, "").replace(
+                "<bpmn:compensateEventDefinition  />",
+                "<bpmn:messageEventDefinition messageRef=\"M\" />",
+            );
+            assert!(bare.contains("messageEventDefinition"), "{bare}");
+            assert!(
+                matches!(parse_bpmn(&bare), Err(ParseError::InvalidMessageEvent { ref reason, .. }) if reason.contains("'throw'")),
+                "{tag}: {:?}",
+                parse_bpmn(&bare)
+            );
+            let worker = bare.replace(
+                "<bpmn:messageEventDefinition",
+                "<bpmn:extensionElements><zeebe:taskDefinition xmlns:zeebe=\"http://camunda.org/schema/zeebe/1.0\" type=\"pub\" /></bpmn:extensionElements><bpmn:messageEventDefinition",
+            );
+            assert!(
+                parse_bpmn(&worker).is_ok(),
+                "{tag}: {:?}",
+                parse_bpmn(&worker)
+            );
+        }
     }
 
     #[test]

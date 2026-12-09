@@ -1558,6 +1558,24 @@ impl ProcessAcc {
         }
         for mut node in self.nodes {
             let job_worker = node.is_job_worker_message_event();
+            // A message `intermediateThrowEvent` / `endEvent` publishes nothing
+            // natively: like Zeebe, Nano executes it only as a job worker (its
+            // `zeebe:taskDefinition`), whose `messageRef` is informational.
+            // Without a task definition it would build as a plain pass-through
+            // / end event and silently drop the message, so reject it as Zeebe
+            // does ("Must have exactly one 'zeebe:taskDefinition' extension
+            // element").
+            if node.is_message_throw && !job_worker {
+                return Err(ParseError::InvalidMessageEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "message throw/end event '{}' must have exactly one \
+                         zeebe:taskDefinition (Nano publishes throw messages only \
+                         through a job worker)",
+                        node.id
+                    ),
+                });
+            }
             // Reject an `endEvent` / `intermediateThrowEvent` that carries more
             // than one throw/end event definition (#1173). Multiple definitions
             // set multiple independent node flags, and the build dispatch below
