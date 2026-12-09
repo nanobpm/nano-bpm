@@ -180,15 +180,35 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec
 /// Memory is one `Key` (8 bytes) per *currently in-flight* instance only —
 /// terminals are removed immediately — so it tracks the live working set, not
 /// cumulative throughput.
+/// Two generations of reconcile-retired keys (see [`InflightIndex`]).
+#[derive(Default)]
+struct RetiredGenerations {
+    current: BTreeSet<Key>,
+    previous: BTreeSet<Key>,
+}
+
+impl RetiredGenerations {
+    fn remove(&mut self, key: &Key) -> bool {
+        self.current.remove(key) || self.previous.remove(key)
+    }
+
+    fn len(&self) -> usize {
+        self.current.len().saturating_add(self.previous.len())
+    }
+}
+
 #[derive(Default)]
 pub struct InflightIndex {
     active: Mutex<BTreeSet<Key>>,
     /// Keys the reconcile sweep retired (#2634 review) whose terminal has not
     /// been exported yet. A later exported terminal for one still reports the
     /// key in `terminal_keys` (hot-state eviction, follower retirement) with a
-    /// zero gauge delta, then drops it. Bounded by the retired-but-unexported
-    /// keys only.
-    retired: Mutex<BTreeSet<Key>>,
+    /// zero gauge delta, then drops it. Aged in two generations so keys whose
+    /// terminal is never exported (e.g. dropped by snapshot adoption) do not
+    /// leak: each sweep discards the generation retired two sweeps ago, so a
+    /// queued terminal has at least one full sweep interval to be exported.
+    /// Bounded by the keys retired in the last two sweeps.
+    retired: Mutex<RetiredGenerations>,
     /// `true` from boot seeding until the boot tail has been redelivered
     /// (#2634 review): while booting, the index may still hold instances the
     /// tail completes but the post-tail gauge seed already excludes, so the
@@ -247,7 +267,7 @@ impl InflightIndex {
     pub fn seeded(seed: BTreeSet<Key>) -> Self {
         Self {
             active: Mutex::new(seed),
-            retired: Mutex::new(BTreeSet::new()),
+            retired: Mutex::new(RetiredGenerations::default()),
             booting: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -256,6 +276,11 @@ impl InflightIndex {
     pub fn finish_boot(&self) {
         self.booting
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of reconcile-retired keys still awaiting a possible terminal.
+    pub fn retired_count(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Number of instances currently tracked as Active.
@@ -293,10 +318,14 @@ impl InflightIndex {
     pub fn retire_absent(&self, candidates: &[Key], live: &BTreeSet<Key>) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        // Age: drop the generation from two sweeps ago (its terminals had a
+        // full sweep interval to be exported), so never-exported keys cannot
+        // accumulate.
+        retired.previous = std::mem::take(&mut retired.current);
         let mut removed = 0usize;
         for key in candidates {
             if !live.contains(key) && active.remove(key) {
-                retired.insert(*key);
+                retired.current.insert(*key);
                 removed = removed.saturating_add(1);
             }
         }
@@ -1064,6 +1093,39 @@ mod tests {
         assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![2]));
         let again = index.apply(&[&late]);
         assert_eq!((again.inflight_delta, again.terminal_keys), (0, vec![]));
+    }
+
+    /// #2634 review: a retired key whose terminal is never exported (dropped by
+    /// snapshot adoption) must not stay in the retired set forever.
+    #[test]
+    fn retired_key_without_terminal_is_eventually_dropped() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        index.finish_boot();
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        assert_eq!(index.retire_absent(&index.candidates(), &live), 1);
+        assert_eq!(index.retired_count(), 1);
+        // Survives one more sweep (a queued terminal still gets reported)...
+        index.retire_absent(&index.candidates(), &live);
+        assert_eq!(index.retired_count(), 1);
+        // ...then is aged out.
+        index.retire_absent(&index.candidates(), &live);
+        assert_eq!(index.retired_count(), 0);
+        let late = completed(2);
+        let o = index.apply(&[&late]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![]));
+    }
+
+    /// A terminal exported within one sweep after retirement is still reported.
+    #[test]
+    fn retired_key_terminal_after_one_sweep_still_reported() {
+        let index = InflightIndex::seeded([2].into_iter().collect());
+        index.finish_boot();
+        let live = BTreeSet::new();
+        assert_eq!(index.retire_absent(&index.candidates(), &live), 1);
+        index.retire_absent(&index.candidates(), &live);
+        let late = completed(2);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![2]);
+        assert_eq!(index.retired_count(), 0);
     }
 
     /// #2634 review: reconciliation overtaking a queued completion (already
