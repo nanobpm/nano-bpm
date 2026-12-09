@@ -70,6 +70,7 @@
 //! ```
 
 mod agent;
+mod caller;
 mod cluster_vars;
 mod command;
 mod engine;
@@ -129,6 +130,7 @@ pub use engine::{
     SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;
+pub use caller::CallerClaims;
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };

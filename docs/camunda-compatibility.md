@@ -407,6 +407,43 @@ decodes it as absent (the legacy unreferenced behaviour) on older peers.
 
 ---
 
+### The command caller — a lead record, not a record-envelope field
+
+Camunda carries the caller's claims (`authorized_username`,
+`authorized_client_id`, `authorized_tenants`, `authorized_anonymous_user`,
+`user_token_claims`, `user_groups_claims`) on every command record's
+`authorization` envelope. Nano records the same claims map (`CallerClaims`,
+`engine-core/src/caller.rs`, #2700, [ADR 0071](adr/0071-engine-identity-authorization-parity.md))
+with these differences:
+
+- **Shape.** The claims are recorded once per command, as its lead
+  `CallerAttributed` record (the command kind, the claims and `records`, the
+  number of the command's records that immediately follow), ahead of the
+  records the command produced, not on every follow-up record. An audit
+  consumer attributes exactly the next `records` records to the caller, so an
+  unattributed command later in the same Raft batch is never misattributed. Engine- and cluster-generated work (timers, job timeouts, routing,
+  distribution) has no lead record: it is internal, as in Camunda.
+- **Identity values.** The value is the provider-qualified id
+  (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`
+  or `none`-provider (`anonymous`) caller is recorded as the client id
+  `loopback` / `anonymous`; Nano never sets `authorized_anonymous_user`
+  (in Camunda it bypasses authorization).
+- **Token claims are allow-listed.** `user_token_claims` records only the
+  verified OIDC claims named in `[security.caller-claims] token-claims`
+  (default: none), each as its JSON text. The claims reach the replicated log,
+  snapshots and every export, so nothing is persisted unless configured.
+  `user_groups_claims` is the OIDC groups claim only.
+- **Tenants.** `authorized_tenants` is resolved from engine state when tenant
+  checks land, never from the principal; it is recorded empty today.
+- **No behaviour change.** Recording the caller changes no status code, error
+  body or authorization decision. With authorizations disabled (the zero-config
+  default) the only difference is the extra lead record.
+- **Compatibility.** Journals, snapshots, Raft entries and peer frames written
+  before #2700 decode with no caller; the new Raft envelope field and the
+  peer-frame `caller` member are additive and ignored by older nodes. A
+  client-supplied `caller` member on a Falcon frame is ignored: only the
+  authenticated cluster channel carries a forwarded caller.
+
 ## 6. What is deliberately absent
 
 Nano is a **headless engine plus a RAD IDE**, not a re-implementation of the whole

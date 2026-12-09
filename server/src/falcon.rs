@@ -1118,7 +1118,26 @@ async fn reader_loop(
                     refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
-                handle_client_frame(server, registry, conn, default_worker, frame, channel).await;
+                // #2700: the frame's command records its caller. On the
+                // client channel that is the session's admitted principal; a
+                // `caller` member a client sends is never read. On the
+                // authenticated cluster channel it is the ORIGINAL caller the
+                // forwarding peer carried on the frame, never the peer.
+                let caller = match channel {
+                    Channel::Client => principal.and_then(crate::security_gate::caller_of),
+                    _ => match nano_falcon_protocol::decode_frame_caller(&text) {
+                        Ok(caller) => caller,
+                        Err(e) => {
+                            conn.send(reject_frame(&frame, &e));
+                            continue;
+                        }
+                    },
+                };
+                nano_server_raft::caller::scope(
+                    caller,
+                    handle_client_frame(server, registry, conn, default_worker, frame, channel),
+                )
+                .await;
             }
             Message::Binary(_) => {
                 // Protocol is JSON text; ignore binary frames.
@@ -1397,7 +1416,7 @@ async fn handle_client_frame(
             {
                 let server = server.clone();
                 let conn = conn.clone();
-                tokio::spawn(async move {
+                nano_server_raft::caller::spawn(async move {
                     // Held for the life of the spawned create; released on drop,
                     // freeing the in-flight slot for the next create on this socket.
                     let _create_permit = permit;
@@ -1658,7 +1677,7 @@ async fn handle_client_frame(
                     // at a time (see `spawn_job_command`).
                     let server = server.clone();
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    nano_server_raft::caller::spawn(async move {
                         let outcome = server
                             .complete_job_for_stream_with_lease(
                                 key,
@@ -1729,7 +1748,7 @@ async fn handle_client_frame(
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    nano_server_raft::caller::spawn(async move {
                         let outcome = server
                             .fail_job_for_stream_with_lease(
                                 key,
@@ -1795,7 +1814,7 @@ async fn handle_client_frame(
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
-                    tokio::spawn(async move {
+                    nano_server_raft::caller::spawn(async move {
                         let outcome = server
                             .throw_error_for_stream_with_lease(
                                 key,
@@ -2136,7 +2155,7 @@ async fn handle_client_frame(
             // unrelated frame on the link meanwhile.
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let (events, applied, local_failed) = server
                     .broadcast_signal_local(
                         signal_name,
@@ -2273,7 +2292,7 @@ async fn handle_client_frame(
             // The wait is capped by this node's own gate deadline too.
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let deadline = std::time::Duration::from_millis(deadline_ms)
                     .min(server.effective_publication_gate_deadline());
                 let outcome = server
@@ -2469,7 +2488,7 @@ async fn handle_client_frame(
             let vars = to_engine_vars(variables);
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 match server
                     .create_forwarded(
                         process_definition_id,
@@ -2514,7 +2533,7 @@ async fn handle_client_frame(
             };
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let outcome = match job_key.parse() {
                     Ok(key) => {
                         server
@@ -2543,7 +2562,7 @@ async fn handle_client_frame(
         } => {
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let (status, body) = match server
                     .agent_instance_forwarded(agent_instance_key, body)
                     .await
@@ -2577,7 +2596,7 @@ async fn handle_client_frame(
             // `pipeline_job_command` paths).
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let want = max_jobs.max(0) as usize;
                 let jobs = if want == 0 {
                     Vec::new()
@@ -2673,7 +2692,7 @@ async fn handle_client_frame(
             // append idempotent — exactly a real network's concurrent delivery.
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 let (status, body) = match server.dispatch_raft_rpc(partition, &rpc, zip).await {
                     Ok(resp) => (200u16, Some(resp)),
                     Err((status, message)) => (status, Some(Value::String(message))),
@@ -2782,7 +2801,7 @@ async fn handle_client_frame(
             // replies go via `peers.link`, not this `conn`), so run them off-thread
             // and let siblings proceed in parallel.
             let server = server.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 server
                     .handle_handoff_request(partition, requester_node, requester_addr)
                     .await;
@@ -2881,7 +2900,7 @@ fn pipeline_job_command(
             }
             let server = server.clone();
             let conn = conn.clone();
-            tokio::spawn(async move {
+            nano_server_raft::caller::spawn(async move {
                 commit.wait().await;
                 server.signal_jobs_available();
                 conn.send(ServerFrame::CommandResult {
@@ -2964,7 +2983,7 @@ where
     F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
 {
     let conn = conn.clone();
-    tokio::spawn(async move {
+    nano_server_raft::caller::spawn(async move {
         let (status, body) = fut.await;
         conn.send(ServerFrame::CommandResult { corr, status, body });
     });

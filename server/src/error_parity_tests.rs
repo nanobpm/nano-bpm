@@ -22,7 +22,7 @@ fn app() -> Router {
         ServerImpl,
         ServerImpl,
         (),
-        (),
+        crate::RestCaller,
     >(server))
 }
 
