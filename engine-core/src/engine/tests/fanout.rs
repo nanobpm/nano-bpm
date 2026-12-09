@@ -805,7 +805,10 @@ fn debugger_resume_keeps_the_fanout_operation_reference() {
     session.set_breakpoints(Vec::new());
     engine.debug_resume(&mut session);
     assert!(!session.is_paused());
-    assert!(session.records().iter().all(|r| r.operation_reference == Some(OP)));
+    assert!(session
+        .records()
+        .iter()
+        .all(|r| r.operation_reference == Some(OP)));
     let mut chunks = 0;
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
         assert_eq!(engine.fanout_operation_reference(key), Some(OP));
@@ -833,7 +836,10 @@ fn debugger_resume_keeps_the_fanout_operation_reference() {
     session.set_breakpoints(Vec::new());
     engine.debug_resume(&mut session);
     assert!(!session.is_paused());
-    assert!(session.records().iter().all(|r| r.operation_reference == Some(OP)));
+    assert!(session
+        .records()
+        .iter()
+        .all(|r| r.operation_reference == Some(OP)));
     let mut chunks = 0;
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
         let records = engine
