@@ -258,3 +258,21 @@ test('every compared GET/search after setup writes is preceded by an admin visib
     assert.ok(s.steps.slice(0, firstCompared).some((st) => st.until), `${name} has no visibility poll`);
   }
 });
+
+test('every compared search is preceded by an admin indexed poll of the same search (create-then-search)', () => {
+  for (const s of SCENARIOS) {
+    s.steps.forEach((st, i) => {
+      if (st.compare === false || st.method !== 'POST' || !st.path.endsWith('/search')) return;
+      const poll = s.steps.slice(0, i).some((p) => p.indexed && p.path === st.path && JSON.stringify(p.body) === JSON.stringify(st.body) && !p.as);
+      assert.ok(poll, `${s.name}: "${st.name}" searches without first polling the same search until indexed`);
+    });
+  }
+});
+
+test('an indexed poll that misses its deadline reports "not indexed", not a mismatch', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const backend = { baseUrl: 'http://x', fetch: async () => new Response('{"items":[]}', { status: 200 }) };
+  const scenario = { name: 's', steps: [{ method: 'POST', path: '/v2/users/search', body: {}, compare: false, expect: 200, until: { status: 200, minItems: 1 }, indexed: true }] };
+  const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 2 });
+  assert.match(out.setupFailures[0].problem, /^not indexed: /);
+});

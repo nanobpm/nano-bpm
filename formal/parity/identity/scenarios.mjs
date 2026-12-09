@@ -115,7 +115,10 @@ const completeServiceTask = [
 // admin, until the written entity is visible before a compared read depends on
 // it. Admin polls never mask an actor's authorization denial.
 const visible = (path) => setup('GET', path, undefined, { expect: 200, until: { status: 200 } });
-const listed = (path, body = {}) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems: 1 } });
+// Create-then-search: poll the exact search a compared step will run, as an
+// authorized admin, until the created entity is indexed. A missed deadline is
+// a "not indexed" setup failure, never a parity mismatch.
+const indexed = (path, body = {}) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems: 1 }, indexed: true });
 
 const pending = (issues, reason) => ({ issues, reason });
 
@@ -145,6 +148,7 @@ export const SCENARIOS = [
     steps: [
       createAlice,
       setup('PUT', '/v2/roles/readonly-admin/users/alice-${run}', undefined, { expect: 204 }),
+      indexed('/v2/users/search', { filter: { username: 'alice-${run}' } }),
       { name: 'read users as readonly-admin', method: 'POST', path: '/v2/users/search', as: 'alice', body: { filter: { username: 'alice-${run}' } }, fields: ['items'] },
       { name: 'create a user as readonly-admin', method: 'POST', path: '/v2/users', as: 'alice', body: { username: 'bob-${run}', password: 'pw-${run}', name: 'Bob', email: 'bob-${run}@example.com' } },
     ],
@@ -209,8 +213,8 @@ export const SCENARIOS = [
       setup('PUT', '/v2/roles/r-${run}/mapping-rules/m-${run}', undefined, { expect: 204 }),
       grant('MAPPING_RULE', 'm-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_DEFINITION']),
       visible('/v2/mapping-rules/m-${run}'),
-      listed('/v2/roles/r-${run}/mapping-rules/search'),
-      listed('/v2/authorizations/search', { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }),
+      indexed('/v2/roles/r-${run}/mapping-rules/search'),
+      indexed('/v2/authorizations/search', { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }),
       { name: 'read the mapping rule', method: 'GET', path: '/v2/mapping-rules/m-${run}' },
       { name: 'role lists its mapping rule', method: 'POST', path: '/v2/roles/r-${run}/mapping-rules/search', body: {}, fields: ['items'] },
       { name: 'grant is listed for the mapping rule', method: 'POST', path: '/v2/authorizations/search', body: { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }, fields: ['items'] },
@@ -290,7 +294,7 @@ export const SCENARIOS = [
         expect: 200,
         save: { instanceKey: 'processInstanceKey', definitionKey: 'processDefinitionKey' },
       }),
-      setup('POST', '/v2/process-instances/search', { filter: { processInstanceKey: '${instanceKey}' } }, { expect: 200, until: { status: 200, minItems: 1 } }),
+      indexed('/v2/process-instances/search', { filter: { processDefinitionId: PROCESS_ID } }),
       { name: 'search without a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
       { name: 'search with a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
@@ -331,7 +335,7 @@ export const SCENARIOS = [
     pending: pending([ENTITIES, ENDPOINTS, AUDIT], 'user-operations audit log (8.9)'),
     steps: [
       createAlice,
-      setup('POST', '/v2/audit-logs/search', { filter: { entityType: 'USER', entityKey: 'alice-${run}' } }, { expect: 200, until: { status: 200, minItems: 1 } }),
+      indexed('/v2/audit-logs/search', { filter: { entityType: 'USER', entityKey: 'alice-${run}' } }),
       {
         name: 'audit entry for creating the user',
         method: 'POST',

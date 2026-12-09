@@ -166,7 +166,8 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     // An unmet poll condition is a setup failure, never a silent pass on
     // whatever the last response happened to be.
     if (!untilMet) {
-      setupFailures.push({ step: label, problem: `until ${JSON.stringify(step.until)} not met after ${pollLimit} polls`, status, body });
+      const prefix = step.indexed ? 'not indexed: ' : '';
+      setupFailures.push({ step: label, problem: `${prefix}until ${JSON.stringify(step.until)} not met after ${pollLimit} polls`, status, body });
     }
     for (const [name, path] of Object.entries(step.save ?? {})) {
       const v = pick(body, path);
