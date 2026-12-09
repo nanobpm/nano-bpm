@@ -75,11 +75,16 @@ struct Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
+        // Never shell out to `/bin/kill -KILL -<pgid>`: procps-ng 4.0.4
+        // (Ubuntu 24.04) turns that into kill(-1, SIGKILL), which kills every
+        // process of the user, including the systemd user manager. Signal the
+        // group with the syscall instead.
         #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.child.id())])
-                .status();
+        // SAFETY: the gateway is spawned by `common::server_command()` as a
+        // process-group leader and is not reaped yet, so its pid names its own
+        // group; `kill` only sends a signal and touches no memory.
+        unsafe {
+            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
