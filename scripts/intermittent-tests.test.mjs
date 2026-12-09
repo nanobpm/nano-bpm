@@ -16,6 +16,7 @@ import {
   namesPath,
   referencedPaths,
   testSourcePath,
+  inferredIdentity,
   drainWorkflows,
   watchedWorkflows,
   crateDirMatches,
@@ -967,4 +968,41 @@ test("classify: an inferred cargo integration-test file ties to its crate manife
   const repoFiles = ["server/Cargo.toml", "server/tests/upgrade_e2e.rs"];
   assert.equal(classify(t, ["server/Cargo.toml"], { excerpt, repoFiles }).intermittent, false);
   assert.equal(classify(t, ["other/Cargo.toml"], { excerpt, repoFiles }).intermittent, true);
+});
+
+test("failureExcerpt: an escaped TAP name matches its unescaped test name (#2680)", () => {
+  const log = ["not ok 1 - guard \\#309", "  ---", "  error: see scripts/changed.mjs"].join("\n");
+  const t = { name: "guard #309", framework: "node" };
+  assert.match(failureExcerpt(log, t, [t]), /changed\.mjs/);
+});
+
+test("failureExcerpt: a module-qualified panic before FAILED is the test's own (#2680)", () => {
+  const log = ["thread 'upgrade::checks_state' panicked at tests/upgrade_e2e.rs:3:1:", "boom", "test upgrade::checks_state ... FAILED"].join("\n");
+  const [t] = parseLog(log);
+  assert.match(failureExcerpt(log, t), /upgrade_e2e\.rs/);
+  const other = ["thread 'checks_state' panicked at tests/x.rs:3:1:", "test upgrade::checks_state ... FAILED"].join("\n");
+  assert.doesNotMatch(failureExcerpt(other, parseLog(other)[0]), /tests\/x\.rs/);
+});
+
+test("failureExcerpt: cargo scans stop at another test's panic and at a job boundary (#2680)", () => {
+  const adjacent = [
+    "thread 'alpha' panicked at src/a.rs:1:1:",
+    "test alpha ... FAILED",
+    "thread 'beta' panicked at src/changed.rs:1:1:",
+    "test beta ... FAILED",
+  ].join("\n");
+  const found = parseLog(adjacent);
+  const alpha = found.find((t) => t.name === "alpha");
+  assert.doesNotMatch(failureExcerpt(adjacent, alpha, found), /changed\.rs/);
+  const jobs = ["a\tTest\ttest alpha ... FAILED", "b\tTest\tsee src/changed.rs"].join("\n");
+  const [a] = parseLog(jobs);
+  assert.doesNotMatch(failureExcerpt(jobs, a), /changed\.rs/);
+});
+
+test("testSourcePath: an inferred cargo integration test finds its source (#2680)", () => {
+  const log = ["thread 'upgrades' (1) panicked at tests/upgrade_e2e.rs:10:9:", "test upgrades ... FAILED"].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  assert.equal(testSourcePath(t, ["server/tests/upgrade_e2e.rs"]), null);
+  assert.equal(testSourcePath(inferredIdentity(t, excerpt), ["server/tests/upgrade_e2e.rs"]), "server/tests/upgrade_e2e.rs");
 });

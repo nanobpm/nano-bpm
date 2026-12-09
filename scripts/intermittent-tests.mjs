@@ -455,7 +455,14 @@ export function failureExcerpt(log, t, others = []) {
     const lf = String(t.name).split(" > ").pop();
     if (others.some((o) => o !== t && o.name !== t.name && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
   }
-  const lines = log.split("\n").map((l) => stripAnsi(stripLogPrefix(l)));
+  const raw = log.split("\n");
+  const lines = raw.map((l) => stripAnsi(stripLogPrefix(l)));
+  // The GitHub job/step a line came from (`job\tstep\t…`): a test's output
+  // never spans two sections.
+  const section = raw.map((l) => {
+    const p = l.split("\t");
+    return p.length > 2 ? p.slice(0, 2).join("\t") : "";
+  });
   // nextest's own diagnostic blocks belong to nextest failures: a cargo
   // failure of the same name in another job must never read them.
   const mask = t.framework === "nextest" || t.framework === "cargo" ? nextestBlockMask(log) : null;
@@ -468,24 +475,34 @@ export function failureExcerpt(log, t, others = []) {
         ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. FAILED)\s*$/.test(l) && l.includes(` ${t.test} `)
         : (l) => {
             // The whole reported name, as the reporter prints it: `guard` must
-            // not own the block of `guard extra`.
-            const m = l.match(/^\s*(?:\u2716|not ok \d+ -) (.*?)(?: \([\d.]+m?s\))?(?:\s+#\s+(?:SKIP|TODO).*)?\s*$/);
-            return m !== null && m[1] === leaf;
+            // not own the block of `guard extra`. TAP escapes `#` and `\`.
+            const m = l.match(/^\s*(?:\u2716|(not ok) \d+ -) (.*?)(?: \([\d.]+m?s\))?(?:\s+#\s+(?:SKIP|TODO).*)?\s*$/);
+            return m !== null && (m[1] ? unescapeTap(m[2]) : m[2]) === leaf;
           };
+  // libtest under --nocapture prints the panic inline, before the result line,
+  // naming the thread by the test's full path.
+  // cargo only: nextest's blocks are binary-aware, and a name-only panic
+  // match would cross-attribute same-named tests of different binaries.
+  const own = t.framework === "cargo" && t.test ? `thread '${t.test}'` : null;
+  const isOwnPanic = (l) => own !== null && l.includes(own) && l.includes("panicked at");
+  // Any libtest panic line: it starts another test's diagnostics.
+  const PANIC = /^\s*thread '[^']*'(?: \(\d+\))? panicked at /;
   const isEnd =
     t.framework === "nextest"
       ? NEXTEST_END
       : t.framework === "cargo"
-        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. (?:ok|FAILED)|failures:|test result:)/.test(l)
+        ? (l) => /^\s*(?:---- \S+ stdout ----|test \S+ \.\.\. (?:ok|FAILED)|failures:|test result:)/.test(l) || (PANIC.test(l) && !isOwnPanic(l))
         : (l) => /^\s*(?:\u2714|\u2716|\u25b6|\u2139|test at |(?:not )?ok \d+ -|# Subtest:)/.test(l);
-  // libtest under --nocapture prints the panic inline, before the result line.
-  // cargo only: nextest's blocks are binary-aware, and a name-only panic
-  // match would cross-attribute same-named tests of different binaries.
-  const fn = t.framework === "cargo" && t.test ? t.test.split("::").pop() : null;
+  // Lines after `i` that still belong to the same test: same section, not
+  // inside a nextest block, up to the next result or another panic.
+  const tail = (i) => {
+    for (let j = i + 1; j < lines.length && section[j] === section[i] && !isEnd(lines[j]) && !(mask && mask[j]); j++) out.push(lines[j]);
+  };
   for (let i = 0; i < lines.length; i++) {
     if (t.framework === "cargo" && mask[i]) continue;
-    if (fn && lines[i].includes(`thread '${fn}'`) && lines[i].includes("panicked at")) {
-      out.push(...lines.slice(i, i + 4));
+    if (isOwnPanic(lines[i])) {
+      out.push(lines[i]);
+      tail(i);
       continue;
     }
     if (!isStart(lines[i])) continue;
@@ -495,7 +512,7 @@ export function failureExcerpt(log, t, others = []) {
       for (let j = i + 1; j < lines.length && mask[j]; j++) out.push(lines[j]);
       continue;
     }
-    for (let j = i + 1; j < lines.length && !isEnd(lines[j]) && !(mask && mask[j]); j++) out.push(lines[j]);
+    tail(i);
   }
   return out.join("\n");
 }
@@ -533,6 +550,16 @@ export function testSourcePath(t, repoFiles) {
 }
 
 /**
+ * A test's identity with what its failure output adds: a plain `cargo test`
+ * failure panicking inside `tests/<x>.rs` is that integration test. The ONE
+ * inference shared by classify and the source lookup (testSourcePath).
+ */
+export function inferredIdentity(t, excerpt) {
+  const panic = t.framework === "cargo" && !t.binary && !t.file ? (excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
+  return panic ? { ...t, file: panic[1], integration: true } : t;
+}
+
+/**
  * Decide whether a failure is a suspected intermittent failure.
  * `changedFiles` are the paths changed by the run's change (the whole PR diff,
  * else the head commit). `ctx` carries optional evidence beyond the names:
@@ -549,9 +576,8 @@ export function classify(t, changedFiles, ctx = {}) {
   // shows an integration test, which no crate root holds: without this, a
   // PR-scoped harness (upgrade_e2e runs only on PRs touching main.rs) could
   // never surface a real intermittent failure once the whole PR diff is used.
-  const panic = t.framework === "cargo" && !t.binary && !t.file ? (ctx.excerpt ?? "").match(/panicked at (?:\S+\/)?(tests\/[\w-]+\.rs):\d+/) : null;
   // Inferred before both classifiers, so the manifest tie sees the file too.
-  const u = panic ? { ...t, file: panic[1], integration: true } : t;
+  const u = inferredIdentity(t, ctx.excerpt);
   const tied = classifyByContext(u, changedFiles, ctx);
   if (tied) return { intermittent: false, reason: tied };
   return classifyByName(u, changedFiles);
@@ -896,7 +922,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     if (c.intermittent) {
       // Only a suspect costs the tree and source lookups.
       repoFiles ??= repoFilesAt(repo, run.head_sha);
-      const srcPath = testSourcePath(t, repoFiles);
+      const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
       c = classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
     }
     if (!c.intermittent) {
