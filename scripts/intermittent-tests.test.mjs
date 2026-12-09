@@ -542,8 +542,27 @@ test("upsert: same-named failures in different files get distinct issues (#2680)
   issues.push({ number: 1, state: "OPEN", body: pa.body });
   assert.equal(planUpsert(issues, b, run(1)).action, "create");
   assert.equal(planUpsert(issues, a, run(1)).action, "noop");
-  // A file-less test never matches a file-bearing issue, and vice versa.
-  assert.equal(planUpsert(issues, { name: "leaf", framework: "cargo" }, run(1)).action, "create");
+  issues.push({ number: 2, state: "OPEN", body: planUpsert(issues, b, run(1)).body });
+  // A file-less recurrence matching several same-named issues is ambiguous: fresh issue.
+  assert.equal(planUpsert(issues, { name: "leaf", framework: "cargo" }, run(2)).action, "create");
+});
+
+test("upsert: a JUnit run then a log-only recurrence update one issue, either order (#2680)", () => {
+  const filed = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const bare = { name: "leaf", framework: "cargo" };
+  const i1 = [{ number: 1, state: "CLOSED", body: planUpsert([], filed, run(1)).body }];
+  const p1 = planUpsert(i1, bare, run(2));
+  assert.equal(p1.action, "update");
+  assert.equal(p1.number, 1);
+  assert.equal(p1.reopen, true);
+  const i2 = [{ number: 2, state: "OPEN", body: planUpsert([], bare, run(1)).body }];
+  assert.equal(planUpsert(i2, filed, run(2)).number, 2);
+});
+
+test("classifyFailures: a group keeps a file supplied by any alias (#2680)", () => {
+  const out = classifyFailures([{ name: "m::leaf", framework: "junit" }, { name: "m::leaf", framework: "junit", file: "a/one.rs" }], () => ({ intermittent: true }));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].t.file, "a/one.rs");
 });
 
 test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {

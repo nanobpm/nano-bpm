@@ -790,7 +790,13 @@ export function planUpsert(issues, t, run) {
   // Identity is name + file: two same-named tests in different files are
   // distinct failures and get distinct issues (#2680). Existing issues carry
   // the file in their `Test file:` line, so no marker migration is needed.
-  const existing = issues.find((i) => trackedName(i) === t.name && trackedFile(i) === (t.file ?? null));
+  // A recurrence whose reporter gave no file (log-only) is the same test as a
+  // unique same-named issue; a filed recurrence also matches a unique
+  // same-named file-less (legacy/log-only) issue. Ambiguity creates fresh.
+  const file = t.file ?? null;
+  const named = issues.filter((i) => trackedName(i) === t.name);
+  let existing = named.find((i) => trackedFile(i) === file);
+  if (!existing && named.length === 1 && (file === null || trackedFile(named[0]) === null)) existing = named[0];
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
   const body = String(existing.body ?? "");
   if (body.includes(run.url)) return { action: "noop", number: existing.number, reason: "run already listed" };
@@ -1024,7 +1030,10 @@ export function classifyFailures(failures, classifyOne) {
   const ambiguousRoots = new Set([...ambiguous].map(find));
   const out = [];
   for (const [r, members] of groups) {
-    const t = members[0];
+    // The group's identity: the first alias, completed with a file any other
+    // alias supplied, so a log-only alias never drops a JUnit-known file.
+    const withFile = members.find((m) => m.file);
+    const t = members[0].file || !withFile ? members[0] : { ...members[0], file: withFile.file };
     if (ambiguousRoots.has(r)) {
       out.push({ t, c: { intermittent: false, reason: "ambiguous identity: a less qualified alias matches several tests" } });
       continue;
