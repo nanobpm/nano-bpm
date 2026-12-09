@@ -597,11 +597,18 @@ pub async fn instances_with_archive(
     );
     // A deferred row's history may have been deleted after the scan: it then
     // left the hot store, but must not rejoin from the archive (#1783).
-    cold.extend(
-        back.into_iter()
-            .filter(|(r, _)| matches!(instance_history_deleted(store, r.key), Ok(false))),
-    );
+    let (kept, unknown) = filter_deleted(back, |k| instance_history_deleted(store, k));
+    cold.extend(kept);
     let mut notice = notice;
+    if unknown > 0 {
+        notice.complete = false;
+        notice.reason.get_or_insert_with(|| {
+            format!(
+                "{unknown} instance(s) could not be checked for deleted history; \
+                 they are hidden and the page and total may be off by that many"
+            )
+        });
+    }
     if ambiguous > 0 {
         notice.complete = false;
         notice.reason = Some(format!(
@@ -646,6 +653,25 @@ pub async fn instances_with_archive(
         page_size,
         archive: Some(notice),
     }
+}
+
+/// Drops rows whose history was deleted. A row whose tombstone lookup fails
+/// is hidden too, but counted, so the caller can mark the page incomplete
+/// rather than silently under-report (#1783).
+fn filter_deleted<T, E>(
+    rows: Vec<(ProcessInstanceRow, T)>,
+    mut deleted: impl FnMut(u64) -> Result<bool, E>,
+) -> (Vec<(ProcessInstanceRow, T)>, u64) {
+    let mut kept = Vec::with_capacity(rows.len());
+    let mut unknown = 0u64;
+    for (row, at) in rows {
+        match deleted(row.key) {
+            Ok(false) => kept.push((row, at)),
+            Ok(true) => {}
+            Err(_) => unknown = unknown.saturating_add(1),
+        }
+    }
+    (kept, unknown)
 }
 
 #[cfg(test)]
@@ -957,5 +983,21 @@ mod tests {
         assert_eq!((start, len), (999_999_990, 60));
         // No cold rows: exactly the plain hot page.
         assert_eq!(hot_window(500, 50, 0), (500, 50));
+    }
+
+    #[test]
+    fn filter_deleted_counts_failed_tombstone_lookups() {
+        let rows = vec![
+            (row(1, ProcessInstanceState::Completed, false), ()),
+            (row(2, ProcessInstanceState::Completed, false), ()),
+            (row(3, ProcessInstanceState::Completed, false), ()),
+        ];
+        let (kept, unknown) = filter_deleted(rows, |k| match k {
+            1 => Ok(false),
+            2 => Ok(true),
+            _ => Err("io"),
+        });
+        assert_eq!(kept.iter().map(|(r, _)| r.key).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(unknown, 1);
     }
 }
