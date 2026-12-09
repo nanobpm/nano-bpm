@@ -4327,7 +4327,7 @@ pub struct ServerImpl {
     /// remote mode. The runtime reconcile sweep retires keys the engine no
     /// longer holds but whose terminal was never exported (e.g. dropped by a
     /// newer Raft snapshot adopted at startup), decrementing `inflight` once.
-    remote_inflight_indexes: Arc<std::sync::Mutex<Vec<Arc<remote_sink::InflightIndex>>>>,
+    remote_inflight_indexes: Arc<std::sync::Mutex<Vec<RemoteInflight>>>,
     /// Lock-free gauge of create requests currently being *processed* by the
     /// engine (incremented when a create is submitted to the command thread,
     /// decremented the instant it is applied — typically tens of µs later). This
@@ -6882,6 +6882,9 @@ impl ReadExporterCfg {
     }
 }
 
+/// A remote sink's in-flight index with its exporter-queue byte gauge (#2634).
+type RemoteInflight = (Arc<remote_sink::InflightIndex>, Arc<AtomicU64>);
+
 fn build_server(
     mut journals: Vec<Journal>,
     store: Arc<ReadModel>,
@@ -7099,7 +7102,7 @@ fn build_server(
                 .remote_inflight_indexes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(index);
+                .push((index, queued.clone()));
         }
         // The boot-staged tail (#2634) is shipped by the exporter thread itself,
         // before its first live batch: log order is preserved, and a saturated
@@ -29070,39 +29073,47 @@ impl ServerImpl {
         }
         // #2634: snapshot the remote indexes' candidates BEFORE collecting the
         // live set, so a key created after this point is never retired.
-        let remote_indexes: Vec<Arc<remote_sink::InflightIndex>> = self
+        let remote_indexes: Vec<RemoteInflight> = self
             .remote_inflight_indexes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let remote_candidates: Vec<Vec<Key>> =
-            remote_indexes.iter().map(|i| i.candidates()).collect();
+            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
+        // Resident keys only matter to a remote index: skip collecting them
+        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
+        let want_resident = !remote_indexes.is_empty();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         // Every instance the engine still holds in any state (live plus
-        // resident terminal shells awaiting their exported terminal), so a
-        // retired key is forgotten only once its terminal can no longer come.
+        // resident terminal shells awaiting their exported terminal).
         let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for p in 0..num {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
             let (keys, held) = handle
-                .with(|journal| {
+                .with(move |journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
                     let mut r = std::collections::BTreeSet::new();
-                    journal.collect_resident_instance_keys(&mut r);
+                    if want_resident {
+                        journal.collect_resident_instance_keys(&mut r);
+                    }
                     (s, r)
                 })
                 .await;
             live.extend(keys);
             resident.extend(held);
         }
+        // Read each exporter queue AFTER `resident`: an empty queue then proves
+        // every terminal enqueued before (incl. ones whose shell a snapshot
+        // adoption evicted) has been applied to the index.
         let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
             0usize,
-            |acc, (index, candidates)| {
-                acc.saturating_add(index.retire_absent(candidates, &live, &resident))
+            |acc, ((index, queued), candidates)| {
+                let drained = queued.load(Ordering::Acquire) == 0;
+                acc.saturating_add(index.retire_absent(candidates, &live, &resident, drained))
             },
         );
         if remote_retired > 0 {

@@ -186,12 +186,12 @@ pub struct InflightIndex {
     /// Keys the reconcile sweep retired (#2634 review) whose terminal has not
     /// been exported yet. A later exported terminal for one still reports the
     /// key in `terminal_keys` (hot-state eviction, follower retirement) with a
-    /// zero gauge delta, then drops it. A key is kept for as long as the engine
-    /// still holds the instance in ANY state (a queued terminal keeps its shell
-    /// resident until this exporter reports it), and dropped by the sweep once
-    /// the engine holds it no more: then its terminal was either already
-    /// exported or never will be (dropped by snapshot adoption), so nothing
-    /// leaks and no queued terminal loses its report, however long it waits.
+    /// zero gauge delta, then drops it. A key is kept while the engine still
+    /// holds the instance in ANY state, or while the exporter queue has not
+    /// been observed drained since the engine stopped holding it (snapshot
+    /// adoption evicts terminal shells whose completions are still queued).
+    /// Only then is its terminal either already exported or never coming, so
+    /// nothing leaks and no queued terminal loses its report.
     retired: Mutex<BTreeSet<Key>>,
     /// `true` while an applied batch created keys whose `+1` the exporter has
     /// not yet added to the gauge (#2634 review). Read and written under the
@@ -317,21 +317,29 @@ impl InflightIndex {
     /// so nothing is counted twice.
     ///
     /// `resident` is every instance key the engine still holds in any state
-    /// (collected with `live`): previously retired keys absent from it are
-    /// dropped, since their terminal was exported already or never will be.
+    /// (collected with `live`). Residency alone is NOT a fence for a queued
+    /// terminal: snapshot adoption evicts terminal shells while their
+    /// completions may still sit in the exporter queue. So every retired key
+    /// is kept, and one absent from `resident` is dropped only when
+    /// `exporter_drained` holds: the exporter queue was observed empty AFTER
+    /// `resident` was collected, so every terminal enqueued before has been
+    /// applied (and reported), and a non-resident instance emits no more.
     pub fn retire_absent(
         &self,
         candidates: &[Key],
         live: &BTreeSet<Key>,
         resident: &BTreeSet<Key>,
+        exporter_drained: bool,
     ) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        retired.retain(|key| resident.contains(key));
+        if exporter_drained {
+            retired.retain(|key| resident.contains(key));
+        }
         let mut removed = 0usize;
         for key in candidates {
             if !live.contains(key) && active.remove(key) {
-                if resident.contains(key) {
+                if !exporter_drained || resident.contains(key) {
                     retired.insert(*key);
                 }
                 removed = removed.saturating_add(1);
@@ -1096,10 +1104,10 @@ mod tests {
         let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
         // Key 2's terminal is still queued, so its shell is resident.
         let resident: BTreeSet<Key> = [1, 2, 3, 4].into_iter().collect();
-        assert_eq!(index.retire_absent(&candidates, &live, &resident), 1);
+        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 1);
         assert_eq!(index.active_count(), 2);
         // Idempotent: a second sweep retires nothing more.
-        assert_eq!(index.retire_absent(&candidates, &live, &resident), 0);
+        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 0);
         // A late terminal for the retired key contributes zero to the gauge
         // but is still reported once, so eviction/retirement still happen.
         let late = completed(2);
@@ -1116,7 +1124,10 @@ mod tests {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         index.finish_boot();
         let live: BTreeSet<Key> = [1].into_iter().collect();
-        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 1);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            1
+        );
         assert_eq!(index.retired_count(), 0);
         let late = completed(2);
         let o = index.apply(&[&late]);
@@ -1133,11 +1144,11 @@ mod tests {
         let live = BTreeSet::new();
         let resident: BTreeSet<Key> = [2].into_iter().collect();
         assert_eq!(
-            index.retire_absent(&index.candidates(), &live, &resident),
+            index.retire_absent(&index.candidates(), &live, &resident, true),
             1
         );
         for _ in 0..5 {
-            index.retire_absent(&index.candidates(), &live, &resident);
+            index.retire_absent(&index.candidates(), &live, &resident, true);
         }
         assert_eq!(index.retired_count(), 1);
         let late = completed(2);
@@ -1147,9 +1158,34 @@ mod tests {
         let index = InflightIndex::seeded([3].into_iter().collect());
         index.finish_boot();
         let resident: BTreeSet<Key> = [3].into_iter().collect();
-        index.retire_absent(&index.candidates(), &live, &resident);
+        index.retire_absent(&index.candidates(), &live, &resident, true);
         assert_eq!(index.retired_count(), 1);
-        index.retire_absent(&index.candidates(), &live, &BTreeSet::new());
+        index.retire_absent(&index.candidates(), &live, &BTreeSet::new(), true);
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: snapshot adoption evicts a terminal shell while its
+    /// completion is still queued behind a blocked export. Until the exporter
+    /// queue is observed drained, the retired key is kept even though the
+    /// engine no longer holds it, so the late terminal is still reported.
+    #[test]
+    fn queued_terminal_survives_snapshot_eviction_until_exporter_drains() {
+        let index = InflightIndex::seeded([5, 6].into_iter().collect());
+        index.finish_boot();
+        let none = BTreeSet::new();
+        // Key 5 retired while its shell was already evicted, queue busy.
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &none, &none, false),
+            2
+        );
+        assert_eq!(index.retired_count(), 2);
+        // Further busy sweeps never drop them.
+        index.retire_absent(&index.candidates(), &none, &none, false);
+        assert_eq!(index.retired_count(), 2);
+        let late = completed(5);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![5]);
+        // Once drained, the non-resident remainder is forgotten.
+        index.retire_absent(&index.candidates(), &none, &none, true);
         assert_eq!(index.retired_count(), 0);
     }
 
@@ -1163,7 +1199,10 @@ mod tests {
         assert_eq!(index.apply(&[&c]).inflight_delta, 1);
         assert!(index.candidates().is_empty());
         let empty = BTreeSet::new();
-        assert_eq!(index.retire_absent(&index.candidates(), &empty, &empty), 0);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &empty, &empty, true),
+            0
+        );
         assert_eq!(index.active_count(), 1);
         index.outcome_published();
         assert_eq!(index.candidates(), vec![9]);
@@ -1193,7 +1232,7 @@ mod tests {
         let candidates = index.candidates();
         let resident: BTreeSet<Key> = [5].into_iter().collect();
         assert_eq!(
-            index.retire_absent(&candidates, &BTreeSet::new(), &resident),
+            index.retire_absent(&candidates, &BTreeSet::new(), &resident, true),
             1
         );
         let done = completed(5);
@@ -1209,12 +1248,18 @@ mod tests {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         let live: BTreeSet<Key> = [2].into_iter().collect();
         assert!(index.candidates().is_empty());
-        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 0);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            0
+        );
         let done = completed(1);
         assert_eq!(index.apply(&[&done]).inflight_delta, -1);
         index.finish_boot();
         assert_eq!(index.candidates(), vec![2]);
-        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 0);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            0
+        );
     }
 
     /// The remote sink finishes its index's boot when told the tail landed.
@@ -1237,7 +1282,7 @@ mod tests {
         let created_late = created(7);
         assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
         assert_eq!(
-            index.retire_absent(&candidates, &BTreeSet::new(), &BTreeSet::new()),
+            index.retire_absent(&candidates, &BTreeSet::new(), &BTreeSet::new(), true),
             0
         );
         assert_eq!(index.active_count(), 1);
