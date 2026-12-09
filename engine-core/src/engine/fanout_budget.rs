@@ -101,6 +101,76 @@ pub fn charge(remaining: usize, count: usize) -> Option<usize> {
     remaining.checked_sub(count)
 }
 
+/// How many sources one `TriggerTimers` tick shares its fan-out budget
+/// across (#2662): in-instance timers, start timers, buffered-message expiry
+/// and deferred-start expiry, in that order.
+pub const TICK_SOURCES: usize = 4;
+
+/// Splits one fan-out budget `cap` (zero treated as one) across the
+/// [`TICK_SOURCES`] sources of a tick, given how many items each has due
+/// (`demand`, each already capped by the collector). Deterministic
+/// water-filling (#2662):
+///
+/// - the grants sum to at most `cap` (the whole tick fans out at most `cap`),
+///   and never exceed a source's demand;
+/// - every unit of budget a source cannot use passes to the others, so the
+///   grants sum to `min(cap, total demand)`;
+/// - each source with demand gets an equal share first, so no source starves
+///   another when `cap >= TICK_SOURCES`. Below that, the indivisible
+///   remainder goes round-robin starting at source `rotate % TICK_SOURCES`;
+///   rotating with the tick's `now` lets every source progress over ticks.
+///
+/// Total: no panic, no overflow, no unchecked indexing. Each round either
+/// fully satisfies at least one source or exhausts the budget, so at most
+/// `TICK_SOURCES + 1` rounds run.
+pub fn share_tick_budget(
+    demand: [usize; TICK_SOURCES],
+    cap: usize,
+    rotate: usize,
+) -> [usize; TICK_SOURCES] {
+    let mut grant = [0usize; TICK_SOURCES];
+    let mut remaining = if cap == 0 { 1 } else { cap };
+    let mut round = 0;
+    while round <= TICK_SOURCES && remaining > 0 {
+        let mut active = 0usize;
+        let mut i = 0;
+        while i < TICK_SOURCES {
+            if grant[i] < demand[i] {
+                active += 1;
+            }
+            i += 1;
+        }
+        if active == 0 {
+            break;
+        }
+        let share = remaining / active;
+        if share == 0 {
+            // Fewer units than hungry sources: one each, round-robin from
+            // the rotation offset.
+            let mut step = 0;
+            while step < TICK_SOURCES && remaining > 0 {
+                let j = (rotate % TICK_SOURCES + step) % TICK_SOURCES;
+                if grant[j] < demand[j] {
+                    grant[j] += 1;
+                    remaining -= 1;
+                }
+                step += 1;
+            }
+            break;
+        }
+        let mut k = 0;
+        while k < TICK_SOURCES {
+            let want = demand[k].saturating_sub(grant[k]);
+            let give = if want < share { want } else { share };
+            grant[k] = grant[k].saturating_add(give);
+            remaining = remaining.saturating_sub(give);
+            k += 1;
+        }
+        round += 1;
+    }
+    grant
+}
+
 #[cfg(test)]
 mod tests;
 

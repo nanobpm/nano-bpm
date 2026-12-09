@@ -28,15 +28,9 @@ impl Engine {
     /// ascending key order (the pre-#2578 emission order), so a backlog
     /// larger than the cap drains over successive ticks without starvation
     /// and every replica picks the same subset.
-    pub(super) fn earliest_first_within_cap(&self, mut items: Vec<(u64, Key)>) -> Vec<Key> {
+    pub(super) fn earliest_first_within_cap(&self, items: Vec<(u64, Key)>) -> Vec<Key> {
         let take = fanout_budget::truncate(items.len(), self.fanout_cap);
-        if take < items.len() {
-            items.sort_unstable();
-            items.truncate(take);
-        }
-        let mut keys: Vec<Key> = items.into_iter().map(|(_, key)| key).collect();
-        keys.sort_unstable();
-        keys
+        earliest_first_within(items, take)
     }
 
     /// The prefix of a planned `ActivateJobsByKey` batch the engine applies
@@ -1039,4 +1033,18 @@ impl Engine {
             self.start_canceling_chains(log, instance_key, canceling_starts);
         }
     }
+}
+
+/// Selects at most `limit` of `items` (`(deadline, key)`), oldest deadline
+/// first with ties broken by key, and returns their keys in ascending key
+/// order. `limit` is used as given (zero selects nothing): callers pass a
+/// cap already normalised by [`fanout_budget`].
+pub(super) fn earliest_first_within(mut items: Vec<(u64, Key)>, limit: usize) -> Vec<Key> {
+    if limit < items.len() {
+        items.sort_unstable();
+        items.truncate(limit);
+    }
+    let mut keys: Vec<Key> = items.into_iter().map(|(_, key)| key).collect();
+    keys.sort_unstable();
+    keys
 }

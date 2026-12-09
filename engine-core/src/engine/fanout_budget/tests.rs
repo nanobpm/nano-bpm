@@ -1,4 +1,4 @@
-use super::{plan_chunk, truncate, Chunk};
+use super::{plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -90,4 +90,63 @@ fn capped_charge_decides_like_a_full_count() {
         }
     }
     assert_eq!(probe_limit(usize::MAX), usize::MAX);
+}
+
+/// #2662: exhaustive over demands 0..=6 per source, caps 0..=9 and every
+/// rotation: grants never exceed demand, sum to exactly
+/// `min(max(cap,1), total demand)` (one shared budget, none wasted), are
+/// max-min fair (no source is held below another's grant while it still has
+/// demand, beyond the one indivisible unit), and give every hungry source at
+/// least one unit when the budget covers them all.
+#[test]
+fn share_tick_budget_is_bounded_work_conserving_and_fair() {
+    let mut demand = [0usize; TICK_SOURCES];
+    loop {
+        for cap in 0..=9usize {
+            for rotate in 0..TICK_SOURCES {
+                let g = share_tick_budget(demand, cap, rotate);
+                let budget = cap.max(1);
+                let total: usize = demand.iter().sum();
+                assert_eq!(
+                    g.iter().sum::<usize>(),
+                    budget.min(total),
+                    "{demand:?} {cap}"
+                );
+                let hungry = demand.iter().filter(|d| **d > 0).count();
+                for i in 0..TICK_SOURCES {
+                    assert!(g[i] <= demand[i]);
+                    if g[i] < demand[i] {
+                        for j in 0..TICK_SOURCES {
+                            assert!(g[j] <= g[i] + 1, "{demand:?} {cap} {g:?}");
+                        }
+                    }
+                    if budget >= hungry && demand[i] > 0 {
+                        assert!(g[i] >= 1, "starved: {demand:?} {cap} {g:?}");
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < TICK_SOURCES && demand[i] == 6 {
+            demand[i] = 0;
+            i += 1;
+        }
+        if i == TICK_SOURCES {
+            break;
+        }
+        demand[i] += 1;
+    }
+}
+
+/// #2662: below `TICK_SOURCES` units, the rotation moves the indivisible
+/// units round the sources, so every source progresses over ticks.
+#[test]
+fn share_tick_budget_rotates_the_remainder() {
+    let demand = [5, 5, 5, 5];
+    for rotate in 0..TICK_SOURCES {
+        let g = share_tick_budget(demand, 1, rotate);
+        let mut want = [0; TICK_SOURCES];
+        want[rotate] = 1;
+        assert_eq!(g, want);
+    }
 }

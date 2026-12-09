@@ -1748,3 +1748,73 @@ fn descendant_teardown_iter_matches_discard_events() {
         );
     }
 }
+
+/// #2662: one `TriggerTimers` shares ONE fan-out budget across in-instance
+/// timers, start timers and message expiry. Before, each source got a full
+/// cap, so a mixed backlog fanned out up to several times the cap in one
+/// tick. Every source with due work still progresses in every tick.
+#[test]
+fn mixed_timer_backlog_shares_one_budget_per_tick() {
+    const MIXED_CAP: usize = 6;
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(MIXED_CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    for i in 0..4 {
+        engine
+            .apply_command(Command::DeployProcess(
+                ProcessBuilder::new(format!("delayed-{i}"))
+                    .timer_start_event_once("start", 10_000)
+                    .end_event("end")
+                    .connect("start", "end")
+                    .build()
+                    .unwrap(),
+            ))
+            .unwrap();
+    }
+    for _ in 0..8 {
+        engine
+            .apply_command(Command::create_instance("ship"))
+            .unwrap();
+    }
+    for i in 0..8 {
+        engine
+            .apply_command(Command::CorrelateMessage {
+                message_name: "nobody-listens".into(),
+                correlation_key: format!("k{i}"),
+                variables: BTreeMap::new(),
+                business_id: None,
+                message_key: None,
+                time_to_live: Some(1_000),
+                message_id: None,
+                deadline: None,
+            })
+            .unwrap();
+    }
+    let now = engine.now + 120_000;
+    let (mut timers, mut starts, mut expired) = (0, 0, 0);
+    let mut first = true;
+    loop {
+        let events = engine
+            .apply_command(Command::TriggerTimers { now })
+            .unwrap();
+        let t = count(&events, |e| matches!(e, Event::TimerTriggered { .. }));
+        let s = count(&events, |e| {
+            matches!(e, Event::ProcessStartTimerFired { .. })
+        });
+        let m = count(&events, |e| matches!(e, Event::MessageExpired { .. }));
+        if t + s + m == 0 {
+            break;
+        }
+        assert!(t + s + m <= MIXED_CAP, "one budget per tick: {t}+{s}+{m}");
+        if first {
+            assert_eq!((t, s, m), (2, 2, 2), "no source starves another");
+            first = false;
+        }
+        timers += t;
+        starts += s;
+        expired += m;
+    }
+    assert_eq!((timers, starts, expired), (8, 4, 8), "everything drains");
+}
