@@ -1427,6 +1427,19 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // behaviour) is rejected and leaves it SUSPENDED; the capability-gated
     // `terminate_suspended` cancel (every member advertises
     // `cancel-suspended-instance-v1`) terminates it.
+    // #2701: identity as replicated state — the first-start initialization
+    // (default roles and grants), then an entity and a rejected duplicate.
+    g.push(Command::Identity {
+        command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default()),
+    });
+    let alice = || nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+        username: "alice".into(),
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        password_hash: "$argon2id$det".into(),
+    };
+    g.push(Command::Identity { command: alice() });
+    g.push(Command::Identity { command: alice() });
     g.scenario("suspend-then-cancel");
     let sc = g.push(create(
         "messaging",

@@ -87,6 +87,7 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
+        Event::IdentityChanged { record } => state.identity.apply(record),
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}

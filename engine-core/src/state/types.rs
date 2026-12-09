@@ -3307,6 +3307,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
+    /// mapping rules, authorizations and memberships. Replicated engine
+    /// state, folded only from [`crate::Event::IdentityChanged`].
+    /// `serde(default)`: snapshots written before #2701 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::identity::IdentityState::is_unused"
+        )
+    )]
+    pub identity: crate::identity::IdentityState,
     /// User tasks created for `userTask` elements, keyed by user-task key. A
     /// completed task is retained (transitioned to [`UserTaskState::Completed`])
     /// as an audit trail.

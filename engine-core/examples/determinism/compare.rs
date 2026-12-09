@@ -262,6 +262,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("settled_jobs", FieldRule::EntityMap),
     ("routed_deliveries", FieldRule::Exact),
     ("cluster_variables", FieldRule::Exact),
+    ("identity", FieldRule::Exact),
     ("user_tasks", FieldRule::EntityMap),
     ("incidents", FieldRule::EntityMap),
     ("timers", FieldRule::EntityMap),
@@ -1427,6 +1428,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/timers_catch.rs"),
     include_str!("../../src/cluster_vars.rs"),
+    include_str!("../../src/identity/mod.rs"),
+    include_str!("../../src/identity/permissions.rs"),
     include_str!("../../src/engine/call_activity.rs"),
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),

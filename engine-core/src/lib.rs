@@ -74,6 +74,7 @@ mod cluster_vars;
 mod command;
 mod engine;
 mod event;
+pub mod identity;
 mod json;
 mod model;
 mod problem;

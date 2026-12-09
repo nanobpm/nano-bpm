@@ -1,0 +1,410 @@
+//! Camunda's resource-type × permission table
+//! (`security/security-protocol/.../AuthorizationResourceType.java`) and the
+//! default roles' grants (`PlatformDefaultEntities.java`).
+//!
+//! This is the single source of the table in Nano: every validation (and,
+//! later, every check) reads [`AuthorizationResourceType::supported`].
+
+/// A permission (Camunda `PermissionType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum PermissionType {
+    Access,
+    Create,
+    CreateBatchOperationCancelProcessInstance,
+    CreateBatchOperationDeleteProcessInstance,
+    CreateBatchOperationMigrateProcessInstance,
+    CreateBatchOperationModifyProcessInstance,
+    CreateBatchOperationResolveIncident,
+    CreateBatchOperationDeleteDecisionInstance,
+    CreateBatchOperationDeleteDecisionDefinition,
+    CreateBatchOperationDeleteProcessDefinition,
+    CreateProcessInstance,
+    CreateDecisionInstance,
+    Read,
+    ReadProcessInstance,
+    ReadUserTask,
+    ReadDecisionInstance,
+    ReadProcessDefinition,
+    ReadDecisionDefinition,
+    ReadUsageMetric,
+    ReadJobMetric,
+    Update,
+    UpdateProcessInstance,
+    UpdateUserTask,
+    Claim,
+    Complete,
+    ClaimUserTask,
+    CompleteUserTask,
+    CancelProcessInstance,
+    ModifyProcessInstance,
+    Delete,
+    DeleteProcess,
+    DeleteDrd,
+    DeleteForm,
+    DeleteResource,
+    DeleteProcessInstance,
+    DeleteDecisionInstance,
+    Evaluate,
+}
+
+impl PermissionType {
+    /// Every permission, in declaration order.
+    pub const ALL: [PermissionType; 37] = {
+        use PermissionType as P;
+        [
+            P::Access,
+            P::Create,
+            P::CreateBatchOperationCancelProcessInstance,
+            P::CreateBatchOperationDeleteProcessInstance,
+            P::CreateBatchOperationMigrateProcessInstance,
+            P::CreateBatchOperationModifyProcessInstance,
+            P::CreateBatchOperationResolveIncident,
+            P::CreateBatchOperationDeleteDecisionInstance,
+            P::CreateBatchOperationDeleteDecisionDefinition,
+            P::CreateBatchOperationDeleteProcessDefinition,
+            P::CreateProcessInstance,
+            P::CreateDecisionInstance,
+            P::Read,
+            P::ReadProcessInstance,
+            P::ReadUserTask,
+            P::ReadDecisionInstance,
+            P::ReadProcessDefinition,
+            P::ReadDecisionDefinition,
+            P::ReadUsageMetric,
+            P::ReadJobMetric,
+            P::Update,
+            P::UpdateProcessInstance,
+            P::UpdateUserTask,
+            P::Claim,
+            P::Complete,
+            P::ClaimUserTask,
+            P::CompleteUserTask,
+            P::CancelProcessInstance,
+            P::ModifyProcessInstance,
+            P::Delete,
+            P::DeleteProcess,
+            P::DeleteDrd,
+            P::DeleteForm,
+            P::DeleteResource,
+            P::DeleteProcessInstance,
+            P::DeleteDecisionInstance,
+            P::Evaluate,
+        ]
+    };
+
+    /// Camunda's wire spelling.
+    pub fn as_str(self) -> &'static str {
+        use PermissionType as P;
+        match self {
+            P::Access => "ACCESS",
+            P::Create => "CREATE",
+            P::CreateBatchOperationCancelProcessInstance => {
+                "CREATE_BATCH_OPERATION_CANCEL_PROCESS_INSTANCE"
+            }
+            P::CreateBatchOperationDeleteProcessInstance => {
+                "CREATE_BATCH_OPERATION_DELETE_PROCESS_INSTANCE"
+            }
+            P::CreateBatchOperationMigrateProcessInstance => {
+                "CREATE_BATCH_OPERATION_MIGRATE_PROCESS_INSTANCE"
+            }
+            P::CreateBatchOperationModifyProcessInstance => {
+                "CREATE_BATCH_OPERATION_MODIFY_PROCESS_INSTANCE"
+            }
+            P::CreateBatchOperationResolveIncident => "CREATE_BATCH_OPERATION_RESOLVE_INCIDENT",
+            P::CreateBatchOperationDeleteDecisionInstance => {
+                "CREATE_BATCH_OPERATION_DELETE_DECISION_INSTANCE"
+            }
+            P::CreateBatchOperationDeleteDecisionDefinition => {
+                "CREATE_BATCH_OPERATION_DELETE_DECISION_DEFINITION"
+            }
+            P::CreateBatchOperationDeleteProcessDefinition => {
+                "CREATE_BATCH_OPERATION_DELETE_PROCESS_DEFINITION"
+            }
+            P::CreateProcessInstance => "CREATE_PROCESS_INSTANCE",
+            P::CreateDecisionInstance => "CREATE_DECISION_INSTANCE",
+            P::Read => "READ",
+            P::ReadProcessInstance => "READ_PROCESS_INSTANCE",
+            P::ReadUserTask => "READ_USER_TASK",
+            P::ReadDecisionInstance => "READ_DECISION_INSTANCE",
+            P::ReadProcessDefinition => "READ_PROCESS_DEFINITION",
+            P::ReadDecisionDefinition => "READ_DECISION_DEFINITION",
+            P::ReadUsageMetric => "READ_USAGE_METRIC",
+            P::ReadJobMetric => "READ_JOB_METRIC",
+            P::Update => "UPDATE",
+            P::UpdateProcessInstance => "UPDATE_PROCESS_INSTANCE",
+            P::UpdateUserTask => "UPDATE_USER_TASK",
+            P::Claim => "CLAIM",
+            P::Complete => "COMPLETE",
+            P::ClaimUserTask => "CLAIM_USER_TASK",
+            P::CompleteUserTask => "COMPLETE_USER_TASK",
+            P::CancelProcessInstance => "CANCEL_PROCESS_INSTANCE",
+            P::ModifyProcessInstance => "MODIFY_PROCESS_INSTANCE",
+            P::Delete => "DELETE",
+            P::DeleteProcess => "DELETE_PROCESS",
+            P::DeleteDrd => "DELETE_DRD",
+            P::DeleteForm => "DELETE_FORM",
+            P::DeleteResource => "DELETE_RESOURCE",
+            P::DeleteProcessInstance => "DELETE_PROCESS_INSTANCE",
+            P::DeleteDecisionInstance => "DELETE_DECISION_INSTANCE",
+            P::Evaluate => "EVALUATE",
+        }
+    }
+
+    /// Parses Camunda's wire spelling.
+    pub fn parse(s: &str) -> Option<PermissionType> {
+        PermissionType::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// Whether this permission only reads.
+    pub fn is_read(self) -> bool {
+        self.as_str().starts_with("READ")
+    }
+}
+
+/// A resource type (Camunda `AuthorizationResourceType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum AuthorizationResourceType {
+    AuditLog,
+    Authorization,
+    Batch,
+    ClusterVariable,
+    Component,
+    DecisionDefinition,
+    DecisionRequirementsDefinition,
+    Document,
+    Expression,
+    Group,
+    MappingRule,
+    Message,
+    ProcessDefinition,
+    Resource,
+    Role,
+    System,
+    Tenant,
+    User,
+    UserTask,
+}
+
+impl AuthorizationResourceType {
+    /// Every resource type, in declaration order.
+    pub const ALL: [AuthorizationResourceType; 19] = {
+        use AuthorizationResourceType as R;
+        [
+            R::AuditLog,
+            R::Authorization,
+            R::Batch,
+            R::ClusterVariable,
+            R::Component,
+            R::DecisionDefinition,
+            R::DecisionRequirementsDefinition,
+            R::Document,
+            R::Expression,
+            R::Group,
+            R::MappingRule,
+            R::Message,
+            R::ProcessDefinition,
+            R::Resource,
+            R::Role,
+            R::System,
+            R::Tenant,
+            R::User,
+            R::UserTask,
+        ]
+    };
+
+    /// Camunda's wire spelling.
+    pub fn as_str(self) -> &'static str {
+        use AuthorizationResourceType as R;
+        match self {
+            R::AuditLog => "AUDIT_LOG",
+            R::Authorization => "AUTHORIZATION",
+            R::Batch => "BATCH",
+            R::ClusterVariable => "CLUSTER_VARIABLE",
+            R::Component => "COMPONENT",
+            R::DecisionDefinition => "DECISION_DEFINITION",
+            R::DecisionRequirementsDefinition => "DECISION_REQUIREMENTS_DEFINITION",
+            R::Document => "DOCUMENT",
+            R::Expression => "EXPRESSION",
+            R::Group => "GROUP",
+            R::MappingRule => "MAPPING_RULE",
+            R::Message => "MESSAGE",
+            R::ProcessDefinition => "PROCESS_DEFINITION",
+            R::Resource => "RESOURCE",
+            R::Role => "ROLE",
+            R::System => "SYSTEM",
+            R::Tenant => "TENANT",
+            R::User => "USER",
+            R::UserTask => "USER_TASK",
+        }
+    }
+
+    /// Parses Camunda's wire spelling.
+    pub fn parse(s: &str) -> Option<AuthorizationResourceType> {
+        AuthorizationResourceType::ALL
+            .into_iter()
+            .find(|r| r.as_str() == s)
+    }
+
+    /// The permissions Camunda supports on this resource type.
+    pub fn supported(self) -> &'static [PermissionType] {
+        use AuthorizationResourceType as R;
+        use PermissionType as P;
+        const CRUD: &[PermissionType] = &[P::Create, P::Read, P::Update, P::Delete];
+        match self {
+            R::AuditLog => &[P::Read],
+            R::Authorization
+            | R::ClusterVariable
+            | R::Group
+            | R::MappingRule
+            | R::Role
+            | R::Tenant
+            | R::User => CRUD,
+            R::Batch => &[
+                P::Create,
+                P::CreateBatchOperationCancelProcessInstance,
+                P::CreateBatchOperationDeleteProcessInstance,
+                P::CreateBatchOperationMigrateProcessInstance,
+                P::CreateBatchOperationModifyProcessInstance,
+                P::CreateBatchOperationResolveIncident,
+                P::CreateBatchOperationDeleteDecisionInstance,
+                P::CreateBatchOperationDeleteDecisionDefinition,
+                P::CreateBatchOperationDeleteProcessDefinition,
+                P::Read,
+                P::Update,
+            ],
+            R::Component => &[P::Access],
+            R::DecisionDefinition => &[
+                P::CreateDecisionInstance,
+                P::ReadDecisionDefinition,
+                P::ReadDecisionInstance,
+                P::DeleteDecisionInstance,
+            ],
+            R::DecisionRequirementsDefinition => &[P::Read],
+            R::Document => &[P::Create, P::Read, P::Delete],
+            R::Expression => &[P::Evaluate],
+            R::Message => &[P::Create, P::Read],
+            R::ProcessDefinition => &[
+                P::CreateProcessInstance,
+                P::ReadProcessDefinition,
+                P::ReadProcessInstance,
+                P::ReadUserTask,
+                P::UpdateProcessInstance,
+                P::UpdateUserTask,
+                P::ClaimUserTask,
+                P::CompleteUserTask,
+                P::CancelProcessInstance,
+                P::ModifyProcessInstance,
+                P::DeleteProcessInstance,
+            ],
+            R::Resource => &[
+                P::Create,
+                P::Read,
+                P::DeleteDrd,
+                P::DeleteForm,
+                P::DeleteProcess,
+                P::DeleteResource,
+            ],
+            R::System => &[P::Read, P::ReadUsageMetric, P::ReadJobMetric, P::Update],
+            R::UserTask => &[P::Read, P::Update, P::Claim, P::Complete],
+        }
+    }
+
+    /// Whether `permission` is supported on this resource type.
+    pub fn supports(self, permission: PermissionType) -> bool {
+        self.supported().contains(&permission)
+    }
+
+    /// The supported read permissions.
+    fn read_permissions(self) -> Vec<PermissionType> {
+        self.supported()
+            .iter()
+            .copied()
+            .filter(|p| p.is_read())
+            .collect()
+    }
+}
+
+/// One default role: id, display name, and its grants on `*`.
+pub(super) type DefaultRole = (
+    &'static str,
+    &'static str,
+    Vec<(AuthorizationResourceType, Vec<PermissionType>)>,
+);
+
+/// Camunda's default roles (`PlatformDefaultEntities`), in a fixed order.
+pub(super) fn default_roles() -> Vec<DefaultRole> {
+    use AuthorizationResourceType as R;
+    use PermissionType as P;
+    let admin = AuthorizationResourceType::ALL
+        .into_iter()
+        .map(|r| (r, r.supported().to_vec()))
+        .collect();
+    let readonly = AuthorizationResourceType::ALL
+        .into_iter()
+        .map(|r| (r, r.read_permissions()))
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+    vec![
+        (super::ADMIN_ROLE_ID, "Admin", admin),
+        (super::READONLY_ADMIN_ROLE_ID, "Readonly Admin", readonly),
+        (
+            super::CONNECTORS_ROLE_ID,
+            "Connectors",
+            vec![
+                (
+                    R::ProcessDefinition,
+                    vec![P::ReadProcessDefinition, P::UpdateProcessInstance],
+                ),
+                (R::Message, vec![P::Create]),
+                (R::Document, vec![P::Create, P::Read]),
+            ],
+        ),
+        (
+            super::APP_INTEGRATIONS_ROLE_ID,
+            "App Integrations",
+            vec![
+                (
+                    R::ProcessDefinition,
+                    vec![
+                        P::CreateProcessInstance,
+                        P::ReadProcessDefinition,
+                        P::ReadProcessInstance,
+                        P::ReadUserTask,
+                        P::UpdateUserTask,
+                    ],
+                ),
+                (R::Message, vec![P::Create]),
+                (R::Document, vec![P::Create, P::Read, P::Delete]),
+            ],
+        ),
+        (
+            super::RPA_ROLE_ID,
+            "RPA",
+            vec![
+                (R::Resource, vec![P::Read]),
+                (R::ProcessDefinition, vec![P::UpdateProcessInstance]),
+            ],
+        ),
+        (
+            super::TASK_WORKER_ROLE_ID,
+            "Task Worker",
+            vec![
+                (
+                    R::ProcessDefinition,
+                    vec![
+                        P::ReadProcessDefinition,
+                        P::ReadUserTask,
+                        P::UpdateUserTask,
+                        P::ClaimUserTask,
+                        P::CompleteUserTask,
+                    ],
+                ),
+                (R::UserTask, vec![P::Read, P::Update, P::Claim, P::Complete]),
+            ],
+        ),
+    ]
+}

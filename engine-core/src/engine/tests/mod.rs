@@ -30,6 +30,7 @@ mod expression_failures;
 mod fanout;
 mod feel_fallbacks;
 mod gateway_subscriptions;
+mod identity;
 mod incidents;
 mod install_deployment_command;
 mod intermediate_catch_classification;

@@ -567,6 +567,15 @@ pub enum Event {
         tombstone: bool,
     },
 
+    /// An identity state change (ADR 0071, #2701), written on partition 0
+    /// by [`crate::Command::Identity`] and installed on every other partition
+    /// through [`crate::Command::InstallDeployment`]. Keyed by the entity key
+    /// it carries (0 for memberships and the initialization marker), so it
+    /// belongs to partition 0. Additive, replay-safe new variant.
+    IdentityChanged {
+        record: crate::identity::IdentityRecord,
+    },
+
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
     /// — or, for a distributed fan-out copy, upserted (an existing variable keeps
     /// its id). `tenant_id` `None` is the global scope. Partition-agnostic
@@ -2953,7 +2962,22 @@ impl Event {
             Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
             Event::FormDeployed { schema, .. } => schema.len() as u64,
             Event::GenericResourceDeployed { content, .. } => content.len() as u64,
+            Event::IdentityChanged { record } => record.approx_bytes(),
             _ => 64,
+        }
+    }
+
+    /// This event as it may leave the replicated log (exporters, the read
+    /// model, debug and audit surfaces): secrets removed. Today that is an
+    /// identity user record's password hash (#2701), which the log keeps so
+    /// every partition can authenticate against it but which no export ever
+    /// carries. Every other event is returned unchanged.
+    pub fn redacted_for_export(&self) -> std::borrow::Cow<'_, Event> {
+        match self {
+            Event::IdentityChanged { record } => std::borrow::Cow::Owned(Event::IdentityChanged {
+                record: record.redacted(),
+            }),
+            _ => std::borrow::Cow::Borrowed(self),
         }
     }
 
@@ -3144,6 +3168,7 @@ impl Event {
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
+            | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::DeploymentInstallStaged { .. }
@@ -3328,6 +3353,7 @@ impl Event {
                 | Event::GenericResourceDeployed { .. }
                 | Event::ProcessDefinitionSuspensionChanged { .. }
                 | Event::ResourceDeleted { .. }
+                | Event::IdentityChanged { .. }
         )
     }
 
@@ -3494,6 +3520,7 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            Event::IdentityChanged { record } => m = m.max(record.key()),
             // Staged install records (#2387) carry the keys of the records
             // they stage, exactly as the published records will.
             Event::DeploymentInstallStaged { records, .. } => {

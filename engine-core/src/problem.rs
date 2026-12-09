@@ -98,6 +98,12 @@ impl EngineError {
         use EngineError as E;
         use ProblemKind as K;
         match self {
+            // An identity rejection carries Camunda's class (#2701).
+            E::IdentityRejected { kind, .. } => match kind {
+                crate::identity::RejectionKind::InvalidArgument => ProblemKind::InvalidArgument,
+                crate::identity::RejectionKind::NotFound => ProblemKind::NotFound,
+                crate::identity::RejectionKind::AlreadyExists => ProblemKind::AlreadyExists,
+            },
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition
             // yet (#1954): retryable, but deterministic (not environmental).

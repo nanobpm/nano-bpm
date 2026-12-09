@@ -417,6 +417,33 @@ impl Engine {
                 );
             }
 
+            Command::Identity { command } => {
+                // Keys are minted from a local counter and committed only on
+                // acceptance, so a rejected command leaves the key space
+                // exactly as replay (which folds events, never rejections)
+                // rebuilds it.
+                let partition = self.partition_id;
+                let mut next = self.next_local;
+                let decided = self.state.identity.decide(&command, &mut || {
+                    next = next.saturating_add(1);
+                    crate::state::compose_key(partition, next)
+                });
+                match decided {
+                    Ok(records) => {
+                        self.next_local = next;
+                        for record in records {
+                            self.emit(&mut log, Event::IdentityChanged { record });
+                        }
+                    }
+                    Err(r) => {
+                        return Err(EngineError::IdentityRejected {
+                            kind: r.kind,
+                            message: r.message,
+                        })
+                    }
+                }
+            }
+
             Command::CreateClusterVariable {
                 tenant_id,
                 name,
