@@ -798,10 +798,20 @@ export function planUpsert(issues, t, run) {
   let existing = named.find((i) => trackedFile(i) === file);
   if (!existing && named.length === 1 && (file === null || trackedFile(named[0]) === null)) existing = named[0];
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
-  const body = String(existing.body ?? "");
-  if (body.includes(run.url)) return { action: "noop", number: existing.number, reason: "run already listed" };
+  // A filed failure adopting a file-less issue records its file, so a
+  // same-named test in another file no longer matches that issue — even when
+  // the run is already listed (it gets its own issue instead of a noop).
+  let body = String(existing.body ?? "");
+  const adopt = file !== null && trackedFile(existing) === null;
+  if (adopt) {
+    const fileLine = `Test file: \`${file}\``;
+    const at = body.indexOf("## Failing runs");
+    body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
+  }
+  const listed = body.includes(run.url);
+  if (listed && !adopt) return { action: "noop", number: existing.number, reason: "run already listed" };
   const line = runLine(run);
-  const next = body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
+  const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
   return { action: "update", number: existing.number, body: next, reopen: String(existing.state).toUpperCase() === "CLOSED" };
 }
 

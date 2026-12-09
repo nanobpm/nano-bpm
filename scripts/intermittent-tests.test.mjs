@@ -35,6 +35,7 @@ import {
   parseNextestLog,
   parseNodeTapLog,
   planUpsert,
+  trackedFile,
   trackedName,
   gateOutcome,
   gatePrNumbers,
@@ -1171,4 +1172,23 @@ test("run collection keeps file-distinct failures and richer log aliases", () =>
   const got = collectFailures(junit, logged);
   assert.equal(got.length, 3, "no alias is dropped by name");
   assert.equal(collectFailures(junit, [...logged, ...logged]).length, 3, "exact duplicates collapse");
+});
+
+test("upsert: a filed failure adopting a file-less issue records its file, so a same-named test elsewhere gets its own issue", () => {
+  const leaf = { name: "leaf", framework: "node" };
+  const issues = [{ number: 11, state: "OPEN", body: issueBody(leaf, [run(1)]) }];
+  const a = planUpsert(issues, { ...leaf, file: "a/one.test.mjs" }, run(2));
+  assert.equal(a.action, "update");
+  assert.equal(trackedFile({ body: a.body }), "a/one.test.mjs");
+  issues[0].body = a.body;
+  // Same run, other file: no longer the adopted issue.
+  assert.equal(planUpsert(issues, { ...leaf, file: "b/two.test.mjs" }, run(2)).action, "create");
+  // Run already listed: still adopts the file (no noop), without re-listing the run.
+  const issues2 = [{ number: 12, state: "OPEN", body: issueBody(leaf, [run(3)]) }];
+  const c = planUpsert(issues2, { ...leaf, file: "a/one.test.mjs" }, run(3));
+  assert.equal(c.action, "update");
+  assert.equal(trackedFile({ body: c.body }), "a/one.test.mjs");
+  assert.equal(c.body.split(run(3).url).length, 2);
+  issues2[0].body = c.body;
+  assert.equal(planUpsert(issues2, { ...leaf, file: "a/one.test.mjs" }, run(3)).action, "noop");
 });
