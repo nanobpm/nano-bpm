@@ -3879,7 +3879,8 @@ pub fn catch_up_shard_legacy(
     shard: &crate::readstore::ReadStore,
     events: &[Event],
     state: &nanobpmn_engine_core::State,
-) -> rusqlite::Result<bool> {
+    route: TailRoute,
+) -> rusqlite::Result<LegacyCatchUp> {
     let mut pos = shard.exported_position();
     if pos > events.len() {
         shard.reset()?;
@@ -3895,13 +3896,57 @@ pub fn catch_up_shard_legacy(
              after the read-model schema upgrade (legacy journal)"
         );
     }
+    let mut redeliver = Vec::new();
     if pos < events.len() {
         let refs: Vec<&Event> = events[pos..].iter().collect();
-        shard.export(&refs)?;
+        redeliver = route_tail(shard, &refs, route)?;
     }
     // #2278: only once the tail `state` reflects has replayed.
     shard.reconcile_engine_deletions(state)?;
-    Ok(backfilled)
+    Ok(LegacyCatchUp {
+        backfilled,
+        redeliver,
+    })
+}
+
+/// Where boot catch-up sends the unexported journal tail (#2634).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailRoute {
+    /// Project the tail into the local shard (`sqlite` / `tee` exporter modes,
+    /// where the local shard is the authoritative projection).
+    Local,
+    /// Hand the tail back to the caller to re-ship through the configured
+    /// projection sink (`remote` exporter mode): the local shard is only the
+    /// compaction watermark, the tail above it was never acknowledged by the
+    /// remote target, so it must be redelivered (at-least-once), not projected
+    /// locally. The watermark then advances only on the remote ack.
+    Redeliver,
+}
+
+/// Result of [`catch_up_shard_legacy`].
+#[derive(Debug, Default)]
+pub struct LegacyCatchUp {
+    /// Whether a pending-projection backfill ran.
+    pub backfilled: bool,
+    /// The tail to re-ship through the projection sink ([`TailRoute::Redeliver`]
+    /// only; always empty for [`TailRoute::Local`]).
+    pub redeliver: Vec<Event>,
+}
+
+/// The single canonical routing of a `Resume` tail: project locally, or return
+/// an owned copy for redelivery through the sink.
+fn route_tail(
+    shard: &crate::readstore::ReadStore,
+    tail: &[&Event],
+    route: TailRoute,
+) -> rusqlite::Result<Vec<Event>> {
+    match route {
+        TailRoute::Local => {
+            shard.export(tail)?;
+            Ok(Vec::new())
+        }
+        TailRoute::Redeliver => Ok(tail.iter().map(|e| (*e).clone()).collect()),
+    }
 }
 
 /// Catches one read-model shard up from a segmented recovery, using the single
@@ -3927,7 +3972,9 @@ pub fn catch_up_shard(
     floor: u64,
     surviving: &[&Event],
     reseed_state: Option<&nanobpmn_engine_core::State>,
-) -> rusqlite::Result<()> {
+    route: TailRoute,
+) -> rusqlite::Result<Vec<Event>> {
+    let mut redeliver = Vec::new();
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
         CatchUpPlan::Resume { skip } => {
@@ -3949,7 +3996,7 @@ pub fn catch_up_shard(
                 );
             }
             if skip < surviving.len() {
-                shard.export(&surviving[skip..])?;
+                redeliver = route_tail(shard, &surviving[skip..], route)?;
             }
             // #2278: reconcile the engine's deletions only after the tail the
             // snapshot reflects has replayed (an earlier removal could drop a
@@ -4030,7 +4077,7 @@ pub fn catch_up_shard(
             }
         }
     }
-    Ok(())
+    Ok(redeliver)
 }
 
 /// The recovery broadcast set (#1500): every [`Event::is_recovery_broadcast`]
@@ -6800,7 +6847,13 @@ mod tests {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = catch_up_shard(&store, recovery.first_index, &surviving, None);
+            let _ = catch_up_shard(
+                &store,
+                recovery.first_index,
+                &surviving,
+                None,
+                TailRoute::Local,
+            );
         }));
         std::panic::set_hook(prev);
         assert!(
@@ -6817,7 +6870,13 @@ mod tests {
         // Safe from cross-test env races: this is the only test touching this var.
         unsafe { std::env::set_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1") };
         let rebuilt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = catch_up_shard(&store, recovery.first_index, &surviving, None);
+            let _ = catch_up_shard(
+                &store,
+                recovery.first_index,
+                &surviving,
+                None,
+                TailRoute::Local,
+            );
         }));
         unsafe { std::env::remove_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD") };
         assert!(rebuilt.is_ok(), "the escape hatch must rebuild, not abort");
@@ -6905,6 +6964,7 @@ mod tests {
             recovery.first_index,
             &surviving,
             Some(engine.engine_state()),
+            TailRoute::Local,
         )
         .expect("reprojection catch-up succeeds");
 
@@ -7014,7 +7074,14 @@ mod tests {
         let store = ReadStore::open(Some(&store_path)).expect("migrated store");
         assert!(store.definition_versions_backfill_pending().expect("flag"));
         let refs: Vec<&Event> = events.iter().collect();
-        catch_up_shard(&store, 0, &refs, Some(engine.engine_state())).expect("catch up");
+        catch_up_shard(
+            &store,
+            0,
+            &refs,
+            Some(engine.engine_state()),
+            TailRoute::Local,
+        )
+        .expect("catch up");
         assert!(!store.definition_versions_backfill_pending().expect("flag"));
         assert_eq!(store.exported_position(), events.len());
         assert_eq!(
@@ -7099,6 +7166,7 @@ mod tests {
             recovery.first_index,
             &surviving,
             Some(engine.engine_state()),
+            TailRoute::Local,
         )
         .expect("catch-up succeeds");
         assert_eq!(
@@ -7124,7 +7192,7 @@ mod tests {
         store.establish_correlation_gc_floor().expect("floor");
         store.advance_exported(500).expect("advance");
         // Ahead of the (empty) surviving tail above floor 100, no snapshot.
-        catch_up_shard(&store, 100, &[], None).expect("rebuild");
+        catch_up_shard(&store, 100, &[], None, TailRoute::Local).expect("rebuild");
         assert!(
             !store.correlation_gc_enabled().expect("read gc state"),
             "an incomplete rebuild must disable the correlation GC"
@@ -7135,7 +7203,7 @@ mod tests {
         let full = ReadStore::open(Some(&dir0.join("read-model.sqlite"))).expect("open");
         full.establish_correlation_gc_floor().expect("floor");
         full.advance_exported(5).expect("advance");
-        catch_up_shard(&full, 0, &[], None).expect("rebuild");
+        catch_up_shard(&full, 0, &[], None, TailRoute::Local).expect("rebuild");
         assert!(full.correlation_gc_enabled().expect("read gc state"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -7191,8 +7259,14 @@ mod tests {
         assert!(engine.engine_state().instances.is_empty());
 
         // Drive the public reprojection entrypoint with a non-zero floor.
-        catch_up_shard(&store, 100, &[], Some(engine.engine_state()))
-            .expect("reprojection catch-up succeeds");
+        catch_up_shard(
+            &store,
+            100,
+            &[],
+            Some(engine.engine_state()),
+            TailRoute::Local,
+        )
+        .expect("reprojection catch-up succeeds");
 
         assert_eq!(
             store.process_instance(999).map(|r| r.state),
@@ -7245,8 +7319,14 @@ mod tests {
         let (engine, _recovery) =
             crate::journal::Journal::open_segmented(&empty_dir).expect("open empty engine");
         let deleted = Event::ProcessInstanceHistoryDeleted { instance_key: 999 };
-        catch_up_shard(&store, 100, &[&deleted], Some(engine.engine_state()))
-            .expect("reprojection catch-up succeeds");
+        catch_up_shard(
+            &store,
+            100,
+            &[&deleted],
+            Some(engine.engine_state()),
+            TailRoute::Local,
+        )
+        .expect("reprojection catch-up succeeds");
 
         assert!(
             store.process_instance(999).is_none(),
@@ -10060,7 +10140,9 @@ mod tests {
             },
         );
         // Up-to-date cursor: no tail to replay.
-        let backfilled = catch_up_shard_legacy(&store, &[], &state).expect("catch up");
+        let backfilled = catch_up_shard_legacy(&store, &[], &state, TailRoute::Local)
+            .expect("catch up")
+            .backfilled;
         let rows = store.message_start_subscriptions();
         let _ = fs::remove_dir_all(&dir);
         assert!(backfilled);
@@ -10099,12 +10181,72 @@ mod tests {
                 .expect("drop the projection target table");
         }
 
-        let result = catch_up_shard(&store, 0, &surviving, None);
+        let result = catch_up_shard(&store, 0, &surviving, None, TailRoute::Local);
         let _ = fs::remove_dir_all(&dir);
         assert!(
             result.is_err(),
             "a failing export must surface as a typed error, not a panic"
         );
+    }
+
+    fn pi_created(instance_key: u64) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".into(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    /// #2634: in remote exporter mode the unacknowledged tail above the
+    /// watermark must be handed back for redelivery through the sink, NOT
+    /// projected into the local (watermark-only) shard — and the watermark must
+    /// not move until the remote target acknowledges it.
+    #[test]
+    fn catch_up_shard_redeliver_returns_the_unacked_tail_without_projecting() {
+        use crate::readstore::ReadStore;
+
+        let store = ReadStore::open(None).expect("read store");
+        let (a, b, c) = (pi_created(1), pi_created(2), pi_created(3));
+        // `a` was acknowledged (watermark 1); `b`, `c` are the unacked tail.
+        store.advance_exported(1).expect("advance");
+        let surviving: Vec<&Event> = vec![&a, &b, &c];
+        let tail =
+            catch_up_shard(&store, 0, &surviving, None, TailRoute::Redeliver).expect("catch up");
+        assert_eq!(tail, vec![b.clone(), c.clone()]);
+        assert_eq!(store.exported_position(), 1, "watermark waits for the ack");
+        assert!(
+            store.process_instances().is_empty(),
+            "the tail is not projected locally"
+        );
+
+        // Local route (sqlite/tee) keeps projecting into the shard.
+        let local = ReadStore::open(None).expect("read store");
+        local.advance_exported(1).expect("advance");
+        let none = catch_up_shard(&local, 0, &surviving, None, TailRoute::Local).expect("catch up");
+        assert!(none.is_empty());
+        assert_eq!(local.exported_position(), 3);
+    }
+
+    /// #2634: the legacy-journal boot path routes the tail identically.
+    #[test]
+    fn catch_up_shard_legacy_redeliver_returns_the_unacked_tail() {
+        use crate::readstore::ReadStore;
+
+        let store = ReadStore::open(None).expect("read store");
+        let events = vec![pi_created(1), pi_created(2)];
+        let engine = nanobpmn_engine_core::Engine::new();
+        let state = engine.state();
+        let out =
+            catch_up_shard_legacy(&store, &events, state, TailRoute::Redeliver).expect("catch up");
+        assert_eq!(out.redeliver, events);
+        assert_eq!(store.exported_position(), 0);
     }
 
     /// A donor journal's engine snapshot: deploy + three instances, returning

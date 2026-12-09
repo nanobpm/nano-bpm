@@ -4317,6 +4317,17 @@ pub struct ServerImpl {
     /// hot-state eviction, but is **not** the backpressure signal — a no-drain
     /// burst would pin it even though the engine is healthy.
     inflight: Arc<AtomicUsize>,
+    /// `true` when the remote read-model exporter owns `inflight` (#2634):
+    /// the gauge is seeded from the engine's live set and maintained by the
+    /// remote sink's in-flight index, so local-shard orphan reconciliation
+    /// (which retires stale local `Active` rows the remote sink never updates)
+    /// must not adjust it again. Set once at boot, see [`BootGaugePlan`].
+    inflight_remote_owned: Arc<std::sync::atomic::AtomicBool>,
+    /// The remote sinks' in-flight indexes (#2634), registered at boot in
+    /// remote mode. The runtime reconcile sweep retires keys the engine no
+    /// longer holds but whose terminal was never exported (e.g. dropped by a
+    /// newer Raft snapshot adopted at startup), decrementing `inflight` once.
+    remote_inflight_indexes: Arc<std::sync::Mutex<Vec<RemoteInflight>>>,
     /// Lock-free gauge of create requests currently being *processed* by the
     /// engine (incremented when a create is submitted to the command thread,
     /// decremented the instant it is applied — typically tens of µs later). This
@@ -5375,6 +5386,8 @@ impl ServerImpl {
             // accounts for instances still in flight; a fresh/in-memory store
             // reports zero. The exporter maintains it from here on.
             inflight,
+            inflight_remote_owned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            remote_inflight_indexes: Arc::new(std::sync::Mutex::new(Vec::new())),
             processing,
             activity: Arc::new(AtomicU64::new(0)),
             backlog_cap,
@@ -6342,8 +6355,9 @@ impl ServerImpl {
 /// shard ahead of the surviving tail (truncated/corrupt) is rebuilt from what
 /// survives; a shard *below* the compacted prefix is refused, not silently
 /// resumed (issue #600).
-fn catch_up_read_model(shards: &[(u64, Arc<ReadStore>)], recovery: &seglog::MultiSegRecovery) {
-    for (pid, shard) in shards {
+fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecovery) {
+    let route = ReadExporterCfg::from_env().tail_route();
+    for (pid, shard) in &read_model.shards() {
         let base_p = recovery.pp_base.get(*pid as usize).copied().unwrap_or(0);
         let p_events: Vec<&Event> = recovery
             .tagged
@@ -6361,8 +6375,11 @@ fn catch_up_read_model(shards: &[(u64, Arc<ReadStore>)], recovery: &seglog::Mult
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
-        if let Err(e) = seglog::catch_up_shard(shard, base_p, &p_events, reseed_state) {
-            panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}");
+        match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
+            Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
+            Err(e) => {
+                panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
+            }
         }
     }
 }
@@ -6825,22 +6842,66 @@ impl ReadExporterCfg {
         }
     }
 
-    /// Wraps the concrete shard into the configured projection sink.
-    fn build_sink(&self, pid: u64, shard: Arc<ReadStore>) -> Arc<dyn ProjectionSink> {
+    /// Where boot catch-up routes the unexported journal tail (#2634): in
+    /// `remote` mode the local shard is only the compaction watermark, so the
+    /// unacknowledged tail is redelivered through the [`remote_sink::RemoteSink`]
+    /// (at-least-once); `sqlite`/`tee` project it into the authoritative shard.
+    fn tail_route(&self) -> seglog::TailRoute {
         match self {
-            ReadExporterCfg::Sqlite => shard,
-            ReadExporterCfg::Remote { endpoint } => Arc::new(remote_sink::RemoteSink::new(
-                pid,
-                shard,
-                Self::transport(endpoint),
-            )),
-            ReadExporterCfg::Tee { endpoint } => Arc::new(remote_sink::TeeSink::new(
-                pid,
-                shard,
-                Self::transport(endpoint),
-            )),
+            ReadExporterCfg::Remote { .. } => seglog::TailRoute::Redeliver,
+            ReadExporterCfg::Sqlite | ReadExporterCfg::Tee { .. } => seglog::TailRoute::Local,
         }
     }
+
+    /// Wraps the concrete shard into the configured projection sink.
+    ///
+    /// `active_seed` is the remote in-flight index seed (#2634, see
+    /// [`remote_sink::active_at_watermark`]); ignored by the local modes.
+    fn build_sink(
+        &self,
+        pid: u64,
+        shard: Arc<ReadStore>,
+        active_seed: std::collections::BTreeSet<Key>,
+    ) -> (
+        Arc<dyn ProjectionSink>,
+        Option<Arc<remote_sink::InflightIndex>>,
+    ) {
+        match self {
+            ReadExporterCfg::Sqlite => (shard, None),
+            ReadExporterCfg::Remote { endpoint } => {
+                let sink = remote_sink::RemoteSink::new(pid, shard, Self::transport(endpoint))
+                    .with_active_seed(active_seed);
+                let index = sink.index_handle();
+                (Arc::new(sink), Some(index))
+            }
+            ReadExporterCfg::Tee { endpoint } => (
+                Arc::new(remote_sink::TeeSink::new(
+                    pid,
+                    shard,
+                    Self::transport(endpoint),
+                )),
+                None,
+            ),
+        }
+    }
+}
+
+/// A remote sink's in-flight index with its exporter-queue byte gauge (#2634).
+/// The gauge is `None` when the partition's journal does not account exporter
+/// traffic in it (see `Journal::exporter_queue_accounted`): its queue can then
+/// never be proven drained, so retired keys are kept.
+type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
+
+/// The gauge a remote reconcile may read as a drain fence (#2634): only one
+/// the journal actually accounts exporter traffic in.
+fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
+    accounted.then(|| queued.clone())
+}
+
+/// Whether a partition's exporter queue is proven empty. Without an accounted
+/// gauge this fails closed (`false`): a zero reading there proves nothing.
+fn exporter_queue_drained(queued: Option<&AtomicU64>) -> bool {
+    queued.is_some_and(|q| q.load(Ordering::Acquire) == 0)
 }
 
 fn build_server(
@@ -6849,6 +6910,8 @@ fn build_server(
     topology: cluster::Topology,
 ) -> ServerImpl {
     let shards = store.shards();
+    let mut boot_tails: std::collections::HashMap<u64, Vec<Event>> =
+        std::collections::HashMap::with_capacity(shards.len());
     let mut senders: std::collections::HashMap<u64, (mpsc::Sender<ExportBatch>, Arc<AtomicU64>)> =
         std::collections::HashMap::with_capacity(shards.len());
     let mut pending: Vec<ShardChannel> = Vec::with_capacity(shards.len());
@@ -6864,8 +6927,29 @@ fn build_server(
         let queued = Arc::new(AtomicU64::new(0));
         gauges.insert(pid, queued.clone());
         senders.insert(pid, (tx, queued.clone()));
+        boot_tails.insert(pid, store.take_boot_redelivery(pid));
         pending.push((pid, shard, rx, queued));
     }
+    // #2634: each partition's engine live set after replay, used (remote mode
+    // only) to seed a remote sink's in-flight index at the ack watermark and to
+    // set the in-flight gauge to the recovered live count.
+    let exporter_mode = ReadExporterCfg::from_env();
+    let remote_mode = matches!(exporter_mode, ReadExporterCfg::Remote { .. });
+    let mut live_by_pid: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+        std::collections::HashMap::new();
+    if remote_mode {
+        for journal in journals.iter() {
+            journal
+                .collect_live_instance_keys(live_by_pid.entry(journal.partition_id()).or_default());
+        }
+    }
+    // #2634: partitions whose exporter-queue gauge really counts queued
+    // batches (shared-writer journals); only those can prove a drained queue.
+    let accounted_pids: std::collections::HashSet<u64> = journals
+        .iter()
+        .filter(|j| j.exporter_queue_accounted())
+        .map(|j| j.partition_id())
+        .collect();
     for journal in journals.iter_mut() {
         let pid = journal.partition_id();
         if let Some((tx, queued)) = senders.get(&pid) {
@@ -7008,7 +7092,6 @@ fn build_server(
         let local_gauges: Vec<Arc<AtomicU64>> = ordered.iter().map(|p| gauges[p].clone()).collect();
         server.engine.set_exporter_backpressure(local_gauges, high);
     }
-    let exporter_mode = ReadExporterCfg::from_env();
     match &exporter_mode {
         ReadExporterCfg::Sqlite => {}
         ReadExporterCfg::Tee { endpoint } => tracing::info!(
@@ -7020,6 +7103,29 @@ fn build_server(
             ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
     }
+    // #2634: in remote mode seed each sink's in-flight index with the Active set
+    // at the ack watermark, and set the gauge to the recovered engine's live
+    // count BEFORE any exporter thread starts. The gauge is then already exact,
+    // so the boot redelivery delta is not applied again (see
+    // `boot_inflight_delta`): a remote transport that stalls mid-tail can no
+    // longer leave the gauge stale.
+    let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+        std::collections::HashMap::new();
+    let mut live_total = 0usize;
+    if remote_mode {
+        for (pid, tail) in boot_tails.iter() {
+            let live = live_by_pid.remove(pid).unwrap_or_default();
+            live_total = live_total.saturating_add(live.len());
+            active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
+        }
+    }
+    let gauge_plan = boot_gauge_plan(remote_mode, live_total);
+    if let Some(seed) = gauge_plan.seed {
+        server.inflight.store(seed, Ordering::Relaxed);
+    }
+    server
+        .inflight_remote_owned
+        .store(!gauge_plan.reconcile_adjusts_gauge, Ordering::Relaxed);
     for (pid, shard, rx, queued) in pending {
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
@@ -7027,9 +7133,24 @@ fn build_server(
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
-        let sink = exporter_mode.build_sink(pid, shard);
+        let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
+        let active_seed = active_seeds.remove(&pid).unwrap_or_default();
+        let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
+        if let Some(index) = remote_index {
+            server
+                .remote_inflight_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((index, drain_gauge(accounted_pids.contains(&pid), &queued)));
+        }
+        // The boot-staged tail (#2634) is shipped by the exporter thread itself,
+        // before its first live batch: log order is preserved, and a saturated
+        // or unreachable remote transport stalls only projection (with the usual
+        // retry backpressure), never startup.
         spawn_exporter(
             pid,
+            boot_tail,
+            gauge_plan.apply_boot_delta,
             rx,
             sink,
             queued,
@@ -7110,12 +7231,422 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
     }
 }
 
+/// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
+/// projection `sink`. Called by the exporter thread before it consumes its
+/// first live batch, so the tail precedes every new batch in log order. Like a
+/// live batch, the tail is never dropped: a failing export (e.g. the remote
+/// sink unavailable) is retried with capped backoff. Returns the export's
+/// outcome; the caller applies its in-flight delta and retires its terminal
+/// keys exactly as for a live batch.
+///
+/// Must run on a plain OS thread (the exporter thread): the HTTP transport
+/// hands batches over with `blocking_send`, which panics in an async context.
+fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> ExportOutcome {
+    redeliver_boot_tail_windowed(pid, tail, sink, BOOT_TAIL_WINDOW)
+}
+
+/// Upper bound on events handed to one `sink.export` call during boot-tail
+/// redelivery (#2634 review): the remote sink serializes a whole export call
+/// before sending its first chunk, so exporting an arbitrarily large tail at
+/// once would hold a second, serialized copy of the entire backlog in memory.
+/// Windows keep that copy bounded and let consumed events be freed as
+/// delivery progresses.
+const BOOT_TAIL_WINDOW: usize = 1024;
+
+fn redeliver_boot_tail_windowed(
+    pid: u64,
+    tail: Vec<Event>,
+    sink: &dyn ProjectionSink,
+    window: usize,
+) -> ExportOutcome {
+    let mut total = ExportOutcome {
+        terminal_keys: Vec::new(),
+        inflight_delta: 0,
+    };
+    if tail.is_empty() {
+        return total;
+    }
+    let window = window.max(1);
+    // A VecDeque drains its front in O(window) without relocating the
+    // untouched suffix (a Vec front-drain would make redelivery quadratic).
+    // `From<Vec>` reuses the allocation, so the conversion is O(1).
+    let mut tail: std::collections::VecDeque<Event> = tail.into();
+    tracing::info!(
+        partition = pid,
+        events = tail.len(),
+        window,
+        "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
+    );
+    while !tail.is_empty() {
+        let n = window.min(tail.len());
+        // Take the next window in log order and release it from the tail.
+        let batch: Vec<Event> = tail.drain(..n).collect();
+        tail.shrink_to(tail.len().saturating_mul(2));
+        let refs: Vec<&Event> = batch.iter().collect();
+        let outcome = retry_until_ok(
+            || sink.export(&refs),
+            |attempt, e| {
+                crate::metrics::record_read_model_export_retry();
+                if attempt == 1 || attempt.is_multiple_of(64) {
+                    tracing::warn!(
+                        partition = pid,
+                        attempt,
+                        "read-model boot-tail redelivery failed ({e}); retrying \
+                         (the tail is never dropped)"
+                    );
+                }
+            },
+            std::thread::sleep,
+        );
+        total.inflight_delta = total.inflight_delta.saturating_add(outcome.inflight_delta);
+        total.terminal_keys.extend(outcome.terminal_keys);
+    }
+    total
+}
+
+#[cfg(test)]
+mod boot_redelivery_tests {
+    use super::*;
+
+    /// A sink that, like the HTTP transport's `blocking_send`, panics when
+    /// called from inside a Tokio runtime context, and reports a fixed delta.
+    struct BlockingSink {
+        delta: i64,
+    }
+
+    impl ProjectionSink for BlockingSink {
+        fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "boot redelivery ran inside an async context"
+            );
+            Ok(ExportOutcome {
+                terminal_keys: events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                        _ => None,
+                    })
+                    .collect(),
+                inflight_delta: self.delta,
+            })
+        }
+    }
+
+    fn tail() -> Vec<Event> {
+        vec![Event::ProcessInstanceCompleted { instance_key: 1 }]
+    }
+
+    /// #2634 review: boot redelivery runs on the exporter's plain OS thread,
+    /// so a blocking sink works even when the server boots under
+    /// `#[tokio::main]` (startup never runs the export itself).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boot_redelivery_runs_off_the_async_context() {
+        let delta = std::thread::spawn(|| {
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta
+        })
+        .join()
+        .unwrap();
+        assert_eq!(delta, 1);
+    }
+
+    /// A sink that is unavailable (like a 503-ing / saturated remote
+    /// transport) for its first `failures` calls.
+    struct FlakySink {
+        failures: usize,
+        calls: AtomicUsize,
+    }
+
+    impl ProjectionSink for FlakySink {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call < self.failures {
+                anyhow::bail!("remote sink unavailable");
+            }
+            Ok(ExportOutcome {
+                terminal_keys: vec![7],
+                inflight_delta: 0,
+            })
+        }
+    }
+
+    /// #2634 review: an unavailable remote sink must neither panic (boot-fatal)
+    /// nor drop the tail — the redelivery retries until it lands, like a live
+    /// batch on the exporter thread.
+    #[test]
+    fn boot_redelivery_retries_an_unavailable_sink() {
+        let sink = FlakySink {
+            failures: 2,
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = redeliver_boot_tail(0, tail(), &sink);
+        assert_eq!(outcome.terminal_keys, vec![7]);
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// #2634 review: the boot export's in-flight delta is returned so the
+    /// gauge accounts for a recovered still-active instance; its later
+    /// terminal then nets the gauge back to the new work only.
+    #[test]
+    fn boot_redelivery_delta_is_applied_to_inflight() {
+        let gauge = AtomicUsize::new(0);
+        inflight_saturating_add_signed(
+            &gauge,
+            redeliver_boot_tail(0, tail(), &BlockingSink { delta: 1 }).inflight_delta,
+        );
+        inflight_saturating_add_signed(&gauge, 1); // unrelated new create
+        inflight_saturating_add_signed(&gauge, -1); // recovered instance completes
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 5 }).inflight_delta,
+            0
+        );
+    }
+
+    /// #2634 review: in remote mode the gauge is set to the recovered live
+    /// count up front, so a redelivery that stalls mid-tail leaves it exact and
+    /// the boot delta is never re-applied when it finally returns.
+    #[test]
+    fn remote_boot_delta_is_not_reapplied() {
+        let plan = boot_gauge_plan(true, 3); // recovered engine live count
+        assert_eq!(
+            plan,
+            BootGaugePlan {
+                seed: Some(3),
+                apply_boot_delta: false,
+                reconcile_adjusts_gauge: false,
+            }
+        );
+        let gauge = AtomicUsize::new(0);
+        if let Some(seed) = plan.seed {
+            gauge.store(seed, Ordering::Relaxed);
+        }
+        // Transport blocked mid-tail: nothing returned yet, gauge already exact.
+        assert_eq!(gauge.load(Ordering::Relaxed), 3);
+        let delta = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 2 }).inflight_delta;
+        inflight_saturating_add_signed(&gauge, boot_inflight_delta(plan.apply_boot_delta, delta));
+        assert_eq!(gauge.load(Ordering::Relaxed), 3);
+    }
+
+    /// Local modes keep the shard-seeded gauge and apply the boot delta.
+    #[test]
+    fn local_boot_delta_is_applied() {
+        let plan = boot_gauge_plan(false, 7);
+        assert_eq!(
+            plan,
+            BootGaugePlan {
+                seed: None,
+                apply_boot_delta: true,
+                reconcile_adjusts_gauge: true,
+            }
+        );
+        assert_eq!(boot_inflight_delta(plan.apply_boot_delta, -4), -4);
+    }
+
+    /// #2634 review: after a remote-mode restart a retained local `Active` row
+    /// whose instance completes is decremented once by the remote sink; the
+    /// later orphan sweep retires that same local row and must not subtract
+    /// again. Local modes still reconcile the gauge.
+    #[test]
+    fn remote_reconcile_does_not_double_decrement() {
+        let plan = boot_gauge_plan(true, 2);
+        let gauge = AtomicUsize::new(0);
+        if let Some(seed) = plan.seed {
+            gauge.store(seed, Ordering::Relaxed);
+        }
+        inflight_saturating_add_signed(&gauge, -1); // remote sink: completion
+        inflight_saturating_add_signed(
+            &gauge,
+            reconcile_inflight_delta(plan.reconcile_adjusts_gauge, 1), // stale local row
+        );
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        let local = boot_gauge_plan(false, 0);
+        assert_eq!(
+            reconcile_inflight_delta(local.reconcile_adjusts_gauge, 3),
+            -3
+        );
+    }
+
+    /// #2634 adversarial review: a journal that does not account exporter
+    /// traffic in its gauge (non-shared path) reads 0 while terminals are still
+    /// queued, so it must never count as drained; an accounted gauge does.
+    #[test]
+    fn unaccounted_exporter_gauge_never_reads_as_drained() {
+        let zero = Arc::new(AtomicU64::new(0));
+        assert!(!exporter_queue_drained(
+            drain_gauge(false, &zero).as_deref()
+        ));
+        assert!(exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
+        zero.store(42, Ordering::Relaxed);
+        assert!(!exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
+    }
+
+    /// #2634 adversarial review: a terminal in the recovered tail must reach
+    /// the caller so it is evicted/retired like a live batch's terminal.
+    #[test]
+    fn boot_redelivery_returns_terminal_keys() {
+        let outcome = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 0 });
+        assert_eq!(outcome.terminal_keys, vec![1]);
+        assert!(
+            redeliver_boot_tail(0, Vec::new(), &BlockingSink { delta: 0 })
+                .terminal_keys
+                .is_empty()
+        );
+    }
+    /// A sink recording every export call's batch (as instance keys).
+    struct RecordingSink {
+        calls: std::sync::Mutex<Vec<Vec<u64>>>,
+    }
+
+    impl ProjectionSink for RecordingSink {
+        fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            let keys: Vec<u64> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ProcessInstanceCompleted { instance_key } => Some(*instance_key),
+                    _ => None,
+                })
+                .collect();
+            self.calls.lock().unwrap().push(keys.clone());
+            Ok(ExportOutcome {
+                terminal_keys: keys,
+                inflight_delta: 1,
+            })
+        }
+    }
+
+    /// #2634 review: a large recovered tail is exported in bounded windows
+    /// (bounding the serialized copy), in log order, with outcomes merged.
+    #[test]
+    fn boot_redelivery_exports_bounded_windows_in_order() {
+        let tail: Vec<Event> = (0..7)
+            .map(|k| Event::ProcessInstanceCompleted { instance_key: k })
+            .collect();
+        let sink = RecordingSink {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let outcome = redeliver_boot_tail_windowed(0, tail, &sink, 3);
+        let calls = sink.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+        assert_eq!(outcome.terminal_keys, (0..7).collect::<Vec<u64>>());
+        assert_eq!(outcome.inflight_delta, 3);
+    }
+}
+
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
 /// partition.
 fn build_server_in_memory(journals: Vec<Journal>, topology: cluster::Topology) -> ServerImpl {
     let owned: Vec<u64> = journals.iter().map(|j| j.partition_id()).collect();
     let store = Arc::new(ReadModel::in_memory_partitions(&owned));
     build_server(journals, store, topology)
+}
+
+/// Retires exported terminal instance keys: buffers them for the RF>1
+/// follower retirement digest and evicts their hot engine state on the
+/// partition that minted each key. Shared by the steady-state exporter and the
+/// boot-tail redelivery (#2634), so a terminal in the recovered tail is reaped
+/// exactly like one in a live batch.
+fn retire_terminal_keys(
+    completed: Vec<u64>,
+    retirements: Option<&RetirementBuffer>,
+    engine: &Partitions,
+) {
+    if completed.is_empty() {
+        return;
+    }
+    // Under RF>1, buffer the same terminal keys for broadcast to
+    // this partition's followers (the retirement digest). Leader-local
+    // completion + this exporter eviction never enter the raft log, so
+    // a follower replica would otherwise pile them up as never-reaped
+    // `Active` shells. Grouped by minting partition (a batch may span
+    // the shard's owned partitions); the ~500 ms tick drains + sends.
+    if let Some(buf) = retirements {
+        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
+        for &key in &completed {
+            buf.entry(nanobpmn_engine_core::partition_of(key))
+                .or_default()
+                .push(key);
+        }
+    }
+    // Reclaim hot state for the whole batch; no per-batch
+    // shrink_to_fit (reallocating every map needlessly throttles
+    // command throughput — capacity is reused by new instances).
+    // Each instance lives on the partition that minted its key, so
+    // route the eviction there. Fire-and-forget: the exporter has
+    // no reply to wait for.
+    if engine.is_single() {
+        engine.all()[0].spawn_job(move |journal| {
+            journal.evict_instances(&completed);
+        });
+    } else {
+        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
+            std::collections::HashMap::new();
+        for key in completed {
+            by_partition
+                .entry(nanobpmn_engine_core::partition_of(key) as usize)
+                .or_default()
+                .push(key);
+        }
+        for (idx, keys) in by_partition {
+            // Route by GLOBAL partition id: `all()` is the compacted
+            // slice of owned handles, so it cannot be indexed by id.
+            // A completed instance is always owned locally (it came
+            // from this node's read-store export), so this resolves.
+            if let Some(handle) = engine.local_for_partition(idx as u64) {
+                handle.spawn_job(move |journal| {
+                    journal.evict_instances(&keys);
+                });
+            }
+        }
+    }
+}
+
+/// How boot seeds the in-flight gauge for an exporter mode (#2634).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BootGaugePlan {
+    /// Value to store into the gauge before any exporter thread starts.
+    seed: Option<usize>,
+    /// Whether the exporter applies its boot-redelivery delta afterwards.
+    apply_boot_delta: bool,
+    /// Whether local-shard orphan reconciliation may adjust the gauge. False
+    /// in remote mode, where the remote sink owns it and local `Active` rows
+    /// are never retired by completions (they would be counted twice).
+    reconcile_adjusts_gauge: bool,
+}
+
+/// Remote mode sets the gauge to the recovered engine's live count up front
+/// (so the boot delta is already reflected and must not be applied twice);
+/// the local modes start from the shard's (pre-tail) active count and need it.
+fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
+    if remote_mode {
+        BootGaugePlan {
+            seed: Some(live_total),
+            apply_boot_delta: false,
+            reconcile_adjusts_gauge: false,
+        }
+    } else {
+        BootGaugePlan {
+            seed: None,
+            apply_boot_delta: true,
+            reconcile_adjusts_gauge: true,
+        }
+    }
+}
+
+/// The gauge delta for `reconciled` retired orphan rows (#2634), per
+/// [`BootGaugePlan::reconcile_adjusts_gauge`].
+fn reconcile_inflight_delta(reconcile_adjusts_gauge: bool, reconciled: usize) -> i64 {
+    if reconcile_adjusts_gauge {
+        -(i64::try_from(reconciled).unwrap_or(i64::MAX))
+    } else {
+        0
+    }
+}
+
+/// The boot-redelivery delta to apply to the in-flight gauge (#2634), per
+/// [`BootGaugePlan::apply_boot_delta`].
+fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
+    if apply_boot_delta { delta } else { 0 }
 }
 
 /// Applies a signed delta to an in-flight instance gauge atomically, saturating
@@ -7181,6 +7712,8 @@ fn retry_until_ok<T, E>(
 )]
 fn spawn_exporter(
     partition: u64,
+    boot_tail: Vec<Event>,
+    apply_boot_delta: bool,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -7208,6 +7741,23 @@ fn spawn_exporter(
         .name("nanobpmn-exporter".into())
         .spawn(move || {
             let mut since_prune = 0usize;
+            // Boot-tail redelivery (#2634) runs here, ahead of every live
+            // batch, so it never blocks startup. Its outcome is applied exactly
+            // like a live batch's.
+            let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
+            // #2634 review: only now may the reconcile sweep inspect this
+            // sink's in-flight index (it held tail-completed keys until here).
+            store.boot_redelivered();
+            let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
+            if delta != 0 {
+                inflight_saturating_add_signed(&inflight, delta);
+            }
+            store.outcome_published();
+            if !boot.terminal_keys.is_empty() {
+                instances_changed.notify_waiters();
+                since_prune += boot.terminal_keys.len();
+                retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+            }
             // Exporter profiling (NANOBPMN_EXPORTER_PROFILE): every 5 s log the
             // projection rate, busy%, and — critically — the share of busy time
             // spent inside `store.export` (the single SQLite writer). If busy≈100%
@@ -7339,58 +7889,15 @@ fn spawn_exporter(
                 if delta != 0 {
                     inflight_saturating_add_signed(&inflight, delta);
                 }
+                // #2634 review: the batch's +1s are now in the gauge, so the
+                // reconcile sweep may consider (and decrement) its keys.
+                store.outcome_published();
                 // The read store now reflects this batch; wake any
                 // `awaitCompletion` requests so they can observe a terminal
                 // state. notify_waiters() is a no-op when nobody is waiting.
                 instances_changed.notify_waiters();
                 since_prune += completed.len();
-                if !completed.is_empty() {
-                    // Under RF>1, buffer the same terminal keys for broadcast to
-                    // this partition's followers (the retirement digest). Leader-local
-                    // completion + this exporter eviction never enter the raft log, so
-                    // a follower replica would otherwise pile them up as never-reaped
-                    // `Active` shells. Grouped by minting partition (a batch may span
-                    // the shard's owned partitions); the ~500 ms tick drains + sends.
-                    if let Some(buf) = &retirements {
-                        let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        for &key in &completed {
-                            buf.entry(nanobpmn_engine_core::partition_of(key))
-                                .or_default()
-                                .push(key);
-                        }
-                    }
-                    // Reclaim hot state for the whole batch; no per-batch
-                    // shrink_to_fit (reallocating every map needlessly throttles
-                    // command throughput — capacity is reused by new instances).
-                    // Each instance lives on the partition that minted its key, so
-                    // route the eviction there. Fire-and-forget: the exporter has
-                    // no reply to wait for.
-                    if engine.is_single() {
-                        engine.all()[0].spawn_job(move |journal| {
-                            journal.evict_instances(&completed);
-                        });
-                    } else {
-                        let mut by_partition: std::collections::HashMap<usize, Vec<u64>> =
-                            std::collections::HashMap::new();
-                        for key in completed {
-                            by_partition
-                                .entry(nanobpmn_engine_core::partition_of(key) as usize)
-                                .or_default()
-                                .push(key);
-                        }
-                        for (idx, keys) in by_partition {
-                            // Route by GLOBAL partition id: `all()` is the compacted
-                            // slice of owned handles, so it cannot be indexed by id.
-                            // A completed instance is always owned locally (it came
-                            // from this node's read-store export), so this resolves.
-                            if let Some(handle) = engine.local_for_partition(idx as u64) {
-                                handle.spawn_job(move |journal| {
-                                    journal.evict_instances(&keys);
-                                });
-                            }
-                        }
-                    }
-                }
+                retire_terminal_keys(completed, retirements.as_ref(), &engine);
                 // History retention: for the count-capped `Fixed` policy this
                 // runs inline (low volume, small cap, cheap). The disk-pressure
                 // `Adaptive` policy is pruned by a dedicated per-shard thread
@@ -28758,24 +29265,70 @@ impl ServerImpl {
         if self.processing.load(Ordering::Relaxed) != 0 {
             return 0;
         }
+        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
+        // live set, so a key created after this point is never retired.
+        let remote_indexes: Vec<RemoteInflight> = self
+            .remote_inflight_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let remote_candidates: Vec<Vec<Key>> =
+            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
+        // Resident keys only matter to a remote index: skip collecting them
+        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
+        let want_resident = !remote_indexes.is_empty();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // Every instance the engine still holds in any state (live plus
+        // resident terminal shells awaiting their exported terminal).
+        let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for p in 0..num {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            let keys = handle
-                .with(|journal| {
+            let (keys, held) = handle
+                .with(move |journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
-                    s
+                    let mut r = std::collections::BTreeSet::new();
+                    if want_resident {
+                        journal.collect_resident_instance_keys(&mut r);
+                    }
+                    (s, r)
                 })
                 .await;
             live.extend(keys);
+            resident.extend(held);
+        }
+        // Read each exporter queue AFTER `resident`: an empty queue then proves
+        // every terminal enqueued before (incl. ones whose shell a snapshot
+        // adoption evicted) has been applied to the index.
+        let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
+            0usize,
+            |acc, ((index, queued), candidates)| {
+                let drained = exporter_queue_drained(queued.as_deref());
+                acc.saturating_add(index.retire_absent(candidates, &live, &resident, drained))
+            },
+        );
+        if remote_retired > 0 {
+            inflight_saturating_add_signed(
+                &self.inflight,
+                -(i64::try_from(remote_retired).unwrap_or(i64::MAX)),
+            );
+            tracing::info!(
+                remote_retired,
+                live = live.len(),
+                "remote in-flight reconcile: retired keys the engine no longer holds \
+                 (terminal never exported, e.g. dropped by an adopted snapshot)"
+            );
         }
         let reconciled = self.store.reconcile_orphaned_active(&live);
         if reconciled > 0 {
-            inflight_saturating_add_signed(&self.inflight, -(reconciled as i64));
+            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
+            inflight_saturating_add_signed(
+                &self.inflight,
+                reconcile_inflight_delta(adjusts, reconciled),
+            );
             tracing::info!(
                 reconciled,
                 live = live.len(),
@@ -39109,13 +39662,17 @@ async fn main() {
                     // boot loudly rather than serve a stale read model. Written as
                     // `if let Err .. panic!` (not `.expect`) to satisfy the
                     // workspace `expect_used = "deny"` lint.
-                    if let Err(e) = seglog::catch_up_shard(
+                    match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
                         &surviving,
                         Some(journal.engine_state()),
+                        ReadExporterCfg::from_env().tail_route(),
                     ) {
-                        panic!("failed to catch up the read model from the segmented journal: {e}");
+                        Ok(tail) => read_model.stage_boot_redelivery(0, tail),
+                        Err(e) => panic!(
+                            "failed to catch up the read model from the segmented journal: {e}"
+                        ),
                     }
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
@@ -39131,10 +39688,16 @@ async fn main() {
                     let journal = Journal::open(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to open journal {}: {e}", journal_path.display())
                     });
-                    if let Err(e) =
-                        seglog::catch_up_shard_legacy(&shard, &events, journal.engine_state())
-                    {
-                        panic!("failed to catch up the read model from the legacy journal: {e}");
+                    match seglog::catch_up_shard_legacy(
+                        &shard,
+                        &events,
+                        journal.engine_state(),
+                        ReadExporterCfg::from_env().tail_route(),
+                    ) {
+                        Ok(out) => read_model.stage_boot_redelivery(0, out.redeliver),
+                        Err(e) => {
+                            panic!("failed to catch up the read model from the legacy journal: {e}")
+                        }
                     }
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
@@ -39180,9 +39743,9 @@ async fn main() {
                         )
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
-                    let (read_model, shards) =
+                    let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false);
-                    catch_up_read_model(&shards, &recovery);
+                    catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
                         recovery.engines.into_iter().collect();
@@ -39292,9 +39855,9 @@ async fn main() {
                         )
                     });
                     multi_seg = Some((Arc::clone(&recovery.shared), partitions as u64));
-                    let (read_model, shards) =
+                    let (read_model, _) =
                         open_sharded_read_model(db_path.as_deref(), &owned, false);
-                    catch_up_read_model(&shards, &recovery);
+                    catch_up_read_model(&read_model, &recovery);
                     let recovered = !recovery.fresh;
                     let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
                         recovery.engines.into_iter().collect();

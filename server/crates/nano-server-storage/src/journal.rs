@@ -2609,6 +2609,17 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// Every instance key this journal still holds, in ANY state (hot, incl.
+    /// resident terminal shells awaiting exporter eviction, plus cold). The
+    /// remote in-flight reconcile (#2634) keeps a retired key's terminal
+    /// report pending exactly while its instance is still in this set.
+    pub fn collect_resident_instance_keys(&self, out: &mut std::collections::BTreeSet<Key>) {
+        out.extend(self.state().instances.values().map(|inst| inst.key));
+        if let Some(cold) = self.cold.as_ref() {
+            out.extend(cold.index.keys());
+        }
+    }
+
     /// Collects every live (non-terminal) instance key the engine holds for this
     /// partition — hot resident instances plus cold-spilled ones — into `out`.
     /// This is the authoritative set reconciliation compares the read model's
@@ -3932,6 +3943,16 @@ impl Journal {
     /// create-admission backpressure. It is unused on the non-shared path (which
     /// does not participate in exporter-queue accounting; `bytes` is always 0
     /// there).
+    /// Whether this journal's exporter traffic is counted in the partition's
+    /// exporter-queue byte gauge (#2634): true only for a journal backed by the
+    /// segmented shared writer, which bumps the gauge on every forward. On the
+    /// non-shared path (in-memory, legacy single-file, Raft apply without a
+    /// shared cell) batches carry 0 bytes, so a zero gauge proves nothing about
+    /// whether terminals are still queued and must not be read as "drained".
+    pub fn exporter_queue_accounted(&self) -> bool {
+        self.shared_exporter.is_some()
+    }
+
     pub fn set_exporter(&mut self, exporter: Sender<ExportBatch>, queued: Arc<AtomicU64>) {
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()
