@@ -775,3 +775,72 @@ fn unbounded_fanout_engine_never_chunks() {
     assert_eq!(engine.fanout_cap, usize::MAX);
     assert_ne!(Engine::new().fanout_cap, usize::MAX);
 }
+
+/// #2578 review: resuming a tagged fan-out through the debugger keeps the
+/// originating `operationReference` — both for a chunk the debugger drives
+/// (`ContinueFanout` paused and resumed) and for a tagged command debugged
+/// from the start — so every chunk after the resume stays attributed.
+#[test]
+fn debugger_resume_keeps_the_fanout_operation_reference() {
+    use crate::engine::BreakCondition;
+    const OP: i64 = 7_777;
+
+    // A tick-style chunk driven through the debugger, paused mid-drain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    engine
+        .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+        .unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    let mut session = engine
+        .debug_command_at(
+            Command::ContinueFanout { key },
+            0,
+            vec![BreakCondition::EveryStep],
+        )
+        .unwrap();
+    assert_eq!(session.operation_reference(), Some(OP));
+    engine.debug_step(&mut session);
+    session.set_breakpoints(Vec::new());
+    engine.debug_resume(&mut session);
+    assert!(!session.is_paused());
+    assert!(session.records().iter().all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        assert_eq!(engine.fanout_operation_reference(key), Some(OP));
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "chunks must remain after the debugged one");
+
+    // A tagged command debugged from its first step, paused and resumed.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    let mut session = engine
+        .debug_command_records_at(
+            Command::cancel_instance(inst),
+            0,
+            Some(OP),
+            vec![BreakCondition::EveryStep],
+        )
+        .unwrap();
+    engine.debug_step(&mut session);
+    session.set_breakpoints(Vec::new());
+    engine.debug_resume(&mut session);
+    assert!(!session.is_paused());
+    assert!(session.records().iter().all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the debugged cancel must chunk");
+}
