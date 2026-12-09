@@ -149,8 +149,10 @@ independent writers sharing a bucket, prefix and partition never overwrite each
 other's different batches, and re-uploading identical content reuses the key.
 
 `date` is the UTC day the instance **started**, so a record's location does not
-depend on when it was evicted. Characters of the process definition id outside
-`[A-Za-z0-9._-]` become `_` in the key (the record keeps the exact id). The
+depend on when it was evicted. Bytes of the process definition id outside
+`[A-Za-z0-9_-]` are percent-escaped (`ordér` becomes `ord%C3%A9r`), the
+escaping Hive-style partition discovery decodes, so distinct ids never share a
+directory. A record without an id goes to `__HIVE_DEFAULT_PARTITION__`. The
 Hive-style layout lets query engines prune by date and definition, for example
 DuckDB:
 

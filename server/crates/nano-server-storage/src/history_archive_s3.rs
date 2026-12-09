@@ -197,10 +197,11 @@ impl S3Config {
         // the parsed path the client actually sends.
         if has_dot_segment(endpoint_path)
             || endpoint_path.contains('\\')
+            || endpoint_path.contains('%')
             || parsed.path().trim_matches('/') != endpoint_path.trim_matches('/')
         {
             return Err(format!(
-                "{ENV_ENDPOINT} path must not contain . or .. segments or backslashes"
+                "{ENV_ENDPOINT} path must not contain . or .. segments, backslashes or percent-escapes"
             ));
         }
         let access_key_id = val(ENV_ACCESS_KEY_ID)
@@ -314,7 +315,7 @@ pub fn partition_batch<'a>(
         let (day_ms, def) = record_partition(line);
         let day = utc_day(day_ms.unwrap_or(now_ms));
         let date = format!("{}-{}-{}", &day[..4], &day[4..6], &day[6..]);
-        let def = def.map_or_else(|| "_unknown".to_string(), |d| sanitize_segment(&d));
+        let def = encode_segment(def.as_deref());
         groups.entry((date, def)).or_default().push(line);
     }
     groups
@@ -368,25 +369,33 @@ fn record_partition(line: &str) -> (Option<u64>, Option<String>) {
     (start, def)
 }
 
-/// Makes a process definition id safe as one key segment: keeps
-/// `[A-Za-z0-9._-]` and replaces anything else (including `/` and `=`) with
-/// `_`. The record keeps the exact id; the segment is only for pruning.
-fn sanitize_segment(s: &str) -> String {
-    let out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if out.is_empty() || out == "." || out == ".." {
-        "_".to_string()
-    } else {
-        out
+/// Partition value for a record with no (or an empty) process definition id,
+/// Hive's own null-partition spelling.
+const DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+
+/// Encodes a process definition id as one key segment, reversibly and
+/// collision-free: `[A-Za-z0-9_-]` stay as they are and every other byte
+/// (including `.`, `%`, `/`, `=` and non-ASCII UTF-8) becomes `%XX`, the
+/// escaping Hive-style partition discovery decodes. Distinct ids therefore
+/// always land in distinct directories (`ordér` -> `ord%C3%A9r`, `ord_r`
+/// stays `ord_r`). A missing/empty id uses [`DEFAULT_PARTITION`]; a real id
+/// equal to it has its first `_` escaped so the two never meet.
+fn encode_segment(s: Option<&str>) -> String {
+    let s = match s {
+        None | Some("") => return DEFAULT_PARTITION.to_string(),
+        Some(s) => s,
+    };
+    let reserved = s == DEFAULT_PARTITION;
+    let mut out = String::with_capacity(s.len());
+    for (i, b) in s.bytes().enumerate() {
+        let keep = b.is_ascii_alphanumeric() || b == b'-' || (b == b'_' && !(reserved && i == 0));
+        if keep {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
+    out
 }
 
 /// Compresses `lines` as one zstd frame of NDJSON.
@@ -917,10 +926,10 @@ mod tests {
         assert_eq!(
             keys,
             vec![
-                "pre/date=2026-11-21/processDefinitionId=a_b_c",
+                "pre/date=2026-11-21/processDefinitionId=a%2Fb%3Dc",
                 "pre/date=2026-11-21/processDefinitionId=invoice",
                 "pre/date=2026-11-21/processDefinitionId=order",
-                "pre/date=2026-11-22/processDefinitionId=_unknown",
+                "pre/date=2026-11-22/processDefinitionId=__HIVE_DEFAULT_PARTITION__",
                 "pre/date=2026-11-22/processDefinitionId=order",
             ]
         );
@@ -930,6 +939,41 @@ mod tests {
             objs.iter().map(|o| o.lines.len()).sum::<usize>(),
             lines.len()
         );
+    }
+
+    /// Distinct ids never share a directory (the lossy-sanitiser class).
+    #[test]
+    fn definition_segments_are_collision_free() {
+        let ids = [
+            "ord\u{e9}r",
+            "ord_r",
+            "caf\u{e9}",
+            "caf_",
+            "a/b",
+            "a_b",
+            "a=b",
+            "a%2Fb",
+            ".",
+            "..",
+            "_",
+            "x.y",
+            "x_y",
+            DEFAULT_PARTITION,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ids {
+            let seg = encode_segment(Some(id));
+            assert!(
+                seg.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'%')),
+                "{seg}"
+            );
+            assert!(seen.insert(seg.clone()), "collision on {id} -> {seg}");
+        }
+        assert!(seen.insert(encode_segment(None)), "missing id collides");
+        assert_eq!(encode_segment(Some("")), encode_segment(None));
+        assert_eq!(encode_segment(Some("ord\u{e9}r")), "ord%C3%A9r");
+        assert_eq!(encode_segment(Some("ord_r")), "ord_r");
     }
 
     #[test]
@@ -1407,6 +1451,9 @@ mod tests {
             "http://h/a\\..\\b",
             "http://h/a\\b",
             "http://h/a b",
+            "http://h/%41",
+            "http://h/a%2Fb",
+            "http://h/a%20b",
         ] {
             assert!(cfg_with(&[(ENV_ENDPOINT, e)]).is_err(), "endpoint {e}");
         }

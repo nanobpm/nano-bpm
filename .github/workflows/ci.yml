@@ -1888,7 +1888,7 @@ jobs:
             --console-address 127.0.0.1:9001 "$RUNNER_TEMP/minio-data" \
             > "$RUNNER_TEMP/minio.log" 2>&1 &
           for _ in $(seq 1 60); do
-            curl -fsS --retry 3 --retry-all-errors http://127.0.0.1:9000/minio/health/live && exit 0
+            curl -fsS --retry 3 --retry-all-errors http://127.0.0.1:9000/minio/health/cluster && exit 0
             sleep 1
           done
           cat "$RUNNER_TEMP/minio.log"
