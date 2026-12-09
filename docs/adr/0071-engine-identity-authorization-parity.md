@@ -295,6 +295,17 @@ a slice that comes after it:
    a command allowed before the upgrade is still allowed and one denied is still denied, that a
    restart does not re-seed initialization, and that no command is accepted unchecked between start
    and the end of initialization.
+   **The permission-preservation contract is already pinned** by
+   `server/crates/nano-server-net/tests/authz_migration_baseline.rs`: it loads a previous-release
+   authorization state (`tests/fixtures/authz-migration/previous-release.toml`: basic, OIDC and
+   static-token principals; principal, group and tenant grants; id-restricted grants; tenant checks;
+   ungranted principals and a principal whose bare id collides with a granted one under another
+   provider) and checks the allow/deny decision of today's authorizer for every
+   principal x resource x operation against the checked-in table `decisions.golden`. Slice F's test
+   migrates the same fixture into engine identity state, evaluates the same table through the
+   engine's check (with the gateway check kept for untranslatable actions) and must produce a
+   byte-identical table: any lost grant shows as an `ALLOW` turned `DENY`, any widened grant as a
+   `DENY` turned `ALLOW`. The fixture and golden table are never regenerated to make slice F pass.
 2. **The authenticated OIDC principal is used for authorization** (slices A and E). An OIDC caller
    sends a command through a node that is not the partition leader (forwarded) and through Falcon. The
    test asserts that the claims on the journaled command and on the exported record are the OIDC

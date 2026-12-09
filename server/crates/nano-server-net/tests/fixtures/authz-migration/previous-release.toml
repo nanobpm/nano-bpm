@@ -1,0 +1,51 @@
+# Authorization state of the previous release (pre ADR 0071): the
+# `[security.authorizations]` section as an operator configures it today.
+# ADR 0071 slice F migrates this into engine identity state; the decision
+# table in `decisions.golden` is the contract that migration must reproduce
+# exactly (no grant lost, no denied operation newly allowed).
+enabled = true
+multi-tenancy-checks-enabled = true
+
+# basic user: full process-instance control on one process only.
+[[grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "PROCESS_INSTANCE"
+resource-ids = ["invoice"]
+permissions = ["READ", "CREATE_PROCESS_INSTANCE", "CANCEL_PROCESS_INSTANCE"]
+
+# OIDC user (issuer namespace `oidc:corp`): read everything on definitions.
+[[grants]]
+owner-type = "principal"
+owner-id = "oidc:corp:bob"
+resource-type = "PROCESS_DEFINITION"
+resource-ids = ["*"]
+permissions = ["READ"]
+
+# static-token client (CI): deploy only.
+[[grants]]
+owner-type = "principal"
+owner-id = "static:ci"
+resource-type = "DEPLOYMENT"
+permissions = ["CREATE"]
+
+# job workers via a group.
+[[grants]]
+owner-type = "group"
+owner-id = "workers"
+resource-type = "JOB"
+permissions = ["READ", "WORK"]
+
+# tenant-wide read on user tasks.
+[[grants]]
+owner-type = "tenant"
+owner-id = "acme"
+resource-type = "USER_TASK"
+permissions = ["READ", "UPDATE"]
+
+# operators: admin on the system.
+[[grants]]
+owner-type = "group"
+owner-id = "ops"
+resource-type = "SYSTEM"
+permissions = ["ADMIN", "READ"]

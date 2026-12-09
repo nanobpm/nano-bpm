@@ -155,3 +155,8 @@ echo -n "$PASSWORD" | nanobpm-gateway-rest-server security hash --kind password 
 
 - `server/tests/support/security_parity.rs` provides `assert_rest_falcon_same_decision(server_cfg, request_credentials, expected)`, which checks that REST and Falcon reach the same decision.
 - `server/tests/security_chain.rs` covers the provider chain end to end.
+- `server/crates/nano-server-net/tests/authz_migration_baseline.rs` pins the allow/deny decision of every principal x resource x operation for a previous-release `[security.authorizations]` state (`tests/fixtures/authz-migration/`). It is the contract for the migration to engine identity state in [ADR 0071](../adr/0071-engine-identity-authorization-parity.md) (section 3, required test 1): the migrated state must reproduce `decisions.golden` exactly, so no grant is lost and no denied operation becomes allowed. Regenerate the table only for a deliberate fixture change: `UPDATE_GOLDEN=1 cargo test -p nano-server-net --test authz_migration_baseline`.
+
+## Migrating authorizations (ADR 0071)
+
+On the first start of a release that carries engine identity state, `[security.authorizations]` grants and the basic users file become initialization config: partition 0 seeds them once, as journaled identity commands, keeping each provider-qualified id (`basic:alice`, `oidc:corp:alice`, `static:ci`) and password hash. Engine enforcement switches on only after that seed is installed on every partition; until then today's gateway check stays in force. Grants for actions with no Camunda equivalent stay gateway checks and are named in the startup log. After initialization, edit identity through the `/v2` API; later TOML grant edits are ignored with a startup warning.
