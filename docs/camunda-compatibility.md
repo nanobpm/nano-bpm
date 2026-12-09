@@ -94,12 +94,12 @@ Compensation gaps (real, still open — milestone M22):
   a throw that names one activity with `activityRef` still compensates every
   completed activity in the scope.
 - **`waitForCompletion` is not validated.** The attribute is not read; a throw
-  always waits for its handlers. `waitForCompletion="false"` is rejected by
-  Camunda, so in practice this only affects models Camunda would also refuse.
+  always waits for its handlers. Nano accepts `waitForCompletion="false"` and
+  ignores it, whereas Camunda rejects it at deploy.
 
 Compensation behaviour that **matches Camunda** (both engines reject it, so it
 is not a gap): a **compensation event sub-process** (a compensation start event
-is rejected at deploy by `reject_unmodelled`) and `waitForCompletion="false"`.
+is rejected at deploy by `reject_unmodelled`).
 
 Other event definitions — `cancelEventDefinition` and any definition on an event
 type that does not model it (for example a compensation or escalation **catch**
@@ -321,17 +321,6 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 |---|---|---|
 | Process definitions | all statistics endpoints | **stubbed (501)** (not in `OVERRIDES`) |
 | User tasks | search user-task variables | **stubbed (501)** |
-| Authentication | `me` | **stubbed (501)** |
-| Identity — Authorizations, Roles, Groups, Tenants, Users | all | **stubbed (501)** (not in `OVERRIDES`) — see §6. |
-
----|---|---|
-| Process instances | `migrate`, `modify`, batch operations | **stubbed (501)** (not in `OVERRIDES`) |
-| Signals | `broadcastSignal` | **stubbed (501)** — note the *engine* handles signal catch/boundary events; only the REST **broadcast** endpoint is unwired. |
-| Process definitions | get definition (non-XML), start form, all statistics | **stubbed (501)** |
-| Jobs | all statistics endpoints | **stubbed (501)** |
-| User tasks | search user-task variables | **stubbed (501)** |
-| Messages | message-subscription search | **stubbed (501)** |
-| Resources | `getResource`, `getResourceContent`, `getResourceContentBinary`, `searchResources`, `deleteResource` (`spec/deployments.yaml`) | **stubbed (501)** — only `createDeployment` in this spec area is served. |
 | Authentication | `me` | **stubbed (501)** |
 | Identity — Authorizations, Roles, Groups, Tenants, Users | all | **stubbed (501)** (not in `OVERRIDES`) — see §6. |
 
