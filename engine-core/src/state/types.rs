@@ -1182,7 +1182,7 @@ pub struct ProcessInstance {
     /// Compensable activities that completed successfully and carry a
     /// compensation boundary event, in completion order (oldest first). A
     /// [`crate::model::ElementKind::CompensationThrowEvent`] in the same scope
-    /// consumes these (newest first) to run each one's compensation handler.
+    /// consumes these (oldest first, Zeebe parity) to run each one's compensation handler.
     /// Empty for instances with no compensation and for snapshots written
     /// before compensation support existed (`serde(default)`).
     #[cfg_attr(feature = "serde", serde(default))]
