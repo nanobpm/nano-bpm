@@ -57,7 +57,15 @@ attached to every engine command:
 
 Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
 key, so the no-cross-issuer-leak property of today's grants survives. `metrics` maps to an internal caller
-kind, not to a Camunda claim. `loopback` does **not**: a local REST or Falcon caller stays subject to
+kind, not to a Camunda claim. **The authenticated principal is preserved end to end.** When a command
+is forwarded (a follower forwarding to the leader, a gateway routing to another node's partition, a
+Falcon request, or partition 0 distributing an identity or deployment copy), the original caller's
+claims travel unchanged on the command. The forwarding node never substitutes its own node identity,
+the cluster secret's identity or a service identity for the caller, and the engine check always
+evaluates the claims of the principal the gateway authenticated. Only commands the engine or cluster
+generates itself (section 4, rule 1) carry the internal caller, and the internal caller cannot be set
+from a request: the gateway strips any caller field supplied by a client and builds the claims from
+the admitted `Principal` only. `loopback` does **not**: a local REST or Falcon caller stays subject to
 authorization and needs explicit grants, as today (`docs/security/authorizations.md`). Internal caller
 status is reserved for commands the engine or trusted cluster machinery generates.
 
@@ -138,6 +146,22 @@ change reaches every node through the same replicated path. The basic users file
 initialization; the hash is stored, never the plaintext (see Risks). A startup warning names grants that are ignored because the cluster
 is already initialized.
 
+**Migration of an existing cluster upgraded in place.** "First start" means *identity state absent*,
+not *empty cluster*. A cluster upgraded from the previous release already holds process data but no
+identity state, and its journals and snapshots contain no identity events. On the first start of the
+new release, partition 0 sees that identity is uninitialized and runs the same initialization from
+the existing TOML grants and users file, so every existing identity keeps its permissions: the
+same provider-qualified id (`basic:alice`, `oidc:corp:alice`, `static:ci`), the same password hash,
+and a Camunda grant for each existing grant through the published action table. Initialization is
+itself a journaled command, so it runs exactly once per cluster: a restart, a replay or a second node
+starting later reads the initialized state and does not re-seed. Enforcement in the engine (slice E)
+is not switched on until that initialization is committed on partition 0 and installed on every
+partition; until then the gateway check of today stays in force, so there is no window in which an
+upgraded cluster runs with no grants or with default-open grants. A grant that cannot be translated
+(an action with no Camunda equivalent) stays a gateway check and is named in the startup log; it is
+never silently dropped. Pre-identity records replayed by migration-by-replay carry no caller and are
+treated as internal (section 1), so replaying an old journal never fails an authorization check.
+
 ### 4. Checks run in the engine, per command, as `CslAuthorizationCheck` does
 
 Each command processor asks a single check before it changes state:
@@ -173,13 +197,22 @@ On initialization, partition 0 creates Camunda's default roles with Camunda's gr
 groups and mapping rules to them. They are ordinary roles afterwards (editable, deletable), as in
 Camunda.
 
+**Rejected commands are durable.** A command that fails the check is not just answered with an
+error: the partition journals a **command-rejection record** (as Camunda writes a `COMMAND_REJECTION`
+record) carrying the caller attribution, the command type and target, the rejection type
+(`FORBIDDEN` or `NOT_FOUND`) and the reason. It is written to the partition's log before the error is
+returned, so a rejection survives a restart and a leader change, and it is exported like any other
+record. The rejection changes no other state, so replay folds it as a no-op for engine state and as
+an entry for the audit projection.
+
 ### 6. Audit log (8.9) is a read-model projection
 
 The 8.9 audit log is **not** a new engine state. It is a projection in `read-model` built from the
 exported records, which now carry the caller claims (section 1), matching Camunda's
 `camunda-exporter` audit-log handlers and the `audit-logs.yaml` v2 API. It is queryable under the
 `AUDIT_LOG` resource type. Because it derives from the log, it is rebuilt by replay and has no second
-source of truth.
+source of truth. It includes the command-rejection records of section 4, so denied
+attempts are audited with the principal and reason, not only successful changes.
 
 ### 7. Out of scope
 
@@ -223,6 +256,31 @@ A ─> K. Audit-log projection + /v2/audit-logs (8.9)                    └─>
 
 A, B and C are independent and can run in parallel. D needs all three. E is the switch that moves
 enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants).
+
+### Required tests (acceptance gates)
+
+The design is backed by tests that each slice must land with. Slice E (switching enforcement into
+the engine) is blocked until all of them pass:
+
+1. **In-place upgrade keeps identities and permissions** (slice F). A fixture of the previous
+   release's on-disk state (journal, snapshot and TOML grants plus users file), checked in next to the
+   golden replay corpus, is started under the new build. The test asserts that every existing user and
+   client keeps its id and password hash, that each grant became the mapped Camunda authorization, that
+   a command allowed before the upgrade is still allowed and one denied is still denied, that a
+   restart does not re-seed initialization, and that no command is accepted unchecked between start
+   and the end of initialization.
+2. **The authenticated OIDC principal is used for authorization** (slices A and E). An OIDC caller
+   sends a command through a node that is not the partition leader (forwarded) and through Falcon. The
+   test asserts that the claims on the journaled command and on the exported record are the OIDC
+   principal's (`oidc:<issuer>:<subject>`, its groups and filtered token claims), never the node's,
+   the cluster secret's or a service identity, and that a grant to that principal allows the command
+   while a grant only to the node identity does not. A request that tries to supply a caller field
+   itself is rejected or stripped.
+3. **Rejected commands are durably audited** (slices E and K). A command denied for a missing
+   permission and one denied by the tenant check each produce a command-rejection record with the
+   principal, command, rejection type and reason. The test restarts the node (and, in a cluster test,
+   fails over the leader) and asserts that both rejections are still in `/v2/audit-logs` and rebuild
+   identically from replay.
 
 ## Consequences
 
