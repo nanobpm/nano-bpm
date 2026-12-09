@@ -688,6 +688,8 @@ pub struct ReadReport {
     /// The segment ended in a torn gzip member (a crash mid-append); reading
     /// stopped there.
     pub torn_tail: Option<String>,
+    /// The caller's `tick` stopped the read before the segment ended.
+    pub stopped_by_tick: bool,
 }
 
 impl ReadReport {
@@ -711,6 +713,48 @@ pub fn read_segment(
     max_record_bytes: usize,
     mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance),
 ) -> io::Result<ReadReport> {
+    read_segment_until(
+        path,
+        max_record_bytes,
+        |_: Tick| std::ops::ControlFlow::Continue(()),
+        |rec| {
+            on_record(rec);
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+}
+
+/// A progress point reported to [`read_segment_until`]'s `tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    /// About to read (and possibly block on) the next decompressed chunk;
+    /// `lines` lines have been started so far.
+    BeforeRead { lines: u64 },
+    /// A further line exists (its first byte has been read); `lines` lines
+    /// were started before it.
+    LineStart { lines: u64 },
+}
+
+/// [`read_segment`] with early exit: reading stops as soon as `on_record`
+/// returns [`std::ops::ControlFlow::Break`] (a point lookup that found its
+/// key, or a cold read whose time budget ran out, #1783).
+///
+/// `tick` is consulted with [`Tick::BeforeRead`] before every decompressed
+/// chunk, and with [`Tick::LineStart`] once the first byte of a new line is
+/// known to exist — for every line, including blank, corrupt, unknown-format
+/// and over-long ones, whose decompression `on_record` never sees. Both carry
+/// the number of lines started so far; returning `Break` stops the read there.
+/// A line budget belongs on `LineStart`: at EOF no `LineStart` fires, so a
+/// segment holding exactly the budget is read in full, not reported cut. This is what bounds the work
+/// (wall time, lines scanned) of a read over malformed input (#1783), not only
+/// over records that decode. Stopping by `tick` sets
+/// [`ReadReport::stopped_by_tick`].
+pub fn read_segment_until(
+    path: &Path,
+    max_record_bytes: usize,
+    mut tick: impl FnMut(Tick) -> std::ops::ControlFlow<()>,
+    mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
+) -> io::Result<ReadReport> {
     use std::io::BufRead;
     let file = File::open(path)?;
     let mut reader =
@@ -718,11 +762,16 @@ pub fn read_segment(
     let mut report = ReadReport::default();
     let mut buf = Vec::new();
     let mut line_no = 0u64;
-    loop {
+    'lines: loop {
         buf.clear();
         let mut overflow = false;
+        let mut started = false;
         // Read one line, keeping at most `max_record_bytes` of it.
         let ended = loop {
+            if tick(Tick::BeforeRead { lines: line_no }).is_break() {
+                report.stopped_by_tick = true;
+                break 'lines;
+            }
             let chunk = match reader.fill_buf() {
                 Ok(c) => c,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -733,6 +782,13 @@ pub fn read_segment(
             };
             if chunk.is_empty() {
                 break Some(true);
+            }
+            if !started {
+                started = true;
+                if tick(Tick::LineStart { lines: line_no }).is_break() {
+                    report.stopped_by_tick = true;
+                    break 'lines;
+                }
             }
             let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
                 Some(i) => (i + 1, true),
@@ -766,7 +822,9 @@ pub fn read_segment(
                 match nanobpmn_read_model::decode_archive_record(text) {
                     Ok(rec) => {
                         report.records += 1;
-                        on_record(rec);
+                        if on_record(rec).is_break() {
+                            break;
+                        }
                     }
                     Err(e) => report.skip(line_no, e.to_string()),
                 }

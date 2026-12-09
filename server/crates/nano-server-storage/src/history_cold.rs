@@ -1,0 +1,1594 @@
+//! Bounded cold reads over the local history archive (#1783).
+//!
+//! The archive written by [`crate::history_archive::DirArchive`] (#1781) holds
+//! evicted process instances as gzip NDJSON segments, indexed per read-model
+//! shard by `manifest-p<partition>.ndjson` (one line per acknowledged batch:
+//! `file`, `minKey`, `maxKey`, `archivedAtMs`, …). This module reads that
+//! archive back for the fused history view:
+//!
+//! * [`find_instance`] — get by key: the manifests' key ranges pick the
+//!   candidate segments, which are read (newest first) until the key is found.
+//! * [`scan`] — list/search with `include=archive`: segments are read newest
+//!   first and every decoded instance is handed to the caller.
+//!
+//! Every read is bounded by a [`ColdBudget`] (segments, compressed bytes,
+//! records and wall time per request), so a history query cannot stall the
+//! engine on a large, slow or wedged archive. Whatever a read could not cover
+//! (budget exhausted, a segment or manifest unreadable, corrupt records) is
+//! reported in a [`Coverage`], which the API surfaces as a completeness
+//! notice: partial results are never presented as complete. Cold rows are
+//! never written back into the hot read model.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, BufRead};
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use nanobpmn_read_model::ArchivedInstance;
+
+use crate::history_archive::{MAX_RECORD_BYTES, Tick, read_segment_until};
+
+/// Whether this node can read the history archive itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ColdSource {
+    /// No archive is configured (retention off, or drop without archive).
+    #[default]
+    Off,
+    /// A local or mounted archive directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`).
+    Dir(std::path::PathBuf),
+    /// An archive exists but this node cannot read it (e.g. it is held by
+    /// nano-exporter); the string says where it is, for the notice.
+    Unreadable(String),
+    /// A readable archive is configured but cold reads are switched off
+    /// (`NANOBPMN_HISTORY_COLD_READS`, the default). Experimental: deletion
+    /// coverage is incomplete, so reads stay hot-only and a deleted
+    /// instance can never come back from the archive (#1783).
+    Disabled,
+}
+
+/// Per-request limits on a cold read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColdBudget {
+    /// Segments opened at most.
+    pub max_segments: usize,
+    /// Compressed segment bytes read at most (a segment that would exceed it
+    /// is not opened).
+    pub max_bytes: u64,
+    /// Segment lines scanned at most — every line counts, decoded or skipped
+    /// (blank, corrupt, unknown format, over-long), so malformed input cannot
+    /// keep a read busy past the budget.
+    pub max_records: usize,
+    /// Decoded bytes of matching records buffered at most (their JSON size):
+    /// `max_bytes` bounds compressed input only, and compressible records can
+    /// decode far larger. Reaching it truncates with [`Truncation::Bytes`].
+    pub max_retained_bytes: u64,
+    /// Manifest batch entries indexed at most (and manifest lines read).
+    pub max_manifest_entries: usize,
+    /// Longest single archived record line accepted (bytes, excluding the
+    /// newline). A longer line is rejected as a corrupt record and skipped
+    /// without ever being buffered, so one oversized line cannot exhaust
+    /// memory; it still counts against `max_records`.
+    pub max_record_bytes: usize,
+    /// Wall-time limit for the whole read, manifest indexing included; checked
+    /// before each manifest line, each decompressed chunk and each record.
+    pub timeout: Duration,
+}
+
+impl Default for ColdBudget {
+    fn default() -> Self {
+        Self {
+            max_segments: 64,
+            max_bytes: 256 * 1024 * 1024,
+            max_records: 10_000,
+            max_retained_bytes: 64 * 1024 * 1024,
+            max_manifest_entries: 262_144,
+            max_record_bytes: MAX_RECORD_BYTES,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Longest manifest line accepted; a longer one is reported, not buffered.
+const MAX_MANIFEST_LINE: usize = 4096;
+
+/// Where an archived instance was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedAt {
+    /// Segment file name within the archive directory.
+    pub segment: String,
+    /// When the batch holding the instance was archived (ms since epoch).
+    pub archived_at_ms: u64,
+}
+
+/// What one partition's part of a cold read covered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionCoverage {
+    /// Read-model shard (partition) id.
+    pub partition: u64,
+    /// Segments the manifest lists for this partition (that the read needed).
+    pub segments_total: usize,
+    /// Segments fully read.
+    pub segments_scanned: usize,
+    /// Archive-time range (`archivedAtMs`) of the segments fully read.
+    pub from_ms: Option<u64>,
+    /// See `from_ms`.
+    pub to_ms: Option<u64>,
+}
+
+/// A segment or manifest the read could not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    /// File name within the archive directory.
+    pub file: String,
+    /// Why.
+    pub reason: String,
+}
+
+/// Why a read stopped before covering everything it needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truncation {
+    /// `max_segments` reached.
+    Segments,
+    /// `max_bytes` (compressed input) or `max_retained_bytes` (decoded,
+    /// buffered records) reached.
+    Bytes,
+    /// `max_records` reached.
+    Records,
+    /// `timeout` reached.
+    Timeout,
+    /// `max_manifest_entries` reached while indexing the manifests.
+    Manifest,
+    /// Too many archive reads already in flight on this node; this one was
+    /// not started.
+    Busy,
+}
+
+impl Truncation {
+    /// Stable wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Truncation::Segments => "segments",
+            Truncation::Bytes => "bytes",
+            Truncation::Records => "records",
+            Truncation::Timeout => "timeout",
+            Truncation::Manifest => "manifest",
+            Truncation::Busy => "busy",
+        }
+    }
+}
+
+/// The completeness of a cold read: what was scanned, what was not, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// One entry per partition the read touched, ascending.
+    pub partitions: Vec<PartitionCoverage>,
+    /// Segments (or manifests, or the directory) that could not be read.
+    pub unavailable: Vec<Unavailable>,
+    /// Set when a budget stopped the read early.
+    pub truncated: Option<Truncation>,
+    /// Records skipped as corrupt or of an unknown format.
+    pub corrupt_records: u64,
+}
+
+impl Coverage {
+    /// True only when every needed segment was read in full, nothing was
+    /// unavailable and nothing was skipped.
+    pub fn complete(&self) -> bool {
+        self.truncated.is_none() && self.unavailable.is_empty() && self.corrupt_records == 0
+    }
+}
+
+/// One manifest batch: `(minKey, maxKey, archivedAtMs, instances)`.
+/// `instances` is the batch's record count (absent in very old manifests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Batch {
+    lo: u64,
+    hi: u64,
+    at_ms: u64,
+    instances: Option<u64>,
+}
+
+/// One segment as described by its manifest batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    file: String,
+    partition: u64,
+    /// Batches in manifest (= append) order.
+    batches: Vec<Batch>,
+    /// The partition's running maximum archive time at this segment's last
+    /// manifest entry: monotone in append order even across a clock rollback.
+    order_ms: u64,
+    /// Position of this segment's last manifest entry in its partition's
+    /// manifest: append order, which decides duplicate precedence.
+    last_seq: u64,
+}
+
+impl Segment {
+    fn covers(&self, key: u64) -> bool {
+        self.batches.iter().any(|b| b.lo <= key && key <= b.hi)
+    }
+    fn first_ms(&self) -> u64 {
+        self.batches.iter().map(|b| b.at_ms).min().unwrap_or(0)
+    }
+    fn last_ms(&self) -> u64 {
+        self.batches.iter().map(|b| b.at_ms).max().unwrap_or(0)
+    }
+    /// Records the manifest acknowledges for this segment; `None` when an old
+    /// manifest omits a batch's count.
+    fn expected_records(&self) -> Option<u64> {
+        let mut n = 0u64;
+        for b in &self.batches {
+            n = n.saturating_add(b.instances?);
+        }
+        Some(n)
+    }
+    /// Archive time of the record at 0-based position `index` in the segment:
+    /// records are appended batch by batch, so the manifest's per-batch
+    /// `instances` counts locate the record's own batch. A key range is only a
+    /// candidate index (a later batch can hold a key inside an earlier batch's
+    /// range), so it is never used to date a record when counts exist. Without
+    /// counts (an old manifest) or past them, the record's batch is unknown and
+    /// the segment's last archive time is the best bound.
+    fn archived_at(&self, index: u64) -> u64 {
+        let mut end = 0u64;
+        for b in &self.batches {
+            let Some(n) = b.instances else {
+                return self.last_ms();
+            };
+            end = end.saturating_add(n);
+            if index < end {
+                return b.at_ms;
+            }
+        }
+        self.last_ms()
+    }
+}
+
+/// Parses `manifest-p<n>.ndjson` → `n`.
+fn manifest_partition(name: &str) -> Option<u64> {
+    name.strip_prefix("manifest-p")?
+        .strip_suffix(".ndjson")?
+        .parse()
+        .ok()
+}
+
+/// Parses `history-p<n>-<day>-<seq>.ndjson.gz` → `n`.
+fn segment_partition(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("history-p")?;
+    if !rest.ends_with(".ndjson.gz") {
+        return None;
+    }
+    rest.split('-').next()?.parse().ok()
+}
+
+/// Counts bytes written, to size a record without buffering its encoding.
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Decoded (JSON) size of a record's tables.
+fn retained_size(rec: &ArchivedInstance) -> u64 {
+    let mut n = ByteCount(0);
+    // Writing to a counter cannot fail; an error would only under-count.
+    let _ = serde_json::to_writer(&mut n, &rec.tables);
+    n.0
+}
+
+/// Outcome of [`read_bounded_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLine {
+    /// End of input, nothing read.
+    Eof,
+    /// A whole line (at most `max` bytes, plus its `\n`) is in `buf`.
+    Line,
+    /// The line is longer than `max`. Reading stopped at the cap: the rest of
+    /// the line is never drained, so an oversized (or endless) line costs at
+    /// most `max` bytes of I/O, not its full length.
+    Overflow,
+    /// `expired` reported the deadline passed before the line was complete.
+    Deadline,
+}
+
+/// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
+/// Bounded in both bytes read and time: it stops at the cap
+/// ([`BoundedLine::Overflow`]) and checks `expired` before every chunk
+/// ([`BoundedLine::Deadline`]), so a cold read never outlives its deadline
+/// draining one line while holding its admission slot.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max: usize,
+    buf: &mut Vec<u8>,
+    expired: impl Fn() -> bool,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    loop {
+        if expired() {
+            return Ok(BoundedLine::Deadline);
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        if buf.len().saturating_add(take) > max.saturating_add(1) {
+            buf.clear();
+            return Ok(BoundedLine::Overflow);
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if done {
+            return Ok(BoundedLine::Line);
+        }
+    }
+}
+
+/// Reads every manifest in `dir` into segments, newest first, within the
+/// budget's deadline (from `started`) and `max_manifest_entries`. Unreadable
+/// manifests, manifest lines and the directory itself are reported in
+/// `coverage.unavailable`, never treated as "empty"; a budget stop is reported
+/// in `coverage.truncated`.
+fn load_segments(
+    dir: &Path,
+    budget: &ColdBudget,
+    started: Instant,
+    coverage: &mut Coverage,
+) -> Vec<Segment> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            coverage.unavailable.push(Unavailable {
+                file: dir.display().to_string(),
+                reason: format!("archive directory unreadable: {e}"),
+            });
+            return Vec::new();
+        }
+    };
+    let mut manifests: Vec<(u64, String)> = Vec::new();
+    // Partitions that hold segment files: each needs its manifest, else its
+    // acknowledged segments would silently read as an empty archive.
+    let mut segment_partitions: BTreeSet<u64> = BTreeSet::new();
+    for entry in entries {
+        if started.elapsed() >= budget.timeout {
+            coverage.truncated = Some(Truncation::Timeout);
+            return Vec::new();
+        }
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(p) = manifest_partition(&name) {
+                    manifests.push((p, name));
+                } else if let Some(p) = segment_partition(&name) {
+                    segment_partitions.insert(p);
+                }
+            }
+            Err(e) => coverage.unavailable.push(Unavailable {
+                file: dir.display().to_string(),
+                reason: format!("archive directory listing failed: {e}"),
+            }),
+        }
+    }
+    manifests.sort();
+    for p in segment_partitions {
+        if !manifests.iter().any(|(m, _)| *m == p) {
+            coverage.unavailable.push(Unavailable {
+                file: format!("manifest-p{p}.ndjson"),
+                reason: "manifest missing for a partition that has segment files".to_string(),
+            });
+        }
+    }
+    // Keyed by file name: batches of one segment are merged.
+    let mut segments: BTreeMap<String, Segment> = BTreeMap::new();
+    let mut entries_read = 0usize;
+    let mut buf = Vec::new();
+    'manifests: for (partition, name) in manifests {
+        let file = match std::fs::File::open(dir.join(&name)) {
+            Ok(f) => f,
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: name,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut line_no = 0usize;
+        let mut running_ms = 0u64;
+        loop {
+            if started.elapsed() >= budget.timeout {
+                coverage.truncated = Some(Truncation::Timeout);
+                break 'manifests;
+            }
+            let expired = || started.elapsed() >= budget.timeout;
+            match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf, expired) {
+                Ok(BoundedLine::Eof) => break,
+                // Checked once a further line is known to exist, so manifests
+                // holding exactly the budget are indexed in full.
+                Ok(BoundedLine::Line) if entries_read >= budget.max_manifest_entries => {
+                    coverage.truncated = Some(Truncation::Manifest);
+                    break 'manifests;
+                }
+                Ok(BoundedLine::Line) => {}
+                Ok(BoundedLine::Deadline) => {
+                    coverage.truncated = Some(Truncation::Timeout);
+                    break 'manifests;
+                }
+                Ok(BoundedLine::Overflow) => {
+                    // Stop reading this manifest: draining the rest of the
+                    // line could outlast the deadline, and without it the
+                    // following lines cannot be framed.
+                    coverage.unavailable.push(Unavailable {
+                        file: name.clone(),
+                        reason: format!(
+                            "manifest line {} exceeds {MAX_MANIFEST_LINE} bytes; rest of \
+                             manifest not read",
+                            line_no + 1
+                        ),
+                    });
+                    break;
+                }
+                Err(e) => {
+                    coverage.unavailable.push(Unavailable {
+                        file: name.clone(),
+                        reason: format!("read failed at line {}: {e}", line_no + 1),
+                    });
+                    break;
+                }
+            }
+            line_no += 1;
+            entries_read += 1;
+            let line = String::from_utf8_lossy(&buf);
+            if line.trim().is_empty() {
+                continue;
+            }
+            match parse_manifest_line(&line) {
+                Some((seg, batch)) => {
+                    running_ms = running_ms.max(batch.at_ms);
+                    let s = segments.entry(seg.clone()).or_insert_with(|| Segment {
+                        file: seg,
+                        partition,
+                        batches: Vec::new(),
+                        order_ms: 0,
+                        last_seq: 0,
+                    });
+                    s.batches.push(batch);
+                    s.order_ms = running_ms;
+                    s.last_seq = u64::try_from(line_no).unwrap_or(u64::MAX);
+                }
+                None => coverage.unavailable.push(Unavailable {
+                    file: name.clone(),
+                    reason: format!("manifest line {line_no} unreadable"),
+                }),
+            }
+        }
+    }
+    let mut out: Vec<Segment> = segments.into_values().collect();
+    // Newest first: lists are newest-first, and a re-archived duplicate's
+    // newest copy is the one to show. Ordered by each partition's running
+    // archive time, then append order, never by raw `archivedAtMs`: after a
+    // clock rollback a later-appended segment carries older timestamps, yet
+    // holds the newer copy of a key (a key lives in one partition, so within a
+    // partition this is exactly append order).
+    out.sort_by(|a, b| {
+        b.order_ms
+            .cmp(&a.order_ms)
+            .then(a.partition.cmp(&b.partition))
+            .then(b.last_seq.cmp(&a.last_seq))
+    });
+    out
+}
+
+fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let file = v.get("file")?.as_str()?;
+    // Only bare file names: a manifest must never point outside the archive.
+    if file.is_empty() || file.contains(['/', '\\']) || file.starts_with('.') {
+        return None;
+    }
+    let lo = v.get("minKey")?.as_u64()?;
+    let hi = v.get("maxKey")?.as_u64()?;
+    // An inverted range covers no key, so accepting it would turn a point
+    // lookup into a false definitive miss: treat it as unreadable instead.
+    if lo > hi {
+        return None;
+    }
+    Some((
+        file.to_string(),
+        Batch {
+            lo,
+            hi,
+            at_ms: v.get("archivedAtMs")?.as_u64()?,
+            instances: v.get("instances").and_then(serde_json::Value::as_u64),
+        },
+    ))
+}
+
+/// Reads `segments` (already filtered and ordered) under `budget`, handing
+/// instances to `on_record` newest first: segments in the given order and,
+/// within a segment, last-appended first, with only the newest copy of a key
+/// that one segment holds twice (retention can re-archive an updated instance
+/// into the open segment). Only records whose key passes `want` are buffered.
+/// `on_record` returns `Break` to stop (found, or caller satisfied) — that is
+/// not a truncation. The deadline runs from `started`.
+fn read_segments(
+    dir: &Path,
+    segments: &[Segment],
+    budget: &ColdBudget,
+    started: Instant,
+    coverage: &mut Coverage,
+    want: impl Fn(u64) -> bool,
+    mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
+) {
+    let mut per_partition: BTreeMap<u64, PartitionCoverage> = BTreeMap::new();
+    for seg in segments {
+        per_partition
+            .entry(seg.partition)
+            .or_insert_with(|| PartitionCoverage {
+                partition: seg.partition,
+                ..PartitionCoverage::default()
+            })
+            .segments_total += 1;
+    }
+    let mut opened = 0usize;
+    let mut bytes = 0u64;
+    let mut scanned = 0u64;
+    let mut retained = 0u64;
+    let max_lines = u64::try_from(budget.max_records).unwrap_or(u64::MAX);
+    for seg in segments {
+        if coverage.truncated.is_some() {
+            break;
+        }
+        if started.elapsed() >= budget.timeout {
+            coverage.truncated = Some(Truncation::Timeout);
+            break;
+        }
+        if opened >= budget.max_segments {
+            coverage.truncated = Some(Truncation::Segments);
+            break;
+        }
+        let path = dir.join(&seg.file);
+        let len = match std::fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: seg.file.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        if bytes.saturating_add(len) > budget.max_bytes {
+            coverage.truncated = Some(Truncation::Bytes);
+            break;
+        }
+        opened += 1;
+        bytes = bytes.saturating_add(len);
+        let mut stop: Option<Truncation> = None;
+        let base = scanned;
+        let mut index = 0u64;
+        let mut wanted: Vec<(u64, ArchivedInstance)> = Vec::new();
+        let mut incomplete: bool;
+        let mut over_retained = false;
+        let report = read_segment_until(
+            &path,
+            budget.max_record_bytes.min(MAX_RECORD_BYTES),
+            |tick| {
+                let (lines, line_start) = match tick {
+                    Tick::BeforeRead { lines } => (lines, false),
+                    Tick::LineStart { lines } => (lines, true),
+                };
+                scanned = base.saturating_add(lines);
+                if started.elapsed() >= budget.timeout {
+                    stop = Some(Truncation::Timeout);
+                    ControlFlow::Break(())
+                } else if line_start && scanned >= max_lines {
+                    // Only a line that exists past the budget truncates: a
+                    // segment ending exactly at the budget was read in full.
+                    stop = Some(Truncation::Records);
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+            |rec| {
+                index += 1;
+                if want(rec.instance_key) {
+                    retained = retained.saturating_add(retained_size(&rec));
+                    if retained > budget.max_retained_bytes {
+                        over_retained = true;
+                        return ControlFlow::Break(());
+                    }
+                    wanted.push((index.saturating_sub(1), rec));
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        if over_retained {
+            stop = Some(Truncation::Bytes);
+        }
+        match report {
+            Ok(report) => {
+                coverage.corrupt_records = coverage.corrupt_records.saturating_add(report.corrupt);
+                let torn = report.torn_tail.is_some();
+                incomplete = torn;
+                if let Some(torn) = report.torn_tail {
+                    coverage.unavailable.push(Unavailable {
+                        file: seg.file.clone(),
+                        reason: format!("torn tail: {torn}"),
+                    });
+                }
+                // A clean gzip EOF does not prove every acknowledged batch is
+                // there: a segment cut at a member boundary is valid gzip.
+                // Check the read against the manifest's record counts.
+                if stop.is_none()
+                    && !torn
+                    && let Some(expected) = seg.expected_records()
+                {
+                    // More records than acknowledged is as ambiguous as fewer:
+                    // a member whose manifest append failed shifts every later
+                    // record off its batch, so archive times cannot be trusted.
+                    let read = index.saturating_add(report.corrupt);
+                    if read != expected {
+                        incomplete = true;
+                        coverage.unavailable.push(Unavailable {
+                            file: seg.file.clone(),
+                            reason: format!(
+                                "{} segment: {read} records present, {expected} acknowledged",
+                                if read < expected {
+                                    "short"
+                                } else {
+                                    "unacknowledged records in"
+                                }
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: seg.file.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        }
+        // Deliver newest copy first; on a budget stop, what was read is still
+        // delivered, but the segment is not counted as covered.
+        let mut delivered_keys: BTreeSet<u64> = BTreeSet::new();
+        let mut satisfied = false;
+        while let Some((i, rec)) = wanted.pop() {
+            if !delivered_keys.insert(rec.instance_key) {
+                continue;
+            }
+            let at = ArchivedAt {
+                segment: seg.file.clone(),
+                archived_at_ms: seg.archived_at(i),
+            };
+            if on_record(rec, at).is_break() {
+                satisfied = true;
+                break;
+            }
+        }
+        // A budget stop truncates even when the caller was satisfied by the
+        // prefix: a newer copy of a delivered key may sit past the stop.
+        match stop {
+            Some(t) => {
+                coverage.truncated = Some(t);
+                break;
+            }
+            // An available but incomplete segment (torn tail, record-count
+            // mismatch) stays in `segmentsTotal` without advancing the covered
+            // time range: its missing batches are not covered.
+            None if !incomplete => mark_scanned(&mut per_partition, seg),
+            None => {}
+        }
+        if satisfied {
+            break;
+        }
+    }
+    coverage.partitions = per_partition.into_values().collect();
+}
+
+fn mark_scanned(per_partition: &mut BTreeMap<u64, PartitionCoverage>, seg: &Segment) {
+    if let Some(p) = per_partition.get_mut(&seg.partition) {
+        p.segments_scanned += 1;
+        let (lo, hi) = (seg.first_ms(), seg.last_ms());
+        p.from_ms = Some(p.from_ms.map_or(lo, |f| f.min(lo)));
+        p.to_ms = Some(p.to_ms.map_or(hi, |t| t.max(hi)));
+    }
+}
+
+/// The archive's acknowledgement generation: every manifest's name and
+/// length. Manifests are append-only (one line per acknowledged batch), so any
+/// archive append between two calls changes the value. `None` when the
+/// directory cannot be listed. A caller that reads the archive and then the
+/// hot store compares the generation taken before the archive read with one
+/// taken after the hot read: a change means retention may have archived and
+/// pruned an instance in between, so it is in neither read.
+pub fn archive_generation(dir: &Path) -> Option<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if manifest_partition(&name).is_some() {
+            out.push((name, entry.metadata().ok()?.len()));
+        }
+    }
+    out.sort();
+    Some(out)
+}
+
+/// Get by key: finds `key` in the archive under `dir` through the manifests'
+/// key ranges. `Some` carries the newest archived copy and where it was
+/// archived; the [`Coverage`] says whether the answer — a miss *or* a hit —
+/// is definitive (`complete()`): a hit with incomplete coverage may be stale,
+/// because a newer copy could sit in an unread newer segment.
+pub fn find_instance(
+    dir: &Path,
+    key: u64,
+    budget: &ColdBudget,
+) -> (Option<(ArchivedInstance, ArchivedAt)>, Coverage) {
+    let started = Instant::now();
+    let mut coverage = Coverage::default();
+    let candidates: Vec<Segment> = load_segments(dir, budget, started, &mut coverage)
+        .into_iter()
+        .filter(|s| s.covers(key))
+        .collect();
+    let mut found = None;
+    if coverage.truncated.is_none() {
+        read_segments(
+            dir,
+            &candidates,
+            budget,
+            started,
+            &mut coverage,
+            |k| k == key,
+            |rec, at| {
+                found = Some((rec, at));
+                ControlFlow::Break(())
+            },
+        );
+    }
+    (found, coverage)
+}
+
+/// List/search: reads the archive under `dir` newest segment first, handing
+/// each distinct instance (duplicates from a re-archived batch are dropped,
+/// newest copy wins) to `on_record` until it returns `Break` or the budget
+/// runs out.
+pub fn scan(
+    dir: &Path,
+    budget: &ColdBudget,
+    mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
+) -> Coverage {
+    let started = Instant::now();
+    let mut coverage = Coverage::default();
+    let segments = load_segments(dir, budget, started, &mut coverage);
+    if coverage.truncated.is_some() {
+        return coverage;
+    }
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    read_segments(
+        dir,
+        &segments,
+        budget,
+        started,
+        &mut coverage,
+        |_| true,
+        |rec, at| {
+            if !seen.insert(rec.instance_key) {
+                return ControlFlow::Continue(());
+            }
+            on_record(rec, at)
+        },
+    );
+    coverage
+}
+
+/// How long a deletion tombstone is kept even when no retained segment covers
+/// its key: an archive append that read the instance before its deletion can
+/// still acknowledge it afterwards, within its own timeout.
+pub const TOMBSTONE_GRACE_MS: u64 = 3_600_000;
+
+/// Key ranges of every manifest batch whose segment file still exists in the
+/// archive under `dir` (#1783): a key outside all of them cannot be served by
+/// any cold read, because cold reads only open manifest-listed segments.
+/// `None` when that cannot be decided completely (an unreadable directory,
+/// manifest or manifest line, a partition with segments but no manifest, or a
+/// budget stop): callers must then assume every key may still be archived.
+pub fn retained_key_ranges(dir: &Path) -> Option<Vec<(u64, u64)>> {
+    let budget = ColdBudget {
+        max_manifest_entries: usize::MAX,
+        timeout: Duration::from_secs(60),
+        ..ColdBudget::default()
+    };
+    let mut coverage = Coverage::default();
+    let segments = load_segments(dir, &budget, Instant::now(), &mut coverage);
+    if coverage.truncated.is_some() || !coverage.unavailable.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for seg in segments {
+        match std::fs::symlink_metadata(dir.join(&seg.file)) {
+            Ok(_) => ranges.extend(seg.batches.iter().map(|b| (b.lo, b.hi))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // Existence unknown: it may still hold the key.
+            Err(_) => return None,
+        }
+    }
+    Some(ranges)
+}
+
+/// Sorts and merges inclusive `(lo, hi)` ranges into disjoint ascending
+/// ranges, so membership is a binary search rather than a scan of every
+/// manifest batch (#1783). Inverted ranges (`lo > hi`) hold nothing and are
+/// dropped.
+fn coalesce_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(lo, hi)| lo <= hi);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Whether `k` falls in one of the disjoint ascending `ranges`.
+fn range_contains(ranges: &[(u64, u64)], k: u64) -> bool {
+    let i = ranges.partition_point(|&(lo, _)| lo <= k);
+    i > 0 && ranges.get(i - 1).is_some_and(|&(_, hi)| k <= hi)
+}
+
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the archive's retention: drops every tombstone whose key no retained
+/// segment under `dir` can hold. Returns how many were dropped; `Ok(0)` and
+/// nothing dropped when the retained ranges cannot be decided. A tombstone
+/// younger than `min_age_ms` is kept regardless (see
+/// [`TOMBSTONE_GRACE_MS`]).
+pub fn sweep_instance_history_tombstones(
+    model: &crate::readstore::ReadModel,
+    dir: &Path,
+    min_age_ms: u64,
+) -> rusqlite::Result<usize> {
+    let Some(ranges) = retained_key_ranges(dir) else {
+        return Ok(0);
+    };
+    let ranges = coalesce_ranges(ranges);
+    let retained = |k: u64| range_contains(&ranges, k);
+    let mut dropped = 0usize;
+    for (_, shard) in model.shards() {
+        dropped =
+            dropped.saturating_add(shard.prune_instance_history_tombstones(min_age_ms, retained)?);
+    }
+    Ok(dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history_archive::DirArchive;
+
+    /// Coalesced lookup agrees with the naive any-range scan it replaced.
+    #[test]
+    fn coalesced_range_lookup_matches_linear_scan() {
+        let raw = vec![
+            (10, 20),
+            (5, 12),
+            (30, 30),
+            (22, 25),
+            (21, 21),
+            (40, 35),
+            (u64::MAX - 1, u64::MAX),
+        ];
+        let merged = coalesce_ranges(raw.clone());
+        assert_eq!(merged, vec![(5, 25), (30, 30), (u64::MAX - 1, u64::MAX)]);
+        let naive = |k: u64| raw.iter().any(|&(lo, hi)| lo <= k && k <= hi);
+        for k in (0..60).chain([u64::MAX - 2, u64::MAX - 1, u64::MAX]) {
+            assert_eq!(range_contains(&merged, k), naive(k), "key {k}");
+        }
+        assert!(!range_contains(&[], 7));
+    }
+
+    fn record(key: u64) -> String {
+        serde_json::json!({
+            "format": 1,
+            "instanceKey": key,
+            "tables": {"process_instances": [{"key": key, "state": 1}]},
+        })
+        .to_string()
+    }
+
+    /// A unique scratch directory, removed on drop.
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp() -> TmpDir {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "nano-hist-cold-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        TmpDir(d)
+    }
+
+    const DAY: u64 = 86_400_000;
+
+    /// Two partitions, three batches on three days (three segments).
+    fn seeded(dir: &Path) {
+        let mut a = DirArchive::open(dir, 1, 1 << 20).unwrap();
+        a.append(&[record(10), record(11)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record(20), record(21)], 1_700_000_000_000 + DAY)
+            .unwrap();
+        let mut b = DirArchive::open(dir, 2, 1 << 20).unwrap();
+        b.append(&[record(30)], 1_700_000_000_000 + 2 * DAY)
+            .unwrap();
+    }
+
+    #[test]
+    fn find_instance_reads_only_the_segment_whose_key_range_holds_the_key() {
+        let d = tmp();
+        seeded(d.path());
+        let (found, cov) = find_instance(d.path(), 21, &ColdBudget::default());
+        let (rec, at) = found.unwrap();
+        assert_eq!(rec.instance_key, 21);
+        assert_eq!(at.archived_at_ms, 1_700_000_000_000 + DAY);
+        assert!(at.segment.starts_with("history-p1-"));
+        assert!(cov.complete());
+        // Only the one candidate segment was needed.
+        assert_eq!(cov.partitions.len(), 1);
+        assert_eq!(cov.partitions[0].segments_total, 1);
+        assert_eq!(cov.partitions[0].segments_scanned, 1);
+    }
+
+    #[test]
+    fn a_key_outside_every_range_is_a_complete_miss_without_reading() {
+        let d = tmp();
+        seeded(d.path());
+        let (found, cov) = find_instance(d.path(), 99, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(cov.complete());
+        assert!(cov.partitions.is_empty());
+    }
+
+    #[test]
+    fn a_missing_archive_directory_is_reported_not_treated_as_empty() {
+        let d = tmp();
+        let (found, cov) = find_instance(&d.path().join("gone"), 1, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete());
+        assert_eq!(cov.unavailable.len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_segment_is_reported_unavailable() {
+        let d = tmp();
+        seeded(d.path());
+        let (_, at) = find_instance(d.path(), 30, &ColdBudget::default())
+            .0
+            .unwrap();
+        std::fs::remove_file(d.path().join(&at.segment)).unwrap();
+        let (found, cov) = find_instance(d.path(), 30, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete());
+        assert_eq!(cov.unavailable[0].file, at.segment);
+    }
+
+    #[test]
+    fn scan_is_newest_first_deduplicated_and_complete() {
+        let d = tmp();
+        seeded(d.path());
+        // A crash re-archived key 30's batch: a duplicate in the archive.
+        let mut b = DirArchive::open(d.path(), 2, 1 << 20).unwrap();
+        b.append(&[record(30)], 1_700_000_000_000 + 2 * DAY + 1)
+            .unwrap();
+        drop(b);
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+            keys.push(rec.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(keys, vec![30, 21, 20, 11, 10]);
+        assert_eq!(cov.partitions.len(), 2);
+        let p1 = &cov.partitions[0];
+        assert_eq!((p1.partition, p1.segments_scanned), (1, 2));
+        assert_eq!(p1.from_ms, Some(1_700_000_000_000));
+        assert_eq!(p1.to_ms, Some(1_700_000_000_000 + DAY));
+    }
+
+    #[test]
+    fn every_budget_truncates_and_says_why() {
+        let d = tmp();
+        seeded(d.path());
+        let run = |budget: ColdBudget| {
+            let mut n = 0usize;
+            let cov = scan(d.path(), &budget, |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            });
+            (n, cov)
+        };
+        let (n, cov) = run(ColdBudget {
+            max_segments: 1,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (1, Some(Truncation::Segments)));
+        assert!(!cov.complete());
+
+        let (n, cov) = run(ColdBudget {
+            max_records: 2,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (2, Some(Truncation::Records)));
+
+        let (n, cov) = run(ColdBudget {
+            max_bytes: 1,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (0, Some(Truncation::Bytes)));
+
+        let (n, cov) = run(ColdBudget {
+            timeout: Duration::ZERO,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (0, Some(Truncation::Timeout)));
+    }
+
+    #[test]
+    fn a_manifest_cannot_point_outside_the_archive() {
+        assert!(
+            parse_manifest_line(
+                r#"{"file":"../etc/passwd","minKey":1,"maxKey":2,"archivedAtMs":3}"#
+            )
+            .is_none()
+        );
+        assert!(parse_manifest_line(
+            r#"{"file":"history-p1-20260101-0000.ndjson.gz","minKey":1,"maxKey":2,"archivedAtMs":3}"#
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn an_inverted_manifest_range_is_unreadable_not_a_miss() {
+        let line = |lo: u64, hi: u64| {
+            format!(
+                r#"{{"file":"history-p1-20260101-0000.ndjson.gz","minKey":{lo},"maxKey":{hi},"archivedAtMs":3}}"#
+            )
+        };
+        assert!(parse_manifest_line(&line(20, 10)).is_none());
+        assert!(parse_manifest_line(&line(10, 10)).is_some());
+    }
+
+    #[test]
+    fn a_corrupt_manifest_line_is_reported() {
+        let d = tmp();
+        seeded(d.path());
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join("manifest-p1.ndjson"))
+            .unwrap();
+        f.write_all(b"{garbage\n").unwrap();
+        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete());
+        assert!(cov.unavailable[0].reason.contains("manifest line"));
+    }
+
+    fn record_in_state(key: u64, state: u64) -> String {
+        serde_json::json!({
+            "format": 1,
+            "instanceKey": key,
+            "tables": {"process_instances": [{"key": key, "state": state}]},
+        })
+        .to_string()
+    }
+
+    fn state_of(rec: &ArchivedInstance) -> serde_json::Value {
+        serde_json::to_value(&rec.tables).unwrap()["process_instances"][0]["state"].clone()
+    }
+
+    /// A clock rollback opens a new segment whose timestamps are older than
+    /// the segment holding the stale copy; append order must still win, for
+    /// the point lookup and the scan alike.
+    #[test]
+    fn after_a_clock_rollback_the_later_appended_copy_wins() {
+        let d = tmp();
+        let day = 86_400_000u64;
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(5, 1)], 1_700_000_000_000 + day)
+            .unwrap();
+        // The clock moved back a day: a new segment, older timestamps, newer copy.
+        a.append(&[record_in_state(5, 2)], 1_700_000_000_000)
+            .unwrap();
+        drop(a);
+        let (found, cov) = find_instance(d.path(), 5, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(state_of(&found.unwrap().0), 2);
+        let mut seen = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+            seen.push(state_of(&rec));
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(seen, vec![serde_json::json!(2)]);
+    }
+
+    /// A gzip member whose manifest append failed leaves the segment holding
+    /// more records than acknowledged; later records' batches are then
+    /// unknown, so the read is reported, not dated from the wrong batch.
+    #[test]
+    fn an_unacknowledged_member_makes_the_segment_ambiguous() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let member = std::fs::read(&seg).unwrap();
+        // The orphan member: durable bytes, no manifest entry.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
+        std::io::Write::write_all(&mut f, &member).unwrap();
+        drop(f);
+        let (_, cov) = find_instance(d.path(), 1, &ColdBudget::default());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(
+            cov.unavailable[0].reason.contains("unacknowledged"),
+            "{cov:?}"
+        );
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+    }
+
+    #[test]
+    fn a_key_archived_twice_into_one_segment_resolves_to_the_newest_copy() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1), record(8)], 1_700_000_000_000)
+            .unwrap();
+        // Retention re-archived 7 after an update, into the same open segment.
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + 5)
+            .unwrap();
+        drop(a);
+        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        let (rec, at) = found.unwrap();
+        assert_eq!(state_of(&rec), 2);
+        assert_eq!(at.archived_at_ms, 1_700_000_000_000 + 5);
+
+        let mut seen = Vec::new();
+        scan(d.path(), &ColdBudget::default(), |rec, at| {
+            seen.push((rec.instance_key, state_of(&rec), at.archived_at_ms));
+            ControlFlow::Continue(())
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (7, serde_json::json!(2), 1_700_000_000_000 + 5),
+                (8, serde_json::json!(1), 1_700_000_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_is_dated_by_its_own_batch_not_an_overlapping_key_range() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(10), record(30)], 1_700_000_000_000)
+            .unwrap();
+        // 20 lies inside the first batch's range but was archived later.
+        a.append(&[record(20)], 1_700_000_000_000 + 9).unwrap();
+        drop(a);
+        let (found, _) = find_instance(d.path(), 20, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000 + 9);
+        let (found, _) = find_instance(d.path(), 30, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn malformed_segment_lines_count_against_the_scan_budget() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let garbage: Vec<String> = (0..50).map(|i| format!("not json {i}")).collect();
+        a.append(&garbage, 1_700_000_000_000).unwrap();
+        drop(a);
+        let mut n = 0;
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_records: 5,
+                ..ColdBudget::default()
+            },
+            |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(n, 0);
+        assert_eq!(cov.truncated, Some(Truncation::Records));
+        assert!(cov.corrupt_records <= 5, "{cov:?}");
+    }
+
+    #[test]
+    fn an_oversized_record_line_is_rejected_not_decoded() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let big = format!(
+            r#"{{"format":1,"instanceKey":7,"tables":{{"pad":[["{}"]]}}}}"#,
+            "x".repeat(4096)
+        );
+        a.append(&[record(5), big], 1_700_000_000_000).unwrap();
+        drop(a);
+        let mut keys = Vec::new();
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_record_bytes: 1024,
+                ..ColdBudget::default()
+            },
+            |rec, _| {
+                keys.push(rec.instance_key);
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(keys, vec![5], "the oversized record must not decode");
+        assert_eq!(cov.corrupt_records, 1, "{cov:?}");
+    }
+
+    #[test]
+    fn a_budget_met_exactly_is_not_truncation() {
+        // Red before: the record and manifest limits fired before EOF was
+        // probed, so an archive holding exactly the budget reported a cut.
+        let d = tmp();
+        seeded(d.path());
+        let entries: usize = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("manifest-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count())
+            .sum();
+        let run = |budget: ColdBudget| {
+            let mut n = 0usize;
+            let cov = scan(d.path(), &budget, |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            });
+            (n, cov)
+        };
+        let (n, cov) = run(ColdBudget {
+            max_records: 5,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (5, None), "{cov:?}");
+        assert!(cov.complete(), "{cov:?}");
+        let (n, cov) = run(ColdBudget {
+            max_records: 4,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (4, Some(Truncation::Records)));
+
+        let (n, cov) = run(ColdBudget {
+            max_manifest_entries: entries,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (5, None), "{cov:?}");
+        let (_, cov) = run(ColdBudget {
+            max_manifest_entries: entries - 1,
+            ..ColdBudget::default()
+        });
+        assert_eq!(cov.truncated, Some(Truncation::Manifest));
+
+        let (found, cov) = find_instance(
+            d.path(),
+            30,
+            &ColdBudget {
+                max_records: 1,
+                max_manifest_entries: entries,
+                ..ColdBudget::default()
+            },
+        );
+        assert_eq!(found.map(|(r, _)| r.instance_key), Some(30));
+        assert!(cov.complete(), "{cov:?}");
+    }
+
+    #[test]
+    fn manifest_indexing_is_bounded_by_entries_and_line_length() {
+        let d = tmp();
+        seeded(d.path());
+        let cov = scan(
+            d.path(),
+            &ColdBudget {
+                max_manifest_entries: 1,
+                ..ColdBudget::default()
+            },
+            |_, _| ControlFlow::Continue(()),
+        );
+        assert_eq!(cov.truncated, Some(Truncation::Manifest));
+
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join("manifest-p1.ndjson"))
+            .unwrap();
+        f.write_all(&vec![b'x'; MAX_MANIFEST_LINE * 4]).unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+            keys.push(rec.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(keys.len(), 5, "valid entries still index");
+        assert!(
+            cov.unavailable.iter().any(|u| u.reason.contains("exceeds")),
+            "{cov:?}"
+        );
+    }
+
+    #[test]
+    fn an_endless_line_stops_at_the_cap_instead_of_draining() {
+        // `io::repeat` never yields a newline: draining it would never return.
+        let mut r = io::BufReader::new(io::repeat(b'x'));
+        let mut buf = Vec::new();
+        let out = read_bounded_line(&mut r, MAX_MANIFEST_LINE, &mut buf, || false).unwrap();
+        assert_eq!(out, BoundedLine::Overflow);
+        assert!(buf.is_empty(), "an oversized line is never buffered");
+    }
+
+    #[test]
+    fn a_line_read_stops_at_the_deadline() {
+        let mut r = io::BufReader::new(io::repeat(b'x'));
+        let mut buf = Vec::new();
+        let out = read_bounded_line(&mut r, usize::MAX, &mut buf, || true).unwrap();
+        assert_eq!(out, BoundedLine::Deadline);
+    }
+
+    #[test]
+    fn the_deadline_covers_manifest_indexing() {
+        let d = tmp();
+        seeded(d.path());
+        let (found, cov) = find_instance(
+            d.path(),
+            21,
+            &ColdBudget {
+                timeout: Duration::ZERO,
+                ..ColdBudget::default()
+            },
+        );
+        assert!(found.is_none());
+        assert_eq!(cov.truncated, Some(Truncation::Timeout));
+        assert!(cov.partitions.is_empty(), "no segment was read: {cov:?}");
+    }
+
+    #[test]
+    fn segments_without_their_manifest_are_reported_not_an_empty_archive() {
+        let d = tmp();
+        seeded(d.path());
+        std::fs::remove_file(d.path().join("manifest-p1.ndjson")).unwrap();
+        let (found, cov) = find_instance(d.path(), 21, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(cov.unavailable[0].file.contains("manifest-p1"));
+        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+    }
+
+    #[test]
+    fn a_segment_cut_at_a_member_boundary_is_reported_short() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let first_member = std::fs::metadata(&seg).unwrap().len();
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        drop(a);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(first_member)
+            .unwrap();
+        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(cov.unavailable[0].reason.contains("short segment"));
+        // An incomplete segment is not counted as covered (its manifest time
+        // range includes the missing batch).
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+        assert_eq!(cov.partitions[0].from_ms, None, "{cov:?}");
+    }
+
+    #[test]
+    fn archive_generation_changes_with_every_acknowledged_append() {
+        let d = tmp();
+        assert_eq!(archive_generation(d.path()), Some(vec![]));
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        let g1 = archive_generation(d.path());
+        assert_eq!(g1, archive_generation(d.path()));
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        assert_ne!(g1, archive_generation(d.path()));
+        assert_eq!(archive_generation(&d.path().join("missing")), None);
+    }
+
+    #[test]
+    fn a_torn_segment_is_not_counted_as_scanned() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        a.append(&[record(2)], 1_700_000_000_000 + 1).unwrap();
+        drop(a);
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap();
+        let len = std::fs::metadata(&seg).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
+        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+        assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+        assert_eq!(cov.partitions[0].to_ms, None, "{cov:?}");
+    }
+
+    #[test]
+    fn a_budget_stop_between_two_copies_makes_the_hit_inconclusive() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1), record(8)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + 5)
+            .unwrap();
+        drop(a);
+        let budget = ColdBudget {
+            max_records: 2,
+            ..ColdBudget::default()
+        };
+        let (found, cov) = find_instance(d.path(), 7, &budget);
+        // The stale prefix copy may surface, but never as a complete read.
+        if let Some((rec, _)) = &found {
+            assert_eq!(state_of(rec), 1);
+        }
+        assert_eq!(cov.truncated, Some(Truncation::Records));
+        assert!(!cov.complete());
+    }
+
+    #[test]
+    fn an_unavailable_newer_segment_makes_an_older_hit_inconclusive() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record_in_state(7, 1)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + DAY)
+            .unwrap();
+        drop(a);
+        let (newest, _) = find_instance(d.path(), 7, &ColdBudget::default());
+        std::fs::remove_file(d.path().join(newest.unwrap().1.segment)).unwrap();
+        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        assert_eq!(state_of(&found.unwrap().0), 1);
+        assert!(!cov.complete(), "{cov:?}");
+    }
+
+    #[test]
+    fn decoded_bytes_buffered_are_bounded() {
+        let d = tmp();
+        seeded(d.path());
+        let budget = ColdBudget {
+            max_retained_bytes: 1,
+            ..ColdBudget::default()
+        };
+        let mut n = 0;
+        let cov = scan(d.path(), &budget, |_, _| {
+            n += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!((n, cov.truncated), (0, Some(Truncation::Bytes)));
+    }
+
+    /// #1783: a tombstone is dropped only once no retained segment's key
+    /// range holds its key; an undecidable archive drops nothing.
+    #[test]
+    fn tombstone_sweep_follows_segment_retention() {
+        use nanobpmn_engine_core::Event;
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        for k in [10u64, 20, 99] {
+            shard
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: k }])
+                .unwrap();
+        }
+        let deleted = |k| shard.try_is_instance_history_deleted(k).unwrap();
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            1
+        );
+        assert!(deleted(10) && deleted(20) && !deleted(99));
+        // Within the grace period nothing is dropped.
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), TOMBSTONE_GRACE_MS).unwrap(),
+            0
+        );
+        // Retention removes the segment holding 20..=21.
+        let seg20 = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                std::fs::read_to_string(d.path().join("manifest-p1.ndjson"))
+                    .unwrap()
+                    .lines()
+                    .filter(|l| l.contains("\"minKey\":20"))
+                    .any(|l| l.contains(&*p.file_name().unwrap().to_string_lossy()))
+            })
+            .unwrap();
+        std::fs::remove_file(seg20).unwrap();
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            1
+        );
+        assert!(deleted(10) && !deleted(20));
+        // A partition whose manifest is gone: undecidable, nothing dropped.
+        std::fs::remove_file(d.path().join("manifest-p1.ndjson")).unwrap();
+        assert_eq!(retained_key_ranges(d.path()), None);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            0
+        );
+        assert!(deleted(10));
+    }
+}

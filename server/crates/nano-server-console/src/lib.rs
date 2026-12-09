@@ -48,6 +48,11 @@ pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
+mod history;
+use history::{
+    ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
+};
+pub use history::{ArchiveLookupIncomplete, instances_with_archive};
 pub mod local_operator;
 pub mod projects;
 pub mod pty;
@@ -225,6 +230,9 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// host the partition (non-leader) — the caller then leaves the read-model
     /// rows as-is.
     async fn instance_job_overlay(&self, partition: u64, keys: Vec<u64>) -> HashMap<u64, LiveJob>;
+
+    /// Where this node reads archived (evicted) history from (#1783).
+    fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource;
 }
 
 /// A shared, type-erased handle to the gateway node — the console router's axum
@@ -2898,6 +2906,9 @@ struct InstanceDto {
     /// the parent. `None` for a top-level instance. Mirrors C8's
     /// `parentElementInstanceKey`.
     parent_element_instance_key: Option<String>,
+    /// Set only when the instance was read from the history archive (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<ArchiveLocationDto>,
 }
 
 impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
@@ -2923,14 +2934,11 @@ impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
                 // instead of an `as` cast: a value `> i64::MAX` would otherwise
                 // wrap to a negative `i64` and yield an arbitrary *pre-epoch*
                 // datetime rather than the intended epoch fallback.
-                i64::try_from(ms)
-                    .ok()
-                    .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-                    .unwrap_or_default()
-                    .to_rfc3339()
+                ms_to_rfc3339(ms)
             }),
             parent_process_instance_key: r.parent_process_instance_key.map(|k| k.to_string()),
             parent_element_instance_key: r.parent_element_instance_key.map(|k| k.to_string()),
+            archived: None,
         }
     }
 }
@@ -3032,6 +3040,9 @@ pub struct InstancePage {
     total: i64,
     page: i64,
     page_size: i64,
+    /// Completeness notice, present only for `include=archive` (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<ArchiveCompletenessDto>,
 }
 
 #[derive(Serialize)]
@@ -3069,6 +3080,19 @@ struct IncidentDto {
     state: String,
     reason: String,
     created_at_ms: u64,
+}
+
+impl From<&nano_server_storage::readstore::IncidentRow> for IncidentDto {
+    fn from(i: &nano_server_storage::readstore::IncidentRow) -> Self {
+        IncidentDto {
+            key: i.key.to_string(),
+            element_id: i.element_id.clone(),
+            kind: format!("{:?}", i.kind),
+            state: format!("{:?}", i.state),
+            reason: i.reason.clone(),
+            created_at_ms: i.created_at_ms,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -3189,6 +3213,7 @@ pub fn instances(
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
+        archive: None,
     }
 }
 
@@ -3258,10 +3283,23 @@ fn apply_job_activation_overlay(
 }
 
 /// `GET /console/api/instances/{key}` — one instance with its variables, jobs,
-/// and incidents. Returns `None` when the key is malformed or unknown (404).
-pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<InstanceDetailDto> {
-    let key = key.parse::<u64>().ok()?;
-    let row = server.store().process_instance(key)?;
+/// and incidents. Returns `Ok(None)` when the key is malformed or unknown
+/// (404).
+///
+/// A key the hot read model no longer holds is looked up in the history
+/// archive (#1783); a hit is returned with `instance.archived` set, and a
+/// lookup that could not read everything it needed is `Err` (503), never a
+/// 404.
+pub async fn instance_detail(
+    server: &dyn ConsoleServer,
+    key: &str,
+) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
+    let Ok(key) = key.parse::<u64>() else {
+        return Ok(None);
+    };
+    let Some(row) = server.store().process_instance(key) else {
+        return archived_instance_detail(server, key).await;
+    };
 
     let variables: Vec<VariableDto> = server
         .store()
@@ -3320,14 +3358,7 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
         .incidents()
         .iter()
         .filter(|i| i.instance_key == key)
-        .map(|i| IncidentDto {
-            key: i.key.to_string(),
-            element_id: i.element_id.clone(),
-            kind: format!("{:?}", i.kind),
-            state: format!("{:?}", i.state),
-            reason: i.reason.clone(),
-            created_at_ms: i.created_at_ms,
-        })
+        .map(IncidentDto::from)
         .collect();
 
     let active_elements: Vec<ActiveElementDto> = server
@@ -3356,14 +3387,14 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
-    Some(InstanceDetailDto {
+    Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
         variables,
         jobs,
         incidents,
         active_elements,
         called_instances,
-    })
+    }))
 }
 
 #[cfg(test)]

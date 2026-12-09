@@ -417,12 +417,15 @@ impl apis::instances::Instances for ServerImpl {
         path_params: &models::GetInstancePathParams,
     ) -> Result<apis::instances::GetInstanceResponse, ()> {
         match nano_server_console::instance_detail(self, &path_params.key).await {
-            Some(dto) => {
+            Ok(Some(dto)) => {
                 Ok(apis::instances::GetInstanceResponse::Status200_InstanceDetail(from_dto(dto)))
             }
-            None => Ok(apis::instances::GetInstanceResponse::Status404_NotFound(
+            Ok(None) => Ok(apis::instances::GetInstanceResponse::Status404_NotFound(
                 "no such instance".to_string(),
             )),
+            Err(nano_server_console::ArchiveLookupIncomplete(why)) => Ok(
+                apis::instances::GetInstanceResponse::Status503_TheInstanceIsNotInTheHotReadModelAndTheHistoryArchiveCouldNotBeFullyRead(why),
+            ),
         }
     }
 
@@ -447,6 +450,36 @@ impl apis::instances::Instances for ServerImpl {
         // store's bounded `key DESC LIMIT/OFFSET` query (#2169).
         let filter = (filter.state.is_some() || filter.has_incident.is_some()).then_some(filter);
         let source = self.read_source();
+        if query_params.include.as_deref() == Some("archive") {
+            // Fused history view (#1783): hot + archived rows, with a
+            // completeness notice. The cold side filters on the same
+            // recognized state name the hot filter was built from.
+            let state = query_params
+                .state
+                .clone()
+                .filter(|s| console_instance_state_filter(s).is_some());
+            let dto = nano_server_console::instances_with_archive(
+                self,
+                page,
+                page_size,
+                state,
+                query_params.has_incident,
+                |offset, limit| {
+                    nanobpmn_search::process_instance::process_instance_rows_page(
+                        &source,
+                        filter.as_ref(),
+                        offset,
+                        limit,
+                    )
+                },
+            )
+            .await;
+            return Ok(
+                apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
+                    from_dto(dto),
+                ),
+            );
+        }
         let dto = nano_server_console::instances(page, page_size, |offset, limit| {
             nanobpmn_search::process_instance::process_instance_rows_page(
                 &source,
@@ -1973,6 +2006,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         Some((m.current_leader.map(|id| id as u32), m.current_term))
     }
 
+    fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource {
+        self.history_cold.clone()
+    }
+
     async fn instance_job_overlay(
         &self,
         partition: u64,
@@ -2006,6 +2043,287 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1783 end to end through the generated console handlers: an instance
+    /// that exists only in the history archive is served by get-by-key with
+    /// `archived` set, and `include=archive` lists it with a complete notice;
+    /// hot-only listing never touches the archive.
+    #[tokio::test]
+    async fn archived_instances_are_served_from_the_history_archive() {
+        use nano_server_storage::history_archive::DirArchive;
+        use nano_server_storage::history_cold::ColdSource;
+
+        let dir = std::env::temp_dir().join(format!("nano-1783-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key: u64 = (1u64 << 52) | 77;
+        let line = serde_json::json!({
+            "format": 1,
+            "instanceKey": key,
+            "tables": {
+                "process_instances": [{
+                    "key": key, "process_id": "order", "process_definition_id": "order",
+                    "process_definition_key": "4", "version": 2, "state": 1,
+                    "start_date_ms": 1_700_000_000_000u64, "has_incident": 0, "tags": "",
+                    "business_id": "b-1", "parent_process_instance_key": null,
+                    "parent_element_instance_key": null, "suspended_date_ms": null
+                }],
+                "variables": [{
+                    "key": key + 1, "instance_key": key, "scope_key": key, "name": "orderId",
+                    "value": "\"o-1\"", "process_definition_id": "order",
+                    "process_definition_key": "4"
+                }]
+            }
+        })
+        .to_string();
+        DirArchive::open(&dir, 1, 1 << 20)
+            .unwrap()
+            .append(&[line], 1_700_000_100_000)
+            .unwrap();
+
+        let mut srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let get = |srv: &ServerImpl| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            async move {
+                apis::instances::Instances::get_instance(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // No archive configured: today's 404.
+        assert!(matches!(
+            get(&srv).await,
+            apis::instances::GetInstanceResponse::Status404_NotFound(_)
+        ));
+
+        srv.history_cold = ColdSource::Dir(dir.clone());
+        match get(&srv).await {
+            apis::instances::GetInstanceResponse::Status200_InstanceDetail(d) => {
+                assert_eq!(d.instance.key, key.to_string());
+                assert_eq!(d.instance.state, "Completed");
+                let a = d.instance.archived.unwrap();
+                assert!(a.segment.starts_with("history-p1-"));
+                assert_eq!(a.archived_at.timestamp_millis(), 1_700_000_100_000);
+                assert_eq!(d.variables[0].name, "orderId");
+            }
+            other => panic!("expected 200, got {other:?}"),
+        }
+
+        let list = |include: Option<&str>| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            let include = include.map(str::to_string);
+            async move {
+                match apis::instances::Instances::list_instances(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::ListInstancesQueryParams {
+                        page: None,
+                        page_size: None,
+                        state: None,
+                        has_incident: None,
+                        include,
+                    },
+                )
+                .await
+                .unwrap()
+                {
+                    apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
+                        p,
+                    ) => p,
+                }
+            }
+        };
+        let hot = list(None).await;
+        assert!(hot.items.is_empty());
+        assert!(hot.archive.is_none());
+
+        let fused = list(Some("archive")).await;
+        assert_eq!(fused.total, 1);
+        assert_eq!(fused.items[0].key, key.to_string());
+        assert!(fused.items[0].archived.is_some());
+        let notice = fused.archive.unwrap();
+        assert!(notice.complete && notice.available && !notice.truncated);
+        assert_eq!(notice.partitions[0].partition, 1);
+        assert_eq!(notice.partitions[0].segments_scanned, 1);
+
+        // An unreadable segment makes get-by-key undecidable: 503, not 404.
+        let segment = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().ends_with(".ndjson.gz"))
+            .unwrap()
+            .path();
+        std::fs::remove_file(&segment).unwrap();
+        match get(&srv).await {
+            apis::instances::GetInstanceResponse::Status503_TheInstanceIsNotInTheHotReadModelAndTheHistoryArchiveCouldNotBeFullyRead(why) => {
+                assert!(why.contains("unavailable"), "{why}");
+            }
+            other => panic!("expected 503, got {other:?}"),
+        }
+
+        // A degraded archive is reported, never presented as complete.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let degraded = list(Some("archive")).await.archive.unwrap();
+        assert!(!degraded.complete);
+        assert!(!degraded.unavailable.is_empty());
+    }
+
+    /// #1783: history deleted (#1948) after it was archived stays deleted on
+    /// every cold read path. The NDJSON archive is append-only, so the read
+    /// model's instance-deletion tombstone hides it from get-by-key (404) and
+    /// from `include=archive` (items and total).
+    #[tokio::test]
+    async fn deleted_history_is_not_served_from_the_history_archive() {
+        use nano_server_storage::history_archive::DirArchive;
+        use nano_server_storage::history_cold::ColdSource;
+
+        let dir = std::env::temp_dir().join(format!("nano-1783-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |key: u64| {
+            serde_json::json!({
+                "format": 1,
+                "instanceKey": key,
+                "tables": {"process_instances": [{
+                    "key": key, "process_id": "order", "process_definition_id": "order",
+                    "process_definition_key": "4", "version": 2, "state": 1,
+                    "start_date_ms": 1_700_000_000_000u64, "has_incident": 0, "tags": "",
+                    "business_id": null, "parent_process_instance_key": null,
+                    "parent_element_instance_key": null, "suspended_date_ms": null
+                }]}
+            })
+            .to_string()
+        };
+        let mut srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let (pid, shard) = srv.store.shards().remove(0);
+        let deleted: u64 = (pid << 52) | 77;
+        let kept: u64 = (pid << 52) | 78;
+        DirArchive::open(&dir, pid, 1 << 20)
+            .unwrap()
+            .append(&[record(deleted), record(kept)], 1_700_000_100_000)
+            .unwrap();
+        srv.history_cold = ColdSource::Dir(dir.clone());
+        shard
+            .export(&[
+                &nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted {
+                    instance_key: deleted,
+                },
+            ])
+            .unwrap();
+
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let get = |key: u64| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            async move {
+                apis::instances::Instances::get_instance(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            get(deleted).await.unwrap(),
+            apis::instances::GetInstanceResponse::Status404_NotFound(_)
+        ));
+        assert!(matches!(
+            get(kept).await.unwrap(),
+            apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+        ));
+
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &srv,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, vec![kept.to_string()]);
+        assert_eq!(page.total, 1);
+        assert!(page.archive.unwrap().complete);
+
+        // Cold reads switched off (NANOBPMN_HISTORY_COLD_READS, the default):
+        // hot-only on every path. Not even an archived instance whose deletion
+        // tombstone is missing (e.g. deleted before a v31->v32 upgrade, `kept`
+        // here) can come back from the archive.
+        let mut off = srv.clone();
+        off.history_cold = ColdSource::Disabled;
+        for key in [deleted, kept] {
+            assert!(matches!(
+                apis::instances::Instances::get_instance(
+                    &off,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+                .unwrap(),
+                apis::instances::GetInstanceResponse::Status404_NotFound(_)
+            ));
+        }
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &off,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        let notice = page.archive.unwrap();
+        assert!(!notice.available && !notice.complete);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// #1837: gateway back-pressure must reach HTTP clients as `503` with a
     /// `Retry-After`, not collapse to `400`; other errors keep their mapping.
