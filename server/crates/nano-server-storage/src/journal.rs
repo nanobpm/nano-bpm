@@ -3348,19 +3348,31 @@ impl Journal {
             // the broadcast) cannot reject the chunk and halt Raft apply.
             let previous = self.fanout_signal_window;
             self.fanout_signal_window = self.engine.fanout_signal_window(*key);
-            let result = self.ensure_resident_for_command(&proxy);
+            // The proxy is prepared WITHOUT the pending-cancel shortcut: a
+            // cancel continuation's proxy is the very `CancelInstance` whose
+            // chunk is pending, and its cascade must see every descendant
+            // (one spilled cold between chunks included).
+            let result = self.ensure_resident_for_prepared(&proxy);
             self.fanout_signal_window = previous;
             return result;
         }
-        // Timer holds are per-tick: never let one leak into a later command.
-        self.engine.clear_timer_holds();
         // #2578 review: a command the pending cancel rejects (or a repeated
         // cancel, a no-op) reads no instance tree; preparing one could turn
         // that deterministic outcome into `InstanceUnavailable` on a replica
-        // with an unreadable cold descendant and halt Raft apply.
+        // with an unreadable cold descendant and halt Raft apply. Only an
+        // original command takes this shortcut, never a continuation proxy.
         if self.engine.decided_by_pending_cancel(command) {
+            self.engine.clear_timer_holds();
             return Ok(());
         }
+        self.ensure_resident_for_prepared(command)
+    }
+
+    /// The residency preparation proper, shared by original commands and
+    /// continuation proxies (see [`Self::ensure_resident_for_command`]).
+    fn ensure_resident_for_prepared(&mut self, command: &Command) -> Result<(), EngineError> {
+        // Timer holds are per-tick: never let one leak into a later command.
+        self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
             return self.ensure_variables_resident_for_command(command);
         };
@@ -13509,6 +13521,100 @@ mod tests {
         journal
             .apply_synced(Command::cancel_instance(top_key))
             .expect("a repeated cancel is a no-op, not InstanceUnavailable");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a cancel continuation's proxy IS the pending
+    // `CancelInstance`, so the pending-cancel shortcut must not skip its
+    // preparation: a call-activity child spilled cold between chunks has to
+    // be paged in and cancelled by the cascade, not left alive.
+    #[test]
+    fn cancel_continuation_prepares_child_spilled_between_chunks() {
+        let child = ProcessBuilder::new("ccchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("cctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "ccchild")
+            .service_task("w1", "cc-work")
+            .service_task("w2", "cc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("cancel-continuation-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("cctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        let mut child_events = 0usize;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            let events = journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("a cancel chunk pages its cold descendant in");
+            child_events += events
+                .iter()
+                .filter(|e| e.instance_key() == Some(child_key))
+                .count();
+        }
+        assert!(
+            !journal.engine.cancel_is_pending(top_key),
+            "the cancel completed"
+        );
+        assert!(
+            child_events > 0,
+            "the cascade terminates the child paged in from cold"
+        );
+        assert!(
+            journal
+                .instance(child_key)
+                .is_none_or(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active),
+            "the child is not left alive"
+        );
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
