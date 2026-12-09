@@ -1090,18 +1090,20 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
 /// cannot decode (#2701): an identity command, or an install whose records
 /// (nested staged ones included) or fragment hold an `IdentityChanged`.
 /// A fragment is an arbitrary slice of one record's JSON: the record's
-/// externally-tagged variant name opens its FIRST fragment, which is matched
-/// here; a later fragment may not name it, but Raft ships entries in log
-/// order, so a peer refused the first fragment never receives the rest.
+/// externally-tagged variant name opens its FIRST fragment, so only a slice
+/// that STARTS with the `IdentityChanged` tag (the record's typed shape)
+/// counts. Any other record that merely mentions the text in its data
+/// (a BPMN named `IdentityChanged`) is not identity traffic and must not
+/// make `identity-v1` a sticky requirement. A later fragment may not name
+/// the tag, but Raft ships entries in log order, so a peer refused the
+/// first fragment never receives the rest.
 pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool {
     use nanobpmn_engine_core::{Command, Event};
     fn event_carries(e: &Event) -> bool {
         match e {
             Event::IdentityChanged { .. } => true,
             Event::DeploymentInstallStaged { records, .. } => records.iter().any(event_carries),
-            Event::DeploymentInstallFragmentStaged { bytes, .. } => {
-                bytes.contains("IdentityChanged")
-            }
+            Event::DeploymentInstallFragmentStaged { bytes, .. } => opens_identity_record(bytes),
             _ => false,
         }
     }
@@ -1113,10 +1115,20 @@ pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool
             events.iter().any(event_carries)
                 || fragment
                     .as_ref()
-                    .is_some_and(|f| f.bytes.contains("IdentityChanged"))
+                    .is_some_and(|f| opens_identity_record(&f.bytes))
         }
         _ => false,
     }
+}
+
+/// Whether a fragment's bytes open a serialized `Event::IdentityChanged`
+/// record: the externally-tagged JSON `{"IdentityChanged":...`.
+fn opens_identity_record(bytes: &str) -> bool {
+    bytes
+        .trim_start()
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.starts_with("\"IdentityChanged\""))
 }
 
 #[cfg(test)]
@@ -1773,6 +1785,43 @@ mod codec_tests {
             assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
             assert!(
                 !required_features_for(&req(vec![entry(install(Vec::new(), None))])).contains(&ID)
+            );
+            // A non-identity record whose DATA mentions the text (top-level
+            // fragment or nested staged fragment) is not identity traffic.
+            let decoy =
+                r#"{"DeploymentCreated":{"name":"IdentityChanged","xml":"\"IdentityChanged\""#;
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: decoy.to_string(),
+                        last: false,
+                    }),
+                ))]))
+                .contains(&ID)
+            );
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: decoy.to_string(),
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+            // ...while a nested fragment that opens an identity record is.
+            assert!(
+                required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: first_fragment[..first_fragment.len() / 2].to_string(),
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
             );
         }
         // #2614: a variables-bearing failure never ships to a peer that
