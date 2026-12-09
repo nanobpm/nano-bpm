@@ -350,9 +350,9 @@ oidc:corp:bob	User	Job	Correlate	DENY
 oidc:corp:bob	User	Job	Evaluate	DENY
 oidc:corp:bob	User	Job	ClusterPeer	DENY
 oidc:corp:bob	User	Job	Admin	DENY
-oidc:corp:bob	User	UserTask	Read	ALLOW
+oidc:corp:bob	User	UserTask	Read	DENY
 oidc:corp:bob	User	UserTask	Create	DENY
-oidc:corp:bob	User	UserTask	Update	ALLOW
+oidc:corp:bob	User	UserTask	Update	DENY
 oidc:corp:bob	User	UserTask	Delete	DENY
 oidc:corp:bob	User	UserTask	CreateProcessInstance	DENY
 oidc:corp:bob	User	UserTask	UpdateProcessInstance	DENY

@@ -49,8 +49,9 @@ fn principals() -> Vec<Principal> {
     let mut alice = Principal::new("alice", PrincipalKind::User, "basic");
     alice.tenants = vec!["acme".into()];
     let mut bob = Principal::new("bob", PrincipalKind::User, "oidc:corp");
+    // The OIDC provider sets groups from `groups-claim` but never tenants
+    // (`security/oidc.rs`), so an OIDC principal carries no tenant here.
     bob.groups = vec!["workers".into()];
-    bob.tenants = vec!["acme".into()];
     let bob_client = Principal::new("bob", PrincipalKind::Client, "oidc:corp");
     let ci = Principal::new("ci", PrincipalKind::Client, "static");
     let mut worker = Principal::new("worker-1", PrincipalKind::Client, "static");
@@ -131,6 +132,8 @@ fn baseline_is_not_vacuous() {
     assert!(!allowed("basic:mallory"));
     assert!(!allowed("basic:bob"), "OIDC grant leaked to basic:bob");
     assert!(t.contains("static:worker-1\tClient\tJob\tWork\tALLOW"));
+    // OIDC principals carry no tenants, so the `acme` tenant grant gives them nothing.
+    assert!(t.contains("oidc:corp:bob\tUser\tUserTask\tRead\tDENY"));
     // Alice's process-instance grant is id-restricted, so no request reaches
     // it; her only ALLOWs come from the `acme` tenant grant on user tasks.
     assert!(

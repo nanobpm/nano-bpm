@@ -52,7 +52,7 @@ attached to every engine command:
 | `authorized_client_id` | an OIDC token admitted as a `Client` (by `client-id-claim`), or the static token name |
 | `authorized_anonymous_user` | the `none` provider, and the built-in `anonymous` principal |
 | `authorized_tenants` | the principal's tenants |
-| `user_groups_claims` | the OIDC `groups-claim` only. Basic users get no group claims: after initialization their memberships come only from engine state, so removing a basic user from a group through the API revokes access even though the users file still lists the group (today `security/basic.rs` copies file groups into the principal) |
+| `user_groups_claims` | the OIDC `groups-claim` only. Basic users and static-token clients get no group claims: initialization seeds their file groups (users file for basic users, token file for static tokens, `security/static_tokens.rs`) as engine memberships, and after that their memberships come only from engine state, so removing one from a group through the API revokes access even though its file still lists the group (today `security/basic.rs` and `security/static_tokens.rs` copy file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
 
 Exactly one identity claim is set, the one matching the admitted principal's kind: a `User` gets
@@ -144,7 +144,7 @@ checks that are not commands (section 4).
 **Migration of today's config.** The current TOML is reinterpreted as **initialization config**, the
 equivalent of Camunda's `camunda.security.initialization`: on first start of an empty cluster,
 partition 0 turns `[[security.authorizations.grants]]` and the basic users file into identity commands
-(users, groups, authorizations). After that, the engine state is authoritative and edits go through
+(users, groups, authorizations), plus the static token file's groups and tenants as `CLIENT` memberships, so a static token that today gets access through a token-file group (for example `workers`) keeps it. After that, the engine state is authoritative and edits go through
 the API. Owner-type `principal` maps to `USER` (basic) or `CLIENT` (static token). A legacy OIDC
 principal grant (`oidc:<issuer>:<id>`) matches the qualified id only, not the token kind, so today it
 authorizes both a user token and a client token carrying that id: it migrates to **both** a `USER`
@@ -157,8 +157,10 @@ move with the users: `POST /v2/users` requires a password and `PATCH` updates it
 so a user's password hash is part of the replicated user record, and every gateway authenticates
 basic users against engine state. That makes an API-created user able to log in, and a password
 change reaches every node through the same replicated path. The basic users file is read only at
-initialization; the hash is stored, never the plaintext (see Risks). A startup warning names grants that are ignored because the cluster
-is already initialized.
+initialization; the hash is stored, never the plaintext (see Risks). A startup warning names migrated grants whose later TOML edits are ignored because the cluster
+is already initialized. Gateway-only grants (no Camunda equivalent, below) are never migrated, so
+the TOML stays their authoritative store: editing or removing them in `[security.authorizations]`
+still changes or revokes them, as today.
 
 **Migration of an existing cluster upgraded in place.** "First start" means *identity state absent*,
 not *empty cluster*. A cluster upgraded from the previous release already holds process data but no
@@ -294,7 +296,7 @@ test 3 reads. Test 3 gates slice K, which builds the audit log on those records,
 a slice that comes after it:
 
 1. **In-place upgrade keeps identities and permissions** (slice F). A fixture of the previous
-   release's on-disk state (journal, snapshot and TOML grants plus users file), checked in next to the
+   release's on-disk state (journal, snapshot and TOML grants plus users file and static token file, with a token whose only access comes from a token-file group), checked in next to the
    golden replay corpus, is started under the new build. The test asserts that every existing user and
    client keeps its id and password hash, that each grant became the mapped Camunda authorization, that
    a command allowed before the upgrade is still allowed and one denied is still denied, that a
