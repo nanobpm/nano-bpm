@@ -7415,6 +7415,7 @@ pub(crate) fn attribute_caller(
             out.push(Event::CallerAttributed {
                 command: command_kind.to_string(),
                 caller: caller.clone(),
+                records: u64::try_from(events.len()).unwrap_or(u64::MAX),
             });
             out.extend(events);
             out

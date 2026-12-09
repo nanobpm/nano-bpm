@@ -128,7 +128,11 @@ reader establish the caller for the request, the generated REST handlers
 receive it as their `claims` (`RestCaller`), and the command funnels (the Raft
 propose, the peer forward, the engine mailbox) read it from that scope. A
 forwarded command carries its original caller on the peer frame; only the
-cluster channel honours it. See `docs/camunda-compatibility.md` for the
+cluster channel honours it. In a Raft group the leader replicates the caller
+only while every member advertises `caller-attribution-v1`, and an attributed
+entry is stamped cluster version 6, so a mixed-version group journals the
+command unattributed on every replica rather than diverge. See
+`docs/camunda-compatibility.md` for the
 differences from Camunda.
 
 ## The `from_config` seam

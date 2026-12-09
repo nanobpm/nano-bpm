@@ -61,6 +61,7 @@ fn caller_is_recorded_once_as_the_lead_record() {
         Event::CallerAttributed {
             command: "cancel_instance".to_string(),
             caller: caller.clone(),
+            records: (records.len() - 1) as u64,
         }
     );
     let attributed = records
@@ -174,13 +175,14 @@ fn claims_wire_form_is_compact_and_old_records_decode() {
         &Event::CallerAttributed {
             command: "complete_job".to_string(),
             caller: CallerClaims::client("static:ci"),
+            records: 2,
         },
         None,
     )
     .unwrap();
     assert_eq!(
         line,
-        r#"{"CallerAttributed":{"command":"complete_job","caller":{"authorized_client_id":"static:ci"}}}"#
+        r#"{"CallerAttributed":{"command":"complete_job","caller":{"authorized_client_id":"static:ci"},"records":2}}"#
     );
     let back = decode_record_json(&line).unwrap();
     assert_eq!(
@@ -188,10 +190,13 @@ fn claims_wire_form_is_compact_and_old_records_decode() {
         Event::CallerAttributed {
             command: "complete_job".to_string(),
             caller: CallerClaims::client("static:ci"),
+            records: 2,
         }
     );
     // An empty claims object decodes with every claim unset.
-    let empty = decode_record_json(r#"{"CallerAttributed":{"command":"x","caller":{}}}"#).unwrap();
+    let empty =
+        decode_record_json(r#"{"CallerAttributed":{"command":"x","caller":{},"records":1}}"#)
+            .unwrap();
     assert!(
         matches!(empty.event, Event::CallerAttributed { caller, .. } if caller == CallerClaims::default())
     );
@@ -219,4 +224,55 @@ fn the_plain_apply_entry_point_attributes_like_the_record_path() {
         .filter(|e| matches!(e, Event::CallerAttributed { .. }))
         .count();
     assert_eq!(attributed, 1, "recorded once, never on follow-up records");
+}
+
+/// The command-end boundary: a Raft batch flattens several commands into one
+/// stream, so an attributed command followed by an unattributed one (a tick,
+/// a second unscoped command) must still be separable. The lead record's
+/// `records` count delimits exactly the caller's records, in a stream that
+/// mixes attributed and unattributed commands.
+#[test]
+fn lead_record_bounds_the_attributed_command_in_a_mixed_batch() {
+    let (mut engine, key) = engine_with_waiting_instance();
+    let caller = alice();
+    let attributed = engine
+        .apply_command_records_attributed_at(
+            Command::cancel_instance(key),
+            5,
+            None,
+            &BTreeMap::new(),
+            Some(&caller),
+        )
+        .unwrap();
+    let mut unscoped = engine
+        .apply_command_records_attributed_at(
+            Command::create_instance("wait"),
+            6,
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    assert!(!unscoped.is_empty());
+    let own = attributed.len() - 1;
+    let mut stream: Vec<Event> = attributed.into_iter().map(|r| r.event).collect();
+    stream.extend(unscoped.drain(..).map(|r| r.event));
+    // A consumer splits the flattened stream with the boundary alone.
+    let mut attributed_to_caller = 0usize;
+    let mut i = 0usize;
+    while i < stream.len() {
+        if let Event::CallerAttributed {
+            records, caller: c, ..
+        } = &stream[i]
+        {
+            assert_eq!(c, &caller);
+            let n = *records as usize;
+            attributed_to_caller += n;
+            i += 1 + n;
+        } else {
+            i += 1;
+        }
+    }
+    assert_eq!(attributed_to_caller, own);
+    assert!(stream.len() > own + 1, "the unscoped command follows");
 }

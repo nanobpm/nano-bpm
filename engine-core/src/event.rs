@@ -2606,9 +2606,16 @@ pub enum Event {
     /// no state, so replay folds it as a no-op, and exporters carry it to the
     /// audit log. Additive: a journal written before #2700 never contains it,
     /// and a command without a caller (engine- or cluster-generated) emits none.
+    ///
+    /// `records` is the command-end boundary: the number of records the
+    /// command produced, all immediately following this one. A Raft batch
+    /// flattens several commands into one journal/export stream, so without
+    /// it a consumer could not tell the caller's records from an unattributed
+    /// command (a tick) that follows in the same batch.
     CallerAttributed {
         command: String,
         caller: crate::CallerClaims,
+        records: u64,
     },
     /// A replicated envelope enabled remote buffered delivery on this
     /// partition for the first time (#1949). Recorded in the journal so event

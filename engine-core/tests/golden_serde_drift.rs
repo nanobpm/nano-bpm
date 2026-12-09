@@ -1453,6 +1453,7 @@ fn build_event_witnesses() -> Vec<Event> {
                 )]),
                 user_groups_claims: vec!["admins".to_string()],
             },
+            records: 3,
         },
         Event::RemoteBufferedDeliveryActivated { partition: 1 },
         // #2004 event-gateway-runtime-v1 latch record (additive variant).

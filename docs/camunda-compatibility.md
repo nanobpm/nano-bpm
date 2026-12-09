@@ -417,10 +417,11 @@ Camunda carries the caller's claims (`authorized_username`,
 with these differences:
 
 - **Shape.** The claims are recorded once per command, as its lead
-  `CallerAttributed` record (the command kind plus the claims), ahead of the
+  `CallerAttributed` record (the command kind, the claims and `records`, the
+  number of the command's records that immediately follow), ahead of the
   records the command produced, not on every follow-up record. An audit
-  consumer attributes a command's records to the `CallerAttributed` that leads
-  them. Engine- and cluster-generated work (timers, job timeouts, routing,
+  consumer attributes exactly the next `records` records to the caller, so an
+  unattributed command later in the same Raft batch is never misattributed. Engine- and cluster-generated work (timers, job timeouts, routing,
   distribution) has no lead record: it is internal, as in Camunda.
 - **Identity values.** The value is the provider-qualified id
   (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`

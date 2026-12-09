@@ -306,7 +306,8 @@
           "department": "\"ops\""
         }
       },
-      "command": "cancel_instance"
+      "command": "cancel_instance",
+      "records": 3
     }
   },
   {

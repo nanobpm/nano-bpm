@@ -7193,9 +7193,9 @@ mod tests {
         let callers: Vec<_> = persisted
             .iter()
             .filter_map(|e| match e {
-                Event::CallerAttributed { caller, command } => {
-                    Some((command.clone(), caller.clone()))
-                }
+                Event::CallerAttributed {
+                    caller, command, ..
+                } => Some((command.clone(), caller.clone())),
                 _ => None,
             })
             .collect();
