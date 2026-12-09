@@ -27,7 +27,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use common::server_command;
-use ports::reserve_ports;
+use ports::{internal_port, reserve_node_ports};
 use server_guard::ServerGuard;
 
 const OLD: &str = "rotation-old-cluster-secret";
@@ -133,13 +133,15 @@ fn two_secrets_are_valid_during_rotation_and_the_old_one_is_revoked_without_rest
     let config = write_config(dir.path(), &secret_file);
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let ports = reserve_ports::<2>();
+    let ports = reserve_node_ports::<2>();
     let port = ports[0];
     let child = command(&data, &config, ports)
         .spawn()
         .expect("spawn server");
     let _gw = ServerGuard::new(child);
     wait_ready(port);
+    // `/cluster` is served only on the dedicated internal listener (#2674).
+    let port = internal_port(port);
 
     assert!(admitted(port, OLD), "current secret");
     assert!(admitted(port, NEW), "next secret");
@@ -169,7 +171,7 @@ fn malformed_secret_file_refuses_startup_without_echoing_it() {
     std::fs::create_dir_all(&data).unwrap();
     // Bounded: if the server wrongly starts instead of refusing, `output()`
     // would block forever; poll for exit and kill it at the deadline instead.
-    let child = command(&data, &config, reserve_ports::<2>())
+    let child = command(&data, &config, reserve_node_ports::<2>())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
