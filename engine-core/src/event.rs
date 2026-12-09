@@ -239,6 +239,13 @@ pub struct MigratedCompensationSubscription {
     /// migrations and throws keep the boundary identity.
     #[cfg_attr(feature = "serde", serde(default))]
     pub target_boundary_id: ElementId,
+    /// Whether the migrated subscription is a multi-instance BODY's, resolved
+    /// against the SOURCE definition at migration time for a legacy
+    /// subscription that did not record it (#2720 review), so a targeted
+    /// throw never re-derives the shape from the target model. Additive;
+    /// `None` keeps the subscription's own flag.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub multi_instance_body: Option<bool>,
 }
 
 /// The message that triggered a **message start event** (#1300), carried on a
@@ -2272,6 +2279,15 @@ pub enum Event {
         /// as empty, and resolution falls back to boundary-id occurrence order.
         #[cfg_attr(feature = "serde", serde(default))]
         boundary_id: ElementId,
+        /// Whether the completed element instance was a multi-instance BODY
+        /// (#2720 review), recorded at completion so a targeted throw expands
+        /// a body subscription into its inner instances by the instance's own
+        /// history, never by the (possibly migrated) current model: a plain
+        /// activity migrated onto a multi-instance activity keeps a plain
+        /// subscription whose handler still runs. Additive: `serde(default)`
+        /// decodes older records as `None`, which falls back to the model.
+        #[cfg_attr(feature = "serde", serde(default))]
+        multi_instance_body: Option<bool>,
     },
     /// A compensation throw event fired: it consumed the compensable
     /// subscriptions in its `scope` and triggered their handlers. `handlers`

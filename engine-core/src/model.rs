@@ -1222,6 +1222,21 @@ pub enum ElementKind {
     /// compensating a whole sub-process, `cancelRemainingInstances`, strictly
     /// ordered nested multi-activity compensation — are follow-ups.)
     CompensationThrowEvent,
+    /// A **targeted** compensation throw event (#2709): a
+    /// `compensateEventDefinition` carrying `activityRef` on an
+    /// `intermediateThrowEvent` or an `endEvent`. Like
+    /// [`CompensationThrowEvent`](ElementKind::CompensationThrowEvent), but it
+    /// compensates only the completed instances of `activity_ref` in its scope
+    /// (Zeebe `ExecutableCompensation.referenceCompensationActivity`): every
+    /// completed instance of a referenced multi-instance activity, and — for a
+    /// referenced sub-process without its own compensation boundary — the
+    /// handlers nested inside it. A separate variant (rather than a field on
+    /// `CompensationThrowEvent`) keeps the persisted unit-variant shape of
+    /// existing definitions replay-compatible.
+    CompensationActivityThrowEvent {
+        /// Id of the activity whose completed instances this throw compensates.
+        activity_ref: ElementId,
+    },
     /// Legacy persisted model shape, retained so old deployment events and
     /// snapshots remain readable. New models use `ServiceTask.agent_type`.
     /// [`ProcessDefinition::normalize_legacy_agent_tasks`] lowers this shape to
@@ -1293,6 +1308,7 @@ impl ElementKind {
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::AgentTask { .. } => false,
         }
     }
@@ -1307,6 +1323,24 @@ impl ElementKind {
             self,
             ElementKind::SubProcess { .. } | ElementKind::EventSubProcess { .. }
         )
+    }
+
+    /// True for a compensation throw event, whole-scope or targeted (#2709).
+    pub fn is_compensation_throw(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }
+        )
+    }
+
+    /// The `activityRef` of a targeted compensation throw (#2709); `None` for a
+    /// whole-scope compensation throw and every other kind.
+    pub fn compensation_activity_ref(&self) -> Option<&str> {
+        match self {
+            ElementKind::CompensationActivityThrowEvent { activity_ref } => Some(activity_ref),
+            _ => None,
+        }
     }
 
     /// Whether this is a start-event kind (none, message, timer or conditional start). A
@@ -1357,6 +1391,7 @@ impl ElementKind {
             | ElementKind::IntermediateThrowEvent
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::Task
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
@@ -1406,6 +1441,7 @@ impl ElementKind {
             | ElementKind::ConditionalBoundaryEvent { .. }
             | ElementKind::CompensationBoundaryEvent { .. }
             | ElementKind::CompensationThrowEvent
+            | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::EscalationThrowEvent { .. }
             | ElementKind::ExclusiveGateway
             | ElementKind::ParallelGateway
@@ -1432,6 +1468,7 @@ impl ElementKind {
             ElementKind::IntermediateThrowEvent => "INTERMEDIATE_THROW_EVENT",
             ElementKind::LinkIntermediateThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::CompensationThrowEvent => "INTERMEDIATE_THROW_EVENT",
+            ElementKind::CompensationActivityThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::EscalationThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::Task => "TASK",
             ElementKind::TimerIntermediateCatchEvent { .. }
@@ -1946,6 +1983,13 @@ impl ProcessDefinition {
         validate_event_subprocesses(&self.elements)
     }
 
+    /// Validates every targeted compensation throw's `activityRef` (#2709).
+    /// [`ProcessBuilder::build`] runs this; deployment re-runs it for
+    /// definitions handed straight to `DeployProcess`.
+    pub fn validate_compensation_references(&self) -> Result<(), BuildError> {
+        validate_compensation_references(&self.elements)
+    }
+
     /// Enumerates the event sub-processes ([`ElementKind::EventSubProcess`])
     /// **directly contained** in `scope`: pass `None` for the process-level
     /// scope, or `Some(id)` for the embedded sub-process whose id is `id`.
@@ -2280,6 +2324,11 @@ fn remap_kind_ids(kind: &ElementKind, pfx: &impl Fn(&str) -> String) -> ElementK
             attached_to: pfx(attached_to),
             handler: pfx(handler),
         },
+        ElementKind::CompensationActivityThrowEvent { activity_ref } => {
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: pfx(activity_ref),
+            }
+        }
         ElementKind::EscalationBoundaryEvent {
             attached_to,
             escalation_code,
@@ -2529,6 +2578,21 @@ impl ProcessBuilder {
     /// [`ElementKind::CompensationThrowEvent`]).
     pub fn compensation_throw_event(self, id: impl Into<String>) -> Self {
         self.add(id, ElementKind::CompensationThrowEvent)
+    }
+
+    /// Adds a targeted compensation throw event (`compensateEventDefinition`
+    /// with `activityRef`; see [`ElementKind::CompensationActivityThrowEvent`]).
+    pub fn compensation_throw_event_for(
+        self,
+        id: impl Into<String>,
+        activity_ref: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: activity_ref.into(),
+            },
+        )
     }
 
     /// Adds an abstract `task` (a pass-through; see [`ElementKind::Task`]).
@@ -3400,6 +3464,7 @@ impl ProcessBuilder {
             }
         }
         validate_event_subprocesses(&elements)?;
+        validate_compensation_references(&elements)?;
 
         // The process-level start event is a start event that is not contained in
         // any sub-process (sub-process inner start events have a parent and start
@@ -3446,6 +3511,59 @@ impl ProcessBuilder {
             start_form_id: None,
         })
     }
+}
+
+/// Validation of every [`ElementKind::CompensationActivityThrowEvent`]'s
+/// `activity_ref` (Zeebe `CompensationEventDefinitionValidator`, same
+/// messages) — the single model-level check shared by the BPMN parser, the
+/// programmatic builder and direct deployment (#2709). The referenced activity
+/// must exist, carry a compensation boundary event or be an embedded or
+/// event sub-process, and be in the throw's scope — or, for a throw inside an event
+/// sub-process, in the event sub-process's scope.
+pub(crate) fn validate_compensation_references(
+    elements: &BTreeMap<ElementId, Element>,
+) -> Result<(), BuildError> {
+    for throw in elements.values() {
+        let ElementKind::CompensationActivityThrowEvent { activity_ref } = &throw.kind else {
+            continue;
+        };
+        let invalid = |reason: String| BuildError::InvalidCompensationReference {
+            id: throw.id.clone(),
+            reason,
+        };
+        let Some(referenced) = elements.get(activity_ref).filter(|e| e.kind.is_activity()) else {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' doesn't exist"
+            )));
+        };
+        let has_compensation_boundary = elements.values().any(|b| {
+            matches!(&b.kind, ElementKind::CompensationBoundaryEvent { attached_to, .. }
+                if attached_to == activity_ref)
+        });
+        // Embedded AND event sub-processes record a scope subscription
+        // (`owns_token_scope`, the same classification the runtime uses).
+        let is_subprocess = referenced.kind.owns_token_scope();
+        if !has_compensation_boundary && !is_subprocess {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must have either a \
+                 compensation boundary event or be a subprocess"
+            )));
+        }
+        let throw_scope = throw.parent.as_ref();
+        let esp_scope = throw_scope
+            .and_then(|p| elements.get(p))
+            .filter(|p| matches!(p.kind, ElementKind::EventSubProcess { .. }))
+            .map(|esp| esp.parent.as_ref());
+        let same_scope = referenced.parent.as_ref() == throw_scope
+            || esp_scope.is_some_and(|s| referenced.parent.as_ref() == s);
+        if !same_scope {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must be in the same \
+                 scope as the compensation throw event"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
@@ -3609,6 +3727,16 @@ pub enum BuildError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A targeted compensation throw ([`ElementKind::CompensationActivityThrowEvent`])
+    /// names an `activityRef` that does not exist, is not compensable (neither
+    /// a compensation boundary nor an embedded sub-process), or is outside
+    /// the throw's scope (#2709).
+    InvalidCompensationReference {
+        /// The offending compensation throw event.
+        id: ElementId,
+        /// Human-readable reason (Zeebe's validator message).
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for BuildError {
@@ -3660,6 +3788,9 @@ impl std::fmt::Display for BuildError {
             }
             BuildError::InvalidEventSubProcess { id, reason } => {
                 write!(f, "event sub-process {id}: {reason}")
+            }
+            BuildError::InvalidCompensationReference { id, reason } => {
+                write!(f, "compensation throw event {id}: {reason}")
             }
             BuildError::UnknownNameElement(id) => {
                 write!(f, "name declared on unknown element {id}")

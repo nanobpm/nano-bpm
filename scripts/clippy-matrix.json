@@ -323,6 +323,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/compensation_target.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the compensation-target decision Kani harnesses (engine/compensation_target/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/gateway_route.rs",
       "pred": "kani",
       "count": 1,

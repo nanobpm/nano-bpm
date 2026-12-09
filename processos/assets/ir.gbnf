@@ -12,7 +12,7 @@
 root      ::= ws "process" sp string sp "{" nl indent "start" sp id nl elements flows "}" ws
 elements  ::= element*
 flows     ::= flow*
-element   ::= elem-startEvent | elem-endEvent | elem-terminateEndEvent | elem-errorEndEvent | elem-serviceTask | elem-businessRuleTask | elem-userTask | elem-exclusiveGateway | elem-parallelGateway | elem-inclusiveGateway | elem-eventBasedGateway | elem-errorBoundaryEvent | elem-timerIntermediateCatchEvent | elem-timerBoundaryEvent | elem-messageIntermediateCatchEvent | elem-messageBoundaryEvent | elem-messageStartEvent | elem-timerStartEvent | elem-conditionalStartEvent | elem-subProcess | elem-eventSubProcess | elem-escalationThrowEvent | elem-escalationBoundaryEvent | elem-intermediateThrowEvent | elem-linkIntermediateThrowEvent | elem-linkIntermediateCatchEvent | elem-task | elem-scriptTask | elem-callActivity | elem-signalIntermediateCatchEvent | elem-signalBoundaryEvent | elem-conditionalIntermediateCatchEvent | elem-conditionalBoundaryEvent | elem-compensationBoundaryEvent | elem-compensationThrowEvent
+element   ::= elem-startEvent | elem-endEvent | elem-terminateEndEvent | elem-errorEndEvent | elem-serviceTask | elem-businessRuleTask | elem-userTask | elem-exclusiveGateway | elem-parallelGateway | elem-inclusiveGateway | elem-eventBasedGateway | elem-errorBoundaryEvent | elem-timerIntermediateCatchEvent | elem-timerBoundaryEvent | elem-messageIntermediateCatchEvent | elem-messageBoundaryEvent | elem-messageStartEvent | elem-timerStartEvent | elem-conditionalStartEvent | elem-subProcess | elem-eventSubProcess | elem-escalationThrowEvent | elem-escalationBoundaryEvent | elem-intermediateThrowEvent | elem-linkIntermediateThrowEvent | elem-linkIntermediateCatchEvent | elem-task | elem-scriptTask | elem-callActivity | elem-signalIntermediateCatchEvent | elem-signalBoundaryEvent | elem-conditionalIntermediateCatchEvent | elem-conditionalBoundaryEvent | elem-compensationBoundaryEvent | elem-compensationThrowEvent | elem-compensationActivityThrowEvent
 
 # startEvent — None start event. Pass-through; entry point of a process.
 elem-startEvent  ::= indent "startEvent" sp id (sp string)? (sp attrs-startEvent)? nl
@@ -246,6 +246,12 @@ attr-compensationBoundaryEvent-handler  ::= "handler" sp attr-id   # Id of the `
 elem-compensationThrowEvent  ::= indent "compensationThrowEvent" sp id (sp string)? (sp attrs-compensationThrowEvent)? nl
 attrs-compensationThrowEvent   ::= "{" nl (indent2 attr-line-compensationThrowEvent nl)+ indent "}"
 attr-line-compensationThrowEvent  ::= attr-parent | attr-retries | attr-timer | attr-input | attr-output | attr-property | attr-multiInstance
+
+# compensationActivityThrowEvent — Targeted compensation throw (`activityRef`). Compensates only the completed instances of the referenced activity in scope.
+elem-compensationActivityThrowEvent  ::= indent "compensationActivityThrowEvent" sp id (sp string)? (sp attrs-compensationActivityThrowEvent)? nl
+attrs-compensationActivityThrowEvent   ::= "{" nl (indent2 attr-line-compensationActivityThrowEvent nl)+ indent "}"
+attr-line-compensationActivityThrowEvent  ::= attr-compensationActivityThrowEvent-activityRef | attr-parent | attr-retries | attr-timer | attr-input | attr-output | attr-property | attr-multiInstance
+attr-compensationActivityThrowEvent-activityRef  ::= "activityRef" sp attr-id   # Id of the activity to compensate (has a compensation boundary or is a sub-process).
 
 # --- Attribute value primitives ---
 attr-str      ::= string

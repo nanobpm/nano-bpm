@@ -241,6 +241,10 @@ impl Engine {
     /// * `consumed` — every subscription the trigger removes (boundary and
     ///   scope subscriptions alike).
     ///
+    /// With `activity_ref` (a targeted throw, #2709) only the referenced
+    /// activity's subscriptions in `scope` are triggered — see
+    /// [`select_targets`](super::compensation_target::select_targets).
+    ///
     /// A subscription already consumed by an earlier throw is gone from
     /// `compensable`, so it is never re-triggered (Zeebe's
     /// `notTriggeredSubscriptions` filter).
@@ -252,6 +256,7 @@ impl Engine {
         &mut self,
         instance_key: Key,
         scope: Key,
+        activity_ref: Option<&str>,
         handlers: &mut Vec<ElementId>,
         handler_keys: &mut Vec<Key>,
         handler_scopes: &mut Vec<Key>,
@@ -270,11 +275,95 @@ impl Engine {
             .get(&instance_key)
             .map(|instance| instance.compensable.iter().cloned().collect())
             .unwrap_or_default();
-        let parent = compensation_parents(
+        let mut parent = compensation_parents(
             subs.iter()
                 .map(|c| (c.scope, c.element_instance_key, c.scope_subscription)),
             scope,
         );
+        // #2709: which direct subscriptions of the throw scope this throw
+        // triggers. The collector gathers the per-subscription flags; the pure
+        // kernel (`compensation_target::select_targets`) decides, and the
+        // decision is applied to `parent` before the order kernel runs.
+        let n = subs.len();
+        let direct: Vec<usize> = (0..n).filter(|&i| parent.get(i) == Some(&n)).collect();
+        let matches: Vec<bool> = direct
+            .iter()
+            .map(|&i| activity_ref.is_some_and(|r| subs[i].element_id == r))
+            .collect();
+        // A referenced multi-instance activity's BODY subscription is
+        // identified from the flag recorded when it completed (falling back
+        // to the model's loop characteristics for older records), never from
+        // whether completed inner instances exist: an empty input collection
+        // completes zero instances, and its body subscription must then be
+        // consumed without running a handler (#2720 review) rather than
+        // falling back to `Trigger`. The recorded flag is authoritative, so a
+        // completed PLAIN activity migrated onto a multi-instance activity
+        // keeps running its own handler (#2720 review).
+        let process = self.process_of_instance(instance_key);
+        let has_instances: Vec<bool> = direct
+            .iter()
+            .map(|&i| {
+                let c = &subs[i];
+                !c.scope_subscription
+                    && activity_ref.is_some_and(|r| c.element_id == r)
+                    && match c.multi_instance_body {
+                        Some(body) => body,
+                        None => process.as_ref().is_some_and(|p| {
+                            p.elements
+                                .get(c.element_id.as_str())
+                                .is_some_and(|e| e.multi_instance.is_some())
+                        }),
+                    }
+            })
+            .collect();
+        let selections = super::compensation_target::select_targets(
+            activity_ref.is_some(),
+            &matches,
+            &has_instances,
+        );
+        // Inner-instance subscriptions indexed by their scope ONCE per throw,
+        // so expanding k bodies costs O(subscriptions), not O(k * subscriptions)
+        // (#2720 review).
+        let mut by_scope: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        if selections
+            .iter()
+            .any(|s| matches!(s, super::compensation_target::Selection::ExpandInstances))
+        {
+            for (j, inner) in subs.iter().enumerate() {
+                if !inner.scope_subscription {
+                    by_scope.entry(inner.scope).or_default().push(j);
+                }
+            }
+        }
+        for (&i, selection) in direct.iter().zip(selections) {
+            match selection {
+                super::compensation_target::Selection::Trigger => {}
+                super::compensation_target::Selection::Skip => parent[i] = usize::MAX,
+                super::compensation_target::Selection::ExpandInstances => {
+                    // The body's own subscription is consumed (it must never
+                    // run again) and every completed inner instance of the
+                    // referenced activity is triggered in its place, in the
+                    // throw's scope.
+                    parent[i] = usize::MAX;
+                    let body = &subs[i];
+                    consumed.push(body.element_instance_key);
+                    for &j in by_scope
+                        .get(&body.element_instance_key)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if subs
+                            .get(j)
+                            .is_some_and(|inner| inner.element_id == body.element_id)
+                        {
+                            if let Some(p) = parent.get_mut(j) {
+                                *p = n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let is_scope: Vec<bool> = subs.iter().map(|c| c.scope_subscription).collect();
         let order = super::compensation_order::trigger_order(&parent, &is_scope);
         // Index the model's compensation boundary wiring ONCE per throw
@@ -374,6 +463,11 @@ impl Engine {
         {
             return Vec::new();
         }
+        // Recorded from the instance's own history (#2720 review): a body is
+        // still a registered multi-instance at the point its completion
+        // records the subscription.
+        let multi_instance_body =
+            self.is_multi_instance_body_structural(instance_key, element_instance_key);
         let explicit: Vec<Event> = self
             .compensation_boundaries_for(instance_key, element_id)
             .into_iter()
@@ -386,6 +480,7 @@ impl Engine {
                     scope,
                     scope_subscription: false,
                     boundary_id,
+                    multi_instance_body: Some(multi_instance_body),
                 },
             )
             .collect();
@@ -443,6 +538,9 @@ impl Engine {
                 scope,
                 scope_subscription: true,
                 boundary_id: String::new(),
+                multi_instance_body: Some(
+                    self.is_multi_instance_body_structural(instance_key, element_instance_key),
+                ),
             })
         } else {
             None

@@ -75,6 +75,7 @@ fn kind_label(kind: &ElementKind) -> &'static str {
         ElementKind::ConditionalBoundaryEvent { .. } => "conditionalBoundaryEvent",
         ElementKind::CompensationBoundaryEvent { .. } => "compensationBoundaryEvent",
         ElementKind::CompensationThrowEvent => "compensationThrowEvent",
+        ElementKind::CompensationActivityThrowEvent { .. } => "compensationActivityThrowEvent",
         ElementKind::AgentTask { .. } => "serviceTask",
     }
 }
@@ -3417,7 +3418,8 @@ resourceType=\"{}\" bindingType=\"{}\"{version_tag_attr}/>\n",
             }
             out.push_str("    </bpmn:boundaryEvent>\n");
         }
-        ElementKind::CompensationThrowEvent => {
+        ElementKind::CompensationThrowEvent
+        | ElementKind::CompensationActivityThrowEvent { .. } => {
             // A compensation throw parsed from an `endEvent` carries no outgoing
             // sequence flow; one parsed from an `intermediateThrowEvent` does.
             // Preserve that flavour on round-trip by emitting the matching tag —
@@ -3430,7 +3432,14 @@ resourceType=\"{}\" bindingType=\"{}\"{version_tag_attr}/>\n",
             };
             out.push_str(&format!("    <bpmn:{tag} id=\"{eid}\"{na}>\n"));
             emit_shared_extensions(el, out);
-            out.push_str("      <bpmn:compensateEventDefinition/>\n");
+            // #2709: a targeted throw carries its `activityRef`.
+            match el.kind.compensation_activity_ref() {
+                Some(activity_ref) => out.push_str(&format!(
+                    "      <bpmn:compensateEventDefinition activityRef=\"{}\"/>\n",
+                    xml_escape(activity_ref)
+                )),
+                None => out.push_str("      <bpmn:compensateEventDefinition/>\n"),
+            }
             out.push_str(&format!("    </bpmn:{tag}>\n"));
         }
         ElementKind::CompensationBoundaryEvent {
@@ -6035,6 +6044,38 @@ mod tests {
             .outgoing
             .iter()
             .any(|f| f.to == "Approve" && f.condition.is_some()));
+    }
+
+    #[test]
+    fn definition_to_xml_round_trips_compensation_activity_ref() {
+        // #2709: a targeted compensation throw must keep its `activityRef` on
+        // BPMN export, or the re-parsed model compensates the whole scope.
+        use nanobpmn_engine_core::ProcessBuilder;
+
+        let def = ProcessBuilder::new("targeted")
+            .start_event("s")
+            .sub_process("book", "inner_s")
+            .start_event("inner_s")
+            .contained_in("inner_s", "book")
+            .end_event("inner_e")
+            .contained_in("inner_e", "book")
+            .connect("inner_s", "inner_e")
+            .compensation_throw_event_for("throw", "book")
+            .connect("s", "book")
+            .connect("book", "throw")
+            .build()
+            .unwrap();
+        let xml = definition_to_xml(&def);
+        assert!(
+            xml.contains("<bpmn:compensateEventDefinition activityRef=\"book\"/>"),
+            "the targeted throw must emit its activityRef, got:\n{xml}"
+        );
+        assert_eq!(
+            parse_bpmn(&xml).unwrap()[0].elements["throw"].kind,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: "book".into()
+            }
+        );
     }
 
     #[test]

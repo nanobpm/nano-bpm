@@ -426,6 +426,7 @@ fn callactivity_variant_witness_is_exhaustive() {
             ConditionalBoundaryEvent { .. } => "conditionalBoundaryEvent",
             CompensationBoundaryEvent { .. } => "compensationBoundaryEvent",
             CompensationThrowEvent => "compensationThrowEvent",
+            CompensationActivityThrowEvent { .. } => "compensationActivityThrowEvent",
             AgentTask { .. } => "agentTask",
             EventSubProcess { .. } => "eventSubProcess",
         }

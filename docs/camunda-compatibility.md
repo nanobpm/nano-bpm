@@ -86,13 +86,10 @@ documentation, foreign `zeebe:*`/`nano:*` extension children — is still ignore
 | `boundaryEvent` — error | **executed** | `ElementKind::ErrorBoundaryEvent`; `engine/boundary.rs`. |
 | `boundaryEvent` — timer / message / signal / conditional | **executed** (interrupting + non-interrupting) | `ElementKind::TimerBoundaryEvent` / `MessageBoundaryEvent` / `SignalBoundaryEvent` / `ConditionalBoundaryEvent`; `engine/boundary.rs`. |
 | escalation events | **executed** | An `escalationEventDefinition` on an intermediate throw or end event (`ElementKind::EscalationThrowEvent`) raises the code, which propagates up the scope hierarchy to an escalation boundary on a sub-process (`ElementKind::EscalationBoundaryEvent`) or an escalation event sub-process; exact code beats catch-all; interrupting or non-interrupting. An uncaught escalation is **ignored** (no incident), matching BPMN/Zeebe (`raise_escalation_from_throw` in `engine/compensation_escalation.rs`, #1173). Cross-instance (call-activity) propagation is out of scope, consistent with error events. |
-| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope. A throw with nothing to compensate passes through. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
+| compensation events | **executed** (see the gaps below) | `ElementKind::CompensationBoundaryEvent` (boundary + `isForCompensation` handler joined by an association) and `ElementKind::CompensationThrowEvent` (intermediate throw **and** end event). A throw compensates the **whole scope** it runs in: it runs the handler of every completed compensable activity in that scope, including handlers inside **completed sub-processes** (nested scopes) and every completed **multi-instance** child, and rests until all of them finish. Handlers may be tasks, sub-processes or multi-instance activities. A throw inside a sub-process compensates only that sub-process's scope. A throw with nothing to compensate passes through. A throw whose `compensateEventDefinition` carries **`activityRef`** (#2709, `ElementKind::CompensationActivityThrowEvent`) compensates only the referenced activity (every completed instance of a multi-instance activity; the inner handlers of a referenced sub-process). Deploy validation matches Zeebe's `CompensationEventDefinitionValidator`: the referenced activity must exist, must have a compensation boundary event or be a sub-process, and must be in the throw's scope (or the enclosing scope, for a throw in an event sub-process); `engine/compensation_target.rs`. Compensation subscriptions are carried across **process-instance migration** (`compensation_boundary_type_change` in `engine/migration.rs`). Evidence: `engine/compensation_escalation.rs`, `engine/lifecycle.rs`, tests in `engine/tests/compensation_escalation.rs`. |
 
 Compensation gaps (real, still open — milestone M22):
 
-- **`activityRef` is not parsed.** A throw always compensates its whole scope;
-  a throw that names one activity with `activityRef` still compensates every
-  completed activity in the scope.
 - **`waitForCompletion` is not validated.** The attribute is not read; a throw
   always waits for its handlers. Nano accepts `waitForCompletion="false"` and
   ignores it, whereas Camunda rejects it at deploy.
@@ -181,6 +178,7 @@ land without this document being updated.
 | `conditionalBoundaryEvent` | conditional `boundaryEvent` |
 | `compensationBoundaryEvent` | compensation `boundaryEvent` |
 | `compensationThrowEvent` | compensation `intermediateThrowEvent` / `endEvent` |
+| `compensationActivityThrowEvent` | compensation `intermediateThrowEvent` / `endEvent` with `activityRef` |
 <!-- element-kinds:end -->
 
 ---

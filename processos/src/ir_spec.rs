@@ -628,6 +628,18 @@ pub const ELEMENT_KIND_SPECS: &[KindSpec] = &[
               compensable activities in scope (reverse completion order).",
         attrs: &[],
     },
+    KindSpec {
+        keyword: "compensationActivityThrowEvent",
+        doc: "Targeted compensation throw (`activityRef`). Compensates only the completed \
+              instances of the referenced activity in scope.",
+        attrs: &[AttrSpec {
+            key: "activityRef",
+            required: true,
+            ty: AttrType::Id,
+            doc: "Id of the activity to compensate (has a compensation boundary or is a \
+                  sub-process).",
+        }],
+    },
 ];
 
 /// Element-level attributes shared across every kind (they are emitted by
@@ -1018,6 +1030,7 @@ fn variant_witness(k: &nanobpmn_engine_core::ElementKind) -> &'static str {
         ConditionalBoundaryEvent { .. } => "conditionalBoundaryEvent",
         CompensationBoundaryEvent { .. } => "compensationBoundaryEvent",
         CompensationThrowEvent => "compensationThrowEvent",
+        CompensationActivityThrowEvent { .. } => "compensationActivityThrowEvent",
         AgentTask { .. } => "serviceTask",
     }
 }
@@ -1234,6 +1247,12 @@ pub fn sample_instances() -> Vec<(&'static str, nanobpmn_engine_core::ElementKin
         (
             "compensationThrowEvent",
             ElementKind::CompensationThrowEvent,
+        ),
+        (
+            "compensationActivityThrowEvent",
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: "svc_1".into(),
+            },
         ),
     ]
 }
