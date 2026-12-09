@@ -6999,14 +6999,17 @@ fn build_server(
     // longer leave the gauge stale.
     let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
         std::collections::HashMap::new();
+    let mut live_total = 0usize;
     if remote_mode {
-        let mut total = 0usize;
         for (pid, tail) in boot_tails.iter() {
             let live = live_by_pid.remove(pid).unwrap_or_default();
-            total = total.saturating_add(live.len());
+            live_total = live_total.saturating_add(live.len());
             active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
         }
-        server.inflight.store(total, Ordering::Relaxed);
+    }
+    let gauge_plan = boot_gauge_plan(remote_mode, live_total);
+    if let Some(seed) = gauge_plan.seed {
+        server.inflight.store(seed, Ordering::Relaxed);
     }
     for (pid, shard, rx, queued) in pending {
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
@@ -7025,7 +7028,7 @@ fn build_server(
         spawn_exporter(
             pid,
             boot_tail,
-            !remote_mode,
+            gauge_plan.apply_boot_delta,
             rx,
             sink,
             queued,
@@ -7283,14 +7286,37 @@ mod boot_redelivery_tests {
     /// the boot delta is never re-applied when it finally returns.
     #[test]
     fn remote_boot_delta_is_not_reapplied() {
-        let gauge = AtomicUsize::new(3); // recovered engine live count
+        let plan = boot_gauge_plan(true, 3); // recovered engine live count
+        assert_eq!(
+            plan,
+            BootGaugePlan {
+                seed: Some(3),
+                apply_boot_delta: false
+            }
+        );
+        let gauge = AtomicUsize::new(0);
+        if let Some(seed) = plan.seed {
+            gauge.store(seed, Ordering::Relaxed);
+        }
         // Transport blocked mid-tail: nothing returned yet, gauge already exact.
         assert_eq!(gauge.load(Ordering::Relaxed), 3);
         let delta = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 2 }).inflight_delta;
-        inflight_saturating_add_signed(&gauge, boot_inflight_delta(false, delta));
+        inflight_saturating_add_signed(&gauge, boot_inflight_delta(plan.apply_boot_delta, delta));
         assert_eq!(gauge.load(Ordering::Relaxed), 3);
-        assert_eq!(boot_inflight_delta(true, delta), delta);
-        assert_eq!(boot_inflight_delta(false, -4), 0);
+    }
+
+    /// Local modes keep the shard-seeded gauge and apply the boot delta.
+    #[test]
+    fn local_boot_delta_is_applied() {
+        let plan = boot_gauge_plan(false, 7);
+        assert_eq!(
+            plan,
+            BootGaugePlan {
+                seed: None,
+                apply_boot_delta: true
+            }
+        );
+        assert_eq!(boot_inflight_delta(plan.apply_boot_delta, -4), -4);
     }
 
     /// #2634 adversarial review: a terminal in the recovered tail must reach
@@ -7413,20 +7439,43 @@ fn retire_terminal_keys(
     }
 }
 
+/// How boot seeds the in-flight gauge for an exporter mode (#2634).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BootGaugePlan {
+    /// Value to store into the gauge before any exporter thread starts.
+    seed: Option<usize>,
+    /// Whether the exporter applies its boot-redelivery delta afterwards.
+    apply_boot_delta: bool,
+}
+
+/// Remote mode sets the gauge to the recovered engine's live count up front
+/// (so the boot delta is already reflected and must not be applied twice);
+/// the local modes start from the shard's (pre-tail) active count and need it.
+fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
+    if remote_mode {
+        BootGaugePlan {
+            seed: Some(live_total),
+            apply_boot_delta: false,
+        }
+    } else {
+        BootGaugePlan {
+            seed: None,
+            apply_boot_delta: true,
+        }
+    }
+}
+
+/// The boot-redelivery delta to apply to the in-flight gauge (#2634), per
+/// [`BootGaugePlan::apply_boot_delta`].
+fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
+    if apply_boot_delta { delta } else { 0 }
+}
+
 /// Applies a signed delta to an in-flight instance gauge atomically, saturating
 /// at zero. Used by the read-model exporter (per-batch net create/terminal
 /// delta) and by the reconciliation sweep (orphan retirement), which are
 /// concurrent writers of the same gauge; a compare-exchange loop lets both
 /// compose without losing an update, while still clamping at zero defensively.
-/// The boot-redelivery delta to apply to the in-flight gauge (#2634). In remote
-/// mode the gauge is set to the recovered engine's live count before the
-/// exporter starts, so the delta is already reflected and must not be applied
-/// twice; the local modes start from the shard's (pre-tail) active count and
-/// need it.
-fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
-    if apply_boot_delta { delta } else { 0 }
-}
-
 fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
