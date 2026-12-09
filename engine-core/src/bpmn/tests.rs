@@ -7895,3 +7895,55 @@ fn should_not_count_extension_metadata_as_event_definitions() {
     parse_bpmn(&boundary_xml)
         .expect("extension metadata does not make the boundary multi-definition");
 }
+
+/// #2710 (human review): only BPMN-namespace `*EventDefinition` children of an
+/// event are event definitions. Extension metadata (`zeebe:`/`camunda:`/custom)
+/// whose local name matches a BPMN event definition, inside
+/// `<extensionElements>` or as a direct foreign-namespace child, must neither
+/// be counted, dispatched, nor reported unsupported.
+fn timer_catch_xml(extra: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                  xmlns:camunda="http://camunda.org/schema/1.0/bpmn"
+                  xmlns:custom="http://example.com/custom"
+                  id="d" targetNamespace="t">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Wait">
+      {extra}
+    </bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Wait" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn should_deploy_timer_catch_with_event_definition_named_extension_metadata() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    for meta in [
+        r#"<bpmn:extensionElements><zeebe:errorEventDefinition errorRef="Err" /></bpmn:extensionElements>"#,
+        r#"<bpmn:extensionElements><camunda:errorEventDefinition errorRef="Err" /><custom:messageEventDefinition /></bpmn:extensionElements>"#,
+        r#"<custom:errorEventDefinition errorRef="Err" />"#,
+        r#"<camunda:signalEventDefinition signalRef="x" />"#,
+    ] {
+        let xml = timer_catch_xml(&format!("{meta}{timer}"));
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{meta}: must deploy, got {e:?}"));
+    }
+}
+
+#[test]
+fn should_still_reject_an_error_ref_intermediate_catch_event() {
+    let xml = timer_catch_xml(r#"<bpmn:errorEventDefinition errorRef="Err" />"#);
+    assert!(parse_bpmn(&xml).is_err(), "an errorRef intermediate catch is unsupported");
+    // A default-namespace BPMN document is still BPMN.
+    let default_ns = xml
+        .replace("bpmn:", "")
+        .replace("xmlns:bpmn=", "xmlns=");
+    assert!(parse_bpmn(&default_ns).is_err());
+}

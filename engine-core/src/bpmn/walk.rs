@@ -200,6 +200,12 @@ pub(crate) fn parse_with_captures(
     // parent tag a value rule may depend on (`waitForCompletion` is judged per
     // owning throw/end event).
     let mut attr_owner_stack: Vec<(std::sync::Arc<str>, std::sync::Arc<str>)> = Vec::new();
+    // Stack of the `xmlns`/`xmlns:p` bindings declared on each open element,
+    // kept in lockstep with `flow_node_stack`, so an element's prefix resolves
+    // to its namespace URI. Only BPMN-namespace `*EventDefinition` children
+    // count as event definitions (#2710): a `zeebe:`/`camunda:`/custom element
+    // with a matching local name is foreign metadata.
+    let mut ns_stack: Vec<Vec<(String, String)>> = Vec::new();
 
     for token in &tokens {
         match token {
@@ -235,6 +241,7 @@ pub(crate) fn parse_with_captures(
         if matches!(token, Token::End { .. }) {
             flow_node_stack.pop();
             attr_owner_stack.pop();
+            ns_stack.pop();
         }
         match token {
             Token::Start {
@@ -245,6 +252,11 @@ pub(crate) fn parse_with_captures(
                 // Number of flow nodes before dispatching this start tag, so we
                 // can tell whether it opened a new one (see `flow_node_stack`).
                 let nodes_before = current.as_ref().map(|acc| acc.nodes.len());
+                let own_ns = xmlns_bindings(attrs);
+                let bpmn_ns = is_bpmn_element(name, &own_ns, &ns_stack);
+                if !self_closing {
+                    ns_stack.push(own_ns);
+                }
                 match local_name(name) {
                     "process" => {
                         let id = attr(attrs, "id").ok_or(ParseError::ProcessWithoutId)?;
@@ -328,7 +340,14 @@ pub(crate) fn parse_with_captures(
                         // Vendor metadata under `<extensionElements>` (e.g. a
                         // `<vendor:customEventDefinition/>`) is not a BPMN event
                         // definition, so it is excluded from every counter.
-                        let is_event_def = extension_depth == 0 && tag.ends_with("EventDefinition");
+                        // Likewise a foreign-namespace element (`zeebe:`,
+                        // `camunda:`, custom) whose local name happens to end
+                        // in `EventDefinition`: only BPMN-namespace children
+                        // are event definitions. A foreign one is skipped
+                        // entirely (no counter, no dispatch, not unmodelled).
+                        let foreign_def = tag.ends_with("EventDefinition")
+                            && (extension_depth > 0 || !bpmn_ns);
+                        let is_event_def = !foreign_def && tag.ends_with("EventDefinition");
                         if let (Some(idx), true) = (cur_start, is_event_def) {
                             acc.nodes[idx].start_def_count += 1;
                             if tag == "conditionalEventDefinition" {
@@ -345,7 +364,8 @@ pub(crate) fn parse_with_captures(
                                 b.def_count += 1;
                             }
                         }
-                        match tag {
+                        match if foreign_def { "" } else { tag } {
+                            "" => {}
                             "startEvent" => {
                                 let idx = acc.add_node(attrs, NodeKind::Start);
                                 // `isInterrupting="false"` on an event
@@ -2296,4 +2316,45 @@ pub(crate) fn parse_with_captures(
             Ok((capture, def))
         })
         .collect()
+}
+
+/// The `xmlns` (default, keyed `""`) and `xmlns:p` bindings declared on one
+/// element, as `(prefix, uri)`.
+fn xmlns_bindings(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, value) in attrs {
+        if key == "xmlns" {
+            out.push((String::new(), value.clone()));
+        } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+            out.push((prefix.to_string(), value.clone()));
+        }
+    }
+    out
+}
+
+/// The BPMN 2.0 model namespace URI.
+const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
+
+/// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
+/// namespace, resolving its prefix against the element's own bindings and then
+/// the open ancestors' (innermost first). An unbound prefix is treated as BPMN,
+/// keeping the parser lenient for namespace-less fragments; a prefix bound to
+/// any other URI is foreign.
+fn is_bpmn_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &[Vec<(String, String)>],
+) -> bool {
+    let prefix = match name.split_once(':') {
+        Some((p, _)) => p,
+        None => "",
+    };
+    let lookup = |bindings: &[(String, String)]| {
+        bindings.iter().find(|(p, _)| p == prefix).map(|(_, uri)| uri.clone())
+    };
+    let uri = lookup(own).or_else(|| scopes.iter().rev().find_map(|b| lookup(b)));
+    match uri {
+        Some(uri) => uri == BPMN_MODEL_NS,
+        None => true,
+    }
 }
