@@ -180,35 +180,25 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec
 /// Memory is one `Key` (8 bytes) per *currently in-flight* instance only —
 /// terminals are removed immediately — so it tracks the live working set, not
 /// cumulative throughput.
-/// Two generations of reconcile-retired keys (see [`InflightIndex`]).
-#[derive(Default)]
-struct RetiredGenerations {
-    current: BTreeSet<Key>,
-    previous: BTreeSet<Key>,
-}
-
-impl RetiredGenerations {
-    fn remove(&mut self, key: &Key) -> bool {
-        self.current.remove(key) || self.previous.remove(key)
-    }
-
-    fn len(&self) -> usize {
-        self.current.len().saturating_add(self.previous.len())
-    }
-}
-
 #[derive(Default)]
 pub struct InflightIndex {
     active: Mutex<BTreeSet<Key>>,
     /// Keys the reconcile sweep retired (#2634 review) whose terminal has not
     /// been exported yet. A later exported terminal for one still reports the
     /// key in `terminal_keys` (hot-state eviction, follower retirement) with a
-    /// zero gauge delta, then drops it. Aged in two generations so keys whose
-    /// terminal is never exported (e.g. dropped by snapshot adoption) do not
-    /// leak: each sweep discards the generation retired two sweeps ago, so a
-    /// queued terminal has at least one full sweep interval to be exported.
-    /// Bounded by the keys retired in the last two sweeps.
-    retired: Mutex<RetiredGenerations>,
+    /// zero gauge delta, then drops it. A key is kept for as long as the engine
+    /// still holds the instance in ANY state (a queued terminal keeps its shell
+    /// resident until this exporter reports it), and dropped by the sweep once
+    /// the engine holds it no more: then its terminal was either already
+    /// exported or never will be (dropped by snapshot adoption), so nothing
+    /// leaks and no queued terminal loses its report, however long it waits.
+    retired: Mutex<BTreeSet<Key>>,
+    /// `true` while an applied batch created keys whose `+1` the exporter has
+    /// not yet added to the gauge (#2634 review). Read and written under the
+    /// `active` lock. While set, [`candidates`](Self::candidates) is empty, so
+    /// the sweep never retires (and decrements) a key whose increment is still
+    /// unpublished, e.g. while the export is blocked in the transport.
+    unpublished: std::sync::atomic::AtomicBool,
     /// `true` from boot seeding until the boot tail has been redelivered
     /// (#2634 review): while booting, the index may still hold instances the
     /// tail completes but the post-tail gauge seed already excludes, so the
@@ -232,6 +222,8 @@ impl InflightIndex {
                 Event::ProcessInstanceCreated { instance_key, .. } => {
                     if active.insert(*instance_key) {
                         inflight_delta += 1;
+                        self.unpublished
+                            .store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
@@ -267,14 +259,23 @@ impl InflightIndex {
     pub fn seeded(seed: BTreeSet<Key>) -> Self {
         Self {
             active: Mutex::new(seed),
-            retired: Mutex::new(RetiredGenerations::default()),
+            retired: Mutex::new(BTreeSet::new()),
             booting: std::sync::atomic::AtomicBool::new(true),
+            unpublished: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
     pub fn finish_boot(&self) {
         self.booting
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Called by the exporter once the outcome of every applied batch has been
+    /// added to the in-flight gauge, re-enabling the reconcile sweep.
+    pub fn outcome_published(&self) {
+        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.unpublished
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
@@ -296,12 +297,11 @@ impl InflightIndex {
         if self.booting.load(std::sync::atomic::Ordering::Acquire) {
             return Vec::new();
         }
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .collect()
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.unpublished.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        active.iter().copied().collect()
     }
 
     /// Retires every `candidate` absent from the engine's `live` set and still
@@ -315,17 +315,25 @@ impl InflightIndex {
     /// created after the candidate snapshot is never a candidate. A later
     /// exported terminal for a retired key finds it gone and contributes zero,
     /// so nothing is counted twice.
-    pub fn retire_absent(&self, candidates: &[Key], live: &BTreeSet<Key>) -> usize {
+    ///
+    /// `resident` is every instance key the engine still holds in any state
+    /// (collected with `live`): previously retired keys absent from it are
+    /// dropped, since their terminal was exported already or never will be.
+    pub fn retire_absent(
+        &self,
+        candidates: &[Key],
+        live: &BTreeSet<Key>,
+        resident: &BTreeSet<Key>,
+    ) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        // Age: drop the generation from two sweeps ago (its terminals had a
-        // full sweep interval to be exported), so never-exported keys cannot
-        // accumulate.
-        retired.previous = std::mem::take(&mut retired.current);
+        retired.retain(|key| resident.contains(key));
         let mut removed = 0usize;
         for key in candidates {
             if !live.contains(key) && active.remove(key) {
-                retired.current.insert(*key);
+                if resident.contains(key) {
+                    retired.insert(*key);
+                }
                 removed = removed.saturating_add(1);
             }
         }
@@ -830,6 +838,10 @@ impl ProjectionSink for RemoteSink {
         self.index.finish_boot();
     }
 
+    fn outcome_published(&self) {
+        self.index.outcome_published();
+    }
+
     fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // Engine-facing outcome first: this drives terminal eviction and the
         // in-flight gauge, and must be exact and synchronous regardless of the
@@ -1082,10 +1094,12 @@ mod tests {
         // Snapshot adoption removed key 2; key 4 was created after the
         // candidate snapshot (live, but not a candidate).
         let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
-        assert_eq!(index.retire_absent(&candidates, &live), 1);
+        // Key 2's terminal is still queued, so its shell is resident.
+        let resident: BTreeSet<Key> = [1, 2, 3, 4].into_iter().collect();
+        assert_eq!(index.retire_absent(&candidates, &live, &resident), 1);
         assert_eq!(index.active_count(), 2);
         // Idempotent: a second sweep retires nothing more.
-        assert_eq!(index.retire_absent(&candidates, &live), 0);
+        assert_eq!(index.retire_absent(&candidates, &live, &resident), 0);
         // A late terminal for the retired key contributes zero to the gauge
         // but is still reported once, so eviction/retirement still happen.
         let late = completed(2);
@@ -1096,36 +1110,75 @@ mod tests {
     }
 
     /// #2634 review: a retired key whose terminal is never exported (dropped by
-    /// snapshot adoption) must not stay in the retired set forever.
+    /// snapshot adoption, so the engine no longer holds it) is not kept.
     #[test]
-    fn retired_key_without_terminal_is_eventually_dropped() {
+    fn retired_key_no_longer_resident_is_dropped() {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         index.finish_boot();
         let live: BTreeSet<Key> = [1].into_iter().collect();
-        assert_eq!(index.retire_absent(&index.candidates(), &live), 1);
-        assert_eq!(index.retired_count(), 1);
-        // Survives one more sweep (a queued terminal still gets reported)...
-        index.retire_absent(&index.candidates(), &live);
-        assert_eq!(index.retired_count(), 1);
-        // ...then is aged out.
-        index.retire_absent(&index.candidates(), &live);
+        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 1);
         assert_eq!(index.retired_count(), 0);
         let late = completed(2);
         let o = index.apply(&[&late]);
         assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![]));
     }
 
-    /// A terminal exported within one sweep after retirement is still reported.
+    /// #2634 review: a terminal queued behind a saturated transport keeps its
+    /// shell resident, so its retired key survives any number of sweeps and
+    /// the terminal is still reported; once the shell is gone it is dropped.
     #[test]
-    fn retired_key_terminal_after_one_sweep_still_reported() {
+    fn queued_terminal_reported_after_many_sweeps() {
         let index = InflightIndex::seeded([2].into_iter().collect());
         index.finish_boot();
         let live = BTreeSet::new();
-        assert_eq!(index.retire_absent(&index.candidates(), &live), 1);
-        index.retire_absent(&index.candidates(), &live);
+        let resident: BTreeSet<Key> = [2].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &resident),
+            1
+        );
+        for _ in 0..5 {
+            index.retire_absent(&index.candidates(), &live, &resident);
+        }
+        assert_eq!(index.retired_count(), 1);
         let late = completed(2);
         assert_eq!(index.apply(&[&late]).terminal_keys, vec![2]);
         assert_eq!(index.retired_count(), 0);
+        // A retired key whose shell later vanishes is forgotten by the sweep.
+        let index = InflightIndex::seeded([3].into_iter().collect());
+        index.finish_boot();
+        let resident: BTreeSet<Key> = [3].into_iter().collect();
+        index.retire_absent(&index.candidates(), &live, &resident);
+        assert_eq!(index.retired_count(), 1);
+        index.retire_absent(&index.candidates(), &live, &BTreeSet::new());
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: while an export's +1 is not yet in the gauge (e.g. the
+    /// send is blocked in transport) its key must not be retired, or the
+    /// decrement saturates at zero and the late +1 inflates the gauge.
+    #[test]
+    fn unpublished_create_is_not_a_reconcile_candidate() {
+        let index = InflightIndex::new();
+        let c = created(9);
+        assert_eq!(index.apply(&[&c]).inflight_delta, 1);
+        assert!(index.candidates().is_empty());
+        let empty = BTreeSet::new();
+        assert_eq!(index.retire_absent(&index.candidates(), &empty, &empty), 0);
+        assert_eq!(index.active_count(), 1);
+        index.outcome_published();
+        assert_eq!(index.candidates(), vec![9]);
+    }
+
+    /// The remote sink forwards `outcome_published` to its index.
+    #[test]
+    fn remote_sink_outcome_published_enables_candidates() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
+        let c = created(4);
+        sink.export(&[&c]).expect("export");
+        assert!(sink.index_handle().candidates().is_empty());
+        sink.outcome_published();
+        assert_eq!(sink.index_handle().candidates(), vec![4]);
     }
 
     /// #2634 review: reconciliation overtaking a queued completion (already
@@ -1136,8 +1189,13 @@ mod tests {
         let index = InflightIndex::new();
         let c = created(5);
         index.apply(&[&c]);
+        index.outcome_published();
         let candidates = index.candidates();
-        assert_eq!(index.retire_absent(&candidates, &BTreeSet::new()), 1);
+        let resident: BTreeSet<Key> = [5].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&candidates, &BTreeSet::new(), &resident),
+            1
+        );
         let done = completed(5);
         let o = index.apply(&[&done]);
         assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![5]));
@@ -1151,12 +1209,12 @@ mod tests {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         let live: BTreeSet<Key> = [2].into_iter().collect();
         assert!(index.candidates().is_empty());
-        assert_eq!(index.retire_absent(&index.candidates(), &live), 0);
+        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 0);
         let done = completed(1);
         assert_eq!(index.apply(&[&done]).inflight_delta, -1);
         index.finish_boot();
         assert_eq!(index.candidates(), vec![2]);
-        assert_eq!(index.retire_absent(&index.candidates(), &live), 0);
+        assert_eq!(index.retire_absent(&index.candidates(), &live, &live), 0);
     }
 
     /// The remote sink finishes its index's boot when told the tail landed.
@@ -1178,7 +1236,10 @@ mod tests {
         let candidates = index.candidates();
         let created_late = created(7);
         assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
-        assert_eq!(index.retire_absent(&candidates, &BTreeSet::new()), 0);
+        assert_eq!(
+            index.retire_absent(&candidates, &BTreeSet::new(), &BTreeSet::new()),
+            0
+        );
         assert_eq!(index.active_count(), 1);
     }
 

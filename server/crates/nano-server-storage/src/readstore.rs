@@ -128,6 +128,10 @@ pub trait ProjectionSink: Send + Sync {
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
+
+    /// Called after the exporter added an export's outcome to the in-flight
+    /// gauge (#2634 review). A no-op for sinks with no in-flight index.
+    fn outcome_published(&self) {}
 }
 
 impl ProjectionSink for ReadStore {

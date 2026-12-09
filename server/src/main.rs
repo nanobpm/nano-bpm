@@ -7696,6 +7696,7 @@ fn spawn_exporter(
             if delta != 0 {
                 inflight_saturating_add_signed(&inflight, delta);
             }
+            store.outcome_published();
             if !boot.terminal_keys.is_empty() {
                 instances_changed.notify_waiters();
                 since_prune += boot.terminal_keys.len();
@@ -7832,6 +7833,9 @@ fn spawn_exporter(
                 if delta != 0 {
                     inflight_saturating_add_signed(&inflight, delta);
                 }
+                // #2634 review: the batch's +1s are now in the gauge, so the
+                // reconcile sweep may consider (and decrement) its keys.
+                store.outcome_published();
                 // The read store now reflects this batch; wake any
                 // `awaitCompletion` requests so they can observe a terminal
                 // state. notify_waiters() is a no-op when nobody is waiting.
@@ -29075,25 +29079,32 @@ impl ServerImpl {
             remote_indexes.iter().map(|i| i.candidates()).collect();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // Every instance the engine still holds in any state (live plus
+        // resident terminal shells awaiting their exported terminal), so a
+        // retired key is forgotten only once its terminal can no longer come.
+        let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for p in 0..num {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            let keys = handle
+            let (keys, held) = handle
                 .with(|journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
-                    s
+                    let mut r = std::collections::BTreeSet::new();
+                    journal.collect_resident_instance_keys(&mut r);
+                    (s, r)
                 })
                 .await;
             live.extend(keys);
+            resident.extend(held);
         }
-        let remote_retired = remote_indexes
-            .iter()
-            .zip(remote_candidates.iter())
-            .fold(0usize, |acc, (index, candidates)| {
-                acc.saturating_add(index.retire_absent(candidates, &live))
-            });
+        let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
+            0usize,
+            |acc, (index, candidates)| {
+                acc.saturating_add(index.retire_absent(candidates, &live, &resident))
+            },
+        );
         if remote_retired > 0 {
             inflight_saturating_add_signed(
                 &self.inflight,
