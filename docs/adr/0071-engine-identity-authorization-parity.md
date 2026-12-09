@@ -279,7 +279,7 @@ in this order:
 A. Caller claims on commands (+ record field, replay)      ──┐
 B. Identity state + policy commands on p0, distributed     ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
 C. Permission table as one generated source of truth       ──┘        │
-                                                                       ├─> E. Per-command checks wired, gateway mapping reduced
+                                                                       ├─> E. Per-command checks wired, gateway mapping reduced (also needs F, I)
 B ─> F. Initialization config + migration of TOML grants              │
 B ─> G. Default roles at bootstrap                                     ├─> H. User-task property grants (8.9)
 B ─> I. /v2 identity APIs (users, groups, roles, tenants,              ├─> J. Read-model filtering by permission
@@ -290,6 +290,10 @@ A, E ─> K. Audit-log projection + /v2/audit-logs (8.9)                 └─>
 A, B and C are independent and can run in parallel. D needs all three. E is the switch that moves
 enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants)
 and on the replicated enforcement-policy command (section 4, rule 4) that B delivers and F seeds.
+E is also gated on I: once F migrates the TOML grants and basic-user file into the log, edits to
+those files no longer take effect, so the /v2 identity APIs must work before E ships. Otherwise an
+upgraded deployment would have no supported way to revoke a migrated grant or change a password.
+Until I lands, F's migration stays behind E's switch and the files remain the management surface.
 K needs A for the caller on each record and consumes the rejection records E produces, so its
 rejection-audit test (test 3 below) lands with K, after E.
 
