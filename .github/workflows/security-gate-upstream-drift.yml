@@ -1,0 +1,39 @@
+# Weekly upstream drift check for the security-gate fork (#2673).
+#
+# .github/workflows/security-gate.yml and scripts/security-gate{,.test}.mjs are
+# a fork of camunda/sdk-infra, pinned in scripts/security-gate-upstream.json.
+# When upstream main changes any of those files, this opens or updates one
+# tracking issue with the diff, so each upstream fix is ported or declined
+# deliberately; it closes the issue once the pin catches up.
+# Logic: scripts/security-gate-drift.mjs (tested in security-gate-upstream.test.mjs).
+
+name: Security gate upstream drift
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+# Issue lookup + create is not atomic: serialize runs so overlapping scheduled
+# and manual runs cannot open duplicate tracking issues.
+concurrency:
+  group: security-gate-upstream-drift
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Compare upstream with the pinned commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/security-gate-drift.mjs

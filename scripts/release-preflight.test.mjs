@@ -501,3 +501,10 @@ test("flow-style if: (implicit condition in a flow collection) fails closed", ()
     assert.deepEqual(workflowCredentials(yml).unresolvable, [], yml);
   }
 });
+
+test("pre-flight follows local reusable workflows (security-gate RELEASE_APP_ID)", () => {
+  const workflows = readReleaseWorkflows(root, ["release-ai-assert-npm.yml"]);
+  assert.ok("security-gate.yml" in workflows, "the called security-gate.yml must be read");
+  const names = requiredCredentials(workflows).map((r) => r.name);
+  assert.ok(names.includes("RELEASE_APP_ID"), `RELEASE_APP_ID missing from ${names}`);
+});

@@ -56,6 +56,7 @@ on:
       - Parity (live Camunda 8, daily)
       - Parity (mutation, nightly)
       - Publish c8ctl binaries
+      - Security gate (manual check)
       - Upgrade harness (mixed-binary capability latches, nightly)
       - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
       - Zeebe fuzz (generative differential, nightly)
