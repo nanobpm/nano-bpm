@@ -3379,7 +3379,19 @@ impl Journal {
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
-        let mut targets = cold.index.command_targets(command);
+        let mut targets = match command {
+            // #2578 review: only the capped prefix of a planned batch is
+            // applied; a discarded key's unreadable row must not reject it.
+            Command::ActivateJobsByKey { job_keys, .. } => {
+                let take = self.engine.activation_keys_within_cap(job_keys).len();
+                let mut capped = command.clone();
+                if let Command::ActivateJobsByKey { job_keys, .. } = &mut capped {
+                    job_keys.truncate(take);
+                }
+                cold.index.command_targets(&capped)
+            }
+            _ => cold.index.command_targets(command),
+        };
         // #2578 review: a signal chunk delivers only to subscriptions keyed in
         // its `(cursor, watermark]` window. Page in exactly the cold instances
         // holding one: an already-delivered persistent subscriber (at or below
@@ -13518,9 +13530,93 @@ mod tests {
             Some(EngineError::JobNotFound { job_key }),
             "a rejected command must not prepare the cold descendant"
         );
+        // A routed correlation for the halted instance never advances its
+        // token, so it must not prepare the cold descendant either.
+        journal
+            .apply_synced(Command::CorrelateMessageSubscription {
+                subscription_key: 999_999,
+                message_key: 999_998,
+                instance_key: top_key,
+                element_instance_key: top_key,
+                element_id: "c".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                variables: BTreeMap::new(),
+                delivery_key: 0,
+                ack_partition: None,
+            })
+            .expect("a halted correlation is not InstanceUnavailable");
         journal
             .apply_synced(Command::cancel_instance(top_key))
             .expect("a repeated cancel is a no-op, not InstanceUnavailable");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a capped `ActivateJobsByKey` applies only its prefix,
+    // so residency preparation must not read a discarded key's cold row: an
+    // unreadable one would reject the entry and halt Raft apply.
+    #[test]
+    fn capped_keyed_activation_skips_a_discarded_unreadable_job() {
+        let def = ProcessBuilder::new("capact")
+            .start_event("s")
+            .service_task("w", "capact-work")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let path = restart_store_path("capped-activation-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            instances.push(
+                journal
+                    .apply_synced(Command::create_instance("capact"))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap(),
+            );
+        }
+        let job_of = |journal: &Journal, instance: Key| {
+            *journal
+                .engine
+                .state()
+                .jobs
+                .iter()
+                .find(|(_, j)| j.instance_key == instance)
+                .unwrap()
+                .0
+        };
+        let job_keys = vec![
+            job_of(&journal, instances[0]),
+            job_of(&journal, instances[1]),
+        ];
+        force_mixed_residency(&mut journal, &instances, &[true, true]);
+        corrupt_row(&path, "cold", "snapshot", instances[1]);
+        // Replicated apply resets the cap to the (unmarked) entry default, so
+        // mark this entry's cap after switching to it.
+        journal.set_replicated_apply(true);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::ActivateJobsByKey {
+                job_keys: job_keys.clone(),
+                worker: "w".into(),
+                timeout: 1_000,
+                now: 0,
+                fetch_variables: Vec::new(),
+                with_lease: false,
+            })
+            .expect("the discarded key is not prepared");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::JobActivated { job_key, .. } if *job_key == job_keys[0])
+            ),
+            "the capped prefix activates"
+        );
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

@@ -39,6 +39,15 @@ impl Engine {
         keys
     }
 
+    /// The prefix of a planned `ActivateJobsByKey` batch the engine applies
+    /// under the current fan-out cap (#2578). The single source for both the
+    /// engine's truncation and hosts' residency preparation, so a host never
+    /// pages in (and fails on) a key the engine discards.
+    pub fn activation_keys_within_cap<'a>(&self, job_keys: &'a [Key]) -> &'a [Key] {
+        let take = fanout_budget::truncate(job_keys.len(), self.fanout_cap);
+        job_keys.get(..take).unwrap_or(job_keys)
+    }
+
     /// Whether `instance_key` is under a chunked cancel (#2578). Signal
     /// chunks skip such recipients, so hosts must not page them in either.
     pub fn cancel_is_pending(&self, instance_key: Key) -> bool {
@@ -55,9 +64,14 @@ impl Engine {
     /// rejection or no-op into a replica-local `InstanceUnavailable`. The one
     /// source of truth is [`Self::pending_cancel_rejection`], which the engine
     /// itself applies first.
+    ///
+    /// A routed `CorrelateMessageSubscription` for such an instance is in the
+    /// same class (#2578 review): the halted instance never advances its
+    /// token, so the command only records its receipt/ack and needs no tree.
     pub fn decided_by_pending_cancel(&self, command: &crate::Command) -> bool {
         match command {
-            crate::Command::CancelInstance { instance_key, .. } => {
+            crate::Command::CancelInstance { instance_key, .. }
+            | crate::Command::CorrelateMessageSubscription { instance_key, .. } => {
                 self.cancel_is_pending(*instance_key)
             }
             _ => self.pending_cancel_rejection(command).is_some(),

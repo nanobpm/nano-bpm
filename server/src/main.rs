@@ -30288,7 +30288,11 @@ impl ServerImpl {
         };
 
         let mut produced = false;
-        let mut routable: Vec<Event> = Vec::new();
+        // Cross-partition follow-ups in PROPOSAL order (#2578 review): the
+        // routing pump delivers a buffered message to the first catch that
+        // asks for it, so routing a later command's catch ahead of an earlier
+        // one would hand it the message out of emission order.
+        let mut batches: Vec<RoutableBatch> = Vec::new();
         // No capability gate: the repair ships inside the v0.16.0 upgrade
         // boundary (quiesced all-nodes upgrade), so every member decodes it.
         // Apply never consults capabilities or replica-local residency
@@ -30300,7 +30304,7 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
             }
         }
         // #2578: the next chunk of every pending fan-out, proposed through
@@ -30309,7 +30313,6 @@ impl ServerImpl {
         // up where the old one left it; a duplicate proposal of a chunk the
         // log already applied finds the key cleared or advanced (no-op or
         // the next chunk — never a repeat).
-        let mut continued: Vec<RoutableBatch> = Vec::new();
         for (key, operation_reference) in fanouts {
             if let Ok(resp) = part
                 .propose_result(Command::ContinueFanout { key }, now)
@@ -30319,7 +30322,7 @@ impl ServerImpl {
             {
                 produced = true;
                 if multi_partition {
-                    push_routable_batch(&mut continued, &resp.events, operation_reference);
+                    push_routable_batch(&mut batches, &resp.events, operation_reference);
                 }
             }
         }
@@ -30332,7 +30335,7 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
             }
         }
         if jobs_due {
@@ -30367,9 +30370,6 @@ impl ServerImpl {
                 }
             }
         }
-        let mut batches = Vec::new();
-        push_routable_batch(&mut batches, &routable, None);
-        batches.append(&mut continued);
         (produced, batches)
     }
 }
@@ -30389,6 +30389,76 @@ fn push_routable_batch(
     let routable: Vec<Event> = events.iter().filter(|e| e.is_routable()).cloned().collect();
     if !routable.is_empty() {
         batches.push((routable, operation_reference));
+    }
+}
+
+/// Merges ADJACENT batches routed under the same `operationReference` into
+/// one pump call, keeping every event in its original order (#2578 review):
+/// grouping non-adjacent batches by reference would reorder them.
+fn coalesce_routable_batches(batches: Vec<RoutableBatch>) -> Vec<RoutableBatch> {
+    let mut out: Vec<RoutableBatch> = Vec::new();
+    for (mut events, operation_reference) in batches {
+        if events.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some((last, last_reference)) if *last_reference == operation_reference => {
+                last.append(&mut events);
+            }
+            _ => out.push((events, operation_reference)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod coalesce_routable_batches_tests {
+    use super::*;
+
+    fn ev(signal_key: u64) -> Event {
+        Event::SignalBroadcast {
+            signal_key,
+            signal_name: "s".into(),
+        }
+    }
+
+    fn keys(batches: &[RoutableBatch]) -> Vec<(Vec<u64>, Option<i64>)> {
+        batches
+            .iter()
+            .map(|(events, r)| {
+                let ks = events
+                    .iter()
+                    .map(|e| match e {
+                        Event::SignalBroadcast { signal_key, .. } => *signal_key,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                (ks, *r)
+            })
+            .collect()
+    }
+
+    /// #2578 review: an earlier tagged chunk must stay ahead of a later
+    /// untagged one (grouping by reference used to route untagged first).
+    #[test]
+    fn preserves_order_across_references() {
+        let out = coalesce_routable_batches(vec![
+            (vec![ev(1)], Some(7)),
+            (vec![ev(2)], None),
+            (vec![ev(3)], None),
+            (vec![], Some(7)),
+            (vec![ev(4)], Some(7)),
+            (vec![ev(5)], Some(8)),
+        ]);
+        assert_eq!(
+            keys(&out),
+            vec![
+                (vec![1], Some(7)),
+                (vec![2, 3], None),
+                (vec![4], Some(7)),
+                (vec![5], Some(8)),
+            ]
+        );
     }
 }
 
@@ -40074,25 +40144,18 @@ async fn main() {
                 let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
                 crate::raft::mark_first_tick();
                 let mut produced = false;
-                let mut untagged: Vec<Event> = Vec::new();
-                let mut tagged: Vec<RoutableBatch> = Vec::new();
+                let mut ordered: Vec<RoutableBatch> = Vec::new();
                 for (p, batches) in outcomes {
                     produced |= p;
-                    for (mut events, operation_reference) in batches {
-                        match operation_reference {
-                            None => untagged.append(&mut events),
-                            Some(_) => tagged.push((events, operation_reference)),
-                        }
-                    }
+                    ordered.extend(batches);
                 }
-                if !untagged.is_empty() {
-                    // Clock-tick follow-ups originate from no caller request, so
-                    // there is no `operationReference` to carry (#1600) — `None`.
-                    tick_server.drive_subscription_routing(untagged, None).await;
-                }
-                // #2578 review: a fan-out continuation chunk's follow-ups
-                // inherit the originating command's reference.
-                for (events, operation_reference) in tagged {
+                // Clock-tick follow-ups originate from no caller request, so
+                // they carry no `operationReference` (#1600) — `None`; a
+                // fan-out continuation chunk's inherit the originating
+                // command's (#2578 review). Routed in emission order, never
+                // grouped by reference, so a reference cannot change which
+                // competing catch receives a buffered message.
+                for (events, operation_reference) in coalesce_routable_batches(ordered) {
                     tick_server
                         .drive_subscription_routing(events, operation_reference)
                         .await;

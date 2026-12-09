@@ -1250,7 +1250,7 @@ impl Engine {
                 with_lease,
             } => {
                 // #2578: a planned batch is bounded by the fan-out cap too.
-                job_keys.truncate(fanout_budget::truncate(job_keys.len(), self.fanout_cap));
+                job_keys.truncate(self.activation_keys_within_cap(&job_keys).len());
                 self.apply_activation_plan(
                     &mut log,
                     ActivationPlan {
