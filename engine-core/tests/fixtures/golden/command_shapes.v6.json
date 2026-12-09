@@ -74,6 +74,8 @@
   "ConfirmMessageSubscriptionResume",
   "ConfirmMessageSubscriptionResume.generation",
   "ConfirmMessageSubscriptionResume.subscription_key",
+  "ContinueFanout",
+  "ContinueFanout.key",
   "CorrelateMessage",
   "CorrelateMessage.business_id",
   "CorrelateMessage.correlation_key",

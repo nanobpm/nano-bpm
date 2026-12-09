@@ -232,13 +232,13 @@ fn deferred_start_indexes_key_on_the_full_queue_identity() {
     state.push_deferred_start("p", "j", start(8, 2_000));
     assert_eq!(state.deferred_start_deadlines.len(), 3);
     assert_eq!(
-        state.expired_deferred_starts(1_000),
+        state.expired_deferred_starts(1_000, usize::MAX),
         vec![("p".into(), "k".into(), 7), ("q".into(), "k".into(), 7)]
     );
     // Removing one queue's entry leaves the other's indexed.
     assert!(state.remove_deferred_start("p", "k", 7).is_some());
     assert_eq!(
-        state.expired_deferred_starts(1_000),
+        state.expired_deferred_starts(1_000, usize::MAX),
         vec![("q".into(), "k".into(), 7)]
     );
     assert!(state.has_expired_deferred_start(1_000));

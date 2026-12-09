@@ -301,6 +301,12 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         },
         // Proposed by the host's stranded-completion safety net (#2087),
         // never by a worker/JS caller.
+        // Proposed by a clustered host's leader tick to run the next chunk of
+        // a chunked fan-out (#2578); the TestEngine runs every fan-out whole
+        // (`simulator_engine`), so it never has one pending.
+        Command::ContinueFanout { .. } => Surface::NotSurfaced {
+            reason: "host-internal continuation command proposed by the partition leader's tick, not a public worker/JS API",
+        },
         Command::RecoverStrandedCompletions { .. } => Surface::NotSurfaced {
             reason: "host-internal recovery command proposed by the storage layer's stranded-completion safety net, not a public worker/JS API",
         },
