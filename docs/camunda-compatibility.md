@@ -178,6 +178,7 @@ land without this document being updated.
 | `conditionalBoundaryEvent` | conditional `boundaryEvent` |
 | `compensationBoundaryEvent` | compensation `boundaryEvent` |
 | `compensationThrowEvent` | compensation `intermediateThrowEvent` / `endEvent` |
+| `compensationActivityThrowEvent` | compensation `intermediateThrowEvent` / `endEvent` with `activityRef` |
 <!-- element-kinds:end -->
 
 ---
