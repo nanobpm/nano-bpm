@@ -152,6 +152,11 @@ const NANO_ZEEBE_MAPPING: &[Mapping] = &[
         zeebe: "INVALID_ARGUMENT (AgentDefinitionValidator agentType placement)",
         origin: "agent-instance-parity S1",
     },
+    Mapping {
+        nano: "InvalidAttributeValue",
+        zeebe: "INVALID_ARGUMENT (IntermediateThrowEventValidator / EndEventValidator: compensation waitForCompletion must be true or not present)",
+        origin: "#2710",
+    },
 ];
 
 /// Maps a [`ParseError`] to its stable category key. The match is **exhaustive
@@ -182,6 +187,8 @@ fn nano_category(err: &ParseError) -> &'static str {
         ParseError::InvalidAgentDefinition { .. } => "InvalidAgentDefinition",
         ParseError::UnsupportedExecutionListener { .. } => "UnsupportedExecutionListener",
         ParseError::UnsupportedTaskListener { .. } => "UnsupportedTaskListener",
+        ParseError::InvalidAttributeValue { .. } => "InvalidAttributeValue",
+        ParseError::UnsupportedAttribute { .. } => "UnsupportedAttribute",
     }
 }
 
@@ -253,6 +260,18 @@ const NANO_ONLY_DIVERGENCES: &[Divergence] = &[
                     Nano rejects it loudly rather than store a dead task listener \
                     (#1197).",
         origin: "#1197",
+    },
+    Divergence {
+        nano: "UnsupportedAttribute",
+        rationale: "Zeebe's model API ACCEPTS a BPMN attribute it does not \
+                    execute (here `activityRef` is executed by Zeebe, but Nano does \
+                    not model it yet, #2709). Nano rejects any unprefixed \
+                    attribute on a supported element that its attribute table \
+                    (`engine-core/src/validate/attributes.rs`) neither models nor \
+                    lists as having no effect, rather than silently dropping it \
+                    and executing differently from what the author asked for \
+                    (#2710).",
+        origin: "#2710",
     },
 ];
 
@@ -680,6 +699,19 @@ fn parse_error_witnesses() -> Vec<ParseError> {
             element_id: String::new(),
             reason: String::new(),
         },
+        ParseError::InvalidAttributeValue {
+            process_id: String::new(),
+            element_id: String::new(),
+            attribute: String::new(),
+            value: String::new(),
+            reason: "",
+        },
+        ParseError::UnsupportedAttribute {
+            process_id: String::new(),
+            element_id: String::new(),
+            tag: String::new(),
+            attribute: String::new(),
+        },
     ];
     // Compile-time completeness ratchet: this exhaustive, wildcard-free match
     // will not compile if a `ParseError` variant is added without a witness
@@ -707,6 +739,8 @@ fn parse_error_witnesses() -> Vec<ParseError> {
             ParseError::InvalidAgentDefinition { .. } => {}
             ParseError::UnsupportedExecutionListener { .. } => {}
             ParseError::UnsupportedTaskListener { .. } => {}
+            ParseError::InvalidAttributeValue { .. } => {}
+            ParseError::UnsupportedAttribute { .. } => {}
         }
     }
     witnesses

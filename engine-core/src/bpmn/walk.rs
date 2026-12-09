@@ -193,6 +193,13 @@ pub(crate) fn parse_with_captures(
     // (`expr_depth.rs`, which reads the built model) never judges it (#2377).
     // Documentation nested in an open expression stays part of its text.
     let mut ignored_depth: usize = 0;
+    // Stack of currently-open elements as `(local tag, nearest id)`, kept in
+    // lockstep with `flow_node_stack`. The attribute capture (#2710) uses it to
+    // attribute an anonymous element's attributes (an event definition rarely
+    // carries an `id`) to its nearest identified ancestor, and to record the
+    // parent tag a value rule may depend on (`waitForCompletion` is judged per
+    // owning throw/end event).
+    let mut attr_owner_stack: Vec<(String, String)> = Vec::new();
 
     for token in &tokens {
         match token {
@@ -227,6 +234,7 @@ pub(crate) fn parse_with_captures(
         // the per-tag `Token::End` arm below stays a plain match on the tag name.
         if matches!(token, Token::End { .. }) {
             flow_node_stack.pop();
+            attr_owner_stack.pop();
         }
         match token {
             Token::Start {
@@ -1789,6 +1797,45 @@ pub(crate) fn parse_with_captures(
                         }
                     }
                     _ => {}
+                }
+                // Record every BPMN-namespace (unprefixed) attribute of an
+                // element inside a `<process>` so the attribute validator
+                // (#2710) can reject the ones Nano does not model instead of
+                // silently dropping them. Extension-element subtrees are vendor
+                // metadata, and prefixed attributes (`zeebe:*`, `xsi:type`,
+                // `xmlns:*`) are foreign-namespace metadata, so neither is
+                // recorded. Which tags are judged lives in the validator's
+                // table, not here.
+                let tag = local_name(name);
+                let own_id = attr(attrs, "id").map(str::to_string);
+                let element_id = own_id.clone().unwrap_or_else(|| {
+                    attr_owner_stack
+                        .last()
+                        .map(|(_, id)| id.clone())
+                        .unwrap_or_default()
+                });
+                if extension_depth == 0 {
+                    if let Some(acc) = current.as_mut() {
+                        let parent_tag = attr_owner_stack
+                            .last()
+                            .map(|(t, _)| t.clone())
+                            .unwrap_or_default();
+                        for (key, value) in attrs {
+                            if key.contains(':') || key == "xmlns" {
+                                continue;
+                            }
+                            acc.attributes.push(crate::validate::AttributeSite {
+                                tag: tag.to_string(),
+                                parent_tag: parent_tag.clone(),
+                                element_id: element_id.clone(),
+                                attribute: key.clone(),
+                                value: value.clone(),
+                            });
+                        }
+                    }
+                }
+                if !self_closing {
+                    attr_owner_stack.push((tag.to_string(), element_id));
                 }
                 // Track the open-element stack for `<incoming>`/`<outgoing>`
                 // attribution. A self-closing tag never contains children, so it

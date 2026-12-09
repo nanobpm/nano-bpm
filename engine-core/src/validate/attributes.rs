@@ -1,0 +1,412 @@
+//! Rule #2710 — no silently dropped BPMN attributes.
+//!
+//! The defect class: Nano's parser reads the attributes it models and ignores
+//! every other one. An attribute Zeebe validates or executes but Nano ignores is
+//! a silent parity failure — the model deploys and runs differently from what
+//! its author asked for, with no error. (`waitForCompletion="false"` on a
+//! compensation throw, which Zeebe rejects and Nano used to run as `true`, and
+//! the unparsed `activityRef` are the two known instances.)
+//!
+//! The guard: every unprefixed (BPMN-namespace) attribute on a supported
+//! element is judged against [`ATTRIBUTE_TABLE`], the **single source of
+//! truth** for the attributes Nano knows. Each known attribute is either
+//! [`Rule::Modelled`] (the parser reads it), [`Rule::NoEffect`] (it has no
+//! effect on execution, in Nano or in Zeebe), or [`Rule::Value`] (only some
+//! values are accepted; the rest are rejected with Zeebe's message). An
+//! attribute the table does not list is rejected with
+//! [`ParseError::UnsupportedAttribute`] — none is ignored. Teaching the parser a
+//! new attribute means adding (or flipping) its row here.
+//!
+//! Out of scope, by construction:
+//! * Prefixed attributes (`zeebe:modelerTemplate`, `xsi:type`, `xmlns:*`) and
+//!   everything inside `<extensionElements>` — foreign-namespace vendor
+//!   metadata; the parser never records them.
+//! * Elements not in the table (`<process>`, `<definitions>`, artifacts such as
+//!   `<association>`/`<textAnnotation>`, diagram interchange). Unmodelled flow
+//!   elements are rejected wholesale by `unsupported_elements` (#853).
+
+use super::{AttributeSite, ParseError, ValidationInput};
+
+/// How Nano treats one known attribute.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rule {
+    /// The parser reads the attribute and the engine honours it.
+    Modelled,
+    /// The attribute has no effect on execution (in Zeebe either), so ignoring
+    /// it cannot change behaviour.
+    NoEffect,
+    /// Only some values are valid; the check returns Zeebe's rejection message
+    /// for an invalid one.
+    Value(fn(&AttributeSite) -> Option<&'static str>),
+}
+
+/// A group of `(attribute, rule)` rows shared between elements.
+type AttrGroup = &'static [(&'static str, Rule)];
+
+/// Attributes every table element accepts.
+const COMMON: &[(&str, Rule)] = &[("id", Rule::Modelled), ("name", Rule::NoEffect)];
+
+/// `Activity` attributes (BPMN 2.0 §10.3.1). `startQuantity` /
+/// `completionQuantity` are ignored by Zeebe as well.
+const ACTIVITY: &[(&str, Rule)] = &[
+    ("isForCompensation", Rule::Modelled),
+    ("startQuantity", Rule::NoEffect),
+    ("completionQuantity", Rule::NoEffect),
+];
+
+/// Attributes of tasks whose BPMN `implementation` / `operationRef` Zeebe
+/// replaces with `zeebe:*` extension elements.
+const IMPLEMENTED_TASK: &[(&str, Rule)] = &[
+    ("implementation", Rule::NoEffect),
+    ("operationRef", Rule::NoEffect),
+];
+
+/// `parallelMultiple` only matters with several event definitions, which Zeebe
+/// and Nano both refuse, so the flag itself has no effect.
+const EVENT: &[(&str, Rule)] = &[("parallelMultiple", Rule::NoEffect)];
+
+const GATEWAY: &[(&str, Rule)] = &[("gatewayDirection", Rule::NoEffect)];
+
+/// `(element local name, attribute groups)`: the attributes known on each
+/// supported element, besides [`COMMON`].
+pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
+    // Events.
+    (
+        "startEvent",
+        &[EVENT, &[("isInterrupting", Rule::Modelled)]],
+    ),
+    ("endEvent", &[]),
+    ("intermediateCatchEvent", &[EVENT]),
+    ("intermediateThrowEvent", &[]),
+    (
+        "boundaryEvent",
+        &[
+            EVENT,
+            &[
+                ("attachedToRef", Rule::Modelled),
+                ("cancelActivity", Rule::Modelled),
+            ],
+        ],
+    ),
+    // Tasks and activities.
+    ("task", &[ACTIVITY]),
+    ("manualTask", &[ACTIVITY]),
+    ("serviceTask", &[ACTIVITY, IMPLEMENTED_TASK]),
+    ("businessRuleTask", &[ACTIVITY, IMPLEMENTED_TASK]),
+    (
+        "userTask",
+        &[ACTIVITY, &[("implementation", Rule::NoEffect)]],
+    ),
+    (
+        "scriptTask",
+        &[ACTIVITY, &[("scriptFormat", Rule::NoEffect)]],
+    ),
+    (
+        "sendTask",
+        &[
+            ACTIVITY,
+            IMPLEMENTED_TASK,
+            &[("messageRef", Rule::Modelled)],
+        ],
+    ),
+    (
+        "receiveTask",
+        &[
+            ACTIVITY,
+            IMPLEMENTED_TASK,
+            &[("messageRef", Rule::Modelled)],
+        ],
+    ),
+    (
+        "callActivity",
+        &[ACTIVITY, &[("calledElement", Rule::Modelled)]],
+    ),
+    (
+        "subProcess",
+        &[ACTIVITY, &[("triggeredByEvent", Rule::Modelled)]],
+    ),
+    (
+        "adHocSubProcess",
+        &[
+            ACTIVITY,
+            &[
+                ("triggeredByEvent", Rule::NoEffect),
+                ("cancelRemainingInstances", Rule::Modelled),
+                ("ordering", Rule::NoEffect),
+            ],
+        ],
+    ),
+    (
+        "multiInstanceLoopCharacteristics",
+        &[&[
+            ("isSequential", Rule::Modelled),
+            ("cancelRemainingInstances", Rule::Modelled),
+            ("behavior", Rule::NoEffect),
+        ]],
+    ),
+    // Gateways.
+    (
+        "exclusiveGateway",
+        &[GATEWAY, &[("default", Rule::Modelled)]],
+    ),
+    (
+        "inclusiveGateway",
+        &[GATEWAY, &[("default", Rule::Modelled)]],
+    ),
+    ("parallelGateway", &[GATEWAY]),
+    ("eventBasedGateway", &[GATEWAY]),
+    // Flows.
+    (
+        "sequenceFlow",
+        &[&[
+            ("sourceRef", Rule::Modelled),
+            ("targetRef", Rule::Modelled),
+            ("isImmediate", Rule::NoEffect),
+        ]],
+    ),
+    // Event definitions.
+    (
+        "messageEventDefinition",
+        &[&[
+            ("messageRef", Rule::Modelled),
+            ("operationRef", Rule::NoEffect),
+        ]],
+    ),
+    ("timerEventDefinition", &[]),
+    ("errorEventDefinition", &[&[("errorRef", Rule::Modelled)]]),
+    ("signalEventDefinition", &[&[("signalRef", Rule::Modelled)]]),
+    (
+        "escalationEventDefinition",
+        &[&[("escalationRef", Rule::Modelled)]],
+    ),
+    ("conditionalEventDefinition", &[]),
+    ("linkEventDefinition", &[]),
+    // `activityRef` (targeted compensation) is not modelled yet (#2709), so it
+    // is rejected rather than silently compensating the whole scope.
+    (
+        "compensateEventDefinition",
+        &[&[("waitForCompletion", Rule::Value(wait_for_completion))]],
+    ),
+    ("terminateEventDefinition", &[]),
+];
+
+/// Zeebe parses `waitForCompletion` with `Boolean.parseBoolean` and rejects
+/// anything but `true` on a compensation throw or end event
+/// (`IntermediateThrowEventValidator`, `EndEventValidator`). On a compensation
+/// boundary event the attribute is meaningless and Zeebe does not check it.
+fn wait_for_completion(site: &AttributeSite) -> Option<&'static str> {
+    if site.value.eq_ignore_ascii_case("true") {
+        return None;
+    }
+    match site.parent_tag.as_str() {
+        "intermediateThrowEvent" => Some(
+            "A compensation intermediate throwing event waitForCompletion attribute must be true or not present",
+        ),
+        "endEvent" => {
+            Some("A compensation end event waitForCompletion attribute must be true or not present")
+        }
+        _ => None,
+    }
+}
+
+/// The rule for `attribute` on `tag`: `None` when the tag is not judged,
+/// `Some(None)` when the tag is judged but the attribute is unknown.
+pub(crate) fn rule_for(tag: &str, attribute: &str) -> Option<Option<Rule>> {
+    let (_, groups) = ATTRIBUTE_TABLE.iter().find(|(t, _)| *t == tag)?;
+    let known = std::iter::once(COMMON)
+        .chain(groups.iter().copied())
+        .flat_map(|group| group.iter())
+        .find(|(name, _)| *name == attribute)
+        .map(|(_, rule)| *rule);
+    Some(known)
+}
+
+/// Rejects the first recorded attribute that is unknown or carries an invalid
+/// value.
+pub(crate) fn validate(input: &ValidationInput<'_>) -> Result<(), ParseError> {
+    let process_id = &input.capture.process_id;
+    for site in &input.capture.attributes {
+        match rule_for(&site.tag, &site.attribute) {
+            None | Some(Some(Rule::Modelled | Rule::NoEffect)) => {}
+            Some(Some(Rule::Value(check))) => {
+                if let Some(reason) = check(site) {
+                    return Err(ParseError::InvalidAttributeValue {
+                        process_id: process_id.clone(),
+                        element_id: site.element_id.clone(),
+                        attribute: site.attribute.clone(),
+                        value: site.value.clone(),
+                        reason,
+                    });
+                }
+            }
+            Some(None) => {
+                return Err(ParseError::UnsupportedAttribute {
+                    process_id: process_id.clone(),
+                    element_id: site.element_id.clone(),
+                    tag: site.tag.clone(),
+                    attribute: site.attribute.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rule_for, ATTRIBUTE_TABLE};
+    use crate::bpmn::{parse_bpmn, ParseError};
+
+    fn compensation_throw(tag: &str, def_attrs: &str) -> String {
+        let (open, close) = (
+            format!("<bpmn:{tag} id=\"throw\">"),
+            format!("</bpmn:{tag}>"),
+        );
+        let (out, tail) = if tag == "endEvent" {
+            ("", String::new())
+        } else {
+            (
+                "<bpmn:outgoing>f2</bpmn:outgoing>",
+                r#"<bpmn:endEvent id="e"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+                   <bpmn:sequenceFlow id="f2" sourceRef="throw" targetRef="e" />"#
+                    .to_string(),
+            )
+        };
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+                 <bpmn:process id="p" isExecutable="true">
+                   <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+                   {open}<bpmn:incoming>f1</bpmn:incoming>{out}
+                     <bpmn:compensateEventDefinition {def_attrs} />
+                   {close}
+                   <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="throw" />
+                   {tail}
+                 </bpmn:process>
+               </bpmn:definitions>"#
+        )
+    }
+
+    // zeebe-cells: validation:IntermediateThrowEventValidator:a-compensation-intermediate-throwing-event-waitforcompletion-attribute-must-be-true-or-not-present validation:EndEventValidator:a-compensation-end-event-waitforcompletion-attribute-must-be-true-or-not-present
+    #[test]
+    fn wait_for_completion_false_is_rejected_on_compensation_throw_and_end_events() {
+        for (tag, message) in [
+            (
+                "intermediateThrowEvent",
+                "A compensation intermediate throwing event waitForCompletion attribute must be true or not present",
+            ),
+            (
+                "endEvent",
+                "A compensation end event waitForCompletion attribute must be true or not present",
+            ),
+        ] {
+            for value in ["false", "no", ""] {
+                let xml = compensation_throw(tag, &format!("waitForCompletion=\"{value}\""));
+                match parse_bpmn(&xml) {
+                    Err(ParseError::InvalidAttributeValue {
+                        element_id,
+                        attribute,
+                        reason,
+                        ..
+                    }) => {
+                        assert_eq!(element_id, "throw");
+                        assert_eq!(attribute, "waitForCompletion");
+                        assert_eq!(reason, message);
+                    }
+                    other => panic!("{tag} waitForCompletion={value:?}: got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wait_for_completion_true_or_absent_is_accepted() {
+        for tag in ["intermediateThrowEvent", "endEvent"] {
+            for attrs in [
+                "",
+                "waitForCompletion=\"true\"",
+                "waitForCompletion=\"TRUE\"",
+            ] {
+                let xml = compensation_throw(tag, attrs);
+                assert!(
+                    parse_bpmn(&xml).is_ok(),
+                    "{tag} {attrs}: {:?}",
+                    parse_bpmn(&xml).err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlisted_attribute_on_a_supported_element_is_rejected() {
+        // `activityRef` is not modelled yet (#2709): rejecting it beats
+        // silently compensating the whole scope.
+        let xml = compensation_throw("intermediateThrowEvent", "activityRef=\"task\"");
+        assert!(
+            matches!(
+                parse_bpmn(&xml),
+                Err(ParseError::UnsupportedAttribute { ref attribute, ref tag, ref element_id, .. })
+                    if attribute == "activityRef" && tag == "compensateEventDefinition" && element_id == "throw"
+            ),
+            "{:?}",
+            parse_bpmn(&xml)
+        );
+        // An invented attribute on a task names the task.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:task id="t" loopy="yes"><bpmn:incoming>f1</bpmn:incoming></bpmn:task>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t" />
+             </bpmn:process>
+           </bpmn:definitions>"#;
+        assert!(
+            matches!(
+                parse_bpmn(xml),
+                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
+                    if attribute == "loopy" && element_id == "t"
+            ),
+            "{:?}",
+            parse_bpmn(xml)
+        );
+    }
+
+    #[test]
+    fn prefixed_attributes_and_extension_children_are_not_judged() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                       xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s" zeebe:modelerTemplate="x"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:serviceTask id="t" xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">
+                 <bpmn:extensionElements><zeebe:taskDefinition type="w" whatever="1" /></bpmn:extensionElements>
+                 <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+               </bpmn:serviceTask>
+               <bpmn:endEvent id="e"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t">
+                 <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=true</bpmn:conditionExpression>
+               </bpmn:sequenceFlow>
+               <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e" />
+             </bpmn:process>
+           </bpmn:definitions>"#;
+        assert!(parse_bpmn(xml).is_ok(), "{:?}", parse_bpmn(xml).err());
+    }
+
+    /// The table is the one source of truth: no tag appears twice, and no
+    /// attribute is listed twice for one tag (a duplicate would make the
+    /// first-match lookup order-dependent).
+    #[test]
+    fn attribute_table_has_no_duplicates() {
+        let mut tags = std::collections::BTreeSet::new();
+        for (tag, groups) in ATTRIBUTE_TABLE {
+            assert!(tags.insert(*tag), "tag {tag} listed twice");
+            let mut names = std::collections::BTreeSet::new();
+            for (name, _) in super::COMMON
+                .iter()
+                .chain(groups.iter().flat_map(|g| g.iter()))
+            {
+                assert!(names.insert(*name), "{tag}.{name} listed twice");
+            }
+        }
+        assert!(rule_for("process", "anything").is_none());
+        assert!(matches!(rule_for("task", "loopy"), Some(None)));
+    }
+}

@@ -23,6 +23,7 @@
 //! * `gateway_conditions` — gateway condition-or-default (#854).
 //! * `start_events`      — start-event count parity (#855).
 //! * `cheap_rules`       — end-event outgoing / duplicate starts / taskDef (#856).
+//! * `attributes`        — unmodelled / invalid BPMN attributes (#2710).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +31,7 @@ pub(crate) use error::ParseError;
 
 use crate::model::ProcessDefinition;
 
+pub(crate) mod attributes;
 mod cheap_rules;
 pub(crate) mod error;
 mod gateway_conditions;
@@ -119,6 +121,26 @@ pub(crate) struct ProcessCapture {
     pub declared_escalations: BTreeSet<String>,
     /// `zeebe:taskDefinition`s on job-based tasks, with raw attribute strings.
     pub task_definitions: Vec<TaskDefCapture>,
+    /// Unprefixed (BPMN-namespace) attributes of every element in the process,
+    /// outside `<extensionElements>`, judged by the `attributes` validator.
+    pub attributes: Vec<AttributeSite>,
+}
+
+/// One unprefixed attribute recorded on an element inside a `<process>`
+/// (#2710), so the attribute validator can reject an attribute Nano does not
+/// model rather than silently dropping it.
+#[derive(Clone, Debug)]
+pub(crate) struct AttributeSite {
+    /// Local name of the element carrying the attribute.
+    pub tag: String,
+    /// Local name of its parent element (empty at the top).
+    pub parent_tag: String,
+    /// The element's own `id`, or the nearest identified ancestor's.
+    pub element_id: String,
+    /// The attribute name.
+    pub attribute: String,
+    /// The raw attribute value.
+    pub value: String,
 }
 
 /// The input handed to every validator: the built definition plus the raw parse
@@ -141,6 +163,7 @@ const VALIDATORS: &[Validator] = &[
     gateway_conditions::validate,
     start_events::validate,
     cheap_rules::validate,
+    attributes::validate,
 ];
 
 /// Runs every registered validator in order, short-circuiting on the first

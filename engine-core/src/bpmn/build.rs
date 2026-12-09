@@ -420,6 +420,9 @@ pub(super) struct ProcessAcc {
     /// flow node, so the unsupported-elements error stays actionable. Consumed
     /// by the unsupported-elements validator (#853).
     pub(super) unmodelled: Vec<(String, String)>,
+    /// Unprefixed attributes of elements inside the process (outside
+    /// `<extensionElements>`), consumed by the attribute validator (#2710).
+    pub(super) attributes: Vec<crate::validate::AttributeSite>,
     /// `<association>` `(sourceRef, targetRef)` pairs, used to wire a
     /// compensation boundary event to its `isForCompensation` handler activity.
     pub(super) associations: Vec<(String, String)>,
@@ -441,6 +444,7 @@ impl ProcessAcc {
             link_throws: Vec::new(),
             link_catches: Vec::new(),
             unmodelled: Vec::new(),
+            attributes: Vec::new(),
             associations: Vec::new(),
             scope_stack: Vec::new(),
         }
@@ -659,6 +663,7 @@ impl ProcessAcc {
             signal_names: signals.clone(),
             declared_escalations: escalations.keys().cloned().collect(),
             task_definitions,
+            attributes: self.attributes.clone(),
         }
     }
 
