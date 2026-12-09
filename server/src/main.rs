@@ -30216,7 +30216,7 @@ impl ServerImpl {
         path: TickPath,
         now: u64,
         multi_partition: bool,
-    ) -> Vec<(bool, Vec<Event>)> {
+    ) -> Vec<(bool, Vec<RoutableBatch>)> {
         if path == TickPath::Raft {
             let led = self.led_partitions();
             // Reclaim hot RAM on the partitions this node FOLLOWS (hosts a
@@ -30277,8 +30277,8 @@ impl ServerImpl {
             .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
-            futures_util::future::join_all(self.engine.all().iter().map(|handle| {
-                handle.with(move |journal| {
+            futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
+                let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
                     // until rebuilt from disk — the tick skips it whole.
                     if journal.is_fenced() {
@@ -30369,6 +30369,40 @@ impl ServerImpl {
                         routable,
                     )
                 })
+                .await;
+                let mut batches = Vec::new();
+                push_routable_batch(&mut batches, &routable, None);
+                // #2578: the next chunk of every pending fan-out, each in its
+                // OWN actor turn so queued client reads/writes interleave
+                // between chunks (one turn is bounded by the per-command
+                // cap, not by the number of overlapping fan-outs). Each
+                // chunk's follow-ups route under its originating command's
+                // `operationReference`.
+                let keys = handle
+                    .with(|journal| {
+                        if journal.is_fenced() {
+                            Vec::new()
+                        } else {
+                            journal.pending_fanout_keys()
+                        }
+                    })
+                    .await;
+                for key in keys {
+                    let (events, operation_reference) = handle
+                        .with(move |journal| {
+                            if journal.is_fenced() {
+                                (Vec::new(), None)
+                            } else {
+                                journal.continue_fanout(key, now)
+                            }
+                        })
+                        .await;
+                    produced |= !events.is_empty();
+                    if multi_partition {
+                        push_routable_batch(&mut batches, &events, operation_reference);
+                    }
+                }
+                (produced, batches)
             }))
             .await
         }
@@ -30387,7 +30421,7 @@ impl ServerImpl {
         p: u64,
         now: u64,
         multi_partition: bool,
-    ) -> (bool, Vec<Event>) {
+    ) -> (bool, Vec<RoutableBatch>) {
         let Some(part) = self.raft.get(p) else {
             return (false, Vec::new());
         };
@@ -30413,7 +30447,7 @@ impl ServerImpl {
         // #2277: while the start-admission shed is active, held start timers
         // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
         let start_timers_held = part.start_admission_shed_active().await;
-        let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches, fanouts) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -30450,6 +30484,17 @@ impl ServerImpl {
                 };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
+                // #2578: every chunked fan-out still pending (a signal
+                // broadcast or instance cancel past the per-command cap).
+                // Each with the originating command's `operationReference`,
+                // read before the chunk (the final one clears it), so the
+                // chunk's follow-ups route under the same reference.
+                let fanouts: Vec<(nanobpmn_engine_core::Key, Option<i64>)> = journal
+                    .engine()
+                    .pending_fanout_keys()
+                    .into_iter()
+                    .map(|key| (key, journal.engine().fanout_operation_reference(key)))
+                    .collect();
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -30457,6 +30502,7 @@ impl ServerImpl {
                     journal.engine().replicated_lenient_completion(),
                     stranded,
                     latches,
+                    fanouts,
                 )
             })
             .await;
@@ -30497,7 +30543,11 @@ impl ServerImpl {
         };
 
         let mut produced = false;
-        let mut routable: Vec<Event> = Vec::new();
+        // Cross-partition follow-ups in PROPOSAL order (#2578 review): the
+        // routing pump delivers a buffered message to the first catch that
+        // asks for it, so routing a later command's catch ahead of an earlier
+        // one would hand it the message out of emission order.
+        let mut batches: Vec<RoutableBatch> = Vec::new();
         // No capability gate: the repair ships inside the v0.16.0 upgrade
         // boundary (quiesced all-nodes upgrade), so every member decodes it.
         // Apply never consults capabilities or replica-local residency
@@ -30509,7 +30559,26 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
+            }
+        }
+        // #2578: the next chunk of every pending fan-out, proposed through
+        // the log so every replica applies the same chunk. The continuation
+        // lives in replicated engine state, so a new leader picks the chain
+        // up where the old one left it; a duplicate proposal of a chunk the
+        // log already applied finds the key cleared or advanced (no-op or
+        // the next chunk — never a repeat).
+        for (key, operation_reference) in fanouts {
+            if let Ok(resp) = part
+                .propose_result(Command::ContinueFanout { key }, now)
+                .await
+                && resp.error.is_none()
+                && !resp.events.is_empty()
+            {
+                produced = true;
+                if multi_partition {
+                    push_routable_batch(&mut batches, &resp.events, operation_reference);
+                }
             }
         }
         if (timers_due || activation_due)
@@ -30521,7 +30590,7 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
             }
         }
         if jobs_due {
@@ -30556,7 +30625,95 @@ impl ServerImpl {
                 }
             }
         }
-        (produced, routable)
+        (produced, batches)
+    }
+}
+
+/// Cross-partition follow-ups of one tick, grouped by the `operationReference`
+/// they route under (#2578 review): a fan-out continuation chunk inherits its
+/// originating command's reference; every other tick follow-up has none.
+type RoutableBatch = (Vec<Event>, Option<i64>);
+
+/// Appends the routable subset of `events` as one batch under
+/// `operation_reference`, skipping an empty batch.
+fn push_routable_batch(
+    batches: &mut Vec<RoutableBatch>,
+    events: &[Event],
+    operation_reference: Option<i64>,
+) {
+    let routable: Vec<Event> = events.iter().filter(|e| e.is_routable()).cloned().collect();
+    if !routable.is_empty() {
+        batches.push((routable, operation_reference));
+    }
+}
+
+/// Merges ADJACENT batches routed under the same `operationReference` into
+/// one pump call, keeping every event in its original order (#2578 review):
+/// grouping non-adjacent batches by reference would reorder them.
+fn coalesce_routable_batches(batches: Vec<RoutableBatch>) -> Vec<RoutableBatch> {
+    let mut out: Vec<RoutableBatch> = Vec::new();
+    for (mut events, operation_reference) in batches {
+        if events.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some((last, last_reference)) if *last_reference == operation_reference => {
+                last.append(&mut events);
+            }
+            _ => out.push((events, operation_reference)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod coalesce_routable_batches_tests {
+    use super::*;
+
+    fn ev(signal_key: u64) -> Event {
+        Event::SignalBroadcast {
+            signal_key,
+            signal_name: "s".into(),
+        }
+    }
+
+    fn keys(batches: &[RoutableBatch]) -> Vec<(Vec<u64>, Option<i64>)> {
+        batches
+            .iter()
+            .map(|(events, r)| {
+                let ks = events
+                    .iter()
+                    .map(|e| match e {
+                        Event::SignalBroadcast { signal_key, .. } => *signal_key,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                (ks, *r)
+            })
+            .collect()
+    }
+
+    /// #2578 review: an earlier tagged chunk must stay ahead of a later
+    /// untagged one (grouping by reference used to route untagged first).
+    #[test]
+    fn preserves_order_across_references() {
+        let out = coalesce_routable_batches(vec![
+            (vec![ev(1)], Some(7)),
+            (vec![ev(2)], None),
+            (vec![ev(3)], None),
+            (vec![], Some(7)),
+            (vec![ev(4)], Some(7)),
+            (vec![ev(5)], Some(8)),
+        ]);
+        assert_eq!(
+            keys(&out),
+            vec![
+                (vec![1], Some(7)),
+                (vec![2, 3], None),
+                (vec![4], Some(7)),
+                (vec![5], Some(8)),
+            ]
+        );
     }
 }
 
@@ -40261,15 +40418,21 @@ async fn main() {
                 let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
                 crate::raft::mark_first_tick();
                 let mut produced = false;
-                let mut routable: Vec<Event> = Vec::new();
-                for (p, mut r) in outcomes {
+                let mut ordered: Vec<RoutableBatch> = Vec::new();
+                for (p, batches) in outcomes {
                     produced |= p;
-                    routable.append(&mut r);
+                    ordered.extend(batches);
                 }
-                if !routable.is_empty() {
-                    // Clock-tick follow-ups originate from no caller request, so
-                    // there is no `operationReference` to carry (#1600) — `None`.
-                    tick_server.drive_subscription_routing(routable, None).await;
+                // Clock-tick follow-ups originate from no caller request, so
+                // they carry no `operationReference` (#1600) — `None`; a
+                // fan-out continuation chunk's inherit the originating
+                // command's (#2578 review). Routed in emission order, never
+                // grouped by reference, so a reference cannot change which
+                // competing catch receives a buffered message.
+                for (events, operation_reference) in coalesce_routable_batches(ordered) {
+                    tick_server
+                        .drive_subscription_routing(events, operation_reference)
+                        .await;
                 }
                 if produced {
                     jobs_available.notify_waiters();

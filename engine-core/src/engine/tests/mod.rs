@@ -26,6 +26,7 @@ mod event_gateway_teardown;
 mod event_subprocess;
 mod execution_order;
 mod expression_failures;
+mod fanout;
 mod feel_fallbacks;
 mod gateway_subscriptions;
 mod incidents;

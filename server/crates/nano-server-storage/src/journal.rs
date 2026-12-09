@@ -522,6 +522,12 @@ pub struct Journal {
     /// low-throughput counterpart to variable spill: where variable spill bounds a
     /// large *active* backlog, cold spill bounds a large *parked* one.
     cold: Option<ColdSpill>,
+    /// #2578 review: while preparing residency for a `ContinueFanout` signal
+    /// chunk, the chunk's remaining recipient window `(cursor, watermark]` of
+    /// subscription keys. Subscribers outside it (delivered already, or created
+    /// after the broadcast) cannot receive this signal, so an unreadable row
+    /// among them must not reject the chunk and halt Raft apply.
+    fanout_signal_window: Option<(Key, Key)>,
     /// The authoritative durable variable store, when lean-snapshot mode is on.
     /// Under lean mode the periodic snapshot carries only control state; every
     /// live instance's current variables live here instead. Variable spill
@@ -1506,6 +1512,7 @@ impl Journal {
             fresh: true,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1548,6 +1555,7 @@ impl Journal {
             fresh: false,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1885,6 +1893,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1936,6 +1945,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -1995,6 +2005,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -2048,6 +2059,7 @@ impl Journal {
             fresh,
             spill: None,
             cold: None,
+            fanout_signal_window: None,
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
@@ -2927,7 +2939,13 @@ impl Journal {
                 }
             }
             Command::BroadcastSignal { signal_name, .. } => {
-                for sub in state.signal_subscriptions.values() {
+                let window = self.fanout_signal_window;
+                for (sub_key, sub) in &state.signal_subscriptions {
+                    if window.is_some_and(|(cursor, watermark)| {
+                        *sub_key <= cursor || *sub_key > watermark
+                    }) {
+                        continue;
+                    }
                     if sub.state == MessageSubscriptionState::Open
                         && &sub.signal_name == signal_name
                     {
@@ -2937,7 +2955,11 @@ impl Journal {
             }
             _ => {}
         }
+        // #2578 review: the engine drives no recipient under a chunked cancel
+        // (no timer fires, no message or signal correlates), so its tree
+        // needs no preparation for any trigger kind.
         keys.into_iter()
+            .filter(|k| !self.engine.cancel_is_pending(*k))
             .filter(|k| {
                 state.instances.get(k).is_some_and(|i| match i.state {
                     ProcessInstanceState::Completed | ProcessInstanceState::Terminated => false,
@@ -3315,6 +3337,40 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
+        // #2578: a continuation chunk needs what the command it continues
+        // needs (the same recipients, the same instance tree).
+        if let Command::ContinueFanout { key } = command
+            && let Some(proxy) = self.engine.fanout_residency_proxy(*key)
+        {
+            // #2578 review: a signal chunk reaches only the subscribers left
+            // in its saved `(cursor, watermark]` window; scope preparation to
+            // them so an unreadable subscriber outside it (one created after
+            // the broadcast) cannot reject the chunk and halt Raft apply.
+            let previous = self.fanout_signal_window;
+            self.fanout_signal_window = self.engine.fanout_signal_window(*key);
+            // The proxy is prepared WITHOUT the pending-cancel shortcut: a
+            // cancel continuation's proxy is the very `CancelInstance` whose
+            // chunk is pending, and its cascade must see every descendant
+            // (one spilled cold between chunks included).
+            let result = self.ensure_resident_for_prepared(&proxy);
+            self.fanout_signal_window = previous;
+            return result;
+        }
+        // #2578 review: a command the pending cancel rejects (or a repeated
+        // cancel, a no-op) reads no instance tree; preparing one could turn
+        // that deterministic outcome into `InstanceUnavailable` on a replica
+        // with an unreadable cold descendant and halt Raft apply. Only an
+        // original command takes this shortcut, never a continuation proxy.
+        if self.engine.decided_by_pending_cancel(command) {
+            self.engine.clear_timer_holds();
+            return Ok(());
+        }
+        self.ensure_resident_for_prepared(command)
+    }
+
+    /// The residency preparation proper, shared by original commands and
+    /// continuation proxies (see [`Self::ensure_resident_for_command`]).
+    fn ensure_resident_for_prepared(&mut self, command: &Command) -> Result<(), EngineError> {
         // Timer holds are per-tick: never let one leak into a later command.
         self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
@@ -3323,7 +3379,34 @@ impl Journal {
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
-        let mut targets = cold.index.command_targets(command);
+        let mut targets = match command {
+            // #2578 review: only the capped prefix of a planned batch is
+            // applied; a discarded key's unreadable row must not reject it.
+            Command::ActivateJobsByKey { job_keys, .. } => {
+                let take = self.engine.activation_keys_within_cap(job_keys).len();
+                let mut capped = command.clone();
+                if let Command::ActivateJobsByKey { job_keys, .. } = &mut capped {
+                    job_keys.truncate(take);
+                }
+                cold.index.command_targets(&capped)
+            }
+            _ => cold.index.command_targets(command),
+        };
+        // #2578 review: a signal chunk delivers only to subscriptions keyed in
+        // its `(cursor, watermark]` window. Page in exactly the cold instances
+        // holding one: an already-delivered persistent subscriber (at or below
+        // the cursor) or one created after the broadcast (above the
+        // watermark) never receives the chunk, so its unreadable row must not
+        // reject it.
+        if let (Command::BroadcastSignal { signal_name, .. }, Some((cursor, watermark))) =
+            (command, self.fanout_signal_window)
+        {
+            targets = cold
+                .index
+                .instances_for_signal_window(signal_name, cursor, watermark);
+            // Recipients under a chunked cancel are skipped by the chunk too.
+            targets.retain(|k| !self.engine.cancel_is_pending(*k));
+        }
         // #2447 review: the index routes every gated command to a witness,
         // but only the engine knows whether the decision will read the live
         // count at all. A stale or tombstoned fence (or begin) reads none and
@@ -3715,6 +3798,13 @@ impl Journal {
 
     /// Test-only: shrinks the engine's per-drain activation budget so a
     /// replicated test can exhaust it with a small model (#2370).
+    /// Test-only: caps every fan-out this journal's engine applies, whatever
+    /// the entry's mark, so a replicated test chunks at small scale (#2578).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
+        self.engine.set_fanout_cap_ceiling_for_test(ceiling);
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_activation_budget_for_test(&mut self, budget: u32) {
         self.engine.set_activation_budget_for_test(budget);
@@ -4350,14 +4440,22 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
+        let records = self.engine.apply_command_records_stamped_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+        )?;
+        // #2578 review: persist the EFFECTIVE reference the engine stamped,
+        // not the caller's argument — a tick-proposed `ContinueFanout` chunk
+        // passes `None` but runs under its originating command's reference.
+        // `stamp_all` stamps one value on every record, so the first record's
+        // is the batch's; an eventless batch persists nothing.
+        let operation_reference = records
+            .first()
+            .map_or(operation_reference, |record| record.operation_reference);
         let events = Arc::new(
-            self.engine
-                .apply_command_records_stamped_at(
-                    command,
-                    now,
-                    operation_reference,
-                    terminal_deadlines,
-                )?
+            records
                 .into_iter()
                 .map(|record| record.event)
                 .collect::<Vec<_>>(),
@@ -5348,6 +5446,10 @@ impl Journal {
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.
             || self.engine.state().has_expired_deferred_start(now)
+            // A capped expiry sweep (#2578) can leave buffered messages past
+            // their deadline after the last due timer fired; keep ticking
+            // until that backlog is swept.
+            || self.engine.state().has_expired_buffered_message(now)
             || self
                 .cold
                 .as_ref()
@@ -5413,6 +5515,47 @@ impl Journal {
     /// the entry boundary, so no local command inherits a legacy stamp.
     pub fn set_budget_scope(&mut self, scope: nanobpmn_engine_core::BudgetScope) {
         self.engine.set_budget_scope(scope);
+    }
+
+    /// Sets, for the NEXT applied command, the per-command fan-out cap marked
+    /// into its replicated entry (#2578; see [`Engine::set_fanout_cap`]):
+    /// applied as written on every replica, so an entry written before every
+    /// member bounded fan-out runs unbounded everywhere. Reset to the current
+    /// cap at the entry boundary, so no local command inherits a legacy mark.
+    pub fn set_fanout_cap(&mut self, cap: usize) {
+        self.engine.set_fanout_cap(cap);
+    }
+
+    /// The keys of every pending chunked fan-out (#2578), for the standalone
+    /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
+    /// each in its OWN engine-actor turn, so queued client work interleaves
+    /// between chunks instead of waiting out every overlapping fan-out.
+    pub fn pending_fanout_keys(&self) -> Vec<nanobpmn_engine_core::Key> {
+        self.engine.pending_fanout_keys()
+    }
+
+    /// Applies the next chunk of the pending fan-out at `key` (#2578): the
+    /// standalone tick's counterpart of the Raft leader proposing
+    /// `ContinueFanout` through the log. Returns the chunk's events and the
+    /// originating command's `operationReference` (read BEFORE the chunk, as
+    /// the final chunk clears the continuation), so the caller routes the
+    /// chunk's cross-partition follow-ups under that reference.
+    pub fn continue_fanout(
+        &mut self,
+        key: nanobpmn_engine_core::Key,
+        now: u64,
+    ) -> (Vec<Event>, Option<i64>) {
+        let operation_reference = self.engine.fanout_operation_reference(key);
+        match self.apply_command_at(Command::ContinueFanout { key }, now) {
+            Ok((applied, commit)) => {
+                commit.detach();
+                (applied.iter().cloned().collect(), operation_reference)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, key, "fan-out continuation deferred");
+                (Vec::new(), operation_reference)
+            }
+        }
     }
 
     /// Sets, for the NEXT applied command, the input bounds marked into its
@@ -5494,6 +5637,8 @@ impl Journal {
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
+            self.engine
+                .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
             self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
         }
@@ -13192,6 +13337,568 @@ mod tests {
             .expect("valid timed process")
     }
 
+    fn signal_wait_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigwait")
+            .start_event("s")
+            .signal_intermediate_catch_event("sig", "go")
+            .end_event("e")
+            .connect("s", "sig")
+            .connect("sig", "e")
+            .build()
+            .expect("valid signal process")
+    }
+
+    // #2578 review: a `ContinueFanout` signal chunk prepares only the
+    // subscribers left in its saved window. An unreadable cold subscriber
+    // created AFTER the broadcast cannot receive it, so it must not reject the
+    // chunk (under Raft apply that would halt the state machine).
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_post_watermark_subscriber() {
+        let (_, mut journal, mut keys, paths) =
+            replica_pair("fanout-window-2578", signal_wait_model, 3);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        assert!(!events.is_empty());
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        let (late_events, _) = journal
+            .apply_command_at(Command::create_instance("sigwait"), 0)
+            .unwrap();
+        let late = late_events.iter().find_map(|e| e.instance_key()).unwrap();
+        keys.push(late);
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", late);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the late subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining snapshot recipients");
+    }
+
+    // Two cancel records per instance (a job, cancelled first, and a signal
+    // subscription), so a cap-1 cancel is chunked with the subscription open.
+    fn signal_and_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .signal_intermediate_catch_event("sig", "go")
+            .service_task("wait", "sigtask-work")
+            .end_event("e1")
+            .end_event("e2")
+            .connect("s", "fork")
+            .connect("fork", "sig")
+            .connect("fork", "wait")
+            .connect("sig", "e1")
+            .connect("wait", "e2")
+            .build()
+            .expect("valid signal-and-task process")
+    }
+
+    // #2578 review: a recipient that enters a chunked cancel between
+    // broadcast chunks is skipped by the chunk, so an unreadable cold row in
+    // its tree must not reject the continuation either.
+    #[test]
+    fn signal_chunk_does_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-cancel-2578", signal_and_task_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        // The cancelling instance stays resident, so guard the selector that
+        // decides whose trees (and cold call-activity rows) get prepared.
+        journal.fanout_signal_window = journal.engine.fanout_signal_window(fanout);
+        let prepared = journal.resident_trigger_instances(&Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        });
+        journal.fanout_signal_window = None;
+        assert!(prepared.contains(&keys[1]), "a live recipient is prepared");
+        assert!(
+            !prepared.contains(&keys[2]),
+            "the pending-cancel recipient is skipped by the chunk, so not prepared"
+        );
+        journal
+            .apply_synced(Command::ContinueFanout { key: fanout })
+            .expect("the chunk applies");
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    // #2578 review: between cancel chunks, a command the pending cancel
+    // rejects (or a repeated cancel) reads no instance tree, so an unreadable
+    // cold call-activity descendant must not turn its deterministic outcome
+    // into `InstanceUnavailable` (which halts Raft apply).
+    #[test]
+    fn pending_cancel_rejection_skips_cold_descendant_preparation() {
+        let child = ProcessBuilder::new("pcchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("pctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "pcchild")
+            .service_task("w1", "pc-work")
+            .service_task("w2", "pc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("pending-cancel-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("pctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        let job_key = *journal
+            .engine
+            .state()
+            .jobs
+            .iter()
+            .find(|(_, j)| j.instance_key == top_key)
+            .expect("precondition: a job of the cancelling instance is left")
+            .0;
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child_key);
+        journal.set_replicated_apply(true);
+        assert_eq!(
+            journal.apply_command(Command::complete_job(job_key)).err(),
+            Some(EngineError::JobNotFound { job_key }),
+            "a rejected command must not prepare the cold descendant"
+        );
+        // A routed correlation for the halted instance never advances its
+        // token, so it must not prepare the cold descendant either.
+        journal
+            .apply_synced(Command::CorrelateMessageSubscription {
+                subscription_key: 999_999,
+                message_key: 999_998,
+                instance_key: top_key,
+                element_instance_key: top_key,
+                element_id: "c".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                variables: BTreeMap::new(),
+                delivery_key: 0,
+                ack_partition: None,
+            })
+            .expect("a halted correlation is not InstanceUnavailable");
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .expect("a repeated cancel is a no-op, not InstanceUnavailable");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a capped `ActivateJobsByKey` applies only its prefix,
+    // so residency preparation must not read a discarded key's cold row: an
+    // unreadable one would reject the entry and halt Raft apply.
+    #[test]
+    fn capped_keyed_activation_skips_a_discarded_unreadable_job() {
+        let def = ProcessBuilder::new("capact")
+            .start_event("s")
+            .service_task("w", "capact-work")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let path = restart_store_path("capped-activation-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            instances.push(
+                journal
+                    .apply_synced(Command::create_instance("capact"))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap(),
+            );
+        }
+        let job_of = |journal: &Journal, instance: Key| {
+            *journal
+                .engine
+                .state()
+                .jobs
+                .iter()
+                .find(|(_, j)| j.instance_key == instance)
+                .unwrap()
+                .0
+        };
+        let job_keys = vec![
+            job_of(&journal, instances[0]),
+            job_of(&journal, instances[1]),
+        ];
+        force_mixed_residency(&mut journal, &instances, &[true, true]);
+        corrupt_row(&path, "cold", "snapshot", instances[1]);
+        // Replicated apply resets the cap to the (unmarked) entry default, so
+        // mark this entry's cap after switching to it.
+        journal.set_replicated_apply(true);
+        journal.set_fanout_cap(1);
+        let events = journal
+            .apply_synced(Command::ActivateJobsByKey {
+                job_keys: job_keys.clone(),
+                worker: "w".into(),
+                timeout: 1_000,
+                now: 0,
+                fetch_variables: Vec::new(),
+                with_lease: false,
+            })
+            .expect("the discarded key is not prepared");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, Event::JobActivated { job_key, .. } if *job_key == job_keys[0])
+            ),
+            "the capped prefix activates"
+        );
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #2578 review: a cancel continuation's proxy IS the pending
+    // `CancelInstance`, so the pending-cancel shortcut must not skip its
+    // preparation: a call-activity child spilled cold between chunks has to
+    // be paged in and cancelled by the cascade, not left alive.
+    #[test]
+    fn cancel_continuation_prepares_child_spilled_between_chunks() {
+        let child = ProcessBuilder::new("ccchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("cctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "ccchild")
+            .service_task("w1", "cc-work")
+            .service_task("w2", "cc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("cancel-continuation-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("cctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        let mut child_events = 0usize;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            let events = journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("a cancel chunk pages its cold descendant in");
+            child_events += events
+                .iter()
+                .filter(|e| e.instance_key() == Some(child_key))
+                .count();
+        }
+        assert!(
+            !journal.engine.cancel_is_pending(top_key),
+            "the cancel completed"
+        );
+        assert!(
+            child_events > 0,
+            "the cascade terminates the child paged in from cold"
+        );
+        assert!(
+            journal
+                .instance(child_key)
+                .is_none_or(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active),
+            "the child is not left alive"
+        );
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // Timer, message and job waits in parallel, so a cap-1 cancel is chunked
+    // with the timer and the message subscription still open.
+    fn timer_message_task_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("tmtask")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .service_task("wait", "tmtask-work")
+            .timer_intermediate_catch_event("t", 1_000)
+            .message_intermediate_catch_event("m", "ping", "=\"k\"")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "wait")
+            .connect("fork", "t")
+            .connect("fork", "m")
+            .connect("wait", "e1")
+            .connect("t", "e2")
+            .connect("m", "e3")
+            .build()
+            .expect("valid timer-message-task process")
+    }
+
+    // #2578 review: timer ticks and message publications skip a recipient
+    // under a chunked cancel, so residency preparation must skip it too.
+    #[test]
+    fn timer_and_message_do_not_prepare_a_pending_cancel_recipient() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("tm-cancel-2578", timer_message_task_model, 3);
+        // replica_pair spills every instance cold; a fresh one stays resident
+        // as the live control recipient.
+        let (live_events, _) = journal
+            .apply_command_at(Command::create_instance("tmtask"), 0)
+            .unwrap();
+        let live = live_events.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(keys[2]))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(keys[2]),
+            "the cancel is chunked"
+        );
+        for command in [
+            Command::TriggerTimers { now: u64::MAX },
+            Command::correlate_message("ping", "k"),
+        ] {
+            let prepared = journal.resident_trigger_instances(&command);
+            assert!(
+                prepared.contains(&live),
+                "a live recipient is prepared for {command:?}"
+            );
+            assert!(
+                !prepared.contains(&keys[2]),
+                "the pending-cancel recipient is not prepared for {command:?}"
+            );
+        }
+        drop(journal);
+        for p in paths {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    fn persistent_signal_model() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("sigpersist")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                nanobpmn_engine_core::EventSubProcessTrigger::Signal {
+                    signal_name: "go".into(),
+                },
+                false,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .expect("valid persistent-signal process")
+    }
+
+    // #2578 review: a non-interrupting signal event sub-process keeps its
+    // subscription OPEN after delivery. Once delivered (subscription key at or
+    // below the chunk's cursor) it is outside the remaining window, so an
+    // unreadable cold row for it must not reject a later chunk either — the
+    // cold index must window on the SUBSCRIPTION key, not the instance key.
+    #[test]
+    fn signal_chunk_ignores_an_unreadable_already_delivered_persistent_subscriber() {
+        let (_, mut journal, keys, paths) =
+            replica_pair("fanout-delivered-2578", persistent_signal_model, 3);
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        let fanout = journal.engine.pending_fanout_keys()[0];
+        // The first recipient was delivered and still holds its open
+        // subscription; spill it again and make its row unreadable.
+        journal.force_cold_spill_all();
+        corrupt_row(&paths[1], "cold", "snapshot", keys[0]);
+        let mut chunks = 0;
+        while let Some(key) = journal.engine.pending_fanout_keys().first().copied() {
+            assert_eq!(key, fanout);
+            journal
+                .apply_synced(Command::ContinueFanout { key })
+                .expect("the delivered subscriber is outside the chunk's window");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two remaining recipients");
+    }
+
+    // #2578 review: a capped buffered-message expiry sweep can leave a backlog
+    // after the final timer fired; the Raft tick gate must keep proposing
+    // `TriggerTimers` until it is swept.
+    #[test]
+    fn has_due_timers_covers_expired_buffered_messages() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        for i in 0..2 {
+            journal
+                .apply_synced(Command::CorrelateMessage {
+                    message_name: format!("nobody-{i}"),
+                    correlation_key: "c".into(),
+                    variables: BTreeMap::new(),
+                    business_id: None,
+                    message_key: None,
+                    time_to_live: Some(10),
+                    message_id: None,
+                    deadline: None,
+                })
+                .unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(
+            journal.has_due_timers(now),
+            "expired messages await a sweep"
+        );
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped sweep left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog swept");
+    }
+
+    // #2578 review: process-level start timers are capped per tick too; the
+    // tick gate must see a due start-timer backlog with no ordinary timer.
+    #[test]
+    fn has_due_timers_covers_due_start_timers() {
+        use nanobpmn_engine_core::ProcessBuilder;
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        for i in 0..2 {
+            let def = ProcessBuilder::new(format!("delayed-{i}"))
+                .timer_start_event_once("start", 10)
+                .end_event("end")
+                .connect("start", "end")
+                .build()
+                .unwrap();
+            journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let now = u64::MAX / 2;
+        assert!(journal.has_due_timers(now), "due start timers await a tick");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(journal.has_due_timers(now), "the capped tick left one");
+        journal
+            .apply_synced(Command::TriggerTimers { now })
+            .unwrap();
+        assert!(!journal.has_due_timers(now), "backlog fired");
+    }
+
     // #1470: the same shape for a due cold timer under Raft apply.
     #[test]
     fn replicated_trigger_timers_fails_closed_on_unreadable_due_cold_timer() {
@@ -14252,6 +14959,140 @@ mod tests {
         assert_eq!(j.engine().cluster_variables(), &before);
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2578 review: the standalone tick routes each chunk's cross-partition
+    /// follow-ups under the originating command's `operationReference`, so
+    /// `continue_fanout` must report it for EVERY chunk — including the final
+    /// one, which clears the continuation the reference is recorded on.
+    #[test]
+    fn continue_fanout_reports_the_originating_reference_for_every_chunk() {
+        let mut journal = Journal::in_memory();
+        journal.set_fanout_cap(1);
+        let (_, c) = journal
+            .apply_command_at(
+                Command::DeployProcess(
+                    ProcessBuilder::new("sigwait")
+                        .start_event("s")
+                        .signal_intermediate_catch_event("sig", "go")
+                        .end_event("e")
+                        .connect("s", "sig")
+                        .connect("sig", "e")
+                        .build()
+                        .unwrap(),
+                ),
+                1,
+            )
+            .unwrap();
+        c.detach();
+        for t in 0..3 {
+            let (_, c) = journal
+                .apply_command_at(Command::create_instance("sigwait"), 2 + t)
+                .unwrap();
+            c.detach();
+        }
+        let (_, c) = journal
+            .apply_command_ref_at(
+                Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                10,
+                Some(42),
+            )
+            .unwrap();
+        c.detach();
+        let mut chunks = 0;
+        while let Some(key) = journal.pending_fanout_keys().first().copied() {
+            let (events, reference) = journal.continue_fanout(key, 11);
+            assert!(!events.is_empty(), "each chunk delivers");
+            assert_eq!(reference, Some(42), "chunk {chunks} keeps the reference");
+            chunks += 1;
+        }
+        assert_eq!(chunks, 2, "the two recipients left after chunk 1");
+        assert_eq!(journal.continue_fanout(1, 12).1, None, "nothing pending");
+    }
+
+    /// #2578 review: a tick-proposed `ContinueFanout` chunk carries no caller
+    /// reference, yet its persisted records must carry the originating
+    /// command's — in both the standalone and the Raft-buffered path.
+    #[test]
+    fn continuation_chunks_persist_the_originating_operation_reference() {
+        for raft in [false, true] {
+            let dir = temp_dir_1556(if raft {
+                "fanout-ref-raft"
+            } else {
+                "fanout-ref"
+            });
+            {
+                let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+                j.set_fanout_cap(1);
+                let model = ProcessBuilder::new("sigwait")
+                    .start_event("s")
+                    .signal_intermediate_catch_event("sig", "go")
+                    .end_event("e")
+                    .connect("s", "sig")
+                    .connect("sig", "e")
+                    .build()
+                    .unwrap();
+                let (_, c) = j
+                    .apply_command_ref_at(Command::DeployProcess(model), 1, None)
+                    .unwrap();
+                c.blocking_wait();
+                for t in 0..3 {
+                    let (_, c) = j
+                        .apply_command_ref_at(Command::create_instance("sigwait"), 2 + t, None)
+                        .unwrap();
+                    c.blocking_wait();
+                }
+                let (_, c) = j
+                    .apply_command_ref_at(
+                        Command::BroadcastSignal {
+                            signal_name: "go".into(),
+                            variables: BTreeMap::new(),
+                            signal_key: None,
+                        },
+                        10,
+                        Some(77),
+                    )
+                    .unwrap();
+                c.blocking_wait();
+                let mut chunk_events = 0;
+                let mut index = 100;
+                while let Some(key) = j.engine.pending_fanout_keys().first().copied() {
+                    if raft {
+                        j.begin_raft_entry();
+                    }
+                    let (events, c) = j
+                        .apply_command_ref_at(Command::ContinueFanout { key }, 11, None)
+                        .unwrap();
+                    chunk_events += events.len();
+                    let c = if raft {
+                        index += 1;
+                        j.commit_raft_entry(index, format!("s{index}")).unwrap().1
+                    } else {
+                        c
+                    };
+                    c.blocking_wait();
+                }
+                assert!(chunk_events > 0, "the broadcast must have been chunked");
+            }
+            let records = segment_records_1556(&dir);
+            let signal_at = records
+                .iter()
+                .position(|r| r.operation_reference == Some(77))
+                .expect("the broadcast is stamped");
+            let tail: Vec<_> = records[signal_at..]
+                .iter()
+                .filter(|r| !matches!(r.event, Event::RaftEntryApplied { .. }))
+                .collect();
+            assert!(
+                tail.iter().all(|r| r.operation_reference == Some(77)),
+                "every continuation record carries the originating reference: {tail:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2447 review: a non-Raft multi-event command batch is ONE atomic frame on

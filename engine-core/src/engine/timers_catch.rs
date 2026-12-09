@@ -821,7 +821,7 @@ impl Engine {
         let message_key = message.key;
         let variables = message.variables.clone();
         if local
-            && (self.instance_is_suspended(instance_key)
+            && (self.instance_is_halted(instance_key)
                 || self
                     .state
                     .instances
@@ -924,7 +924,7 @@ impl Engine {
                 .is_some_and(|s| s.state == state::MessageSubscriptionState::Correlated),
             opening: subscription
                 .is_some_and(|s| s.state == state::MessageSubscriptionState::Opening),
-            instance_suspended: self.instance_is_suspended(ack.instance_key),
+            instance_suspended: self.instance_is_halted(ack.instance_key),
         };
         let outcome = ack_outcome::ack_outcome(facts);
         // The RESOLVED consumption element (#2037), read from this

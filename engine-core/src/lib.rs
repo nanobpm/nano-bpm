@@ -140,7 +140,7 @@ pub use engine::{
 };
 pub use engine::{
     limit_error_message, BudgetScope, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN,
-    MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
+    MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
 pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
