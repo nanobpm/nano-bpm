@@ -1191,4 +1191,12 @@ test("upsert: a filed failure adopting a file-less issue records its file, so a 
   assert.equal(c.body.split(run(3).url).length, 2);
   issues2[0].body = c.body;
   assert.equal(planUpsert(issues2, { ...leaf, file: "a/one.test.mjs" }, run(3)).action, "noop");
+  // CLOSED issue, run already listed: adopt the file but do NOT reopen (backfill revisits old runs).
+  const closed = [{ number: 13, state: "CLOSED", body: issueBody(leaf, [run(4)]) }];
+  const d = planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(4));
+  assert.equal(d.action, "update");
+  assert.equal(trackedFile({ body: d.body }), "a/one.test.mjs");
+  assert.equal(d.reopen, false);
+  // A new run on that closed issue still reopens it.
+  assert.equal(planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(5)).reopen, true);
 });

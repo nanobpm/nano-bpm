@@ -812,7 +812,9 @@ export function planUpsert(issues, t, run) {
   if (listed && !adopt) return { action: "noop", number: existing.number, reason: "run already listed" };
   const line = runLine(run);
   const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
-  return { action: "update", number: existing.number, body: next, reopen: String(existing.state).toUpperCase() === "CLOSED" };
+  // Only a NEW failing run reopens a closed issue: drain/backfill revisits
+  // historical runs, and recording a file must not resurrect a resolved issue.
+  return { action: "update", number: existing.number, body: next, reopen: !listed && String(existing.state).toUpperCase() === "CLOSED" };
 }
 
 // ---------------------------------------------------------------------------
