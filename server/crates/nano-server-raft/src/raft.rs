@@ -110,6 +110,21 @@ pub struct ReplicatedCommand {
     pub now: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_reference: Option<i64>,
+    /// The command's authenticated caller (#2700, ADR 0071): the claims the
+    /// gateway built from the admitted principal, replicated next to the
+    /// `operation_reference` so every replica records the same
+    /// [`Event::CallerAttributed`](nanobpmn_engine_core::Event::CallerAttributed)
+    /// lead record. Additive on the wire: absent (every pre-#2700 entry, and
+    /// every engine-generated command) decodes as `None`; omitted when `None`
+    /// so an unattributed entry stays byte-identical. The leader keeps it only
+    /// while every group member advertises
+    /// [`FEATURE_CALLER_ATTRIBUTION`](nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION)
+    /// (an older replica would apply it unattributed and its digest chain
+    /// would diverge), and an attributed entry is stamped
+    /// [`CLUSTER_VERSION_CALLER_ATTRIBUTION`] so an older binary refuses it on
+    /// log reload instead of replaying it unattributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<nanobpmn_engine_core::CallerClaims>,
     /// Authoritative live deadlines of soft-activated jobs this command may
     /// terminate by cascade (#1570), resolved on the proposing leader before
     /// entering the Raft log. Additive on the wire: absent decodes as empty,
@@ -247,6 +262,8 @@ struct ReplicatedCommandWireOut<'a> {
     now: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_reference: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller: Option<&'a nanobpmn_engine_core::CallerClaims>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -291,6 +308,7 @@ impl Serialize for ReplicatedCommand {
             call_tree_command,
             now: self.now,
             operation_reference: self.operation_reference,
+            caller: self.caller.as_ref(),
             terminal_deadlines: &self.terminal_deadlines,
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
@@ -306,6 +324,7 @@ impl Serialize for ReplicatedCommand {
                 self.start_admission_shed,
                 self.stored_value_bounds_v2,
                 self.fanout_bounds,
+                self.caller.is_some(),
             ),
             entry_version: self.entry_version,
         }
@@ -462,7 +481,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CALLER_ATTRIBUTION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -470,6 +489,16 @@ pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
 /// diverge. Stamping it past that release makes the old decoder fail closed
 /// instead.
 pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 5;
+/// The cluster version of an entry carrying its command's caller (#2700).
+/// A binary supporting at most [`CLUSTER_VERSION_FANOUT_BOUNDS`] ignores the
+/// unknown `caller` member and would journal the command without its
+/// `CallerAttributed` lead record, so its Raft entry digest chain would
+/// diverge. Stamping it past that release makes the old decoder fail closed
+/// on log reload (the outbound capability gate protects only replication).
+pub const CLUSTER_VERSION_CALLER_ATTRIBUTION: u32 = 6;
+/// Serialized size of `,"cluster_version":6` plus `,"caller":` (#2700): the
+/// fixed part of an attributed entry's charge; the claims are measured.
+const CALLER_FIELD_BYTES: u64 = 20 + 10;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -484,8 +513,11 @@ pub fn cluster_version_for(
     start_admission_shed: bool,
     stored_value_bounds_v2: bool,
     fanout_bounds: bool,
+    caller_attributed: bool,
 ) -> u32 {
-    if fanout_bounds {
+    if caller_attributed {
+        CLUSTER_VERSION_CALLER_ATTRIBUTION
+    } else if fanout_bounds {
         CLUSTER_VERSION_FANOUT_BOUNDS
     } else if stored_value_bounds_v2 {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
@@ -578,7 +610,11 @@ impl ReplicatedCommand {
         } else {
             CALL_TREE_COMMAND_KEY_EXTRA_BYTES
         };
+        let caller = self.caller.as_ref().map_or(0, |caller| {
+            CALLER_FIELD_BYTES + serde_json::to_vec(caller).map_or(0, |bytes| bytes.len() as u64)
+        });
         self.command.approx_bytes()
+            + caller
             + stamps
             + remote
             + gateway
@@ -599,6 +635,13 @@ impl ReplicatedCommand {
     /// `deadline: None` where upgraded replicas record `Some`.
     fn strip_terminal_deadlines(&mut self) {
         self.terminal_deadlines.clear();
+    }
+
+    /// Drops the caller (#2700): replicated only while every group member
+    /// advertises
+    /// [`FEATURE_CALLER_ATTRIBUTION`](nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION).
+    fn strip_caller(&mut self) {
+        self.caller = None;
     }
 
     /// Whether this item needs
@@ -720,6 +763,8 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     operation_reference: Option<i64>,
     #[serde(default)]
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    #[serde(default)]
     terminal_deadlines: std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(default)]
     remote_buffered_delivery: bool,
@@ -814,6 +859,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.start_admission_shed,
             wire.stored_value_bounds_v2,
             wire.fanout_bounds,
+            wire.caller.is_some(),
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -837,6 +883,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             command,
             now: wire.now,
             operation_reference: wire.operation_reference.or(nested_reference),
+            caller: wire.caller,
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
@@ -860,6 +907,7 @@ impl ReplicatedCommand {
             command,
             now,
             operation_reference: None,
+            caller: None,
             terminal_deadlines: std::collections::BTreeMap::new(),
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
@@ -3358,6 +3406,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 command,
                                 now,
                                 operation_reference,
+                                caller,
                                 terminal_deadlines,
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
@@ -3423,11 +3472,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     crate::deploy_resolution::DeploymentRequestIds::of_command(
                                         &command,
                                     );
-                                let outcome = journal.apply_command_stamped_at(
+                                let outcome = journal.apply_command_attributed_at(
                                     command,
                                     now,
                                     operation_reference,
                                     &terminal_deadlines,
+                                    caller.as_ref(),
                                 );
                                 crate::cmd_profile::finish(timer, kind);
                                 match outcome {
@@ -5200,6 +5250,21 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_bounds);
                 }
+                // #2700: a caller is replicated only once every member of
+                // this group journals its `CallerAttributed` lead record. An
+                // older replica would ignore it and journal none, so its
+                // entry digest chain would diverge and fail-stop it; until
+                // then every replica journals the command unattributed.
+                if items.iter().any(|item| item.caller.is_some())
+                    && !all_members_support(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+                    )
+                    .await
+                {
+                    items.iter_mut().for_each(ReplicatedCommand::strip_caller);
+                }
                 // #2277: the disk-pressure start admission, decided HERE —
                 // once, before the log — from this leader's own disk, and
                 // applied as written on every replica. Only while every
@@ -5345,6 +5410,7 @@ impl Batcher {
         command: Command,
         now: u64,
         operation_reference: Option<i64>,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
         let (resp, rx) = tokio::sync::oneshot::channel();
@@ -5362,6 +5428,7 @@ impl Batcher {
                 command,
                 now,
                 operation_reference,
+                caller,
                 terminal_deadlines,
                 // Decided by the batcher at proposal time (#1949, #2037).
                 remote_buffered_delivery: false,
@@ -5570,7 +5637,10 @@ async fn propose_orphan(
         stamp: Some(stamp),
     };
     // No caller operationReference for an internal quarantine proposal (#1556).
-    let failure = match batcher.submit(command, orphan_now_millis(), None).await {
+    let failure = match batcher
+        .submit(command, orphan_now_millis(), None, None)
+        .await
+    {
         Ok(item) => item
             .error
             .map(|(status, message)| format!("{status}: {message}")),
@@ -6556,7 +6626,7 @@ impl RaftPartition {
     /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
     /// entries; a lone proposer forms a batch of one.
     pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
-        Ok(self.batcher.submit(command, now, None).await?.events)
+        Ok(self.propose_result_ref(command, now, None).await?.events)
     }
 
     /// Whether the batcher would stamp the disk-pressure start-admission
@@ -6604,7 +6674,28 @@ impl RaftPartition {
         now: u64,
         operation_reference: Option<i64>,
     ) -> Result<ReplicatedItem, ProposeError> {
-        self.batcher.submit(command, now, operation_reference).await
+        // #2700: every propose funnels through here, so the caller of the
+        // proposing task (the REST request / Falcon frame scope) is
+        // replicated with the command; engine-generated proposals (ticks,
+        // routing) run outside any scope and carry none.
+        self.propose_result_caller_ref(command, now, operation_reference, crate::caller::current())
+            .await
+    }
+
+    /// [`propose_result_ref`](Self::propose_result_ref) for a command
+    /// carrying its authenticated caller (#2700), replicated on the command
+    /// envelope next to the `operationReference` so every replica records the
+    /// same caller.
+    pub async fn propose_result_caller_ref(
+        &self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.batcher
+            .submit(command, now, operation_reference, caller)
+            .await
     }
 
     /// Whether this partition's Raft core has entered `Shutdown` — it has
@@ -13449,6 +13540,106 @@ mod tests {
         }
     }
 
+    /// #2700: a command proposed inside a caller scope records that caller
+    /// once, as its lead `CallerAttributed` record, on the leader AND every
+    /// follower (the caller rides the replicated envelope, so replicas never
+    /// substitute their own identity), and the record reaches each replica's
+    /// exporter. A command proposed outside any scope (engine work) records
+    /// no caller.
+    #[tokio::test]
+    async fn rf3_leader_and_followers_record_the_same_caller() {
+        use nanobpmn_engine_core::CallerClaims;
+
+        use crate::raft_net::LocalCluster;
+
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let mut parts = Vec::new();
+        let mut exports = Vec::new();
+        for id in 0u64..3 {
+            let mut journal = Journal::in_memory_partition(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            journal.set_exporter(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            exports.push(rx);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                DeepthiHandle::spawn(journal, 0, None),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "node 0 should win the initial election"
+        );
+
+        let mut alice = CallerClaims::user("oidc:corp:alice");
+        alice.user_groups_claims = vec!["ops".into()];
+        let scoped = crate::caller::scope(
+            Some(alice.clone()),
+            parts[0].propose(deploy_command(), 1_000),
+        )
+        .await
+        .expect("deploy");
+        assert!(
+            matches!(scoped.first(), Some(Event::CallerAttributed { caller, command, .. })
+                if *caller == alice && command == "deploy_process"),
+            "the caller is the command's lead record (got {scoped:?})"
+        );
+        let unscoped = parts[0]
+            .propose(Command::create_instance("p"), 1_001)
+            .await
+            .expect("create");
+        assert!(
+            !unscoped
+                .iter()
+                .any(|e| matches!(e, Event::CallerAttributed { .. })),
+            "engine work outside a scope records no caller"
+        );
+
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies both");
+        }
+        for (node, rx) in exports.iter().enumerate() {
+            let mut exported = Vec::new();
+            while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                exported.extend(batch.events.iter().cloned());
+                if exported
+                    .iter()
+                    .any(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+                {
+                    break;
+                }
+            }
+            let callers: Vec<_> = exported
+                .iter()
+                .filter_map(|e| match e {
+                    Event::CallerAttributed { caller, .. } => Some(caller.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                callers,
+                vec![alice.clone()],
+                "node {node} exports exactly the leader's caller once"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn three_voters_replicate_and_commit() {
         use crate::raft_net::LocalCluster;
@@ -16227,6 +16418,165 @@ mod tests {
         assert!(pending.iter().all(|p| *p == 1), "continuation: {pending:?}");
     }
 
+    /// #2700 mixed-version fence: an older replica ignores the replicated
+    /// `caller` and journals no `CallerAttributed` record, so its entry
+    /// digest chain would diverge from an upgraded replica's. While any group
+    /// member lacks `caller-attribution-v1` the leader strips the caller, so
+    /// every replica journals the command unattributed; the control, an
+    /// all-new group, attributes the same command.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_version_group_replicates_no_caller() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let mixed: Arc<dyn RaftTransport> = Arc::new(MixedVersion {
+            inner: cluster.clone(),
+            legacy: 2,
+        });
+        let attributed = attributed_deploy_on_group(cluster, mixed).await;
+        assert!(
+            attributed.iter().all(|n| *n == 0),
+            "a mixed-version group journals no caller on any replica: {attributed:?}"
+        );
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let attributed = attributed_deploy_on_group(cluster, all_new).await;
+        assert!(
+            attributed.iter().all(|n| *n == 1),
+            "an all-new group attributes the command on every replica: {attributed:?}"
+        );
+    }
+
+    /// Boots a 3-voter p0 group over `transport`, proposes a deploy inside a
+    /// caller scope and returns, per replica, how many `CallerAttributed`
+    /// records its journal holds once every replica applied the entry.
+    async fn attributed_deploy_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> Vec<usize> {
+        let mut parts = Vec::new();
+        let mut exports = Vec::new();
+        for id in 0u64..3 {
+            let mut journal = Journal::in_memory_partition(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            journal.set_exporter(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            exports.push(rx);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                DeepthiHandle::spawn(journal, 0, None),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        crate::caller::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice")),
+            parts[0].propose(deploy_command(), 1_000),
+        )
+        .await
+        .expect("deploy");
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut attributed = Vec::new();
+        for rx in &exports {
+            let mut exported = Vec::new();
+            while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                exported.extend(batch.events.iter().cloned());
+                if exported
+                    .iter()
+                    .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+                {
+                    break;
+                }
+            }
+            assert!(
+                exported
+                    .iter()
+                    .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+                "every replica exports the deploy: {exported:?}"
+            );
+            attributed.push(
+                exported
+                    .iter()
+                    .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+                    .count(),
+            );
+        }
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        attributed
+    }
+
+    /// #2700 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_FANOUT_BOUNDS` ignores the unknown `caller`, so
+    /// an attributed entry must carry a cluster version past it, whatever
+    /// latch is also set — the old decoder then refuses it on local log
+    /// reload instead of replaying it unattributed (a diverging digest).
+    #[test]
+    fn attributed_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..32 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            entry.start_admission_shed = mask & 4 != 0;
+            if mask & 8 != 0 {
+                entry.enable_stored_value_bounds_v2();
+            }
+            if mask & 16 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            let plain = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&plain) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            entry.caller = Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+            let attributed = serde_json::to_string(&entry).unwrap();
+            assert_eq!(
+                cluster_version(&attributed),
+                CLUSTER_VERSION_CALLER_ATTRIBUTION,
+                "{attributed}"
+            );
+            assert!(
+                cluster_version(&attributed) > PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{attributed}"
+            );
+            assert!(
+                entry.approx_bytes() >= attributed.len() as u64,
+                "{attributed}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&attributed).unwrap();
+            assert_eq!(back.caller, entry.caller);
+            // A caller without its cluster version is refused, never guessed.
+            let forged = attributed.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_CALLER_ATTRIBUTION}"#),
+                "",
+            );
+            assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
+        }
+    }
+
     /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
     /// of 3, broadcasts a signal to 8 waiting instances and returns the
     /// correlations the broadcast entry produced, each replica's pending
@@ -16367,9 +16717,9 @@ mod tests {
         ];
         let newest_earlier = earlier.iter().copied().max().unwrap();
         assert_eq!(CLUSTER_VERSION_FANOUT_BOUNDS, newest_earlier + 1);
-        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_FANOUT_BOUNDS);
+        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_FANOUT_BOUNDS + 1);
         assert_eq!(
-            cluster_version_for(false, false, false, false, true),
+            cluster_version_for(false, false, false, false, true, false),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

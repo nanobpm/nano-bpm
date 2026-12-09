@@ -667,11 +667,16 @@ impl PeerLink {
         }
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let frame = build(corr);
+        // #2700: a forwarded command carries its ORIGINAL caller, never this
+        // node's identity. Every forward funnels through here, so the caller
+        // of the task forwarding it rides on every request frame.
+        let caller = crate::caller::current();
         #[allow(
             clippy::expect_used,
-            reason = "ClientFrame is a derived-Serialize wire type with no fallible fields; serialization cannot fail"
+            reason = "ClientFrame and CallerClaims are derived-Serialize wire types with no fallible fields; serialization cannot fail"
         )]
-        let txt = serde_json::to_string(&frame).expect("ClientFrame serializes");
+        let txt = nano_falcon_protocol::encode_attributed_frame(&frame, caller.as_ref())
+            .expect("ClientFrame serializes");
 
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(corr, tx);

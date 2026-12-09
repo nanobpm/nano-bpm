@@ -13,7 +13,7 @@
 //! ## The table (mirrors `docs/engine-architecture-analysis.md` §3)
 //!
 //! ```text
-//! L0  model  xml  json  read_query  temporal      ← zero internal deps
+//! L0  model  xml  json  read_query  temporal  caller  ← zero internal deps
 //! L1  feel → model         dmn → feel, model, xml
 //! L2  state → model        (state::apply additionally → event)
 //! L3  event → model, state::types
@@ -70,6 +70,7 @@ const MODULES: &[&str] = &[
     "json",
     "read_query",
     "temporal",
+    "caller",
     "feel",
     "dmn",
     "cluster_vars",
@@ -89,7 +90,7 @@ const MODULES: &[&str] = &[
 /// returned for a non-module, which the caller never looks up.
 fn module_level(module: &str) -> Option<u32> {
     Some(match module {
-        "model" | "xml" | "json" | "read_query" | "temporal" => 0,
+        "model" | "xml" | "json" | "read_query" | "temporal" | "caller" => 0,
         "feel" | "dmn" | "cluster_vars" => 1,
         "state" => 2,
         "event" => 3,

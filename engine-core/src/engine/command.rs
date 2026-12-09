@@ -81,6 +81,46 @@ impl Engine {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<Vec<crate::Record>, EngineError> {
+        self.apply_command_records_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            None,
+        )
+    }
+
+    /// [`Engine::apply_command`] for a command carrying its authenticated
+    /// caller (#2700): the caller is recorded once, as the lead
+    /// [`Event::CallerAttributed`] record, exactly as
+    /// [`Engine::apply_command_records_attributed_at`] records it.
+    pub fn apply_command_attributed(
+        &mut self,
+        command: Command,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<Vec<Event>, EngineError> {
+        let kind = command.kind();
+        let events = self.apply_command_at(command, self.now)?;
+        Ok(attribute_caller(events, kind, caller))
+    }
+
+    /// [`apply_command_records_stamped_at`](Self::apply_command_records_stamped_at)
+    /// for a command carrying its authenticated caller (#2700). The caller is
+    /// recorded ONCE, as the command's lead record
+    /// ([`Event::CallerAttributed`]), ahead of the records the command
+    /// produced — never on the follow-up records. A command without a caller,
+    /// or one that produced no record (an eventless success restating an
+    /// earlier write), records nothing, so its output is exactly the
+    /// unattributed one.
+    pub fn apply_command_records_attributed_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        terminal_deadlines: &BTreeMap<Key, u64>,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<Vec<crate::Record>, EngineError> {
+        let kind = command.kind();
         let stamps = if terminal_deadlines.is_empty() {
             None
         } else {
@@ -88,6 +128,7 @@ impl Engine {
         };
         let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, stamps)?;
+        let events = attribute_caller(events, kind, caller);
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
 
@@ -7358,4 +7399,27 @@ pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
 /// evaluation site for both the fence pre-check (#2279) and the start loop.
 fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
     matches!(crate::feel::eval_bool(condition, variables), Ok(true))
+}
+
+/// Prepends the command's caller attribution (#2700) to its output: the one
+/// place the lead record is built, shared by every attributed apply path.
+/// No caller, or no output, leaves `events` untouched.
+pub(crate) fn attribute_caller(
+    events: Vec<Event>,
+    command_kind: &str,
+    caller: Option<&crate::CallerClaims>,
+) -> Vec<Event> {
+    match caller {
+        Some(caller) if !events.is_empty() => {
+            let mut out = Vec::with_capacity(events.len() + 1);
+            out.push(Event::CallerAttributed {
+                command: command_kind.to_string(),
+                caller: caller.clone(),
+                records: u64::try_from(events.len()).unwrap_or(u64::MAX),
+            });
+            out.extend(events);
+            out
+        }
+        _ => events,
+    }
 }

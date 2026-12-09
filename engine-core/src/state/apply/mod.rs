@@ -90,6 +90,8 @@ pub fn apply(state: &mut State, event: &Event) {
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}
+        // #2700: caller attribution changes no state.
+        Event::CallerAttributed { .. } => {}
         // Staged install records (#2387): buffered, not applied, until the
         // unit's commit batch publishes them as ordinary deployment events.
         Event::DeploymentInstallStaged {

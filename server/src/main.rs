@@ -36611,11 +36611,19 @@ impl apis::ErrorHandler<()> for ServerImpl {
     }
 }
 
-/// Accepts any credentials. Authentication is not enforced in the stub server;
-/// real claim extraction will be added when authentication is wired.
+/// The claims every generated REST handler receives (#2700): the request's
+/// authenticated caller, in the engine's Camunda-equivalent claims form, or
+/// `None` for no caller (no security gate installed).
+pub type RestCaller = Option<nanobpmn_engine_core::CallerClaims>;
+
+/// Hands every generated handler the caller the security gate admitted.
+/// Authentication itself happens in the gate, before routing; a request that
+/// reaches a handler is admitted, so extraction never refuses. The caller is
+/// read from the request scope [`security_gate::scope_rest_caller`]
+/// establishes, the same scope every command funnel records it from.
 #[async_trait::async_trait]
 impl apis::ApiAuthBasic for ServerImpl {
-    type Claims = ();
+    type Claims = RestCaller;
 
     async fn extract_claims_from_auth_header(
         &self,
@@ -36623,7 +36631,7 @@ impl apis::ApiAuthBasic for ServerImpl {
         _headers: &http::header::HeaderMap,
         _key: &str,
     ) -> Option<Self::Claims> {
-        Some(())
+        Some(nano_server_raft::caller::current())
     }
 }
 
@@ -40753,79 +40761,80 @@ async fn main() {
     #[cfg(feature = "console")]
     let mcp_catalog_server = server.clone();
 
-    let mut app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(server)
-        .merge(cs_router)
-        .route(
-            "/debug/raft",
-            axum::routing::get(move || {
-                let reg = raft_reg_dbg.clone();
-                async move { raft_debug_body(&reg) }
-            }),
-        )
-        .route(
-            "/debug/journal-snapshot",
-            axum::routing::post(journal_snapshot_trigger::route),
-        )
-        .route(
-            "/debug/instances",
-            axum::routing::get(move || {
-                let srv = dbg_server.clone();
-                async move { instances_debug_body(&srv).await }
-            }),
-        )
-        .route(
-            "/debug/peers",
-            axum::routing::get(move || {
-                let srv = peers_dbg.clone();
-                async move { peers_debug_body(&srv) }
-            }),
-        )
-        .route(
-            "/debug/heap",
-            axum::routing::get(|| async { crate::memory::stats_print() }),
-        )
-        .route(
-            "/debug/heap/prof",
-            axum::routing::get(|| async {
-                // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
-                // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
-                let base = std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                let path = base
-                    .join(format!("nano-heap-{}.prof", std::process::id()))
-                    .to_string_lossy()
-                    .into_owned();
-                if crate::memory::prof_dump(&path) {
-                    format!("dumped {path}\n")
-                } else {
-                    "prof unavailable: build with --features heapprof\n".to_string()
-                }
-            }),
-        )
-        .route(
-            "/v2/system/memory",
-            axum::routing::get(system_memory_handler),
-        )
-        // #1386 snapshot-blockers admin tooling: list which instances block
-        // compaction / were quarantined as off-heap orphans, and cancel a
-        // quarantined orphan so snapshots can fold again. The operator runbook
-        // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
-        .route(
-            "/debug/snapshot-blockers",
-            axum::routing::get(move || {
-                let srv = snapshot_blockers_srv.clone();
-                async move { snapshot_blockers_handler(srv).await }
-            }),
-        )
-        .route(
-            "/debug/snapshot-blockers/{key}/cancel",
-            axum::routing::post(move |path: axum::extract::Path<Key>| {
-                let srv = snapshot_blocker_cancel_srv.clone();
-                async move { snapshot_blocker_cancel_handler(srv, path).await }
-            }),
-        );
+    let mut app =
+        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
+            .merge(cs_router)
+            .route(
+                "/debug/raft",
+                axum::routing::get(move || {
+                    let reg = raft_reg_dbg.clone();
+                    async move { raft_debug_body(&reg) }
+                }),
+            )
+            .route(
+                "/debug/journal-snapshot",
+                axum::routing::post(journal_snapshot_trigger::route),
+            )
+            .route(
+                "/debug/instances",
+                axum::routing::get(move || {
+                    let srv = dbg_server.clone();
+                    async move { instances_debug_body(&srv).await }
+                }),
+            )
+            .route(
+                "/debug/peers",
+                axum::routing::get(move || {
+                    let srv = peers_dbg.clone();
+                    async move { peers_debug_body(&srv) }
+                }),
+            )
+            .route(
+                "/debug/heap",
+                axum::routing::get(|| async { crate::memory::stats_print() }),
+            )
+            .route(
+                "/debug/heap/prof",
+                axum::routing::get(|| async {
+                    // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
+                    // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
+                    let base = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir);
+                    let path = base
+                        .join(format!("nano-heap-{}.prof", std::process::id()))
+                        .to_string_lossy()
+                        .into_owned();
+                    if crate::memory::prof_dump(&path) {
+                        format!("dumped {path}\n")
+                    } else {
+                        "prof unavailable: build with --features heapprof\n".to_string()
+                    }
+                }),
+            )
+            .route(
+                "/v2/system/memory",
+                axum::routing::get(system_memory_handler),
+            )
+            // #1386 snapshot-blockers admin tooling: list which instances block
+            // compaction / were quarantined as off-heap orphans, and cancel a
+            // quarantined orphan so snapshots can fold again. The operator runbook
+            // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
+            .route(
+                "/debug/snapshot-blockers",
+                axum::routing::get(move || {
+                    let srv = snapshot_blockers_srv.clone();
+                    async move { snapshot_blockers_handler(srv).await }
+                }),
+            )
+            .route(
+                "/debug/snapshot-blockers/{key}/cancel",
+                axum::routing::post(move |path: axum::extract::Path<Key>| {
+                    let srv = snapshot_blocker_cancel_srv.clone();
+                    async move { snapshot_blocker_cancel_handler(srv, path).await }
+                }),
+            );
 
     // Spec-generated response-contract guard (issue #1011): validate every
     // implemented `/v2` operation's serialized response against the OpenAPI
@@ -40990,6 +40999,18 @@ async fn main() {
     {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
+        crate::security_gate::install_token_claims(
+            security_config
+                .file
+                .security
+                .caller_claims
+                .token_claims
+                .clone(),
+        );
+        // Inside the gate, so it sees the admitted principal (#2700).
+        app = app.layer(axum::middleware::from_fn(
+            crate::security_gate::scope_rest_caller,
+        ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
     }
 
