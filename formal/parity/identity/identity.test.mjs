@@ -326,3 +326,12 @@ test('built-in role reads are preceded by an admin visibility poll of that role'
     assert.ok(s.steps.some((p) => p.until && p.method === 'GET' && p.path === st.path), `${st.path} has no visibility poll`);
   }
 });
+
+test('every compared job activation compares job identity, not the 200 status alone', () => {
+  const steps = SCENARIOS.flatMap((s) => s.steps).filter((st) => st.compare !== false && st.path === '/v2/jobs/activation');
+  assert.ok(steps.length > 0);
+  for (const st of steps) {
+    assert.ok(Array.isArray(st.fields) && st.fields.includes('jobs.0.processInstanceKey'), st.name);
+    assert.ok(!st.fields.some((f) => f.endsWith('deadline')), st.name);
+  }
+});

@@ -124,6 +124,11 @@ const indexed = (path, body = {}) => setup('POST', path, body, { expect: 200, un
 // in totalItems even when items match), not the backend-specific cursors.
 const PAGE = ['items', 'page.totalItems', 'page.hasMoreTotalItems'];
 
+// Job activation enforces permissions by filtering: an allowed and a denied
+// activation both return 200, so compare which job came back (its identity,
+// not the backend-specific deadline), never the status alone.
+const JOB = ['jobs.0.type', 'jobs.0.processInstanceKey', 'jobs.0.elementId'];
+
 const pending = (issues, reason) => ({ issues, reason });
 
 // Built-in roles carry grants that a role read (metadata only) never shows:
@@ -139,7 +144,7 @@ const BUILT_IN_ROLE_PROBES = ['connectors', 'rpa', 'app-integrations', 'task-wor
     startInstance,
     setup('PUT', `/v2/roles/${role}/users/alice-\${run}`, undefined, { expect: 204 }),
     indexed('/v2/process-definitions/search', { filter: { processDefinitionId: PROCESS_ID } }),
-    { name: `${role}: activate jobs`, method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, fields: [] },
+    { name: `${role}: activate jobs`, method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, fields: JOB },
     { name: `${role}: start an instance`, method: 'POST', path: '/v2/process-instances', as: 'alice', body: { processDefinitionId: PROCESS_ID }, fields: [] },
     { name: `${role}: read a process definition`, method: 'POST', path: '/v2/process-definitions/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: PAGE },
     { name: `${role}: create a user`, method: 'POST', path: '/v2/users', as: 'alice', body: { username: 'bob-${run}', password: 'pw-${run}', name: 'Bob', email: 'bob-${run}@example.com' }, fields: [] },
@@ -325,7 +330,7 @@ export const SCENARIOS = [
       createAlice,
       deploy,
       startInstance,
-      { name: 'activate without a grant', method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' } },
+      { name: 'activate without a grant', method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, fields: JOB },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['UPDATE_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
       setup('POST', '/v2/jobs/activation', { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, {
         as: 'alice',
