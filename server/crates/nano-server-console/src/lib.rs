@@ -48,6 +48,11 @@ pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
+mod history;
+use history::{
+    ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
+};
+pub use history::{ArchiveLookupIncomplete, instances_with_archive};
 pub mod local_operator;
 pub mod projects;
 pub mod pty;
@@ -225,6 +230,9 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// host the partition (non-leader) — the caller then leaves the read-model
     /// rows as-is.
     async fn instance_job_overlay(&self, partition: u64, keys: Vec<u64>) -> HashMap<u64, LiveJob>;
+
+    /// Where this node reads archived (evicted) history from (#1783).
+    fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource;
 }
 
 /// A shared, type-erased handle to the gateway node — the console router's axum
@@ -2465,41 +2473,77 @@ struct ProbeBase {
     auto_tls: bool,
 }
 
-/// In auto cluster-TLS mode (#2575) an `http://` peer URL is probed over
-/// TLS on the same host and port, exactly as the `/cluster` uplink dials it,
-/// so the cluster secret the probe presents never crosses the wire in the
-/// clear. An `https://` peer in auto mode presents the same secret-derived
-/// certificate and requires a client certificate, so it gets the same auto
-/// client configuration. Outside auto mode every URL is probed as given.
-fn probe_base_url(base_url: &str, auto_mode: bool) -> ProbeBase {
-    if !auto_mode {
-        return ProbeBase {
+/// Under cluster TLS (#2674) a peer is probed on its dedicated internal
+/// cluster listener (same host, derived port), the only listener that
+/// terminates the cluster's TLS; `None` when that port cannot be derived (the
+/// probe then fails rather than present the secret on the public port). In
+/// auto mode (#2575) an `http://` peer URL is probed over TLS, exactly as the
+/// `/cluster` uplink dials it, so the cluster secret the probe presents never
+/// crosses the wire in the clear. An `https://` peer in auto mode presents the
+/// same secret-derived certificate and requires a client certificate, so it
+/// gets the same auto client configuration. Without cluster TLS every URL is
+/// probed as given.
+fn probe_base_url(base_url: &str, auto_mode: bool, cluster_tls: bool) -> Option<ProbeBase> {
+    if !cluster_tls && !auto_mode {
+        return Some(ProbeBase {
             url: base_url.to_string(),
             auto_tls: false,
-        };
+        });
     }
+    let internal = nano_server_net::cluster_addr::internal_base_url(base_url)?;
+    if !auto_mode {
+        // Explicit cluster TLS: the internal listener is TLS-only, so the probe
+        // must speak https:// whatever the public scheme is (as peer ws_url does).
+        let url =
+            nano_server_net::cluster_tls::upgrade_plaintext_url(&internal).unwrap_or(internal);
+        return Some(ProbeBase {
+            url,
+            auto_tls: false,
+        });
+    }
+    let base_url = internal.as_str();
     let has_scheme = |scheme: &str| {
         base_url
             .get(..scheme.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
     };
-    match has_scheme("http://")
-        .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
-        .flatten()
-    {
-        Some(url) => ProbeBase {
-            url,
-            auto_tls: true,
+    Some(
+        match has_scheme("http://")
+            .then(|| nano_server_net::cluster_tls::upgrade_plaintext_url(base_url))
+            .flatten()
+        {
+            Some(url) => ProbeBase {
+                url,
+                auto_tls: true,
+            },
+            None => ProbeBase {
+                url: base_url.to_string(),
+                auto_tls: has_scheme("https://"),
+            },
         },
-        None => ProbeBase {
-            url: base_url.to_string(),
-            auto_tls: has_scheme("https://"),
-        },
-    }
+    )
 }
 
 /// The auto-mode probe client: the node's own rotating cluster identity and
 /// trust in the derived cluster CAs (the `/cluster` uplink's configuration).
+#[cfg(test)]
+mod peer_probe_redaction_tests {
+    /// A peer probe error (surfaced in REST error bodies) never echoes the
+    /// credentials of a configured peer URL.
+    #[tokio::test]
+    async fn probe_error_redacts_peer_credentials() {
+        let err = super::peer_http_get_as(
+            "http://alice:hunter2@host:badport/?token=s3cr3t",
+            "/x",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+    }
+}
+
 fn auto_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
@@ -2528,7 +2572,17 @@ async fn peer_http_get_as(
     // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
     // TLS on the same port, as the `/cluster` uplink dials it.
     let transport = nano_server_net::cluster_tls::ClusterTls::effective();
-    let base = probe_base_url(base_url, transport.upgrades_plaintext_urls());
+    let base = probe_base_url(
+        base_url,
+        transport.upgrades_plaintext_urls(),
+        transport.is_enabled(),
+    )
+    .ok_or_else(|| {
+        format!(
+            "peer {}: cannot derive its internal cluster port",
+            nano_server_runtime::secret_env::redact_value(base_url)
+        )
+    })?;
     let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
@@ -2852,6 +2906,9 @@ struct InstanceDto {
     /// the parent. `None` for a top-level instance. Mirrors C8's
     /// `parentElementInstanceKey`.
     parent_element_instance_key: Option<String>,
+    /// Set only when the instance was read from the history archive (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<ArchiveLocationDto>,
 }
 
 impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
@@ -2877,14 +2934,11 @@ impl From<&nano_server_storage::readstore::ProcessInstanceRow> for InstanceDto {
                 // instead of an `as` cast: a value `> i64::MAX` would otherwise
                 // wrap to a negative `i64` and yield an arbitrary *pre-epoch*
                 // datetime rather than the intended epoch fallback.
-                i64::try_from(ms)
-                    .ok()
-                    .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-                    .unwrap_or_default()
-                    .to_rfc3339()
+                ms_to_rfc3339(ms)
             }),
             parent_process_instance_key: r.parent_process_instance_key.map(|k| k.to_string()),
             parent_element_instance_key: r.parent_element_instance_key.map(|k| k.to_string()),
+            archived: None,
         }
     }
 }
@@ -2986,6 +3040,9 @@ pub struct InstancePage {
     total: i64,
     page: i64,
     page_size: i64,
+    /// Completeness notice, present only for `include=archive` (#1783).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<ArchiveCompletenessDto>,
 }
 
 #[derive(Serialize)]
@@ -3023,6 +3080,19 @@ struct IncidentDto {
     state: String,
     reason: String,
     created_at_ms: u64,
+}
+
+impl From<&nano_server_storage::readstore::IncidentRow> for IncidentDto {
+    fn from(i: &nano_server_storage::readstore::IncidentRow) -> Self {
+        IncidentDto {
+            key: i.key.to_string(),
+            element_id: i.element_id.clone(),
+            kind: format!("{:?}", i.kind),
+            state: format!("{:?}", i.state),
+            reason: i.reason.clone(),
+            created_at_ms: i.created_at_ms,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -3143,6 +3213,7 @@ pub fn instances(
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
+        archive: None,
     }
 }
 
@@ -3212,10 +3283,23 @@ fn apply_job_activation_overlay(
 }
 
 /// `GET /console/api/instances/{key}` — one instance with its variables, jobs,
-/// and incidents. Returns `None` when the key is malformed or unknown (404).
-pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<InstanceDetailDto> {
-    let key = key.parse::<u64>().ok()?;
-    let row = server.store().process_instance(key)?;
+/// and incidents. Returns `Ok(None)` when the key is malformed or unknown
+/// (404).
+///
+/// A key the hot read model no longer holds is looked up in the history
+/// archive (#1783); a hit is returned with `instance.archived` set, and a
+/// lookup that could not read everything it needed is `Err` (503), never a
+/// 404.
+pub async fn instance_detail(
+    server: &dyn ConsoleServer,
+    key: &str,
+) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
+    let Ok(key) = key.parse::<u64>() else {
+        return Ok(None);
+    };
+    let Some(row) = server.store().process_instance(key) else {
+        return archived_instance_detail(server, key).await;
+    };
 
     let variables: Vec<VariableDto> = server
         .store()
@@ -3274,14 +3358,7 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
         .incidents()
         .iter()
         .filter(|i| i.instance_key == key)
-        .map(|i| IncidentDto {
-            key: i.key.to_string(),
-            element_id: i.element_id.clone(),
-            kind: format!("{:?}", i.kind),
-            state: format!("{:?}", i.state),
-            reason: i.reason.clone(),
-            created_at_ms: i.created_at_ms,
-        })
+        .map(IncidentDto::from)
         .collect();
 
     let active_elements: Vec<ActiveElementDto> = server
@@ -3310,14 +3387,14 @@ pub async fn instance_detail(server: &dyn ConsoleServer, key: &str) -> Option<In
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
 
-    Some(InstanceDetailDto {
+    Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
         variables,
         jobs,
         incidents,
         active_elements,
         called_instances,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -7800,31 +7877,59 @@ mod peer_probe_credential_tests {
         assert_eq!(super::select_peer_probe_credential(None, None), None);
     }
 
-    /// #2575: in auto mode an `http://` peer is probed over the cluster TLS,
-    /// so the secret the probe carries never leaves in the clear; an
-    /// `https://` peer in auto mode presents the same secret-derived listener,
-    /// so it gets the auto client identity too (not WebPKI with no identity).
+    /// #2575 / #2674: under cluster TLS a peer is probed on its internal
+    /// cluster listener (derived port), in auto mode over the cluster TLS, so
+    /// the secret the probe carries never leaves in the clear nor reaches the
+    /// public port; an `https://` peer in auto mode presents the same
+    /// secret-derived listener, so it gets the auto client identity too.
     #[test]
-    fn auto_mode_upgrades_plaintext_probe_urls() {
-        for (url, auto, want_url, want_auto) in [
-            ("http://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
-            ("http://node-a", true, "https://node-a:80", true),
-            ("http://node-a/base", true, "https://node-a:80/base", true),
-            ("https://n1:8443", true, "https://n1:8443", true),
-            ("HTTPS://n1:8443", true, "HTTPS://n1:8443", true),
-            ("HTTP://10.0.0.2:8080", true, "https://10.0.0.2:8080", true),
-            ("Https://n1:8443", true, "Https://n1:8443", true),
-            ("http://10.0.0.2:8080", false, "http://10.0.0.2:8080", false),
-            ("https://n1:8443", false, "https://n1:8443", false),
+    fn cluster_tls_probes_the_internal_listener() {
+        for (url, auto, tls, want_url, want_auto) in [
+            (
+                "http://10.0.0.2:8080",
+                true,
+                true,
+                "https://10.0.0.2:9080",
+                true,
+            ),
+            ("http://node-a", true, true, "https://node-a:1080", true),
+            (
+                "http://node-a/base",
+                true,
+                true,
+                "https://node-a:1080",
+                true,
+            ),
+            ("https://n1:8443", true, true, "https://n1:9443", true),
+            ("HTTPS://n1:8443", true, true, "HTTPS://n1:9443", true),
+            (
+                "HTTP://10.0.0.2:8080",
+                true,
+                true,
+                "https://10.0.0.2:9080",
+                true,
+            ),
+            ("Https://n1:8443", true, true, "Https://n1:9443", true),
+            ("https://n1:8443", false, true, "https://n1:9443", false),
+            ("http://h:8080", false, true, "https://h:9080", false),
+            (
+                "http://10.0.0.2:8080",
+                false,
+                false,
+                "http://10.0.0.2:8080",
+                false,
+            ),
+            ("https://n1:8443", false, false, "https://n1:8443", false),
         ] {
             assert_eq!(
-                super::probe_base_url(url, auto),
-                super::ProbeBase {
+                super::probe_base_url(url, auto, tls),
+                Some(super::ProbeBase {
                     url: want_url.to_string(),
                     auto_tls: want_auto
-                },
-                "{url} auto={auto}"
+                }),
+                "{url} auto={auto} tls={tls}"
             );
         }
+        assert_eq!(super::probe_base_url("http://h:65000", true, true), None);
     }
 }

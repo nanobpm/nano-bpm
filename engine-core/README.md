@@ -244,13 +244,22 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
   `CompensationSubscription` is recorded (`CompensationSubscriptionCreated`,
   journaled in completion order). A `compensateEventDefinition` on an
   `intermediateThrowEvent`/`endEvent` is a **compensation throw**: activating it
-  triggers the handlers of the compensable activities in scope in **reverse
-  completion order** (`CompensationTriggered`), running each handler activity as
-  a normal job; the throw rests until every handler completes
-  (`CompensationHandlerCompleted`) before routing its own token onward. With
-  nothing to compensate the throw is a pass-through. This covers the
-  single-activity path (one completed task → its handler); whole-scope and nested
-  compensation are follow-ups.
+  triggers the handlers of the compensable activities in scope in **completion
+  order** (oldest first, depth-first into completed sub-processes — Zeebe's
+  subscription-key order, #2711; `CompensationTriggered`), activating them all
+  in one batch so they run concurrently, each handler activity a normal job;
+  the throw rests until every handler completes (`CompensationHandlerCompleted`)
+  before routing its own token onward. With nothing to compensate the throw is a
+  pass-through. A throw whose `compensateEventDefinition` carries an
+  **`activityRef`** is a **targeted** throw
+  (`ElementKind::CompensationActivityThrowEvent`, #2709, Zeebe parity): it
+  compensates only the referenced activity — every completed instance of it
+  for a multi-instance activity, and the inner handlers of a referenced
+  sub-process — leaving the other subscriptions of the scope for a later throw.
+  Deploy rejects an `activityRef` that doesn't exist, that has neither a
+  compensation boundary event nor is a sub-process, or that is not in the
+  throw's scope (an event sub-process throw may reference its enclosing scope),
+  with Zeebe's validation messages.
 - **Terminate end events** (`<endEvent>` with a `<terminateEventDefinition>`)
   don't merely consume their own token: reaching one **kills every other active
   token in its enclosing scope** — parallel-split sibling branches, pending

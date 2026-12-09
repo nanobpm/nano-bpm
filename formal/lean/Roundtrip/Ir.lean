@@ -74,6 +74,7 @@ inductive Kind where
   | conditionalBoundaryEvent
   | compensationBoundaryEvent
   | compensationThrowEvent
+  | compensationActivityThrowEvent
   deriving DecidableEq, Repr, Inhabited
 
 /-- Every `Kind`, in registry order. The `kinds_complete` theorem certifies this
@@ -89,7 +90,7 @@ def Kind.all : List Kind :=
   , .linkIntermediateCatchEvent, .task, .scriptTask, .callActivity
   , .signalIntermediateCatchEvent, .signalBoundaryEvent
   , .conditionalIntermediateCatchEvent, .conditionalBoundaryEvent
-  , .compensationBoundaryEvent, .compensationThrowEvent ]
+  , .compensationBoundaryEvent, .compensationThrowEvent, .compensationActivityThrowEvent ]
 
 /-- The IR keyword each kind renders to — mirror of `model_ir::kind_keyword`. -/
 def Kind.keyword : Kind → String
@@ -128,6 +129,7 @@ def Kind.keyword : Kind → String
   | .conditionalBoundaryEvent => "conditionalBoundaryEvent"
   | .compensationBoundaryEvent => "compensationBoundaryEvent"
   | .compensationThrowEvent => "compensationThrowEvent"
+  | .compensationActivityThrowEvent => "compensationActivityThrowEvent"
 
 /-- The attribute schema each kind renders — mirror of the per-kind `attrs` in
 `ELEMENT_KIND_SPECS` / `render_kind_attrs`. Authored as an explicit match (kept
@@ -227,6 +229,8 @@ def Kind.schema : Kind → List AttrDecl
       [ { key := "attachedTo", required := true, ty := .id }
       , { key := "handler", required := true, ty := .id } ]
   | .compensationThrowEvent => []
+  | .compensationActivityThrowEvent =>
+      [ { key := "activityRef", required := true, ty := .id } ]
 
 /-- The full spec (keyword + schema) a kind projects to. -/
 def Kind.spec (k : Kind) : KindSpec := { keyword := k.keyword, attrs := k.schema }

@@ -380,6 +380,40 @@
     }
   },
   {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "SignalBroadcast": {
+          "cursor": 44,
+          "operation_reference": 7,
+          "signal_key": 40,
+          "signal_name": "go",
+          "variables": {},
+          "watermark": 48
+        }
+      },
+      "key": 40,
+      "partition": 0
+    }
+  },
+  {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "CancelInstance": {
+          "instance_key": 41,
+          "operation_reference": null
+        }
+      },
+      "key": 41,
+      "partition": 0
+    }
+  },
+  {
+    "FanoutContinuationCleared": {
+      "key": 40,
+      "partition": 0
+    }
+  },
+  {
     "GatewayRouteSelected": {
       "element_id": "g",
       "element_instance_key": 2,
@@ -514,6 +548,7 @@
       "compensation_migrated": true,
       "compensation_subscriptions": [
         {
+          "multi_instance_body": false,
           "source_boundary_id": "bA",
           "source_element_id": "a",
           "source_element_instance_key": 20,

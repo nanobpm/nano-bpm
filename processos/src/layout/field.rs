@@ -921,7 +921,8 @@ fn node_shape(el: &Element) -> NodeShape {
         | CompensationBoundaryEvent { .. }
         | EscalationThrowEvent { .. }
         | EscalationBoundaryEvent { .. }
-        | CompensationThrowEvent => NodeShape::Circle,
+        | CompensationThrowEvent
+        | CompensationActivityThrowEvent { .. } => NodeShape::Circle,
         _ => NodeShape::Rect,
     }
 }

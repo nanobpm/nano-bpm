@@ -324,9 +324,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             scope,
             scope_subscription,
             boundary_id,
+            multi_instance_body,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.compensable.push(CompensationSubscription {
+                    multi_instance_body: *multi_instance_body,
                     element_instance_key: *element_instance_key,
                     element_id: element_id.clone(),
                     handler: handler.clone(),
@@ -359,18 +361,23 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 instance
                     .compensable
                     .retain(|c| !consumed.contains(&c.element_instance_key));
-                instance.compensation_waits.insert(
-                    *throw_element_instance_key,
-                    CompensationWait {
-                        throw_element_id: throw_element_id.clone(),
-                        scope: *scope,
-                        pending_handlers: handlers.clone(),
-                        pending_handler_keys: handler_instance_keys.clone(),
-                        pending_scope_subscriptions: scope_subscriptions.clone(),
-                        pending_handler_scopes: handler_scopes.clone(),
-                        pending_scope_subscription_parents: scope_subscription_parents.clone(),
-                    },
-                );
+                // A throw that found nothing to compensate completes at once
+                // (`Step::Complete`), which never clears a wait: so only record
+                // a wait when there is something to wait on, or it leaks.
+                if !handlers.is_empty() || !scope_subscriptions.is_empty() {
+                    instance.compensation_waits.insert(
+                        *throw_element_instance_key,
+                        CompensationWait {
+                            throw_element_id: throw_element_id.clone(),
+                            scope: *scope,
+                            pending_handlers: handlers.clone(),
+                            pending_handler_keys: handler_instance_keys.clone(),
+                            pending_scope_subscriptions: scope_subscriptions.clone(),
+                            pending_handler_scopes: handler_scopes.clone(),
+                            pending_scope_subscription_parents: scope_subscription_parents.clone(),
+                        },
+                    );
+                }
             }
         }
 

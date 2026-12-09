@@ -253,6 +253,13 @@
       "trackedIn": 2387
     },
     {
+      "file": "server/crates/nano-server-net/src/cluster_channel_kernel.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the cluster-channel planner Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2674
+    },
+    {
       "file": "server/crates/nano-server-net/src/cluster_tls_kernel.rs",
       "pred": "kani",
       "count": 1,
@@ -265,6 +272,20 @@
       "count": 1,
       "reason": "gates the provider-chain decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2533
+    },
+    {
+      "file": "engine-core/src/engine/compensation_order.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the compensation trigger-order Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2711
+    },
+    {
+      "file": "engine-core/src/engine/fanout_budget.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the fan-out budget decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2578
     },
     {
       "file": "engine-core/src/state/mod.rs",
@@ -299,6 +320,13 @@
       "pred": "kani",
       "count": 1,
       "reason": "gates the ack-outcome Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/engine/compensation_target.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the compensation-target decision Kani harnesses (engine/compensation_target/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
     },
     {

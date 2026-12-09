@@ -177,6 +177,16 @@ pub struct ReplicatedCommand {
     /// decodes as `false`; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stored_value_bounds_v2: bool,
+    /// Whether this entry is applied under the #2578 per-command fan-out cap
+    /// ([`MAX_FANOUT_PER_COMMAND`](nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND)).
+    /// Decided once by the proposing leader — `true` only while every cluster
+    /// member advertises
+    /// [`FEATURE_FANOUT_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS)
+    /// — and applied as written on every replica. Additive: absent (every
+    /// entry a previous release wrote) decodes as `false` and applies
+    /// unbounded, as that release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fanout_bounds: bool,
     /// The proposing leader's disk-pressure start-admission decision (#2277):
     /// `true` withholds the engine-internal starts of this command (message
     /// starts dropped, timer starts held armed, routed start dispatches
@@ -252,6 +262,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stored_value_bounds_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fanout_bounds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_admission_shed: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
@@ -286,12 +298,14 @@ impl Serialize for ReplicatedCommand {
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
             stored_value_bounds_v2: self.stored_value_bounds_v2,
+            fanout_bounds: self.fanout_bounds,
             start_admission_shed: self.start_admission_shed,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
                 self.start_admission_shed,
                 self.stored_value_bounds_v2,
+                self.fanout_bounds,
             ),
             entry_version: self.entry_version,
         }
@@ -392,6 +406,10 @@ const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
 /// Serialized size of `,"stored_value_bounds":true` (#2390).
 const STORED_VALUE_BOUNDS_FIELD_BYTES: u64 = 27;
+/// Serialized size of `,"fanout_bounds":true,"cluster_version":5` (#2578):
+/// the mark plus the cluster version it implies, an upper bound whatever
+/// other latch is also set.
+const FANOUT_BOUNDS_FIELD_BYTES: u64 = 41;
 /// Serialized size of `,"start_admission_shed":true` (#2277).
 const START_ADMISSION_SHED_FIELD_BYTES: u64 = 28;
 
@@ -444,7 +462,14 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BOUNDS;
+/// The cluster version of an entry marked for the #2578 fan-out bounds.
+/// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
+/// ignores the unknown `fanout_bounds` flag, so without this stamp it could
+/// reload a committed-but-unapplied marked entry and replay it unbounded and
+/// diverge. Stamping it past that release makes the old decoder fail closed
+/// instead.
+pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 5;
 
 fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
@@ -458,8 +483,11 @@ pub fn cluster_version_for(
     stored_value_bounds: bool,
     start_admission_shed: bool,
     stored_value_bounds_v2: bool,
+    fanout_bounds: bool,
 ) -> u32 {
-    if stored_value_bounds_v2 {
+    if fanout_bounds {
+        CLUSTER_VERSION_FANOUT_BOUNDS
+    } else if stored_value_bounds_v2 {
         CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
     } else if start_admission_shed {
         CLUSTER_VERSION_START_ADMISSION_SHED
@@ -526,6 +554,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let fanout = if self.fanout_bounds {
+            FANOUT_BOUNDS_FIELD_BYTES
+        } else {
+            0
+        };
         let shed =
             if self.start_admission_shed && (self.start_dispatch_ack || self.stored_value_bounds) {
                 // An earlier latch already charged a one-digit version.
@@ -553,6 +586,7 @@ impl ReplicatedCommand {
             + start_ack
             + bounds
             + bounds_v2
+            + fanout
             + shed
             + version
             + budget
@@ -640,6 +674,19 @@ impl ReplicatedCommand {
         }
     }
 
+    /// Marks this command for the #2578 fan-out bounds: called by the propose
+    /// batcher only once every member advertises
+    /// [`FEATURE_FANOUT_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS).
+    fn enable_fanout_bounds(&mut self) {
+        self.fanout_bounds = true;
+    }
+
+    /// The engine fan-out cap this entry is applied under (#2578): the single
+    /// mapping from the wire mark, used by every apply path.
+    pub fn fanout_cap(&self) -> usize {
+        fanout_cap_for(self.fanout_bounds)
+    }
+
     /// Stamps the disk-pressure start-admission decision (#2277) when this
     /// command can start an instance on the engine's initiative: called by
     /// the propose batcher only while this node is degraded and every member
@@ -686,6 +733,8 @@ struct ReplicatedCommandWire {
     stored_value_bounds: bool,
     #[serde(default)]
     stored_value_bounds_v2: bool,
+    #[serde(default)]
+    fanout_bounds: bool,
     #[serde(default)]
     start_admission_shed: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
@@ -764,6 +813,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.stored_value_bounds,
             wire.start_admission_shed,
             wire.stored_value_bounds_v2,
+            wire.fanout_bounds,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -794,6 +844,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
             stored_value_bounds_v2: wire.stored_value_bounds_v2,
+            fanout_bounds: wire.fanout_bounds,
             start_admission_shed: wire.start_admission_shed,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -816,9 +867,21 @@ impl ReplicatedCommand {
             start_dispatch_ack: false,
             stored_value_bounds: false,
             stored_value_bounds_v2: false,
+            fanout_bounds: false,
             start_admission_shed: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
+    }
+}
+
+/// The engine fan-out cap a replicated entry's `fanout_bounds` mark selects
+/// (#2578): the cap when marked, else unbounded, exactly as the previous
+/// release ran it.
+pub fn fanout_cap_for(fanout_bounds: bool) -> usize {
+    if fanout_bounds {
+        nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
+    } else {
+        usize::MAX
     }
 }
 
@@ -3302,6 +3365,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 start_dispatch_ack,
                                 stored_value_bounds,
                                 stored_value_bounds_v2,
+                                fanout_bounds,
                                 start_admission_shed,
                                 // Validated against the command at decode.
                                 entry_version: _,
@@ -3329,6 +3393,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     stored_value_bounds,
                                     stored_value_bounds_v2,
                                 ));
+                                // #2578: the fan-out cap the leader marked,
+                                // applied as written (unmarked: unbounded).
+                                journal.set_fanout_cap(fanout_cap_for(fanout_bounds));
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -5119,6 +5186,20 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_stored_value_bounds_v2);
                 }
+                // Rolling-upgrade boundary of the #2578 fan-out bounds: an
+                // entry is applied capped only once every member caps it too.
+                // Until then every replica runs it unbounded.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_fanout_bounds);
+                }
                 // #2277: the disk-pressure start admission, decided HERE —
                 // once, before the log — from this leader's own disk, and
                 // applied as written on every replica. Only while every
@@ -5291,6 +5372,8 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2390, #2608).
                 stored_value_bounds: false,
                 stored_value_bounds_v2: false,
+                // Decided by the batcher at proposal time (#2578).
+                fanout_bounds: false,
                 // Decided by the batcher at proposal time (#2277).
                 start_admission_shed: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
@@ -15980,6 +16063,363 @@ mod tests {
         for p in &parts[1..] {
             p.raft.shutdown().await.ok();
         }
+    }
+
+    /// #2578: a chunked signal broadcast survives a leader change. The
+    /// continuation is replicated engine state, so the new leader resumes the
+    /// chain where the killed one left it: every subscriber at broadcast time
+    /// receives the signal exactly once, a duplicate proposal of the finished
+    /// chain is a no-op, and the survivors end byte-identical.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_chunked_broadcast_resumes_exactly_once_after_failover() {
+        const CAP: usize = 3;
+        const SUBSCRIBERS: usize = 8;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (parts, engines) = boot_staging_group(&cluster, 3).await;
+        for e in &engines {
+            e.with(|j| j.set_fanout_cap_ceiling_for_test(CAP)).await;
+        }
+        let process = ProcessBuilder::new("await-signal")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "all-clear")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .expect("valid process");
+        let leader = &parts[0];
+        leader
+            .propose(Command::DeployProcess(process), 1_000)
+            .await
+            .expect("deploy");
+        for n in 0..SUBSCRIBERS {
+            leader
+                .propose(Command::create_instance("await-signal"), 1_001 + n as u64)
+                .await
+                .expect("create");
+        }
+        let correlated = |events: &[Event]| {
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+                .count()
+        };
+        let first = leader
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        assert_eq!(correlated(&first), CAP, "the first chunk is capped");
+        let pending = |e: &DeepthiHandle| {
+            let e = e.clone();
+            async move { e.with(|j| j.engine().pending_fanout_keys()).await }
+        };
+        let keys = pending(&engines[0]).await;
+        assert_eq!(keys.len(), 1, "the continuation is recorded");
+        let second = leader
+            .propose(Command::ContinueFanout { key: keys[0] }, 2_001)
+            .await
+            .expect("second chunk");
+        assert_eq!(correlated(&second), CAP);
+        let idx = last_log_index(leader);
+        for p in &parts {
+            assert!(
+                applied_at_least(p, idx).await,
+                "every replica applies chunk 2"
+            );
+        }
+
+        parts[0].raft.shutdown().await.ok();
+        assert!(
+            wait_until(10_000, || matches!(
+                parts[1].raft.metrics().borrow().current_leader,
+                Some(1) | Some(2)
+            ))
+            .await,
+            "the survivors elect a new leader"
+        );
+        let new_leader = parts[1]
+            .raft
+            .metrics()
+            .borrow()
+            .current_leader
+            .and_then(|id| usize::try_from(id).ok())
+            .expect("new leader");
+        let leader = &parts[new_leader];
+        // The new leader's tick reads the replicated continuation.
+        assert_eq!(pending(&engines[new_leader]).await, keys);
+        let mut total = correlated(&first) + correlated(&second);
+        let mut now = 3_000;
+        while let Some(key) = pending(&engines[new_leader]).await.first().copied() {
+            let events = leader
+                .propose(Command::ContinueFanout { key }, now)
+                .await
+                .expect("next chunk");
+            assert!(correlated(&events) <= CAP);
+            total += correlated(&events);
+            now += 1;
+        }
+        assert_eq!(total, SUBSCRIBERS, "every subscriber got the signal once");
+        let dup = leader
+            .propose(Command::ContinueFanout { key: keys[0] }, now)
+            .await
+            .expect("duplicate proposal applies as a no-op");
+        assert!(dup.is_empty(), "a finished chain never repeats: {dup:?}");
+        let idx = last_log_index(leader);
+        for p in [&parts[1], &parts[2]] {
+            assert!(applied_at_least(p, idx).await, "survivor applies the chain");
+        }
+        for e in [&engines[1], &engines[2]] {
+            let completed = e
+                .with(|j| {
+                    j.engine()
+                        .state()
+                        .instances
+                        .values()
+                        .filter(|i| {
+                            i.state == nanobpmn_engine_core::ProcessInstanceState::Completed
+                        })
+                        .count()
+                })
+                .await;
+            assert_eq!(completed, SUBSCRIBERS);
+            assert!(pending(e).await.is_empty());
+        }
+        assert_byte_identical(&[&engines[1], &engines[2]], "after failover").await;
+        for p in &parts[1..] {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    /// #2578 mixed-version fence: while any member lacks
+    /// `fanout-bounds-v1` the leader marks nothing, so every replica applies
+    /// a signal broadcast unbounded (the previous release's semantics: all
+    /// subscribers in ONE entry, no continuation recorded). Control: the same
+    /// broadcast in an all-new group is chunked, proving the capability gate
+    /// (not the test ceiling) selects the semantics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_version_group_keeps_unbounded_fanout() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let mixed: Arc<dyn RaftTransport> = Arc::new(MixedVersion {
+            inner: cluster.clone(),
+            legacy: 2,
+        });
+        let (correlated, pending, marked) = broadcast_on_group(cluster, mixed).await;
+        assert!(!marked, "a mixed-version group never marks an entry");
+        assert_eq!(correlated, 8, "one unbounded entry correlates everyone");
+        assert!(
+            pending.iter().all(|p| *p == 0),
+            "no continuation: {pending:?}"
+        );
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (correlated, pending, marked) = broadcast_on_group(cluster, all_new).await;
+        assert!(marked, "an all-new group marks the entry");
+        assert_eq!(correlated, 3, "the marked entry is capped");
+        assert!(pending.iter().all(|p| *p == 1), "continuation: {pending:?}");
+    }
+
+    /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
+    /// of 3, broadcasts a signal to 8 waiting instances and returns the
+    /// correlations the broadcast entry produced, each replica's pending
+    /// continuation count, and whether the committed entry was marked.
+    async fn broadcast_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> (usize, Vec<usize>, bool) {
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine.with(|j| j.set_fanout_cap_ceiling_for_test(3)).await;
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let process = ProcessBuilder::new("await-signal")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "all-clear")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .build()
+            .expect("valid process");
+        parts[0]
+            .propose(Command::DeployProcess(process), 1_000)
+            .await
+            .expect("deploy");
+        for n in 0..8u64 {
+            parts[0]
+                .propose(Command::create_instance("await-signal"), 1_001 + n)
+                .await
+                .expect("create");
+        }
+        let events = parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        let correlated = events
+            .iter()
+            .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+            .count();
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut pending = Vec::new();
+        for e in &engines {
+            pending.push(e.with(|j| j.engine().pending_fanout_keys().len()).await);
+        }
+        let marked = cluster_capability_gate(
+            &parts[0].raft,
+            transport.as_ref(),
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+        )
+        .await;
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        (correlated, pending, marked)
+    }
+
+    /// #2578 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2` ignores the unknown
+    /// `fanout_bounds` flag, so a marked entry must carry a cluster version
+    /// past it, whatever other latch is set — the old decoder then refuses
+    /// it on local log reload instead of replaying it unbounded.
+    #[test]
+    fn fanout_marked_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..16 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            entry.start_admission_shed = mask & 4 != 0;
+            if mask & 8 != 0 {
+                entry.enable_stored_value_bounds_v2();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            entry.enable_fanout_bounds();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{marked}"
+            );
+            assert!(entry.approx_bytes() >= marked.len() as u64, "{marked}");
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.fanout_bounds);
+        }
+    }
+
+    /// #2578: the fan-out latch's cluster version is single-sourced. It is
+    /// the next version after every earlier latch (none shares it), it is
+    /// the newest version this build supports, and the design doc quotes
+    /// exactly this value, so the docs cannot drift from the wire.
+    #[test]
+    fn fanout_cluster_version_is_single_sourced() {
+        let earlier = [
+            CLUSTER_VERSION_BASE,
+            CLUSTER_VERSION_START_DISPATCH_ACK,
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS,
+            CLUSTER_VERSION_START_ADMISSION_SHED,
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2,
+        ];
+        let newest_earlier = earlier.iter().copied().max().unwrap();
+        assert_eq!(CLUSTER_VERSION_FANOUT_BOUNDS, newest_earlier + 1);
+        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_FANOUT_BOUNDS);
+        assert_eq!(
+            cluster_version_for(false, false, false, false, true),
+            CLUSTER_VERSION_FANOUT_BOUNDS
+        );
+        let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/command-fanout-bounding-design.md");
+        let doc = std::fs::read_to_string(&doc_path).unwrap();
+        let quoted = format!("`CLUSTER_VERSION_FANOUT_BOUNDS` ({CLUSTER_VERSION_FANOUT_BOUNDS})");
+        assert!(
+            doc.contains(&quoted),
+            "{} must quote {quoted}",
+            doc_path.display()
+        );
+    }
+
+    /// #2578 wire shape: the fan-out mark is additive (absent decodes as
+    /// unbounded, the previous release's behaviour), stamps the cluster
+    /// version a previous release refuses, and selects the engine cap.
+    #[test]
+    fn fanout_bounds_mark_wire_shape() {
+        let plain = ReplicatedCommand::new(Command::ResolveIncident { incident_key: 7 }, 1);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("fanout_bounds"), "{plain_json}");
+        let back: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
+        assert!(!back.fanout_bounds);
+        assert_eq!(back.fanout_cap(), usize::MAX);
+        let mut marked = plain.clone();
+        marked.enable_fanout_bounds();
+        let marked_json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            marked_json.contains(r#""fanout_bounds":true"#),
+            "{marked_json}"
+        );
+        assert!(
+            marked_json.contains(&format!(
+                r#""cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#
+            )),
+            "{marked_json}"
+        );
+        assert!(marked.approx_bytes() >= marked_json.len() as u64);
+        let back: ReplicatedCommand = serde_json::from_str(&marked_json).unwrap();
+        assert!(back.fanout_bounds);
+        assert_eq!(
+            back.fanout_cap(),
+            nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
+        );
+        // A mark without its cluster version is refused, never guessed.
+        let forged = marked_json.replace(
+            &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_BOUNDS}"#),
+            "",
+        );
+        assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

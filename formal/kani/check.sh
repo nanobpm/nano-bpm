@@ -68,11 +68,14 @@ ALL_HARNESSES=(
   token_flow_complete_task_preserves_invariants
   step_guard_total_and_exact
   step_budget_bounds_activations
+  fanout_chunk_is_bounded_and_progresses
   message_start_instances_share_one_root
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
+  compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  compensation_target_total_and_exact
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe
@@ -88,6 +91,10 @@ ALL_HARNESSES=(
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total
+  cluster_channel_never_public
+  cluster_tls_signature_cap_is_sound
+  cluster_tls_handshake_bucket_is_bounded
+  cluster_tls_pq_node_trusts_no_classical_ca_by_default
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -98,7 +105,9 @@ harness_crate() {
   case "$1" in
     chain_decide_first_non_abstain | authorizer_decide_sound_and_complete | \
       cluster_tls_select_mode_is_fail_closed | cluster_tls_scalar_check_is_sound | \
-      cluster_tls_expiry_is_total) echo server/crates/nano-server-net ;;
+      cluster_tls_expiry_is_total | cluster_tls_signature_cap_is_sound | \
+      cluster_tls_handshake_bucket_is_bounded | \
+      cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
     *) echo engine-core ;;
   esac
 }

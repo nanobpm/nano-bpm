@@ -628,6 +628,18 @@ pub const ELEMENT_KIND_SPECS: &[KindSpec] = &[
               compensable activities in scope (reverse completion order).",
         attrs: &[],
     },
+    KindSpec {
+        keyword: "compensationActivityThrowEvent",
+        doc: "Targeted compensation throw (`activityRef`). Compensates only the completed \
+              instances of the referenced activity in scope.",
+        attrs: &[AttrSpec {
+            key: "activityRef",
+            required: true,
+            ty: AttrType::Id,
+            doc: "Id of the activity to compensate (has a compensation boundary or is a \
+                  sub-process).",
+        }],
+    },
 ];
 
 /// Element-level attributes shared across every kind (they are emitted by
@@ -1018,6 +1030,7 @@ fn variant_witness(k: &nanobpmn_engine_core::ElementKind) -> &'static str {
         ConditionalBoundaryEvent { .. } => "conditionalBoundaryEvent",
         CompensationBoundaryEvent { .. } => "compensationBoundaryEvent",
         CompensationThrowEvent => "compensationThrowEvent",
+        CompensationActivityThrowEvent { .. } => "compensationActivityThrowEvent",
         AgentTask { .. } => "serviceTask",
     }
 }
@@ -1235,6 +1248,12 @@ pub fn sample_instances() -> Vec<(&'static str, nanobpmn_engine_core::ElementKin
             "compensationThrowEvent",
             ElementKind::CompensationThrowEvent,
         ),
+        (
+            "compensationActivityThrowEvent",
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: "svc_1".into(),
+            },
+        ),
     ]
 }
 
@@ -1294,6 +1313,57 @@ mod tests {
         render_element_attrs_for_test,
         render_kind_attrs_for_test,
     };
+
+    /// Drift guard for `docs/camunda-compatibility.md` (#2712): its
+    /// "Engine element-kind index" (between the `element-kinds:begin/end`
+    /// markers) must list exactly the keywords of [`ELEMENT_KIND_SPECS`], so a
+    /// new element kind cannot land without the compatibility document saying
+    /// how it is supported.
+    #[test]
+    fn compatibility_doc_lists_every_element_kind() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/camunda-compatibility.md"
+        );
+        let doc = std::fs::read_to_string(path).expect("read docs/camunda-compatibility.md");
+        let begin = doc
+            .find("<!-- element-kinds:begin -->")
+            .expect("element-kinds:begin marker");
+        let end = doc
+            .find("<!-- element-kinds:end -->")
+            .expect("element-kinds:end marker");
+        assert!(begin < end, "element-kinds markers out of order");
+        let mut documented = Vec::new();
+        for line in doc[begin..end].lines() {
+            // Table rows look like "| `keyword` | BPMN construct |"; skip the
+            // header and separator rows.
+            let Some(first) = line
+                .trim()
+                .strip_prefix('|')
+                .and_then(|r| r.split('|').next())
+            else {
+                continue;
+            };
+            let cell = first.trim();
+            if let Some(kw) = cell.strip_prefix('`').and_then(|c| c.strip_suffix('`')) {
+                documented.push(kw.to_string());
+            }
+        }
+        let doc_set: BTreeSet<&str> = documented.iter().map(String::as_str).collect();
+        assert_eq!(
+            doc_set.len(),
+            documented.len(),
+            "duplicate kind in the doc index"
+        );
+        let registry: BTreeSet<&str> = ELEMENT_KIND_SPECS.iter().map(|s| s.keyword).collect();
+        let missing: Vec<_> = registry.difference(&doc_set).collect();
+        let unknown: Vec<_> = doc_set.difference(&registry).collect();
+        assert!(
+            missing.is_empty() && unknown.is_empty(),
+            "docs/camunda-compatibility.md element-kind index drifted from ELEMENT_KIND_SPECS: \
+             missing from doc {missing:?}, not in registry {unknown:?}"
+        );
+    }
 
     /// For every declared spec, build the matching sample instance, run the real pretty-printer,
     /// and assert the emitted attribute keys match what the spec table declares. Any drift

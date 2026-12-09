@@ -26,6 +26,12 @@ impl Engine {
         let child = self.state.instances.get(&child_instance_key)?;
         let parent = child.parent_process_instance_key?;
         let call_eik = child.parent_element_instance_key?;
+        // A parent under a chunked cancel (#2578) is terminating: its call
+        // token is never released, so it takes no outgoing flow between
+        // cancel chunks.
+        if self.cancel_is_pending(parent) {
+            return None;
+        }
         let parent_instance = self.state.instances.get(&parent)?;
         let element_id = parent_instance.active.get(&call_eik)?.clone();
         let child_variables = (*child.variables).clone();
@@ -45,6 +51,9 @@ impl Engine {
         let child = self.state.instances.get(&child_instance_key)?;
         let parent = child.parent_process_instance_key?;
         let call_eik = child.parent_element_instance_key?;
+        if self.cancel_is_pending(parent) {
+            return None;
+        }
         self.state.instances.get(&parent)?.active.get(&call_eik)?;
         // Always retained, in full, while the parent is parked, so a
         // legacy-shaped repair resolves from this record alone, never from
@@ -681,7 +690,9 @@ impl Engine {
             .get(&instance_key)
             .map(|i| i.active.contains_key(&element_instance_key))
             .unwrap_or(false);
-        if !still_active {
+        // Defence in depth for any release route (#2578): a parent under a
+        // chunked cancel never resumes.
+        if !still_active || self.cancel_is_pending(instance_key) {
             return (Vec::new(), Vec::new());
         }
         // A call activity used *as an ad-hoc tool* (issue #1159) is not a leaf on

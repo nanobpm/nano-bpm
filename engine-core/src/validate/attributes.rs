@@ -198,11 +198,13 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
     ),
     ("conditionalEventDefinition", &[]),
     ("linkEventDefinition", &[]),
-    // `activityRef` (targeted compensation) is not modelled yet (#2709), so it
-    // is rejected rather than silently compensating the whole scope.
+    // `activityRef` targets the compensation at one activity (#2709).
     (
         "compensateEventDefinition",
-        &[&[("waitForCompletion", Rule::Value(wait_for_completion))]],
+        &[&[
+            ("waitForCompletion", Rule::Value(wait_for_completion)),
+            ("activityRef", Rule::Modelled),
+        ]],
     ),
     ("terminateEventDefinition", &[]),
     // Expression children the parser reads. Their BPMN `language` /
@@ -419,14 +421,13 @@ mod tests {
 
     #[test]
     fn an_unlisted_attribute_on_a_supported_element_is_rejected() {
-        // `activityRef` is not modelled yet (#2709): rejecting it beats
-        // silently compensating the whole scope.
-        let xml = compensation_throw("intermediateThrowEvent", "activityRef=\"task\"");
+        // An invented attribute on an event definition names its owner.
+        let xml = compensation_throw("intermediateThrowEvent", "bogus=\"task\"");
         assert!(
             matches!(
                 parse_bpmn(&xml),
                 Err(ParseError::UnsupportedAttribute { ref attribute, ref tag, ref element_id, .. })
-                    if attribute == "activityRef" && tag == "compensateEventDefinition" && element_id == "throw"
+                    if attribute == "bogus" && tag == "compensateEventDefinition" && element_id == "throw"
             ),
             "{:?}",
             parse_bpmn(&xml)

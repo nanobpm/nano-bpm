@@ -1,0 +1,421 @@
+# FORKED FROM camunda/sdk-infra — .github/workflows/sdk-security-gate.yml
+#   upstream: https://github.com/camunda/sdk-infra/blob/1a4d2e5be00d9abddff565b73c64ce954b60e246/.github/workflows/sdk-security-gate.yml
+#   commit:   1a4d2e5be00d9abddff565b73c64ce954b60e246
+# The pinned commit is recorded once, in scripts/security-gate-upstream.json
+# (scripts/security-gate-upstream.test.mjs pins these headers to it), and
+# security-gate-upstream-drift.yml reports upstream changes weekly. Why a fork
+# and not a reuse: docs/adr/0069-security-gate-fork.md.
+# Intentional changes from upstream:
+#   1. No Vault, no `id-token`: the alert-reading token is minted with
+#      actions/create-github-app-token from the `nanobpm-release` App
+#      (vars.RELEASE_APP_ID + secrets.RELEASE_APP_PRIVATE_KEY; the App id is a
+#      repo variable here, as in every other workflow), with the same
+#      least-privilege permission requests.
+#   2. A token mint failure, or a 401/403/404 listing alerts, is our own
+#      configuration and FAILS CLOSED (blocks in enforce mode, warns in report
+#      mode). Only a GitHub outage (5xx, 429, timeout, no response, a collect
+#      job that never completed) fails open. Upstream's header said gate
+#      failures always block while its script failed open on infra errors;
+#      this fork states the one rule above in both places.
+#   3. The gate script is loaded from this repository's checkout
+#      (scripts/security-gate.mjs), not from camunda/sdk-infra; the
+#      `sdk-infra-ref` input is removed.
+#
+# Reusable workflow: block a release while the published ref has open security alerts.
+#
+# Lists the open code scanning, Dependabot and secret scanning alerts for the
+# ref being published and fails when any are at or above a severity threshold.
+# Every workflow that publishes calls it as a job and lists that job in the
+# publish job's `needs` (enforced by scripts/security-gate-wiring.test.mjs).
+#
+# The run summary lists every alert that blocked the release. A failure of the
+# gate itself (a token that cannot be minted, a missing App permission, a bad
+# input) blocks the release too: it is never treated as "no alerts". Only a
+# GitHub outage fails open, and the summary names the types it left unchecked.
+#
+# Two jobs, so that the job holding the App token runs no checkout and no
+# repository code:
+#   collect  Mints a `nanobpm-release` App token restricted to reading
+#            Dependabot and secret scanning alerts, and lists them. Inline
+#            shell only; holds no write scope.
+#   gate     Checks out this repository (for scripts/security-gate.mjs),
+#            waits for code scanning to analyse the published commit, lists
+#            its alerts with `GITHUB_TOKEN` (`security-events: read`), and
+#            decides. No App token, no write scope.
+#
+# Alert types:
+#   code-scanning    Alerts on `ref` once the commit `sha` has been analysed by
+#                    every tool/category that analysed its nearest analysed
+#                    ancestor. A failed analysis, or the ref's alerts having
+#                    moved on to another commit by the time they are read,
+#                    blocks. Only alerts with a security severity count;
+#                    quality rules never block. A ref with no analyses at all
+#                    follows `on-missing-code-scanning`.
+#   dependabot       The API has no ref filter and always reports the default
+#                    branch, so on any other ref this check is skipped (with a
+#                    warning) rather than judged against another branch's state.
+#   secret-scanning  Repo-wide and unrated: every open alert blocks.
+#
+# Override (hotfixes): set the repo variables SECURITY_GATE_OVERRIDE_REASON and
+# SECURITY_GATE_OVERRIDE_EXPIRES (YYYY-MM-DD, at most 30 days ahead) and pass
+# them in. While valid, findings and gate errors become warnings. Dismissing a
+# false positive in the Security tab is the normal fix and needs no override.
+#
+# Usage (tag-triggered release; code scanning does not analyse tags, so pass
+# the branch the tag is cut from -- assert-release-ref proves it is on main):
+#   jobs:
+#     security-gate:
+#       if: startsWith(github.ref, 'refs/tags/v')   # the publish job's own if
+#       permissions:
+#         contents: read
+#         security-events: read
+#       uses: ./.github/workflows/security-gate.yml
+#       with:
+#         mode: report
+#         ref: refs/heads/main
+#         sha: ${{ github.sha }}
+#         override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}
+#         override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}
+#       secrets:
+#         RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+#
+#     publish:
+#       needs: [security-gate, ...]
+#       # With `!cancelled()` or `always()`, a failed or skipped gate must still
+#       # block: require its result explicitly.
+#       if: ${{ !cancelled() && needs.security-gate.result == 'success' }}
+
+name: Security Gate
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: >-
+          Ref whose alerts are checked. Defaults to github.ref. Tag- and
+          release-triggered callers must pass the branch the tag was cut from
+          (for example refs/heads/main), because code scanning does not analyse tags.
+        required: false
+        default: ''
+        type: string
+      sha:
+        description: 'Commit being published, which code scanning must have analysed. Defaults to github.sha.'
+        required: false
+        default: ''
+        type: string
+      alert-types:
+        description: 'Comma-separated alert types to check: code-scanning, dependabot, secret-scanning.'
+        required: false
+        default: 'code-scanning,dependabot,secret-scanning'
+        type: string
+      severity-threshold:
+        description: 'Block on open alerts at or above this severity: low, medium, high or critical.'
+        required: false
+        default: 'high'
+        type: string
+      dependabot-scopes:
+        description: >-
+          Dependency scopes whose Dependabot alerts can block: runtime,
+          development, or both. Alerts in other scopes are listed but do not
+          block. An alert with no scope counts as runtime.
+        required: false
+        default: 'runtime'
+        type: string
+      mode:
+        description: >-
+          enforce: findings and gate errors fail the job. report: they are
+          reported as warnings and the job passes (for rollout while existing
+          alerts are triaged).
+        required: false
+        default: 'enforce'
+        type: string
+      on-missing-code-scanning:
+        description: 'What to do when the ref has no code scanning analyses at all: fail, warn or pass.'
+        required: false
+        default: 'fail'
+        type: string
+      code-scanning-wait-minutes:
+        description: >-
+          How long to wait for code scanning to analyse `sha` (capped at 45).
+          On a timeout the gate warns and checks the ref's latest completed
+          analysis instead. 0 disables waiting and reads the latest analysis of
+          the ref.
+        required: false
+        default: 20
+        type: number
+      override-reason:
+        description: 'Value of the SECURITY_GATE_OVERRIDE_REASON repo variable.'
+        required: false
+        default: ''
+        type: string
+      override-expires:
+        description: 'Value of the SECURITY_GATE_OVERRIDE_EXPIRES repo variable (YYYY-MM-DD).'
+        required: false
+        default: ''
+        type: string
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        description: Private key of the nanobpm-release App (its id is vars.RELEASE_APP_ID).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    if: contains(inputs.alert-types, 'dependabot') || contains(inputs.alert-types, 'secret-scanning')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A failed collect (runner loss, timeout) is an infrastructure error: it
+    # must not fail the reusable workflow, which callers' publish jobs need.
+    # `gate` reads `completed` to tell a finished collect from a failed one.
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      dependabot: ${{ steps.fetch.outputs.dependabot }}
+      secret-scanning: ${{ steps.fetch.outputs.secret-scanning }}
+      completed: ${{ steps.fetch.outputs.completed }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERT_TYPES: ${{ inputs.alert-types }}
+          INPUT_REF: ${{ inputs.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          ref="${INPUT_REF:-$GITHUB_REF}"
+          [[ "$ref" == refs/* ]] || ref="refs/heads/${ref}"
+
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            DEFAULT_BRANCH=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)
+          fi
+
+          wants() { [[ ",${ALERT_TYPES// /,}," == *",$1,"* ]]; }
+
+          dependabot=off
+          if wants dependabot; then
+            if [ "$ref" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+              dependabot=check
+            else
+              dependabot=skip
+            fi
+          fi
+          secret_scanning=off
+          if wants secret-scanning; then secret_scanning=check; fi
+
+          {
+            echo "dependabot=${dependabot}"
+            echo "secret-scanning=${secret_scanning}"
+            echo "default-branch=${DEFAULT_BRANCH}"
+            echo "ref=${ref}"
+            echo "repo-name=${GITHUB_REPOSITORY#*/}"
+            if [ "$dependabot" = check ] || [ "$secret_scanning" = check ]; then
+              echo "need-token=true"
+            else
+              echo "need-token=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      # A mint failure is recorded and judged by the gate job (which applies
+      # `mode` and the override) instead of failing this job, which would make
+      # the whole call fail even in report mode. It is NOT an outage: it means
+      # the App id/key or the App's permissions are wrong, so it blocks in
+      # enforce mode.
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.plan.outputs.need-token == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.plan.outputs.repo-name }}
+          # Read-only, and only the alert types being checked. Empty values are
+          # dropped by the action. Requesting them explicitly fails at mint time
+          # if the installation lacks them, instead of a 403 later.
+          permission-vulnerability-alerts: ${{ steps.plan.outputs.dependabot == 'check' && 'read' || '' }}
+          permission-secret-scanning-alerts: ${{ steps.plan.outputs.secret-scanning == 'check' && 'read' || '' }}
+
+      - name: List Dependabot and secret scanning alerts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DEPENDABOT: ${{ steps.plan.outputs.dependabot }}
+          SECRET_SCANNING: ${{ steps.plan.outputs.secret-scanning }}
+          DEFAULT_BRANCH: ${{ steps.plan.outputs.default-branch }}
+          REF: ${{ steps.plan.outputs.ref }}
+          TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+        run: |
+          set -uo pipefail
+
+          # Each output is one compact JSON result: {status, message?, alerts}.
+          result() {
+            jq -cn --arg status "$1" --arg message "$2" --argjson alerts "${3-[]}" \
+              '{status: $status, alerts: $alerts} + (if $message == "" then {} else {message: $message} end)'
+          }
+          # A failure is a GitHub outage (fails open: reported as not checked)
+          # only for HTTP 5xx/429, a timeout or no HTTP response at all.
+          # Everything else -- a token that could not be minted, 401, 403,
+          # 404 -- is our configuration and blocks in enforce mode. Same rule
+          # as isOutage in scripts/security-gate.mjs, for code scanning: with
+          # no HTTP status, only a network/timeout message is an outage (a gh
+          # usage/auth error or a parse failure blocks). OUTAGE_PATTERN must
+          # equal OUTAGE_PATTERN there (pinned by security-gate.test.mjs).
+          OUTAGE_PATTERN='time(d)? ?out|connection (reset|refused)|\bEOF\b|TLS handshake|no such host|i/o timeout|network is unreachable'
+          api_error() {
+            local message="$1" http infra=false
+            http=$(grep -oE 'HTTP [0-9]{3}' <<<"$message" | head -n1 | cut -d' ' -f2 || true)
+            if [ -n "$http" ]; then
+              if [ "$http" -ge 500 ] || [ "$http" = 429 ]; then infra=true; fi
+            elif grep -qiE "$OUTAGE_PATTERN" <<<"$message"; then
+              infra=true
+            fi
+            jq -cn --arg message "$message" --argjson infra "$infra" \
+              '{status: "error", message: $message, alerts: []} + (if $infra then {infra: true} else {} end)'
+          }
+          config_error() {
+            jq -cn --arg message "$1" '{status: "error", message: $message, alerts: []}'
+          }
+          # Projects a listing ($2) through the jq filter $3 into an ok result.
+          # A failed or empty projection (an unexpected response shape) is not
+          # a clean check: it fails closed as a configuration error.
+          project() {
+            local alerts
+            if alerts=$(jq -c "$3" <<<"$2" 2>&1) && [ -n "$alerts" ] && jq -e 'type == "array"' <<<"$alerts" >/dev/null 2>&1; then
+              result ok "" "$alerts"
+            else
+              config_error "could not read the $1 response (${alerts:-no output}); the alerts were not checked."
+            fi
+          }
+
+          # Prints the slurped pages on success, or the API's error message.
+          list() {
+            local out err message status
+            err=$(mktemp)
+            # Bounded, so a stalled listing is an infrastructure error for that
+            # alert type rather than a job timeout that loses every result.
+            out=$(timeout "${LIST_TIMEOUT:-180}" gh api --paginate --slurp "$1" 2>"$err")
+            status=$?
+            if [ "$status" -eq 0 ]; then
+              printf '%s' "$out"
+              return 0
+            fi
+            message=$(jq -r 'if type == "array" then .[0] else . end | .message? // empty' <<<"$out" 2>/dev/null || true)
+            [ "$status" -eq 124 ] && message="timed out after ${LIST_TIMEOUT:-180} seconds"
+            # Keep gh's "(HTTP nnn)" so api_error can classify the failure.
+            http=$(grep -oE 'HTTP [0-9]{3}' "$err" | head -n1 || true)
+            printf '%s%s' "${message:-$(cat "$err")}" "${http:+ ($http)}"
+            return 1
+          }
+
+          token_problem=""
+          if [ -z "${GH_TOKEN}" ]; then
+            token_problem="could not mint a nanobpm-release App token (token step: ${TOKEN_OUTCOME:-skipped}). This is a configuration error, not an outage: the repo needs the RELEASE_APP_ID variable, the caller must pass the RELEASE_APP_PRIVATE_KEY secret, and the App needs read access to Dependabot alerts and secret scanning alerts."
+          fi
+
+          case "$DEPENDABOT" in
+            off)  dependabot="" ;;
+            skip) dependabot=$(result skipped "Dependabot alerts only describe the default branch (${DEFAULT_BRANCH}), not ${REF}; not checked.") ;;
+            *)
+              if [ -n "$token_problem" ]; then
+                dependabot=$(config_error "$token_problem")
+              elif body=$(list "repos/${GITHUB_REPOSITORY}/dependabot/alerts?state=open&per_page=100"); then
+                dependabot=$(project "Dependabot alerts" "$body" 'add // [] | map({
+                    number,
+                    severity: .security_advisory.severity,
+                    package: .dependency.package.name,
+                    ecosystem: .dependency.package.ecosystem,
+                    manifest: .dependency.manifest_path,
+                    scope: .dependency.scope,
+                    ghsa: .security_advisory.ghsa_id,
+                    url: .html_url})')
+              else
+                dependabot=$(api_error "listing Dependabot alerts failed: ${body}")
+              fi
+              ;;
+          esac
+
+          # Written now, so a later failure cannot discard a result already read.
+          echo "dependabot=${dependabot}" >> "$GITHUB_OUTPUT"
+
+          case "$SECRET_SCANNING" in
+            off) secret_scanning="" ;;
+            *)
+              if [ -n "$token_problem" ]; then
+                secret_scanning=$(config_error "$token_problem")
+              # hide_secret keeps the leaked value out of the response, and so
+              # out of the job outputs and logs.
+              elif body=$(list "repos/${GITHUB_REPOSITORY}/secret-scanning/alerts?state=open&per_page=100&hide_secret=true"); then
+                secret_scanning=$(project "secret scanning alerts" "$body" 'add // [] | map({
+                    number,
+                    secretType: .secret_type_display_name,
+                    url: .html_url})')
+              else
+                secret_scanning=$(api_error "listing secret scanning alerts failed: ${body}")
+              fi
+              ;;
+          esac
+
+          echo "Dependabot: ${dependabot:-not checked}"
+          echo "Secret scanning: ${secret_scanning:-not checked}"
+          {
+            echo "secret-scanning=${secret_scanning}"
+            echo "completed=true"
+          } >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: collect
+    # Runs even when `collect` is skipped (types not selected) or failed; the
+    # script reports a failed collect's types as not checked.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: read
+    env:
+      REF: ${{ inputs.ref || github.ref }}
+      SHA: ${{ inputs.sha || github.sha }}
+    steps:
+      - name: Check out the gate script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/security-gate.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Wait for code scanning and list its alerts
+        if: contains(inputs.alert-types, 'code-scanning')
+        # Backstop under the job's 60 minutes so Evaluate always runs: the
+        # script stops starting requests after the wait (max 45) plus
+        # COLLECT_GRACE_MINUTES (8), and each request is bounded to 60 s.
+        timeout-minutes: 55
+        # A crash leaves no result file, which the evaluate step treats as an error.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WAIT_MINUTES: ${{ inputs.code-scanning-wait-minutes }}
+          OUTPUT: ${{ runner.temp }}/code-scanning.json
+        run: node scripts/security-gate.mjs code-scanning
+
+      - name: Evaluate
+        env:
+          MODE: ${{ inputs.mode }}
+          THRESHOLD: ${{ inputs.severity-threshold }}
+          ALERT_TYPES: ${{ inputs.alert-types }}
+          ON_MISSING_CODE_SCANNING: ${{ inputs.on-missing-code-scanning }}
+          DEPENDABOT_SCOPES: ${{ inputs.dependabot-scopes }}
+          OVERRIDE_REASON: ${{ inputs.override-reason }}
+          OVERRIDE_EXPIRES: ${{ inputs.override-expires }}
+          CODE_SCANNING_FILE: ${{ runner.temp }}/code-scanning.json
+          DEPENDABOT_RESULT: ${{ needs.collect.outputs.dependabot }}
+          SECRET_SCANNING_RESULT: ${{ needs.collect.outputs.secret-scanning }}
+          COLLECT_RESULT: ${{ needs.collect.result }}
+          COLLECT_COMPLETED: ${{ needs.collect.outputs.completed }}
+        run: node scripts/security-gate.mjs evaluate

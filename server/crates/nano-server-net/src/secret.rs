@@ -42,6 +42,26 @@ pub fn cluster_secret_admits(method_is_get: bool, path: &str) -> bool {
     path == crate::remote_auth::CLUSTER_PATH || (method_is_get && PEER_PROBE_PATHS.contains(&path))
 }
 
+/// The console's peer metrics probe route, served on the internal listener
+/// alongside [`PEER_PROBE_PATHS`] (issue #2674).
+pub const CONSOLE_PEER_METRICS_PATH: &str = "/console/api/metrics";
+
+/// Whether the dedicated internal cluster listener serves a request (#2674).
+///
+/// That listener is not guarded by the public listener's client-certificate
+/// policy (files-mode cluster TLS may run without a client CA), so it never
+/// serves the general app: only `/cluster` (which authenticates the secret
+/// itself) and `GET` peer probes that present an accepted cluster secret.
+/// Everything else fails closed.
+pub fn internal_listener_admits(method_is_get: bool, path: &str, secret_accepted: bool) -> bool {
+    if path == crate::remote_auth::CLUSTER_PATH {
+        return true;
+    }
+    secret_accepted
+        && method_is_get
+        && (PEER_PROBE_PATHS.contains(&path) || path == CONSOLE_PEER_METRICS_PATH)
+}
+
 /// The cluster-secret header this node presents on its outbound peer probes:
 /// `(header, value)`, or `None` when no cluster secret is configured.
 pub fn outbound_peer_credential() -> Option<(&'static str, String)> {
@@ -326,6 +346,28 @@ impl crate::security::AuthProvider for ClusterSecretProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn internal_listener_serves_only_cluster_and_authenticated_probes() {
+        use super::internal_listener_admits as a;
+        assert!(a(true, "/cluster", false));
+        assert!(a(false, "/cluster", false));
+        for p in ["/v2/topology", "/metrics", "/console/api/metrics"] {
+            assert!(a(true, p, true), "{p}");
+            assert!(!a(true, p, false), "{p} without secret");
+            assert!(!a(false, p, true), "{p} non-GET");
+        }
+        for p in [
+            "/v2/process-instances",
+            "/falcon",
+            "/console",
+            "/",
+            "/v2/topology/x",
+        ] {
+            assert!(!a(true, p, true), "{p}");
+            assert!(!a(false, p, true), "{p}");
+        }
+    }
+
     use super::secret_eq;
 
     #[test]

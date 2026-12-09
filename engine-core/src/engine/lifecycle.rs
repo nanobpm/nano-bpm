@@ -1426,14 +1426,38 @@ impl Engine {
             // #901 (Zeebe `BpmnCompensationSubscriptionBehaviour.
             // triggerCompensation`): a throw with no `activityRef` compensates
             // the WHOLE scope it runs in. The direct subscriptions of the throw
-            // scope are triggered newest-first; a *scope subscription* among
+            // scope are triggered in subscription-creation order (oldest first:
+            // Zeebe iterates its subscription column family by record key,
+            // #2711); a *scope subscription* among
             // them (a completed sub-process that holds nested compensable
             // activities) runs no handler of its own — it fans the trigger out
             // top-to-bottom into the subscriptions recorded inside ITS scope
             // (`triggerCompensationFromTopToBottom`), recursively. The throw
             // rests until every triggered handler instance AND every triggered
             // scope subscription has drained.
-            Some(ElementKind::CompensationThrowEvent) => {
+            //
+            // #2709 (Zeebe `ExecutableCompensation.referenceCompensationActivity`):
+            // a throw with `activityRef` compensates only the referenced
+            // activity's completed instances in that scope.
+            Some(
+                ref throw_kind @ (ElementKind::CompensationThrowEvent
+                | ElementKind::CompensationActivityThrowEvent { .. }),
+            ) => {
+                let activity_ref: Option<ElementId> =
+                    throw_kind.compensation_activity_ref().map(str::to_string);
+                // A targeted throw inside an event sub-process may reference an
+                // activity of the event sub-process's enclosing scope (Zeebe
+                // `CompensationEventDefinitionValidator.hasCompensationActivityInSameScope`):
+                // gather that activity's subscriptions there.
+                let fanout_scope = match activity_ref.as_deref().and_then(|r| {
+                    let process = self.process_of_instance(instance_key)?;
+                    let throw_parent = process.element(&element_id)?.parent.clone();
+                    let ref_parent = process.element(r)?.parent.clone();
+                    Some(ref_parent != throw_parent && scope != 0)
+                }) {
+                    Some(true) => self.scope_of(instance_key, scope),
+                    _ => scope,
+                };
                 // The whole fan-out, computed up front: `(handler element id,
                 // minted handler key)` for every handler to activate and
                 // `scope_subs` for the triggered scope subscriptions, in
@@ -1448,7 +1472,8 @@ impl Engine {
                 let mut consumed: Vec<Key> = Vec::new();
                 self.plan_compensation_fanout(
                     instance_key,
-                    scope,
+                    fanout_scope,
+                    activity_ref.as_deref(),
                     &mut handlers,
                     &mut handler_keys,
                     &mut handler_scopes,
@@ -1464,7 +1489,10 @@ impl Engine {
                         element_id,
                     });
                 } else {
-                    // Compensate newest-first (reverse completion order). Each
+                    // Compensate in subscription-creation order (oldest first,
+                    // depth-first into scope subscriptions — Zeebe parity,
+                    // #2711); every handler activates in this one batch and
+                    // they run concurrently. Each
                     // handler's element-instance key was minted NOW and is
                     // journaled with the trigger (#897): the wait binds the
                     // throw to the exact handler instances it activated, so a
@@ -1486,7 +1514,11 @@ impl Engine {
                     // #1424 (Zeebe parity): every triggered compensation
                     // boundary event runs its full element lifecycle — in the
                     // throw's scope, in trigger order — before any handler
-                    // activates. A boundary is a pass-through here: it opens
+                    // activates. Boundaries and handlers run in `fanout_scope`
+                    // (the referenced activity's scope, which differs from the
+                    // throw's for an event-sub-process throw targeting its
+                    // enclosing scope), so they see that scope's variables
+                    // (#2720 review). A boundary is a pass-through here: it opens
                     // no scope and carries no state beyond the live token the
                     // lifecycle registers and retires.
                     for (boundary, boundary_key) in boundaries {
@@ -1494,14 +1526,30 @@ impl Engine {
                             instance_key,
                             boundary_key,
                             boundary,
-                            scope,
+                            fanout_scope,
                         ));
                     }
+                    // Subscriptions consumed but no handler to run (a
+                    // targeted multi-instance body that completed zero
+                    // instances): nothing will route back to this throw, so
+                    // it completes now instead of waiting forever (#2720).
+                    let no_handlers = handlers.is_empty();
                     for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
-                        let (handler_events, handler_followups) =
-                            self.activate_with_key(instance_key, handler, scope, handler_key);
+                        let (handler_events, handler_followups) = self.activate_with_key(
+                            instance_key,
+                            handler,
+                            fanout_scope,
+                            handler_key,
+                        );
                         events.extend(handler_events);
                         followups.extend(handler_followups);
+                    }
+                    if no_handlers {
+                        followups.push(Step::Complete {
+                            instance_key,
+                            element_instance_key,
+                            element_id,
+                        });
                     }
                 }
             }
@@ -3836,13 +3884,19 @@ impl Engine {
     }
 
     /// Whether the process instance owning `instance_key` is currently
-    /// suspended. A suspended instance makes no progress: its jobs are not
+    /// suspended, or terminating under a chunked cancel (#2578). Such an
+    /// instance makes no progress: its jobs are not
     /// activatable and its timers/other triggers do not fire (Camunda parity).
-    pub(super) fn instance_is_suspended(&self, instance_key: Key) -> bool {
+    pub(super) fn instance_is_halted(&self, instance_key: Key) -> bool {
         self.state
             .instances
             .get(&instance_key)
             .is_some_and(|i| i.state == ProcessInstanceState::Suspended)
+            // #2578: an instance mid-way through a chunked cancel is
+            // terminating; it makes no progress either (no timer fires, no job
+            // activates, no message or signal correlates) while the
+            // remaining chunks cancel what is left.
+            || self.cancel_is_pending(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against

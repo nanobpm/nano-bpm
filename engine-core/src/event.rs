@@ -239,6 +239,13 @@ pub struct MigratedCompensationSubscription {
     /// migrations and throws keep the boundary identity.
     #[cfg_attr(feature = "serde", serde(default))]
     pub target_boundary_id: ElementId,
+    /// Whether the migrated subscription is a multi-instance BODY's, resolved
+    /// against the SOURCE definition at migration time for a legacy
+    /// subscription that did not record it (#2720 review), so a targeted
+    /// throw never re-derives the shape from the target model. Additive;
+    /// `None` keeps the subscription's own flag.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub multi_instance_body: Option<bool>,
 }
 
 /// The message that triggered a **message start event** (#1300), carried on a
@@ -2154,6 +2161,19 @@ pub enum Event {
         signal_key: Key,
         signal_name: String,
     },
+    /// A chunked fan-out (#2578) processed a chunk and has more to do: upserts
+    /// [`crate::state::State::pending_fanouts`] at `key` (the signal key of a
+    /// broadcast, the instance key of a cancellation). The leader re-proposes
+    /// a [`crate::Command::ContinueFanout`] for it until it is cleared.
+    FanoutContinuationRecorded {
+        /// The partition the fan-out runs on (a broadcast's signal key may
+        /// be foreign, #2168, so it cannot route the record).
+        partition: u64,
+        key: Key,
+        continuation: crate::state::FanoutContinuation,
+    },
+    /// A chunked fan-out (#2578) finished: removes its pending continuation.
+    FanoutContinuationCleared { partition: u64, key: Key },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -2259,6 +2279,15 @@ pub enum Event {
         /// as empty, and resolution falls back to boundary-id occurrence order.
         #[cfg_attr(feature = "serde", serde(default))]
         boundary_id: ElementId,
+        /// Whether the completed element instance was a multi-instance BODY
+        /// (#2720 review), recorded at completion so a targeted throw expands
+        /// a body subscription into its inner instances by the instance's own
+        /// history, never by the (possibly migrated) current model: a plain
+        /// activity migrated onto a multi-instance activity keeps a plain
+        /// subscription whose handler still runs. Additive: `serde(default)`
+        /// decodes older records as `None`, which falls back to the model.
+        #[cfg_attr(feature = "serde", serde(default))]
+        multi_instance_body: Option<bool>,
     },
     /// A compensation throw event fired: it consumed the compensable
     /// subscriptions in its `scope` and triggered their handlers. `handlers`
@@ -3131,7 +3160,11 @@ impl Event {
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
             | Event::MessageStartLockReleased { .. }
-            | Event::MessageStartLockReleaseDispatched { .. } => None,
+            | Event::MessageStartLockReleaseDispatched { .. }
+            // Continuation bookkeeping (#2578): the chunks it drives carry
+            // their own instance keys.
+            | Event::FanoutContinuationRecorded { .. }
+            | Event::FanoutContinuationCleared { .. } => None,
         }
     }
 
@@ -3410,7 +3443,9 @@ impl Event {
             Event::MessageStartLockAcquired { partition, .. }
             | Event::MessageStartDeferred { partition, .. }
             | Event::MessageStartDeferredRemoved { partition, .. }
-            | Event::MessageStartLockReleased { partition, .. } => *partition,
+            | Event::MessageStartLockReleased { partition, .. }
+            | Event::FanoutContinuationRecorded { partition, .. }
+            | Event::FanoutContinuationCleared { partition, .. } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.

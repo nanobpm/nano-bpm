@@ -64,6 +64,8 @@ feature does not use P-256 anywhere:
 
 ### Placement
 
+> **Superseded by [ADR 0070](0070-dedicated-internal-cluster-listener.md)** (https://github.com/nanobpm/nano-bpm/issues/2674): `/cluster` is now always served on a dedicated internal listener (client port + 1000); the public-port TLS sniffer below was removed.
+
 When `NANOBPMN_INTERNAL_ADDR` is set, `/cluster` is served there with TLS, as before. Without
 it, auto mode serves `/cluster` on the public port, but only to connections whose first byte
 is a TLS handshake record; plaintext connections reach the public app, which does not mount
@@ -71,9 +73,35 @@ is a TLS handshake record; plaintext connections reach the public app, which doe
 
 ### Moving to post-quantum signatures
 
-The derivation label is versioned (`v1`). When ML-DSA lands (#2454), a `v2` label derives an
-ML-DSA CA. A transition release trusts both the `v1` and `v2` CAs and keeps presenting `v1`
-leaves; the next release presents `v2` leaves. Key exchange already prefers X25519MLKEM768.
+The derivation label is versioned (`v1`). Implemented in #2454: a separate label,
+`nanobpm/cluster-ca/mldsa65/v1`, derives a 32-byte seed for FIPS 204 `ML-DSA.KeyGen_internal`
+(aws-lc-rs `PqdsaKeyPair::from_seed`), so every node derives the same ML-DSA-65 CA. Rather than
+a two-release transition, each node presents a leaf in the configured algorithm
+(`NANOBPMN_CLUSTER_TLS_SIG`, default `ecdsa-p384` in this release so a rolling upgrade from the
+ECDSA-only release needs no configuration; `mldsa65` is opt-in, and a later release switches the
+default to it once a release that understands it has shipped). An
+`ecdsa-p384` node trusts the CAs of both algorithms. An `mldsa65` node trusts **only** the ML-DSA
+CA, because also trusting the P-384 CA would keep a classical authentication path and cancel the
+post-quantum claim; `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` adds the P-384 CA for a rolling
+upgrade only (startup warning while set, and a refused P-384 peer logs an error naming the flag).
+A node from the earlier ECDSA-only release trusts only the P-384 CA; the `ecdsa-p384` default
+links with it, and operators opt in to `mldsa65` only after every node runs this release (see
+`docs/security/cluster.md`). The upgrade boundary of this ADR (plaintext vs TLS) is
+unchanged.
+
+Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA certificate has
+a different signature over identical contents; trust anchors are subject plus key, so this does
+not matter for verification.
+
+Side-channel hardening (eprint 2026/472): an alerting threshold on handshake signatures per
+leaf key (default 1000). It is not a hard cap: past it the leaf keeps serving, and the node logs
+a warning and counts the excess (`nanobpm_cluster_tls_leaf_over_cap_signatures_total`). Refusing
+would let any reachable host deny cluster links, and issuing on demand would let it make the CA
+sign; leaves are issued only at startup and by the scheduled rotation. Then: refusal of non-peer source addresses before the
+handshake, a per-source handshake token bucket (`admit_handshake` kernel, Kani harness), hedged
+signing with a guard test, and a structural guarantee that the CA key is never a handshake key
+(`cluster_ca::Issuer` exposes no key; startup refuses a leaf whose SPKI is a CA SPKI). See
+`docs/security/cluster.md`, "Threat model".
 
 ## Consequences
 

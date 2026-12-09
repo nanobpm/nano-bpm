@@ -345,8 +345,8 @@ pub(crate) fn parse_with_captures(
                         // in `EventDefinition`: only BPMN-namespace children
                         // are event definitions. A foreign one is skipped
                         // entirely (no counter, no dispatch, not unmodelled).
-                        let foreign_def = tag.ends_with("EventDefinition")
-                            && (extension_depth > 0 || !bpmn_ns);
+                        let foreign_def =
+                            tag.ends_with("EventDefinition") && (extension_depth > 0 || !bpmn_ns);
                         let is_event_def = !foreign_def && tag.ends_with("EventDefinition");
                         if let (Some(idx), true) = (cur_start, is_event_def) {
                             acc.nodes[idx].start_def_count += 1;
@@ -876,6 +876,13 @@ pub(crate) fn parse_with_captures(
                                         NodeKind::IntermediateThrow | NodeKind::End
                                     ) {
                                         acc.nodes[idx].is_compensation_throw = true;
+                                        // #2709: `activityRef` targets the
+                                        // throw at one activity (validated
+                                        // against Zeebe's rules at build).
+                                        acc.nodes[idx].compensation_activity_ref =
+                                            attr(attrs, "activityRef")
+                                                .filter(|r| !r.is_empty())
+                                                .map(str::to_string);
                                     } else {
                                         acc.unmodelled.push((
                                             "compensateEventDefinition".to_string(),
@@ -2340,17 +2347,16 @@ const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 /// the open ancestors' (innermost first). An unbound prefix is treated as BPMN,
 /// keeping the parser lenient for namespace-less fragments; a prefix bound to
 /// any other URI is foreign.
-fn is_bpmn_element(
-    name: &str,
-    own: &[(String, String)],
-    scopes: &[Vec<(String, String)>],
-) -> bool {
+fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, String)>]) -> bool {
     let prefix = match name.split_once(':') {
         Some((p, _)) => p,
         None => "",
     };
     let lookup = |bindings: &[(String, String)]| {
-        bindings.iter().find(|(p, _)| p == prefix).map(|(_, uri)| uri.clone())
+        bindings
+            .iter()
+            .find(|(p, _)| p == prefix)
+            .map(|(_, uri)| uri.clone())
     };
     let uri = lookup(own).or_else(|| scopes.iter().rev().find_map(|b| lookup(b)));
     match uri {

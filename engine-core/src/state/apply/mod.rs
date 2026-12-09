@@ -44,6 +44,14 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessDeployed { .. }
         | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
         Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
+        Event::FanoutContinuationRecorded {
+            key, continuation, ..
+        } => {
+            state.pending_fanouts.insert(*key, continuation.clone());
+        }
+        Event::FanoutContinuationCleared { key, .. } => {
+            state.pending_fanouts.remove(key);
+        }
         Event::ResourceDeletionFenceChanged {
             resource_key,
             fenced,

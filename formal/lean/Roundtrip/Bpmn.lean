@@ -11,7 +11,8 @@ share one, e.g. every boundary event is `<boundaryEvent>`, every timed catch is
 (`<timerEventDefinition>`, `<errorEventDefinition>`, …) and a couple of
 degenerate cases (a terminate end is `<endEvent>` + `<terminateEventDefinition>`).
 
-Two kinds — `escalationThrowEvent` and `compensationThrowEvent` — have *two*
+The throw kinds `escalationThrowEvent`, `compensationThrowEvent` and
+`compensationActivityThrowEvent` have *two*
 supported BPMN shapes: an intermediate `<intermediateThrowEvent>` (when the
 element has an outgoing flow) and a terminal `<endEvent>` (when it does not).
 That intermediate/terminal flavour is not carried by the element kind; it is
@@ -65,6 +66,10 @@ inductive EventDef where
   | signal
   | conditional
   | compensate
+  /-- A `<compensateEventDefinition activityRef="…">`: the `activityRef`
+  attribute alone tells a targeted compensation throw (#2709) from a
+  whole-scope one. -/
+  | compensateActivity
   deriving DecidableEq, Repr, Inhabited
 
 /-- A BPMN element's structural identity: its `localName` plus its child event
@@ -121,6 +126,7 @@ def toBpmn : Kind → BpmnShape
   | .conditionalBoundaryEvent => ⟨.boundaryEvent, .conditional, false⟩
   | .compensationBoundaryEvent => ⟨.boundaryEvent, .compensate, false⟩
   | .compensationThrowEvent => ⟨.intermediateThrowEvent, .compensate, false⟩
+  | .compensationActivityThrowEvent => ⟨.intermediateThrowEvent, .compensateActivity, false⟩
 
 /-- Recover the kind from a BPMN structural identity. Total: a `(tag,
 eventDef)` pair outside the supported projection maps to `none` (an unsupported
@@ -156,6 +162,8 @@ def fromBpmn : BpmnShape → Option Kind
   | ⟨.intermediateThrowEvent, .escalation, false⟩ => some .escalationThrowEvent
   | ⟨.intermediateThrowEvent, .link, false⟩ => some .linkIntermediateThrowEvent
   | ⟨.intermediateThrowEvent, .compensate, false⟩ => some .compensationThrowEvent
+  | ⟨.intermediateThrowEvent, .compensateActivity, false⟩ =>
+      some .compensationActivityThrowEvent
   -- Terminal (`<endEvent>`) flavour of the escalation/compensation throws. The
   -- Rust parser (`bpmn.rs`) maps `<endEvent><escalationEventDefinition>` and
   -- `<endEvent><compensateEventDefinition>` to the very same
@@ -169,6 +177,7 @@ def fromBpmn : BpmnShape → Option Kind
   -- (the terminal flavour is reconstructed from the absent outgoing flow).
   | ⟨.endEvent, .escalation, false⟩ => some .escalationThrowEvent
   | ⟨.endEvent, .compensate, false⟩ => some .compensationThrowEvent
+  | ⟨.endEvent, .compensateActivity, false⟩ => some .compensationActivityThrowEvent
   | ⟨.subProcess, .none, false⟩ => some .subProcess
   | ⟨.subProcess, .none, true⟩ => some .eventSubProcess
   | ⟨.task, .none, false⟩ => some .task
@@ -178,7 +187,7 @@ def fromBpmn : BpmnShape → Option Kind
 
 /-- **`fromBpmn` is a left inverse of `toBpmn` on the supported set.** The BPMN
 `(localName, eventDefinition)` re-encoding of a kind is injective — every kind
-round-trips through BPMN and back unchanged. Proof: exhaustive on the 32 kinds,
+round-trips through BPMN and back unchanged. Proof: exhaustive on the kinds,
 each arm `rfl` (structural, no strings). -/
 theorem fromBpmn_toBpmn (k : Kind) : fromBpmn (toBpmn k) = some k := by
   cases k <;> rfl

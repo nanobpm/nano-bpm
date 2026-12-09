@@ -17,6 +17,18 @@ impl Engine {
         Self::with_partition(0)
     }
 
+    /// Creates an empty engine with an unbounded per-command fan-out
+    /// (#2578), for in-process drivers that apply commands directly and run
+    /// no tick loop to drain `ContinueFanout` continuations (the wasm
+    /// `TestEngine`, the processos simulators and replay harness). With the
+    /// default bounded cap such a driver would silently stop a fan-out after
+    /// its first chunk.
+    pub fn new_unbounded_fanout() -> Self {
+        let mut engine = Self::new();
+        engine.set_fanout_cap(usize::MAX);
+        engine
+    }
+
     /// Creates an empty engine that mints keys in partition `partition_id`'s
     /// namespace. Every key it produces carries `partition_id` in its high bits
     /// (see [`crate::compose_key`]), so keys are globally unique across a set of
@@ -74,6 +86,8 @@ impl Engine {
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
+            fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
+            fanout_cap_ceiling: usize::MAX,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -226,6 +240,35 @@ impl Engine {
     /// pre-#2370 leader wrote replays with per-instance budgets everywhere.
     pub fn set_budget_scope(&mut self, scope: super::BudgetScope) {
         self.budget_scope = scope;
+    }
+
+    /// Sets the per-command fan-out bound the NEXT commands are applied under
+    /// (#2578; see [`super::MAX_FANOUT_PER_COMMAND`]). The Raft apply loop sets
+    /// it from each replicated entry's stamp, so an entry a pre-#2578 leader
+    /// wrote replays unbounded (`usize::MAX`) everywhere; tests lower it to
+    /// exercise chunking at small scale.
+    pub fn set_fanout_cap(&mut self, cap: usize) {
+        // A zero cap would make collectors disagree with the kernel's
+        // "zero means one" rule (#2578 review): normalise it once here.
+        // The test ceiling lowers only a bounded cap: an unmarked entry
+        // (`usize::MAX`, the previous release's behaviour) stays unbounded,
+        // so a mixed-version test observes the real legacy semantics.
+        self.fanout_cap = if cap == usize::MAX {
+            cap
+        } else {
+            cap.max(1).min(self.fanout_cap_ceiling)
+        };
+    }
+
+    /// Test-only: lowers every bounded fan-out cap this engine is later given
+    /// (including the Raft apply loop's per-entry cap; an unbounded cap
+    /// stays unbounded), so a replicated test
+    /// can chunk with a handful of records (#2578). Production never sets it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
+        self.fanout_cap_ceiling = ceiling.max(1);
+        self.fanout_cap = self.fanout_cap.min(self.fanout_cap_ceiling);
     }
 
     /// Sets the input bounds the NEXT commands are applied under (#2390; see
@@ -627,6 +670,8 @@ impl Engine {
             message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
+            fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
+            fanout_cap_ceiling: usize::MAX,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

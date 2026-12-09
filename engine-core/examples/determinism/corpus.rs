@@ -760,6 +760,10 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "variables": {"receipt": {"Str": "r-1"}}
     }}));
     g.push_json(json!({"BroadcastSignal": {"signal_name": "go", "variables": {}}}));
+    // #2578: a broadcast this small finishes in one command, so the follow-up
+    // continuation finds nothing pending and applies as a no-op (a duplicate
+    // proposal after the chain cleared, e.g. across a leader change).
+    g.push_ok_json(json!({"ContinueFanout": {"key": 1}}));
     g.push_json(json!({"CorrelateMessage": {
         "message_name": "kickoff", "correlation_key": "", "variables": {}
     }}));

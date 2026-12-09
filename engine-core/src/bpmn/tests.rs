@@ -7940,10 +7940,184 @@ fn should_deploy_timer_catch_with_event_definition_named_extension_metadata() {
 #[test]
 fn should_still_reject_an_error_ref_intermediate_catch_event() {
     let xml = timer_catch_xml(r#"<bpmn:errorEventDefinition errorRef="Err" />"#);
-    assert!(parse_bpmn(&xml).is_err(), "an errorRef intermediate catch is unsupported");
+    assert!(
+        parse_bpmn(&xml).is_err(),
+        "an errorRef intermediate catch is unsupported"
+    );
     // A default-namespace BPMN document is still BPMN.
-    let default_ns = xml
-        .replace("bpmn:", "")
-        .replace("xmlns:bpmn=", "xmlns=");
+    let default_ns = xml.replace("bpmn:", "").replace("xmlns:bpmn=", "xmlns=");
     assert!(parse_bpmn(&default_ns).is_err());
+}
+
+/// #2709: a targeted compensation throw (`activityRef`). `body` is the XML
+/// between the process tags.
+fn activity_ref_xml(body: &str) -> String {
+    format!(
+        r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="comp" isExecutable="true">{body}</bpmn:process>
+          </bpmn:definitions>"#
+    )
+}
+
+const ACTIVITY_REF_TASKS: &str = r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:serviceTask id="Plain"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:subProcess id="Sub"><bpmn:incoming>f3</bpmn:incoming><bpmn:outgoing>f4</bpmn:outgoing>
+    <bpmn:startEvent id="SubStart"><bpmn:outgoing>s1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="Inner"><bpmn:incoming>s1</bpmn:incoming><bpmn:outgoing>s2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:boundaryEvent id="InnerComp" attachedToRef="Inner"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+    <bpmn:serviceTask id="CancelInner" isForCompensation="true" />
+    <bpmn:association id="a2" sourceRef="InnerComp" targetRef="CancelInner" />
+    <bpmn:endEvent id="SubEnd"><bpmn:incoming>s2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="s1" sourceRef="SubStart" targetRef="Inner" />
+    <bpmn:sequenceFlow id="s2" sourceRef="Inner" targetRef="SubEnd" />
+  </bpmn:subProcess>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="Plain" />
+  <bpmn:sequenceFlow id="f3" sourceRef="Plain" targetRef="Sub" />
+  <bpmn:sequenceFlow id="f4" sourceRef="Sub" targetRef="Throw" />
+  <bpmn:sequenceFlow id="f5" sourceRef="Throw" targetRef="End" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f5</bpmn:incoming></bpmn:endEvent>
+"#;
+
+fn activity_ref_model(activity_ref: &str) -> String {
+    activity_ref_xml(&format!(
+        r#"{ACTIVITY_REF_TASKS}<bpmn:intermediateThrowEvent id="Throw"><bpmn:incoming>f4</bpmn:incoming><bpmn:outgoing>f5</bpmn:outgoing>
+             <bpmn:compensateEventDefinition activityRef="{activity_ref}" /></bpmn:intermediateThrowEvent>"#
+    ))
+}
+
+fn activity_ref_reason(activity_ref: &str) -> String {
+    match parse_bpmn(&activity_ref_model(activity_ref)) {
+        Err(ParseError::InvalidProcess { reason, .. }) => reason,
+        other => panic!("expected InvalidProcess for activityRef={activity_ref}, got {other:?}"),
+    }
+}
+
+#[test]
+fn should_parse_activity_ref_onto_a_targeted_compensation_throw() {
+    for target in ["Book", "Sub"] {
+        let defs = parse_bpmn(&activity_ref_model(target)).unwrap();
+        let throw = defs[0].elements.get(&ElementId::from("Throw")).unwrap();
+        assert_eq!(
+            throw.kind,
+            ElementKind::CompensationActivityThrowEvent {
+                activity_ref: target.to_string()
+            }
+        );
+    }
+}
+
+#[test]
+fn should_parse_activity_ref_on_a_compensation_end_event() {
+    let xml = activity_ref_xml(
+        r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f2</bpmn:incoming><bpmn:compensateEventDefinition activityRef="Book" /></bpmn:endEvent>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="End" />
+"#,
+    );
+    let defs = parse_bpmn(&xml).unwrap();
+    let end = defs[0].elements.get(&ElementId::from("End")).unwrap();
+    assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
+}
+
+#[test]
+fn should_treat_an_empty_activity_ref_as_a_whole_scope_throw() {
+    let defs = parse_bpmn(&activity_ref_model("")).unwrap();
+    let throw = defs[0].elements.get(&ElementId::from("Throw")).unwrap();
+    assert_eq!(throw.kind, ElementKind::CompensationThrowEvent);
+}
+
+#[test]
+fn should_reject_an_activity_ref_to_an_unknown_activity() {
+    assert_eq!(
+        activity_ref_reason("Nope"),
+        "The referenced compensation activity 'Nope' doesn't exist"
+    );
+}
+
+#[test]
+fn should_reject_an_activity_ref_without_compensation_boundary_or_subprocess() {
+    assert_eq!(
+        activity_ref_reason("Plain"),
+        "The referenced compensation activity 'Plain' must have either a compensation \
+         boundary event or be a subprocess"
+    );
+}
+
+#[test]
+fn should_reject_an_activity_ref_out_of_the_throw_scope() {
+    assert_eq!(
+        activity_ref_reason("Inner"),
+        "The referenced compensation activity 'Inner' must be in the same scope as the \
+         compensation throw event"
+    );
+}
+
+#[test]
+fn should_accept_an_event_subprocess_throw_referencing_its_enclosing_scope() {
+    let xml = activity_ref_xml(
+        r#"
+  <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+  <bpmn:serviceTask id="Book"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+  <bpmn:boundaryEvent id="BookComp" attachedToRef="Book"><bpmn:compensateEventDefinition /></bpmn:boundaryEvent>
+  <bpmn:serviceTask id="CancelBook" isForCompensation="true" />
+  <bpmn:association id="a1" sourceRef="BookComp" targetRef="CancelBook" />
+  <bpmn:endEvent id="End"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Book" />
+  <bpmn:sequenceFlow id="f2" sourceRef="Book" targetRef="End" />
+  <bpmn:subProcess id="Esp" triggeredByEvent="true">
+    <bpmn:startEvent id="EspStart"><bpmn:outgoing>e1</bpmn:outgoing><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:startEvent>
+    <bpmn:endEvent id="EspEnd"><bpmn:incoming>e1</bpmn:incoming><bpmn:compensateEventDefinition activityRef="Book" /></bpmn:endEvent>
+    <bpmn:sequenceFlow id="e1" sourceRef="EspStart" targetRef="EspEnd" />
+  </bpmn:subProcess>
+"#,
+    );
+    let defs = parse_bpmn(&xml).unwrap();
+    let def = defs.iter().find(|d| d.id == "comp").unwrap();
+    let end = def.elements.get(&ElementId::from("EspEnd")).unwrap();
+    assert_eq!(end.kind.compensation_activity_ref(), Some("Book"));
+}
+
+/// An ad-hoc sub-process lowers to a job-backed task whose completion paths
+/// register no container (scope) subscription, so a boundaryless ad-hoc
+/// container can never reach its nested handlers: a targeted throw at it
+/// would silently compensate nothing. Reject it at deploy (#2720 review)
+/// until container subscriptions are supported for ad-hoc containers.
+#[test]
+fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="comp" isExecutable="true">
+    <bpmn:startEvent id="Start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="Agent"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+      <bpmn:serviceTask id="Tool"><bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements></bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:intermediateThrowEvent id="Throw"><bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:compensateEventDefinition activityRef="Agent" /></bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="Start" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="Throw" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="End" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    match parse_bpmn(xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => assert_eq!(
+            reason,
+            "The referenced compensation activity 'Agent' must have either a compensation \
+             boundary event or be a subprocess"
+        ),
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
 }

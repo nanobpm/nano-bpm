@@ -648,6 +648,9 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                                 c.handler = m.target_handler.clone();
                                 c.boundary_id = m.target_boundary_id.clone();
                             }
+                            if m.multi_instance_body.is_some() {
+                                c.multi_instance_body = m.multi_instance_body;
+                            }
                             migrated.push(c);
                         }
                     }

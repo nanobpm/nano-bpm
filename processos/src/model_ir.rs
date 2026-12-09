@@ -180,6 +180,7 @@ fn kind_keyword(kind: &ElementKind) -> &'static str {
         ElementKind::ConditionalBoundaryEvent { .. } => "conditionalBoundaryEvent",
         ElementKind::CompensationBoundaryEvent { .. } => "compensationBoundaryEvent",
         ElementKind::CompensationThrowEvent => "compensationThrowEvent",
+        ElementKind::CompensationActivityThrowEvent { .. } => "compensationActivityThrowEvent",
         ElementKind::AgentTask { .. } => "serviceTask",
     }
 }
@@ -390,6 +391,9 @@ fn render_kind_attrs(kind: &ElementKind, attrs: &mut Vec<String>) {
         } => {
             attrs.push(format!("attachedTo {attached_to}"));
             attrs.push(format!("handler {handler}"));
+        }
+        ElementKind::CompensationActivityThrowEvent { activity_ref } => {
+            attrs.push(format!("activityRef {activity_ref}"));
         }
         ElementKind::EscalationThrowEvent { escalation_code } => {
             if !escalation_code.is_empty() {
@@ -1529,6 +1533,9 @@ fn build_kind(keyword: &str, id: &str, attrs: &mut NodeAttrs) -> Result<ElementK
             handler: attrs.require("handler", id)?,
         },
         "compensationThrowEvent" => ElementKind::CompensationThrowEvent,
+        "compensationActivityThrowEvent" => ElementKind::CompensationActivityThrowEvent {
+            activity_ref: attrs.require("activityRef", id)?,
+        },
         "escalationThrowEvent" => ElementKind::EscalationThrowEvent {
             escalation_code: attrs.take("escalationCode").unwrap_or_default(),
         },

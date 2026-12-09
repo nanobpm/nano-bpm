@@ -278,47 +278,9 @@ impl ResolvesServerCert for ReloadingCert {
     }
 }
 
-/// How the public listener is served, given whether native public TLS is
-/// configured and whether auto-mode cluster mTLS is sniffed on the public
-/// port (#2575, #2627).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListenerPlan {
-    /// No native public TLS: the public listener is unchanged (plain, or the
-    /// sniffed plaintext/cluster-mTLS split).
-    Unchanged,
-    /// Native public TLS on the public port (no sniffed cluster router there).
-    NativeTls,
-    /// Both would take over TLS on the same port with different certs and
-    /// auth: refuse to start.
-    Conflict,
-}
-
-/// Operator-facing refusal for [`ListenerPlan::Conflict`].
-pub const CONFLICT_MESSAGE: &str = "native public TLS (NANOBPMN_TLS_CERT/KEY or [server.tls]) \
-     cannot share the public port with auto-mode cluster mTLS: configure a dedicated internal \
-     cluster listener, or terminate public TLS at a reverse proxy";
-
-/// Pure decision: see [`ListenerPlan`].
-pub fn listener_plan(public_tls: bool, sniffed_cluster: bool) -> ListenerPlan {
-    match (public_tls, sniffed_cluster) {
-        (false, _) => ListenerPlan::Unchanged,
-        (true, false) => ListenerPlan::NativeTls,
-        (true, true) => ListenerPlan::Conflict,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn listener_plan_covers_all_cases() {
-        assert_eq!(listener_plan(false, false), ListenerPlan::Unchanged);
-        assert_eq!(listener_plan(false, true), ListenerPlan::Unchanged);
-        assert_eq!(listener_plan(true, false), ListenerPlan::NativeTls);
-        assert_eq!(listener_plan(true, true), ListenerPlan::Conflict);
-        assert!(CONFLICT_MESSAGE.contains("internal cluster listener"));
-    }
 
     /// A leaf whose DER is garbage inside valid PEM must fail closed, both at
     /// startup and on reload (both go through `certified_key`), rather than be
