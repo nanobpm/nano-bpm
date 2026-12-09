@@ -52,16 +52,22 @@ attached to every engine command:
 | `authorized_client_id` | OIDC `client-id-claim`, or the static token name |
 | `authorized_anonymous_user` | the `none` provider, and the built-in `anonymous` principal |
 | `authorized_tenants` | the principal's tenants |
-| `user_groups_claims` | the OIDC `groups-claim`, or groups from the basic users file |
+| `user_groups_claims` | the OIDC `groups-claim` only. Basic users get no group claims: after initialization their memberships come only from engine state, so removing a basic user from a group through the API revokes access even though the users file still lists the group (today `security/basic.rs` copies file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
 
 Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
-key, so the no-cross-issuer-leak property of today's grants survives. `loopback` and `metrics` map to
-an internal caller kind, not to a Camunda claim.
+key, so the no-cross-issuer-leak property of today's grants survives. `metrics` maps to an internal caller
+kind, not to a Camunda claim. `loopback` does **not**: a local REST or Falcon caller stays subject to
+authorization and needs explicit grants, as today (`docs/security/authorizations.md`). Internal caller
+status is reserved for commands the engine or trusted cluster machinery generates.
 
-The claims map is **stored on the command record** in the partition's log. Replaying a journal (crash
-recovery, migration-by-replay, a new Raft follower) re-runs the same check on the same input and
-reaches the same decision, so a rejection is as deterministic as any other engine decision. It is an
+The claims map is **stored on the command record** in the partition's Raft log. Two replay paths
+must be kept apart. **Raft command re-application** (a follower, or a leader re-applying its log)
+re-runs the same check on the same input and reaches the same decision, so a rejection is as
+deterministic as any other engine decision. **Crash recovery and migration-by-replay** fold journaled
+*events*, not commands (`engine-core/src/engine/setup.rs`), so they never re-run checks; the caller
+attribution therefore also goes on every persisted event and on exports, so the audit projection
+(section 6) stays rebuildable after the Raft log is compacted. It is an
 additive `#[serde(default)]` field: older records decode with no caller and are treated as internal
 (they were admitted before checks existed), which keeps the event-frame rules of `AGENTS.md`.
 
@@ -124,9 +130,12 @@ partition 0 turns `[[security.authorizations.grants]]` and the basic users file 
 (users, groups, authorizations). After that, the engine state is authoritative and edits go through
 the API. Owner-type `principal` maps to `USER` (basic, OIDC username) or `CLIENT` (static token, OIDC
 client id); the 13 actions map to their Camunda permissions with a published table, and an action with
-no Camunda equivalent (`CLUSTER_PEER`, `ADMIN` on the clock or backups) stays a gateway check. The
-basic users file keeps working as a credential store for authentication; password hashes are not
-copied into the log (see Risks). A startup warning names grants that are ignored because the cluster
+no Camunda equivalent (`CLUSTER_PEER`, `ADMIN` on the clock or backups) stays a gateway check. Credentials
+move with the users: `POST /v2/users` requires a password and `PATCH` updates it (`spec/users.yaml`),
+so a user's password hash is part of the replicated user record, and every gateway authenticates
+basic users against engine state. That makes an API-created user able to log in, and a password
+change reaches every node through the same replicated path. The basic users file is read only at
+initialization; the hash is stored, never the plaintext (see Risks). A startup warning names grants that are ignored because the cluster
 is already initialized.
 
 ### 4. Checks run in the engine, per command, as `CslAuthorizationCheck` does
@@ -151,8 +160,10 @@ identity state into dense indices, and a pure, total kernel decides (as
 **What stays in the gateway:** checks on things that are not engine commands. These are the console,
 `/cluster` peer traffic (the cluster secret and mTLS, ADR 0068), the Falcon upgrade itself, `/metrics`
 and operator endpoints such as the clock and backups. Reads served by the read model apply the same
-permission table through the same kernel, filtering results rather than returning 403, as Camunda's
-search endpoints do.
+permission table through the same kernel. **Search** endpoints filter results rather than returning
+403, as Camunda's do. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
+`get_process_instance_impl`) keep the permission and tenant errors their contract defines
+(`spec/process-instances.yaml`): 403 for a missing permission, 404 for a tenant the caller cannot see.
 
 ### 5. Default roles at bootstrap
 
@@ -224,8 +235,10 @@ enforcement into the engine and is gated on D plus F (so existing TOML deploymen
 ## Risks
 
 - **Cost on the command hot path.** Every command now resolves the caller's effective owners and asks
-  the kernel. Mitigation: resolve owners once per command into dense indices, cache the per-principal
-  owner set keyed by the identity state's version, and skip the whole path when authorizations are
+  the kernel. Mitigation: resolve owners once per command into dense indices, cache only the
+  **state-derived** memberships per principal, keyed by the identity state's version, and union the
+  command's own group and token-claim owners per command (two tokens for one user can carry different
+  claims without any state change, so claims are never part of a cached owner set), and skip the whole path when authorizations are
   disabled. A benchmark slice measures the overhead before E is switched on by default.
 - **Raft and peer envelope compatibility across versions.** Commands and records gain a caller field,
   and new identity commands travel in peer and Raft frames. In a rolling upgrade an old node may
@@ -234,8 +247,9 @@ enforcement into the engine and is gated on D plus F (so existing TOML deploymen
   (`decode_event_json`'s `UnknownVariant`), never drops it. Identity commands are refused until every
   node reports a version that knows them.
 - **Secrets in the replicated log and exports.** Password hashes and raw token claims would be copied
-  to every replica, snapshot, cold archive and exporter. Mitigation: password hashes stay in the
-  credential store used for authentication and never enter the log; only the claims needed for a
+  to every replica, snapshot, cold archive and exporter. Mitigation: only a slow salted hash
+  (argon2id/bcrypt, as the users file uses today) enters the log, never a plaintext password; read
+  APIs, exporters and the audit log never return it; only the claims needed for a
   decision are stored (`user_token_claims` filtered to the claims mapping rules reference), and
   exporters redact them unless explicitly configured. Records keep ids, not credentials.
 
