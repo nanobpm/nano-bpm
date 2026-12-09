@@ -12,6 +12,8 @@ The train table lives in code: `TRAINS` in [`scripts/release-tags.mjs`](scripts/
 
 **Only a release tag on `main` publishes.** Every publishing job is gated on a tag ref and first runs [`assert-release-ref`](.github/actions/assert-release-ref/action.yml), which fails unless the tag matches its train's pattern and its commit is on `main`. A manual "Run workflow" from a branch builds but publishes nothing. (Such a run once put a side-branch server into the c8ctl plugin for seven weeks: #1830.) `scripts/release-ref-gate.test.mjs` fails CI if any publishing job, including one in a new workflow, lacks either gate.
 
+**A security gate runs before every publish** (#2673). See [Security gate](#security-gate) below.
+
 Details on each are in the per-package `RELEASING.md` (see below); this document is the orchestration checklist.
 
 ## Version streams
@@ -38,6 +40,33 @@ Each train has its own credentials, documented in place:
 - **JVM nano-bernd**: `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` — see [`clients/nano-bernd-jvm/RELEASING.md`](clients/nano-bernd-jvm/RELEASING.md).
 
 You don't check these by hand: `make release-tags` runs a **pre-flight** (`scripts/release-preflight.mjs`, #2522) that derives every `vars.*` / `secrets.*` name the about-to-run release workflows reference, together with the `environment:` of the job using it, from the workflow files themselves, so there is no separate list to keep in sync. Through `gh api` it then checks that each name exists on that environment, at repo level or at org level. It refuses to tag if anything is missing, and lists each missing name, where to set it and which workflow needs it. It reads names only, never values, and listing secrets needs repo admin. To run it by hand: `node scripts/release-preflight.mjs` checks every release workflow, and `--workflow <file.yml>` checks one. A reference the workflow deliberately tolerates being unset (it skips the step) carries a trailing `# release-preflight: optional` comment. CI (`scripts/release-preflight.test.mjs`) fails if a release workflow references a credential the derivation cannot see, such as `secrets[...]`, `toJSON(secrets)`, `secrets: inherit` or a dynamic `environment:`.
+
+## Security gate
+
+Every workflow that publishes calls [`.github/workflows/security-gate.yml`](.github/workflows/security-gate.yml) as a `security-gate` job, and its publish job `needs` it. The gate lists open alerts and judges them:
+
+- **Dependabot**: runtime-scope alerts of severity high and above (development-scope ones are listed, not counted).
+- **Secret scanning**: every open alert.
+- **Code scanning**: alerts with a security severity of high and above, once code scanning has analysed the tagged commit on `main` (it waits up to 20 min). Code scanning does not analyse tags, so tag-triggered callers pass `ref: refs/heads/main` and the tagged `sha`.
+
+The run summary of the `security-gate` job shows each type and every finding.
+
+**Mode.** The gate runs in **report mode**: findings and gate errors are warnings and the release proceeds. It switches to **enforce** (findings block the publish) once the open alerts are triaged: https://github.com/nanobpm/nano-bpm/issues/2682.
+
+**Failures.** A token that cannot be minted, or a 401/403/404 from the alert APIs, is our own configuration (the `RELEASE_APP_ID` variable, the `RELEASE_APP_PRIVATE_KEY` secret, or the `nanobpm-release` App's Dependabot / secret scanning read permissions) and counts as a gate error, which blocks in enforce mode. Only a GitHub outage (5xx, 429, timeout) fails open, listed as "Not checked (GitHub outage)" in the summary; check those types by hand. Rationale: [ADR 0069](docs/adr/0069-security-gate-fork.md).
+
+**Override (hotfixes only).** Fix the alert, or dismiss a false positive in the Security tab with a reason; neither needs an override. When a hotfix must ship over a finding, set both repo variables, then re-run the release workflow:
+
+```bash
+gh variable set SECURITY_GATE_OVERRIDE_REASON -R nanobpm/nano-bpm --body "hotfix for <issue URL>: <why it cannot wait>"
+gh variable set SECURITY_GATE_OVERRIDE_EXPIRES -R nanobpm/nano-bpm --body 2026-12-15   # YYYY-MM-DD, at most 30 days ahead
+```
+
+While valid, findings and errors become warnings and the summary records the reason. An expired, over-long or half-set override is ignored (and says so). Delete both variables after the release (`gh variable delete …`); the gate warns when an override is set that nothing needed.
+
+**Checking the gate without releasing.** Run [Security gate (manual check)](https://github.com/nanobpm/nano-bpm/actions/workflows/security-gate-check.yml) (`gh workflow run security-gate-check.yml -R nanobpm/nano-bpm`); it runs the same gate against `main` and publishes nothing.
+
+**Provenance.** The gate is a fork of `camunda/sdk-infra`'s `sdk-security-gate.yml`, its script and its test, at commit `1a4d2e5` (recorded in `scripts/security-gate-upstream.json`; each forked file's header lists our changes). A weekly workflow, `security-gate-upstream-drift.yml`, opens one tracking issue with the diff whenever upstream changes those files; port or decline each change, then bump the pin and the headers together. `scripts/security-gate-wiring.test.mjs` fails CI if a publishing job, including one in a new workflow, does not need the gate.
 
 ## Cutting a coordinated release
 

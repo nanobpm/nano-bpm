@@ -703,7 +703,10 @@ jobs:
         # another repo, OIDC trusted publishing, a release script) must be
         # tag-gated AND run .github/actions/assert-release-ref; a manual run
         # from a branch once shipped a side-branch server in the plugin.
-        run: node --test scripts/release-ref-gate.test.mjs
+        # Workflows are decoded with the pinned `yaml` parser (scripts/package.json).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/release-ref-gate.test.mjs
       - name: Release artifacts are verifiable, no long-lived publish credentials (#2288)
         # Binary releases carry SHA256SUMS + build-provenance attestations, are
         # never overwritten (--clobber), use OIDC for S3 and a GitHub App token
@@ -712,6 +715,15 @@ jobs:
         run: |
           npm ci --prefix scripts --no-audit --no-fund
           node --test scripts/release-supply-chain.test.mjs
+      - name: Every publish job needs the release security gate; the gate fork stays pinned (#2673)
+        # Any job that publishes (scripts/lib-publish-jobs.mjs) must transitively
+        # need .github/workflows/security-gate.yml with the overrides wired in;
+        # the forked sdk-infra files' provenance headers must match the pin in
+        # scripts/security-gate-upstream.json. Uses the `yaml` installed above.
+        run: |
+          node --test scripts/security-gate.test.mjs
+          node --test scripts/security-gate-wiring.test.mjs
+          node --test scripts/security-gate-upstream.test.mjs
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
