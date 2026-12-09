@@ -25,9 +25,11 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+#[path = "support/ports.rs"]
+mod ports;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,15 +85,6 @@ impl Drop for ScratchDir {
 // ----------------------------------------------------------------------------
 // Server harness
 // ----------------------------------------------------------------------------
-
-/// Reserves an OS-assigned free TCP port by binding `127.0.0.1:0` and then
-/// dropping the listener, so the port is (very likely) still free a moment later
-/// when the server binds it. Needed because cluster peers embed each other's
-/// fixed ports in `NANOBPMN_NODES` before any of them start.
-fn reserve_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a free port");
-    listener.local_addr().expect("read reserved port").port()
-}
 
 /// Drains the server's piped stdout (which would otherwise fill its pipe buffer
 /// and block the child) and confirms it reported the expected listening port.
@@ -284,8 +277,7 @@ fn body_has_demo(body: &str) -> bool {
 /// the seeded `demo` definition (proving node 0's startup broadcast reached node
 /// 1), so creates can be placed on either node's partitions.
 fn boot_cluster(scratch: &ScratchDir) -> (Node, Node) {
-    let p0 = reserve_port();
-    let p1 = reserve_port();
+    let [p0, p1] = ports::reserve_node_ports::<2>();
     let nodes = format!("http://127.0.0.1:{p0},http://127.0.0.1:{p1}");
 
     let node0 = Node::boot(&scratch.path.join("node0"), 0, &nodes, p0);
@@ -448,8 +440,7 @@ fn segmented_node_recovers_replicated_deployment_after_restart() {
     let scratch = ScratchDir::new();
     let seg: &[(&str, &str)] = &[("NANOBPMN_JOURNAL_SEGMENTED", "1")];
 
-    let p0 = reserve_port();
-    let p1 = reserve_port();
+    let [p0, p1] = ports::reserve_node_ports::<2>();
     let nodes = format!("http://127.0.0.1:{p0},http://127.0.0.1:{p1}");
     let dir0 = scratch.path.join("node0");
     let dir1 = scratch.path.join("node1");

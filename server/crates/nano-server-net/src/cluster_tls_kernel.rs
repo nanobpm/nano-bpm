@@ -208,6 +208,92 @@ pub fn should_rotate(secrets_changed: bool, age_secs: u64, lifetime_secs: u64) -
     secrets_changed || age_secs >= lifetime_secs / 2
 }
 
+/// The signature algorithm of auto-mode and `cluster-tls` material (issue
+/// #2454): ECDSA P-384 by default in this release, ML-DSA-65 (FIPS 204, NIST
+/// category 3) opt-in for a post-quantum cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SigAlg {
+    MlDsa65,
+    #[default]
+    EcdsaP384,
+}
+
+/// The default signature algorithm. ECDSA P-384 in this release, so a rolling
+/// upgrade from the previous, ECDSA-only release links with no configuration;
+/// ML-DSA-65 is opt-in (`NANOBPMN_CLUSTER_TLS_SIG=mldsa65`). A later release
+/// switches the default to ML-DSA-65 once a release that understands it has
+/// shipped. A guard test pins the value so it cannot change silently.
+pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::EcdsaP384;
+
+/// Parses `NANOBPMN_CLUSTER_TLS_SIG` / `cluster-tls --alg` (ASCII
+/// case-insensitive, surrounding blanks ignored). `None` for anything else:
+/// there is deliberately no P-256 spelling.
+pub fn parse_sig_alg(v: &[u8]) -> Option<SigAlg> {
+    let mut start = 0;
+    let mut end = v.len();
+    while start < end && v.get(start).is_some_and(|b| b.is_ascii_whitespace()) {
+        start += 1;
+    }
+    while end > start && v.get(end - 1).is_some_and(|b| b.is_ascii_whitespace()) {
+        end -= 1;
+    }
+    let t = v.get(start..end)?;
+    if t.eq_ignore_ascii_case(b"mldsa65") || t.eq_ignore_ascii_case(b"ml-dsa-65") {
+        return Some(SigAlg::MlDsa65);
+    }
+    if t.eq_ignore_ascii_case(b"ecdsa-p384") {
+        return Some(SigAlg::EcdsaP384);
+    }
+    None
+}
+
+/// Whether a node signing with `node` trusts the auto-mode CA of algorithm
+/// `ca` (issue #2454). An `mldsa65` node trusts only ML-DSA-65 CAs unless the
+/// operator sets `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` for a rolling upgrade:
+/// trusting a P-384 CA alongside would leave a classical authentication path
+/// and cancel the post-quantum claim. An `ecdsa-p384` node (the default)
+/// trusts both, unchanged.
+pub fn trusts_ca_alg(node: SigAlg, ca: SigAlg, trust_legacy: bool) -> bool {
+    match (node, ca) {
+        (SigAlg::MlDsa65, SigAlg::EcdsaP384) => trust_legacy,
+        _ => true,
+    }
+}
+
+/// Default cap on handshake signatures per auto-mode leaf key (issue #2454,
+/// ePrint 2026/472): a leaf key is retired after this many signatures.
+pub const DEFAULT_LEAF_MAX_SIGNATURES: u64 = 1_000;
+
+/// Reserves one handshake signature on a leaf that has made `used` so far
+/// under a cap of `cap`. Returns `true` when the current leaf may sign, and
+/// `false` when it is exhausted and a fresh leaf must be issued first. A cap
+/// of `0` is treated as `1`: a leaf always signs at least once.
+pub fn may_sign(used: u64, cap: u64) -> bool {
+    used < cap.max(1)
+}
+
+/// A bucket's balance after `elapsed_ms` of refill, before any token is taken,
+/// capped at `burst * 1000`.
+pub fn refill(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> u64 {
+    tokens
+        .saturating_add(elapsed_ms.saturating_mul(rate))
+        .min(burst.saturating_mul(1000))
+}
+
+/// Per-source handshake admission: a token bucket in milli-tokens.
+/// `tokens` is the bucket after the last decision, `elapsed_ms` the time since
+/// it, `rate` tokens per second and `burst` the bucket size (tokens). Returns
+/// whether this handshake is admitted and the bucket after it. Saturating:
+/// total for every input.
+pub fn admit_handshake(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> (bool, u64) {
+    let refilled = refill(tokens, elapsed_ms, rate, burst);
+    if refilled >= 1000 {
+        (true, refilled - 1000)
+    } else {
+        (false, refilled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +473,78 @@ mod tests {
     }
 
     #[test]
+    fn default_signature_algorithm_is_ecdsa_p384_for_rolling_upgrades() {
+        assert_eq!(DEFAULT_SIG_ALG, SigAlg::EcdsaP384);
+        assert_eq!(SigAlg::default(), DEFAULT_SIG_ALG);
+    }
+
+    #[test]
+    fn ca_trust_by_node_algorithm() {
+        use SigAlg::{EcdsaP384 as E, MlDsa65 as M};
+        for legacy in [false, true] {
+            assert!(trusts_ca_alg(M, M, legacy));
+            assert!(trusts_ca_alg(E, M, legacy));
+            assert!(trusts_ca_alg(E, E, legacy));
+        }
+        assert!(!trusts_ca_alg(M, E, false));
+        assert!(trusts_ca_alg(M, E, true));
+    }
+
+    #[test]
+    fn sig_alg_parsing() {
+        assert_eq!(parse_sig_alg(b"mldsa65"), Some(SigAlg::MlDsa65));
+        assert_eq!(parse_sig_alg(b" ML-DSA-65 "), Some(SigAlg::MlDsa65));
+        assert_eq!(parse_sig_alg(b"ECDSA-P384"), Some(SigAlg::EcdsaP384));
+        for bad in [&b""[..], b"ecdsa-p256", b"p256", b"mldsa44", b"rsa"] {
+            assert_eq!(parse_sig_alg(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn signature_cap() {
+        assert!(may_sign(0, 1000));
+        assert!(may_sign(999, 1000));
+        assert!(!may_sign(1000, 1000));
+        assert!(may_sign(0, 0) && !may_sign(1, 0));
+        assert!(!may_sign(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn token_bucket() {
+        // A full bucket of 2 admits two, then refuses until refilled.
+        let (a, t) = admit_handshake(2000, 0, 10, 2);
+        assert!(a && t == 1000);
+        let (a, t) = admit_handshake(t, 0, 10, 2);
+        assert!(a && t == 0);
+        let (a, t) = admit_handshake(t, 50, 10, 2);
+        assert!(!a && t == 500);
+        let (a, _) = admit_handshake(t, 50, 10, 2);
+        assert!(a);
+        // Refill never exceeds the burst.
+        assert_eq!(admit_handshake(0, u64::MAX, u64::MAX, 2), (true, 1000));
+    }
+
+    #[test]
+    fn burst_exhaustion_and_refill_are_time_explicit() {
+        // With no elapsed time, a full bucket admits exactly `burst`, then refuses.
+        let (rate, burst) = (4, 5);
+        let mut tokens = burst * 1000;
+        for _ in 0..burst {
+            let (admit, after) = admit_handshake(tokens, 0, rate, burst);
+            assert!(admit);
+            tokens = after;
+        }
+        assert_eq!(tokens, 0);
+        assert_eq!(admit_handshake(tokens, 0, rate, burst), (false, 0));
+        // 500 ms at 4 tokens/s refills exactly 2 tokens: two admits, then refusal.
+        assert_eq!(refill(tokens, 500, rate, burst), 2000);
+        let (a1, t) = admit_handshake(tokens, 500, rate, burst);
+        let (a2, t) = admit_handshake(t, 0, rate, burst);
+        assert!(a1 && a2);
+        assert_eq!(admit_handshake(t, 0, rate, burst), (false, 0));
+    }
+
+    #[test]
     fn curve_policies() {
         assert_eq!(ca_curve_policy(KeyCurve::P256), CurvePolicy::Refuse);
         assert_eq!(ca_curve_policy(KeyCurve::P384), CurvePolicy::Accept);
@@ -462,5 +620,57 @@ mod kani_proofs {
             assert!(c == ExpiryClass::Expired);
         }
         kani::cover!(c == ExpiryClass::ExpiresSoon);
+    }
+
+    /// A leaf never signs past its cap, and always may sign when unused.
+    #[kani::proof]
+    fn cluster_tls_signature_cap_is_sound() {
+        let (used, cap): (u64, u64) = kani::any();
+        let ok = may_sign(used, cap);
+        if used >= cap.max(1) {
+            assert!(!ok);
+        }
+        if used == 0 {
+            assert!(ok);
+        }
+        kani::cover!(ok && used > 0);
+    }
+
+    /// An ML-DSA node never trusts a P-384 CA without the legacy flag.
+    #[kani::proof]
+    fn cluster_tls_pq_node_trusts_no_classical_ca_by_default() {
+        let alg = |b: bool| {
+            if b {
+                SigAlg::MlDsa65
+            } else {
+                SigAlg::EcdsaP384
+            }
+        };
+        let (n, c, legacy): (bool, bool, bool) = kani::any();
+        let t = trusts_ca_alg(alg(n), alg(c), legacy);
+        if n && !c && !legacy {
+            assert!(!t);
+        }
+        if c {
+            assert!(t);
+        }
+        kani::cover!(!t);
+    }
+
+    /// The token bucket is total, never exceeds its burst, and never admits
+    /// from an empty bucket.
+    #[kani::proof]
+    fn cluster_tls_handshake_bucket_is_bounded() {
+        let (t, e, r, b): (u64, u64, u64, u64) = kani::any();
+        let (admit, after) = admit_handshake(t, e, r, b);
+        assert!(after <= b.saturating_mul(1000));
+        if t.saturating_add(e.saturating_mul(r))
+            .min(b.saturating_mul(1000))
+            < 1000
+        {
+            assert!(!admit);
+        }
+        kani::cover!(admit);
+        kani::cover!(!admit);
     }
 }

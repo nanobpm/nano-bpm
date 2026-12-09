@@ -27,7 +27,7 @@ use std::net::TcpStream;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use ports::reserve_ports;
+use ports::reserve_node_ports;
 use server_guard::ServerGuard;
 use support::mock_idp::MockIdp;
 
@@ -73,7 +73,7 @@ struct Cluster {
 
 fn boot(idp: &MockIdp) -> Cluster {
     let dir = tempfile::tempdir().unwrap();
-    let ports = reserve_ports::<2>();
+    let ports = reserve_node_ports::<2>();
     let nodes = format!(
         "http://127.0.0.1:{},http://127.0.0.1:{}",
         ports[0], ports[1]

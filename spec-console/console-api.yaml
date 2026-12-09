@@ -114,6 +114,18 @@ paths:
             entirely for no incident constraint (instances with and without
             incidents).
           schema: { type: boolean }
+        - name: include
+          in: query
+          required: false
+          description: >-
+            `archive` extends the list to archived (evicted) history (#1783):
+            hot and cold rows are merged newest first, de-duplicated by key with
+            the hot row winning, and the page carries an `archive` completeness
+            notice. Cold reads are bounded (segments, bytes, records and time
+            per request); a bounded or degraded read is reported, never
+            presented as complete. Omit for hot-only (never touches the
+            archive).
+          schema: { type: string, enum: [archive] }
       responses:
         '200':
           description: One page of process instances
@@ -135,6 +147,15 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InstanceDetail' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: >-
+            The instance is not in the hot read model and the history archive
+            could not be fully read (a segment or manifest unavailable, or a
+            read budget exhausted), so whether it exists is unknown. Retryable;
+            the body says what could not be read.
+          content:
+            text/plain:
+              schema: { type: string }
 
   /instances/{key}/incidents/{incidentKey}/resolution:
     post:
@@ -1643,6 +1664,12 @@ components:
             the element-instance key of the call-activity that spawned this
             instance in the parent. `null` for a top-level instance. Mirrors
             C8's `parentElementInstanceKey`.
+        archived:
+          description: >-
+            Present only when the instance was read from the history archive
+            (#1783) because it has been evicted from the hot read model.
+          allOf:
+            - $ref: '#/components/schemas/ArchiveLocation'
     Variable:
       type: object
       required: [name, value, scope_key]
@@ -1721,6 +1748,91 @@ components:
         total: { type: integer, format: int64 }
         page: { type: integer, format: int32 }
         pageSize: { type: integer, format: int32 }
+        archive:
+          description: >-
+            Present only for `include=archive`: what the archive part of the
+            query covered.
+          allOf:
+            - $ref: '#/components/schemas/ArchiveCompleteness'
+    ArchiveLocation:
+      type: object
+      description: Where an archived (evicted) instance was read from (#1783).
+      required: [segment, archivedAt]
+      properties:
+        segment:
+          type: string
+          description: Archive segment file name.
+        archivedAt:
+          type: string
+          format: date-time
+          description: When the instance was archived.
+    ArchivePartitionCoverage:
+      type: object
+      required: [partition, segmentsTotal, segmentsScanned, from, to]
+      properties:
+        partition: { type: integer, format: int64 }
+        segmentsTotal:
+          type: integer
+          format: int64
+          description: Archive segments the query needed in this partition.
+        segmentsScanned:
+          type: integer
+          format: int64
+          description: Of those, the segments read in full.
+        from:
+          type: string
+          format: date-time
+          nullable: true
+          description: Earliest archive time covered by the scanned segments.
+        to:
+          type: string
+          format: date-time
+          nullable: true
+          description: Latest archive time covered by the scanned segments.
+    ArchiveUnavailable:
+      type: object
+      required: [file, reason]
+      properties:
+        file: { type: string }
+        reason: { type: string }
+    ArchiveCompleteness:
+      type: object
+      description: >-
+        Completeness notice for a query that included the history archive
+        (#1783). `complete` is true only when the archive was readable, every
+        needed segment was read in full and nothing was skipped.
+      required: [complete, available, reason, truncated, truncatedBy, partitions, unavailable, corruptRecords]
+      properties:
+        complete: { type: boolean }
+        available:
+          type: boolean
+          description: False when no archive is configured or this node cannot read it.
+        reason:
+          type: string
+          nullable: true
+          description: Why the archive is not available, when it is not.
+        truncated:
+          type: boolean
+          description: A per-request budget stopped the archive read early.
+        truncatedBy:
+          type: string
+          nullable: true
+          description: >-
+            Which budget stopped it: `segments`, `bytes`, `records` (segment
+            lines scanned, decoded or not), `timeout`, `manifest` (manifest
+            entries indexed) or `busy` (too many archive reads already in
+            flight on this node; nothing was read).
+        partitions:
+          type: array
+          items: { $ref: '#/components/schemas/ArchivePartitionCoverage' }
+        unavailable:
+          type: array
+          description: Segments, manifests or the directory that could not be read.
+          items: { $ref: '#/components/schemas/ArchiveUnavailable' }
+        corruptRecords:
+          type: integer
+          format: int64
+          description: Archived records skipped as corrupt or of an unknown format.
     InstanceDetail:
       type: object
       required: [instance, variables, jobs, incidents, active_elements, called_instances]
