@@ -957,12 +957,22 @@ function refines(o, k) {
   return o.segs.length > k.segs.length || (!!o.file && !k.file);
 }
 
+/** Whether two node identities can name one test: same leaf, no file conflict, nested suites. */
+function compatible(a, b) {
+  if (a.rust || b.rust) return a.exact === b.exact;
+  if (a.leaf !== b.leaf) return false;
+  if (a.file && b.file && a.file !== b.file) return false;
+  return isSuffix(a.segs, b.segs) || isSuffix(b.segs, a.segs);
+}
+
 /**
  * Merge the failures of one run into one identity per test (#2680) and
  * classify each identity once. `classifyOne(t)` returns { intermittent,
  * reason }. Failures sharing an exact key are one test; a less qualified
  * alias joins the one more qualified test it can be, and when several could
- * be it, it is ambiguous and never a suspect (fail closed).
+ * be it, it is ambiguous and never a suspect (fail closed). Two groups merge
+ * only when EVERY alias of one is compatible with every alias of the other,
+ * so a partial alias never bridges conflicting files or suite ancestries.
  * A group is a suspect only when EVERY alias is: one alias tied to the change
  * makes the whole test the change's own failure.
  * Returns [{ t, c }], one per identity; `t` is the first alias (JUnit first).
@@ -988,8 +998,13 @@ export function classifyFailures(failures, classifyOne) {
     keys.forEach((o, j) => {
       if (refines(o, keys[i]) && find(j) !== find(i)) cands.add(find(j));
     });
-    if (cands.size === 1) union(i, [...cands][0]);
-    else if (cands.size > 1) ambiguous.add(i);
+    if (cands.size === 1) {
+      const target = [...cands][0];
+      const mine = keys.filter((_, j) => find(j) === find(i));
+      const theirs = keys.filter((_, j) => find(j) === target);
+      if (mine.every((a) => theirs.every((b) => compatible(a, b)))) union(i, target);
+      else ambiguous.add(i);
+    } else if (cands.size > 1) ambiguous.add(i);
   }
   const groups = new Map();
   list.forEach((t, i) => {
@@ -1019,6 +1034,19 @@ export function classifyFailures(failures, classifyOne) {
   return out;
 }
 
+/**
+ * The failures of one run, one per exact identity (JUnit first). Aliases that
+ * differ in file, suite or binary are kept so classifyFailures sees them all.
+ */
+export function collectFailures(junit, logged) {
+  const byExact = new Map();
+  for (const t of [...junit, ...logged].map(canonicalTest)) {
+    const k = identityKeys(t).exact;
+    if (!byExact.has(k)) byExact.set(k, t);
+  }
+  return [...byExact.values()];
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -1026,10 +1054,11 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     log(`run ${id}: conclusion ${run.conclusion}, nothing to do`);
     return [];
   }
-  const failures = new Map();
   const logText = runLogs(repo, id);
-  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(logText)].map(canonicalTest)) if (!failures.has(t.name)) failures.set(t.name, t);
-  if (failures.size === 0) {
+  // One per exact identity, not per name: file-distinct failures and richer
+  // log aliases must all reach classifyFailures (#2680).
+  const all = collectFailures(junitFromArtifacts(repo, id), parseLog(logText));
+  if (all.length === 0) {
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
   }
@@ -1042,7 +1071,6 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
     : undefined;
   if (!dryRun) ensureLabel(repo);
-  const all = [...failures.values()];
   const classifyOne = (t) => {
     const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
     const c = classify(t, changed, ctx);

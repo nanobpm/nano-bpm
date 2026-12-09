@@ -11,6 +11,7 @@ import {
   changeSource,
   classify,
   classifyFailures,
+  collectFailures,
   canonicalTest,
   relativeTestFile,
   drainRuns,
@@ -1101,4 +1102,36 @@ test("an absolute path outside any checkout is ambiguous: a real failure, never 
   assert.equal(c.intermittent, false);
   assert.match(c.reason, /ambiguous/);
   assert.equal(classify({ name: "/srv/x.test.mjs > case", framework: "node", file: null }, ["unrelated.md"]).intermittent, false);
+});
+
+// #2680 review round 4: alias merges are checked group-wide, and run collection keeps file-distinct aliases.
+test("a partial alias never bridges conflicting suite ancestries", () => {
+  const a = { name: "A > leaf", framework: "junit", file: null };
+  const b = { name: "B > leaf", framework: "junit", file: "x/file.test.mjs" };
+  const l = { name: "leaf", framework: "node", file: "x/file.test.mjs" };
+  const out = classifyFailures([a, b, l], (t) => (t.name === b.name && t.file === b.file ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  const ofA = out.find((o) => o.t.name === "A > leaf");
+  assert.ok(ofA, "A keeps its own identity");
+  assert.notEqual(ofA.c.reason, "tied", "B's change-related failure never suppresses A");
+});
+
+test("a partial alias never bridges conflicting files", () => {
+  const a = { name: "S > leaf", framework: "junit", file: "x/one.test.mjs" };
+  const b = { name: "leaf", framework: "junit", file: null };
+  const c = { name: "S > leaf", framework: "node", file: "x/two.test.mjs" };
+  const out = classifyFailures([a, b, c], (t) => (t.name === c.name && t.file === c.file ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  const ofA = out.find((o) => o.t.file === "x/one.test.mjs");
+  assert.ok(ofA);
+  assert.notEqual(ofA.c.reason, "tied", "the other file's failure never suppresses this one");
+});
+
+test("run collection keeps file-distinct failures and richer log aliases", () => {
+  const junit = [{ name: "leaf", framework: "junit", file: null }];
+  const logged = [
+    { name: "leaf", framework: "node", file: "a/one.test.mjs" },
+    { name: "leaf", framework: "node", file: "b/two.test.mjs" },
+  ];
+  const got = collectFailures(junit, logged);
+  assert.equal(got.length, 3, "no alias is dropped by name");
+  assert.equal(collectFailures(junit, [...logged, ...logged]).length, 3, "exact duplicates collapse");
 });
