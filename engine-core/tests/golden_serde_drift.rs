@@ -1189,7 +1189,7 @@ fn build_event_witnesses() -> Vec<Event> {
         variables: vars.clone(),
         scope_id: Some("sub".to_string()),
     };
-    vec![
+    let mut out = vec![
         // The #1555 event sub-process held payload (a correlated payload
         // parked until the container's start event activates).
         Event::EventSubProcessPayloadHeld {
@@ -1717,7 +1717,117 @@ fn build_event_witnesses() -> Vec<Event> {
             through: 29,
             tombstone: true,
         },
-    ]
+    ];
+    out.extend(identity_witnesses());
+    out
+}
+
+/// #2701 identity-record witnesses: every `IdentityRecord` variant (all fields
+/// non-default, every `ResourceMatcher` variant) wrapped in
+/// `Event::IdentityChanged`, plus a `Synced` carrying the populated
+/// `IdentityState` folded from them — the same type the engine snapshot's
+/// `identity` field persists. The shape-token golden skips payloads it reads
+/// as variable maps, so these byte-pinned witnesses are what make a rename of
+/// an identity variant or field fail the drift guard.
+fn identity_witnesses() -> Vec<Event> {
+    use nanobpmn_engine_core::identity::{
+        Authorization, AuthorizationResourceType, EntityType, IdentityRecord, IdentityState,
+        MappingRule, Membership, MembershipTarget, NamedEntity, OwnerType, PermissionType,
+        ResourceMatcher, User,
+    };
+    let user = User {
+        key: 40,
+        username: "demo".to_string(),
+        name: "Demo".to_string(),
+        email: "demo@example.com".to_string(),
+        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+            .to_string(),
+    };
+    let named = |key, id: &str| NamedEntity {
+        key,
+        id: id.to_string(),
+        name: format!("{id} name"),
+        description: format!("{id} description"),
+    };
+    let rule = MappingRule {
+        key: 44,
+        mapping_rule_id: "rule".to_string(),
+        name: "Rule".to_string(),
+        claim_name: "sub".to_string(),
+        claim_value: "demo".to_string(),
+    };
+    let auth = |key, resource| Authorization {
+        key,
+        owner_type: OwnerType::Role,
+        owner_id: "worker".to_string(),
+        resource_type: AuthorizationResourceType::UserTask,
+        resource,
+        permissions: [PermissionType::Read, PermissionType::Claim]
+            .into_iter()
+            .collect(),
+    };
+    let member = Membership {
+        target: MembershipTarget::Group,
+        target_id: "team".to_string(),
+        entity_type: EntityType::User,
+        entity_id: "demo".to_string(),
+    };
+    let records = vec![
+        IdentityRecord::UserCreated(user.clone()),
+        IdentityRecord::UserUpdated(user.clone()),
+        IdentityRecord::UserDeleted(user.clone()),
+        IdentityRecord::GroupCreated(named(41, "team")),
+        IdentityRecord::GroupUpdated(named(41, "team")),
+        IdentityRecord::GroupDeleted(named(41, "team")),
+        IdentityRecord::RoleCreated(named(42, "worker")),
+        IdentityRecord::RoleUpdated(named(42, "worker")),
+        IdentityRecord::RoleDeleted(named(42, "worker")),
+        IdentityRecord::TenantCreated(named(43, "acme")),
+        IdentityRecord::TenantUpdated(named(43, "acme")),
+        IdentityRecord::TenantDeleted(named(43, "acme")),
+        IdentityRecord::MappingRuleCreated(rule.clone()),
+        IdentityRecord::MappingRuleUpdated(rule.clone()),
+        IdentityRecord::MappingRuleDeleted(rule.clone()),
+        IdentityRecord::AuthorizationCreated(auth(45, ResourceMatcher::Any)),
+        IdentityRecord::AuthorizationUpdated(auth(45, ResourceMatcher::Id("task".to_string()))),
+        IdentityRecord::AuthorizationDeleted(auth(
+            45,
+            ResourceMatcher::Property("assignee".to_string()),
+        )),
+        IdentityRecord::MemberAdded(member.clone()),
+        IdentityRecord::MemberRemoved(member.clone()),
+        IdentityRecord::Initialized,
+    ];
+    // A populated state: one live entity of every kind (the `*Created`
+    // records), every membership, and `initialized`.
+    let mut state = IdentityState::default();
+    for r in [
+        IdentityRecord::UserCreated(user),
+        IdentityRecord::GroupCreated(named(41, "team")),
+        IdentityRecord::RoleCreated(named(42, "worker")),
+        IdentityRecord::TenantCreated(named(43, "acme")),
+        IdentityRecord::MappingRuleCreated(rule),
+        IdentityRecord::AuthorizationCreated(auth(
+            45,
+            ResourceMatcher::Property("assignee".to_string()),
+        )),
+        IdentityRecord::MemberAdded(member),
+        IdentityRecord::Initialized,
+    ] {
+        state.apply(&r);
+    }
+    assert!(
+        !state.is_unused(),
+        "the Synced witness must carry a populated state"
+    );
+    let mut out: Vec<Event> = records
+        .into_iter()
+        .map(|record| Event::IdentityChanged { record })
+        .collect();
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Synced(Box::new(state)),
+    });
+    out
 }
 
 /// Pins the #1374 modify / migrate frame shapes (see [`build_event_witnesses`])

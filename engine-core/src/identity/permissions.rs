@@ -328,25 +328,46 @@ impl AuthorizationResourceType {
     }
 }
 
-/// One default role: id, display name, and its grants on `*`.
-pub(super) type DefaultRole = (
-    &'static str,
-    &'static str,
-    Vec<(AuthorizationResourceType, Vec<PermissionType>)>,
+/// One default-role grant: resource type, resource matcher, permissions.
+pub(super) type DefaultGrant = (
+    AuthorizationResourceType,
+    super::ResourceMatcher,
+    Vec<PermissionType>,
 );
 
-/// Camunda's default roles (`PlatformDefaultEntities`), in a fixed order.
+/// One default role: id, display name, and its grants.
+pub(super) type DefaultRole = (&'static str, &'static str, Vec<DefaultGrant>);
+
+/// A grant on every resource of the type (`*`).
+fn any(r: AuthorizationResourceType, perms: Vec<PermissionType>) -> DefaultGrant {
+    (r, super::ResourceMatcher::Any, perms)
+}
+
+/// Camunda's default roles, mirroring upstream `PlatformDefaultEntities`
+/// (camunda/camunda@2dd529bc, the implementation the 8.9 engine seeds), in a
+/// fixed order. Upstream's `SECRET`/`PROBE` grants for `connectors` are omitted:
+/// nano has no such resource types.
 pub(super) fn default_roles() -> Vec<DefaultRole> {
     use AuthorizationResourceType as R;
     use PermissionType as P;
     let admin = AuthorizationResourceType::ALL
         .into_iter()
-        .map(|r| (r, r.supported().to_vec()))
+        .map(|r| any(r, r.supported().to_vec()))
         .collect();
     let readonly = AuthorizationResourceType::ALL
         .into_iter()
-        .map(|r| (r, r.read_permissions()))
-        .filter(|(_, p)| !p.is_empty())
+        .map(|r| any(r, r.read_permissions()))
+        .filter(|(_, _, p)| !p.is_empty())
+        .collect();
+    let task_worker = ["assignee", "candidateUsers", "candidateGroups"]
+        .into_iter()
+        .map(|prop| {
+            (
+                R::UserTask,
+                super::ResourceMatcher::Property(prop.to_string()),
+                vec![P::Read, P::Claim, P::Complete],
+            )
+        })
         .collect();
     vec![
         (super::ADMIN_ROLE_ID, "Admin", admin),
@@ -355,56 +376,48 @@ pub(super) fn default_roles() -> Vec<DefaultRole> {
             super::CONNECTORS_ROLE_ID,
             "Connectors",
             vec![
-                (
+                any(
                     R::ProcessDefinition,
-                    vec![P::ReadProcessDefinition, P::UpdateProcessInstance],
+                    vec![
+                        P::ReadProcessInstance,
+                        P::ReadProcessDefinition,
+                        P::CreateProcessInstance,
+                        P::UpdateProcessInstance,
+                    ],
                 ),
-                (R::Message, vec![P::Create]),
-                (R::Document, vec![P::Create, P::Read]),
+                any(R::Message, vec![P::Create]),
+                any(R::Document, vec![P::Create, P::Read, P::Delete]),
+                any(R::ClusterVariable, vec![P::Read]),
+                any(R::Expression, vec![P::Evaluate]),
+                any(R::Resource, vec![P::Read]),
             ],
         ),
         (
             super::APP_INTEGRATIONS_ROLE_ID,
             "App Integrations",
             vec![
-                (
+                any(
                     R::ProcessDefinition,
                     vec![
-                        P::CreateProcessInstance,
                         P::ReadProcessDefinition,
+                        P::CreateProcessInstance,
                         P::ReadProcessInstance,
+                        P::UpdateProcessInstance,
                         P::ReadUserTask,
                         P::UpdateUserTask,
                     ],
                 ),
-                (R::Message, vec![P::Create]),
-                (R::Document, vec![P::Create, P::Read, P::Delete]),
+                any(R::Document, vec![P::Create]),
             ],
         ),
         (
             super::RPA_ROLE_ID,
             "RPA",
             vec![
-                (R::Resource, vec![P::Read]),
-                (R::ProcessDefinition, vec![P::UpdateProcessInstance]),
+                any(R::Resource, vec![P::Read]),
+                any(R::ProcessDefinition, vec![P::UpdateProcessInstance]),
             ],
         ),
-        (
-            super::TASK_WORKER_ROLE_ID,
-            "Task Worker",
-            vec![
-                (
-                    R::ProcessDefinition,
-                    vec![
-                        P::ReadProcessDefinition,
-                        P::ReadUserTask,
-                        P::UpdateUserTask,
-                        P::ClaimUserTask,
-                        P::CompleteUserTask,
-                    ],
-                ),
-                (R::UserTask, vec![P::Read, P::Update, P::Claim, P::Complete]),
-            ],
-        ),
+        (super::TASK_WORKER_ROLE_ID, "Task Worker", task_worker),
     ]
 }

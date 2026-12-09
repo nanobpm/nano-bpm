@@ -807,12 +807,12 @@ pub fn default_role_commands() -> Vec<IdentityCommand> {
             name: name.to_string(),
             description: String::new(),
         });
-        for (resource_type, perms) in grants {
+        for (resource_type, resource, perms) in grants {
             out.push(IdentityCommand::CreateAuthorization(AuthorizationSpec {
                 owner_type: OwnerType::Role,
                 owner_id: role_id.to_string(),
                 resource_type,
-                resource: ResourceMatcher::Any,
+                resource,
                 permissions: perms.into_iter().collect(),
             }));
         }
