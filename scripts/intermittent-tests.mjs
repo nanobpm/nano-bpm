@@ -920,29 +920,49 @@ export function updateCommands(repo, plan) {
 }
 
 /**
- * Identity keys of a parsed failure (#2680). `exact` names the test fully, so
- * two failures sharing it are the same test: a Rust `binary test`, or a node
- * test's `file :: leaf`. `loose` (Rust test path, or leaf name) only bridges
- * an alias that lacks the binary or file to the ONE fully named test it can
- * be; `bare` marks such an alias.
+ * Identity of a parsed failure (#2680). `exact` names the test fully, so two
+ * failures sharing it are the same test: a Rust `binary test` (or a plain
+ * cargo-test path, its own invocation), or a node test's `file :: suite > leaf`
+ * with its whole suite ancestry. `leaf`, `file` and `segs` let a LESS
+ * qualified alias (no file, or fewer suites) bridge to the ONE more qualified
+ * test it can be. Rust names never bridge: a nextest failure carries its
+ * binary, and a cargo-test failure outside nextest's blocks is a separate
+ * invocation (another job), never an alias of a nextest one.
  */
 export function identityKeys(t) {
   const c = canonicalTest(t);
   if (c.framework === "nextest" || c.framework === "cargo") {
-    const loose = `rust:${c.test}`;
-    return c.binary ? { exact: `rust:${c.binary} ${c.test}`, loose, bare: false } : { exact: `${loose}#bare`, loose, bare: true };
+    const exact = c.binary ? `rust:${c.binary} ${c.test}` : `cargo:${c.test}`;
+    return { exact, rust: true, leaf: null, file: null, segs: [] };
   }
-  const leaf = String(c.name).split(" > ").pop();
-  const loose = `leaf:${leaf}`;
-  return c.file ? { exact: `leaf:${c.file}::${leaf}`, loose, bare: false } : { exact: `${loose}#bare`, loose, bare: true };
+  const segs = String(c.name)
+    .split(" > ")
+    .filter((s) => s !== c.file && !/[\\/].*\.[cm]?[jt]sx?$/.test(s));
+  const leaf = segs[segs.length - 1] ?? String(c.name);
+  return { exact: `node:${c.file ?? ""}::${segs.join(" > ")}`, rust: false, leaf, file: c.file ?? null, segs };
+}
+
+const isSuffix = (short, long) => short.length <= long.length && short.every((s, i) => s === long[long.length - short.length + i]);
+const qualification = (k) => (k.file ? 1 : 0) + k.segs.length;
+
+/**
+ * Whether node identity `o` can name the test `k` names, and says more about
+ * it: the same leaf, no conflicting file, nested suites agreeing on the
+ * shorter ancestry, and `o` adds suites or a file `k` lacks.
+ */
+function refines(o, k) {
+  if (o.rust || k.rust || o.exact === k.exact || o.leaf !== k.leaf) return false;
+  if (o.file && k.file && o.file !== k.file) return false;
+  if (!isSuffix(k.segs, o.segs) && !isSuffix(o.segs, k.segs)) return false;
+  return o.segs.length > k.segs.length || (!!o.file && !k.file);
 }
 
 /**
  * Merge the failures of one run into one identity per test (#2680) and
  * classify each identity once. `classifyOne(t)` returns { intermittent,
- * reason }. Failures sharing an exact key are one test; an alias without a
- * binary/file joins the one fully named test sharing its loose key, and when
- * several could be it, it is ambiguous and never a suspect (fail closed).
+ * reason }. Failures sharing an exact key are one test; a less qualified
+ * alias joins the one more qualified test it can be, and when several could
+ * be it, it is ambiguous and never a suspect (fail closed).
  * A group is a suspect only when EVERY alias is: one alias tied to the change
  * makes the whole test the change's own failure.
  * Returns [{ t, c }], one per identity; `t` is the first alias (JUnit first).
@@ -961,15 +981,16 @@ export function classifyFailures(failures, classifyOne) {
     else byExact.set(k.exact, i);
   });
   const ambiguous = new Set();
-  keys.forEach((k, i) => {
-    if (!k.bare) return;
+  // Most qualified first, so a candidate's own aliases are already merged.
+  const order = keys.map((_, i) => i).sort((x, y) => qualification(keys[y]) - qualification(keys[x]));
+  for (const i of order) {
     const cands = new Set();
     keys.forEach((o, j) => {
-      if (!o.bare && o.loose === k.loose) cands.add(o.exact);
+      if (refines(o, keys[i]) && find(j) !== find(i)) cands.add(find(j));
     });
-    if (cands.size === 1) union(i, byExact.get([...cands][0]));
-    else if (cands.size > 1) ambiguous.add(find(i));
-  });
+    if (cands.size === 1) union(i, [...cands][0]);
+    else if (cands.size > 1) ambiguous.add(i);
+  }
   const groups = new Map();
   list.forEach((t, i) => {
     const r = find(i);
@@ -981,7 +1002,7 @@ export function classifyFailures(failures, classifyOne) {
   for (const [r, members] of groups) {
     const t = members[0];
     if (ambiguousRoots.has(r)) {
-      out.push({ t, c: { intermittent: false, reason: "ambiguous identity: an alias without a binary or file matches several tests" } });
+      out.push({ t, c: { intermittent: false, reason: "ambiguous identity: a less qualified alias matches several tests" } });
       continue;
     }
     let c = null;

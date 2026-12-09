@@ -1032,12 +1032,29 @@ test("one alias tied to the change keeps the whole test a real failure", () => {
   assert.deepEqual(out[0].c, { intermittent: false, reason: "tied" });
 });
 
-test("nextest JUnit and a cargo log line for the same test path are one identity", () => {
-  const n = { name: "crate::it mod_a::t", framework: "nextest", binary: "crate::it", test: "mod_a::t", file: null };
-  const c = { name: "mod_a::t", framework: "cargo", binary: null, test: "mod_a::t", file: null };
-  const out = classifyFailures([n, c], (t) => (t.framework === "cargo" ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
-  assert.equal(out.length, 1);
-  assert.equal(out[0].c.intermittent, false);
+test("a cargo-test failure never merges with a same-named nextest failure of another job", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin round_trip",
+    "nextest\tTest\tthread 'round_trip' panicked at crate-a/src/changed.rs:1:1",
+    "cargo\tTest\ttest round_trip ... FAILED",
+    "cargo\tTest\tthread 'round_trip' panicked at crate-b/src/b.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  const out = classifyFailures(found, (t) => classify(t, ["crate-a/src/changed.rs"], { excerpt: failureExcerpt(log, t, found) }));
+  assert.equal(out.length, 2, "two invocations, two identities");
+  assert.equal(out.find((o) => o.t.framework === "cargo").c.intermittent, true, "the unrelated cargo recurrence is kept");
+});
+
+test("two suites with the same leaf in one file stay separate identities", () => {
+  const xml = `<testsuites><testsuite name="A"><testcase name="leaf" file="x/a.test.mjs"><failure/></testcase></testsuite><testsuite name="B"><testcase name="leaf" file="x/a.test.mjs"><failure/></testcase></testsuite></testsuites>`;
+  const junit = parseJunit(xml);
+  assert.equal(junit.length, 2);
+  const out = classifyFailures(junit, () => ({ intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2, "each failure gets its own issue");
+  const bare = classifyFailures([...junit, { name: "leaf", framework: "node", file: "x/a.test.mjs" }], () => ({ intermittent: true, reason: "x" }));
+  assert.match(bare.find((o) => o.t.framework === "node").c.reason, /ambiguous/, "a leaf-only alias of either fails closed");
+  const one = classifyFailures([junit[0], { name: "leaf", framework: "node", file: "x/a.test.mjs" }], () => ({ intermittent: true, reason: "x" }));
+  assert.equal(one.length, 1, "a leaf-only alias of the one suite-qualified test merges");
 });
 
 test("two tests sharing a leaf name in different files stay separate identities", () => {
@@ -1057,18 +1074,12 @@ test("two Rust tests sharing a path in different binaries stay separate identiti
   assert.equal(out.find((o) => o.t.binary === "crate_b::it").c.intermittent, true, "the other crate's intermittent is kept");
 });
 
-test("an alias without a binary or file that matches several tests is ambiguous and fails closed", () => {
-  const a = { name: "crate_a::it t", framework: "nextest", binary: "crate_a::it", test: "t", file: null };
-  const b = { name: "crate_b::it t", framework: "nextest", binary: "crate_b::it", test: "t", file: null };
-  const c = { name: "t", framework: "cargo", binary: null, test: "t", file: null };
-  const out = classifyFailures([a, b, c], () => ({ intermittent: true, reason: "x" }));
-  assert.equal(out.length, 3);
-  const bare = out.find((o) => o.t.framework === "cargo");
-  assert.equal(bare.c.intermittent, false);
-  assert.match(bare.c.reason, /ambiguous/);
+test("an alias without a file that matches several tests is ambiguous and fails closed", () => {
   const n = { name: "leaf", framework: "junit", file: null };
   const out2 = classifyFailures([{ name: "leaf", framework: "node", file: "a.test.mjs" }, { name: "leaf", framework: "node", file: "b.test.mjs" }, n], () => ({ intermittent: true, reason: "x" }));
-  assert.equal(out2.find((o) => !o.t.file).c.intermittent, false);
+  const bare = out2.find((o) => !o.t.file);
+  assert.equal(bare.c.intermittent, false);
+  assert.match(bare.c.reason, /ambiguous/);
 });
 
 test("absolute-path test names map to the repo-relative identity on every runner layout", () => {
