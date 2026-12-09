@@ -96,6 +96,9 @@ permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
 [security.metrics]
 exempt = false                             # true: /metrics needs no credentials
 
+[security.caller-claims]                   # #2700: recorded with each command
+token-claims = ["department"]              # OIDC claims persisted (default: none)
+
 [cluster.secret]
 file = "/etc/nanobpm/cluster-secret.toml"  # current + next, for rotation
 
@@ -113,6 +116,20 @@ ca = "/etc/nanobpm/ca.pem"
 ```
 
 `security/config.rs` only checks that the file is well formed. If a section is present but its feature is not implemented yet, startup fails with `not yet supported: <key>`. That error comes from the module's own `from_config`, not from the schema.
+
+## The command caller (#2700)
+
+The gate's admitted principal is recorded with every engine command it
+issues, as Camunda's claims map (`CallerClaims`): a lead `CallerAttributed`
+record ahead of the command's records, in the journal, the Raft log and every
+export. `nano_server_raft::caller::claims_of` is the one conversion. The REST
+middleware `security_gate::scope_rest_caller` (inside the gate) and the Falcon
+reader establish the caller for the request, the generated REST handlers
+receive it as their `claims` (`RestCaller`), and the command funnels (the Raft
+propose, the peer forward, the engine mailbox) read it from that scope. A
+forwarded command carries its original caller on the peer frame; only the
+cluster channel honours it. See `docs/camunda-compatibility.md` for the
+differences from Camunda.
 
 ## The `from_config` seam
 
