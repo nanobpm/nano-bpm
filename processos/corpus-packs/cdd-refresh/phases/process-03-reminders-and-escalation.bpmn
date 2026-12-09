@@ -452,10 +452,10 @@
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="Flow_InnerStartToReceive_di" bpmnElement="Flow_InnerStartToReceive">
         <di:waypoint x="498" y="360" />
-        <di:waypoint x="580" y="360" />
+        <di:waypoint x="612" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="Flow_ReceiveToInnerEnd_di" bpmnElement="Flow_ReceiveToInnerEnd">
-        <di:waypoint x="680" y="360" />
+        <di:waypoint x="648" y="360" />
         <di:waypoint x="762" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNShape id="Task_Send7DayReminder_di" bpmnElement="Task_Send7DayReminder">
