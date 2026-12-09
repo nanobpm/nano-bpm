@@ -255,7 +255,7 @@ jobs:
 
           # Each output is one compact JSON result: {status, message?, alerts}.
           result() {
-            jq -cn --arg status "$1" --arg message "$2" --argjson alerts "${3:-[]}" \
+            jq -cn --arg status "$1" --arg message "$2" --argjson alerts "${3-[]}" \
               '{status: $status, alerts: $alerts} + (if $message == "" then {} else {message: $message} end)'
           }
           # A failure is a GitHub outage (fails open: reported as not checked)
@@ -280,6 +280,17 @@ jobs:
           }
           config_error() {
             jq -cn --arg message "$1" '{status: "error", message: $message, alerts: []}'
+          }
+          # Projects a listing ($2) through the jq filter $3 into an ok result.
+          # A failed or empty projection (an unexpected response shape) is not
+          # a clean check: it fails closed as a configuration error.
+          project() {
+            local alerts
+            if alerts=$(jq -c "$3" <<<"$2" 2>&1) && [ -n "$alerts" ] && jq -e 'type == "array"' <<<"$alerts" >/dev/null 2>&1; then
+              result ok "" "$alerts"
+            else
+              config_error "could not read the $1 response (${alerts:-no output}); the alerts were not checked."
+            fi
           }
 
           # Prints the slurped pages on success, or the API's error message.
@@ -314,7 +325,7 @@ jobs:
               if [ -n "$token_problem" ]; then
                 dependabot=$(config_error "$token_problem")
               elif body=$(list "repos/${GITHUB_REPOSITORY}/dependabot/alerts?state=open&per_page=100"); then
-                alerts=$(jq -c 'add // [] | map({
+                dependabot=$(project "Dependabot alerts" "$body" 'add // [] | map({
                     number,
                     severity: .security_advisory.severity,
                     package: .dependency.package.name,
@@ -322,8 +333,7 @@ jobs:
                     manifest: .dependency.manifest_path,
                     scope: .dependency.scope,
                     ghsa: .security_advisory.ghsa_id,
-                    url: .html_url})' <<<"$body")
-                dependabot=$(result ok "" "$alerts")
+                    url: .html_url})')
               else
                 dependabot=$(api_error "listing Dependabot alerts failed: ${body}")
               fi
@@ -341,11 +351,10 @@ jobs:
               # hide_secret keeps the leaked value out of the response, and so
               # out of the job outputs and logs.
               elif body=$(list "repos/${GITHUB_REPOSITORY}/secret-scanning/alerts?state=open&per_page=100&hide_secret=true"); then
-                alerts=$(jq -c 'add // [] | map({
+                secret_scanning=$(project "secret scanning alerts" "$body" 'add // [] | map({
                     number,
                     secretType: .secret_type_display_name,
-                    url: .html_url})' <<<"$body")
-                secret_scanning=$(result ok "" "$alerts")
+                    url: .html_url})')
               else
                 secret_scanning=$(api_error "listing secret scanning alerts failed: ${body}")
               fi

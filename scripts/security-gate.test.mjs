@@ -564,6 +564,31 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /new analysis of/);
   });
 
+  it("fails closed when an ancestor's first analysis in a new category lands during the recheck", async () => {
+    // The wait saw only JavaScript; Rust analysed PREV after the alerts were listed.
+    const { api } = fakeApi([done, [analysis(PREV, "rust", 35), ...done]]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /started analysing .*rust/);
+  });
+
+  it("fails closed when a new required category appears on a recheck page read before an outage", async () => {
+    let poll = 0;
+    const page1 = [analysis(PREV, "rust", 45), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 44 - i * 0.1))];
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: [[]] };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: done };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /started analysing .*rust/);
+  });
+
   for (const status of [401, 403, 404, 422]) {
     it(`fails closed when the freshness recheck returns ${status}`, async () => {
       const { api } = fakeApi([done, { ok: false, status, message: "forbidden" }]);
@@ -732,4 +757,41 @@ it("a gh call timeout message is classified as an outage", async () => {
   const { isOutage, GH_CALL_TIMEOUT_MS } = await import("./security-gate.mjs");
   assert.ok(GH_CALL_TIMEOUT_MS > 0);
   assert.ok(isOutage({ ok: false, status: null, message: `gh api timed out after ${GH_CALL_TIMEOUT_MS} ms` }));
+});
+
+describe("alert projection in security-gate.yml fails closed", () => {
+  const yml = readFileSync(path.join(__dirname, "..", ".github", "workflows", "security-gate.yml"), "utf8");
+  const start = yml.indexOf("          result() {");
+  const end = yml.indexOf("          # Prints the slurped pages");
+  const fns = yml.slice(start, end).replace(/^ {10}/gm, "");
+  // The exact filters the workflow uses, so this exercises the real projections.
+  const filterOf = (label) => {
+    const m = new RegExp(`project "${label}" "\\$body" '([^']*)'`).exec(yml);
+    assert.ok(m, `projection for ${label} missing`);
+    return m[1];
+  };
+  const run = (label, body) => {
+    const r = spawnSync("bash", ["-c", `${fns}\nproject "$1" "$2" "$3"`, "x", label, body, filterOf(label)], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  for (const label of ["Dependabot alerts", "secret scanning alerts"]) {
+    it(`projects a valid ${label} listing as ok`, () => {
+      const r = run(label, JSON.stringify([[{ number: 1, html_url: "u" }]]));
+      assert.equal(r.status, "ok");
+      assert.equal(r.alerts.length, 1);
+    });
+    for (const [name, body] of [["unparseable", "not json"], ["wrong shape", JSON.stringify({ message: "x" })], ["empty", ""]]) {
+      it(`fails closed on a ${name} ${label} listing`, () => {
+        const r = run(label, body);
+        assert.equal(r.status, "error");
+        assert.notEqual(r.infra, true);
+        assert.deepEqual(r.alerts, []);
+      });
+    }
+  }
+  it("does not turn an explicitly empty alert list into a clean result", () => {
+    const r = spawnSync("bash", ["-c", `${fns}\nresult ok "" ""`], { encoding: "utf8" });
+    assert.ok(!/"status":"ok"/.test(r.stdout), r.stdout);
+  });
 });

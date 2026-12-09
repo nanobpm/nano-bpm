@@ -4,7 +4,7 @@
 // Run: npm ci --prefix scripts && node --test scripts/security-gate-wiring.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allViolations, violations } from './security-gate-wiring.mjs';
+import { allViolations, tagTriggered, violations } from './security-gate-wiring.mjs';
 import { jobsOf, publishes, readWorkflow, workflowFiles } from './lib-publish-jobs.mjs';
 
 const gate = (extra = '') => [
@@ -85,6 +85,12 @@ test('a status-function `if:` must require the gate result explicitly', () => {
     "${{ always() && !(needs.security-gate.result == 'success') }}",
     "${{ always() && needs.security-gate.result != 'success' }}",
     "${{ (always() && needs.security-gate.result == 'success') || failure() }}",
+    // Quoted parentheses must not unbalance the unwrapping.
+    "${{ (needs.security-gate.result == 'success' && contains(github.event.head_commit.message, '(')) || always() }}",
+    "${{ (needs.security-gate.result == 'success' && contains(github.event.head_commit.message, ')')) || always() }}",
+    // A mixed template/literal condition is truthy literal text.
+    "${{ always() }} && needs.security-gate.result == 'success'",
+    "always() && ${{ needs.security-gate.result == 'success' }}",
   ]) {
     assert.equal(violations('x.yml', wf(gate(), build(), publish('[build, security-gate]', cond))).length, 1, cond);
   }
@@ -124,4 +130,17 @@ test('the guard is not vacuous: the known release workflows are seen as publishi
   ]) {
     assert.ok(publishing.includes(`${f}:publish`), f);
   }
+});
+
+test('every tag-capable push trigger is treated as tag-triggered', () => {
+  for (const on of ['push', ['push'], ['pull_request', 'push'], { push: null }, { push: { tags: ['v*'] } },
+    { push: { 'tags-ignore': ['x*'] } }, { push: { paths: ['src/**'] } }, { push: { branches: ['main'], tags: ['v*'] } }]) {
+    assert.equal(tagTriggered({ on }), true, JSON.stringify(on));
+  }
+  for (const on of ['pull_request', ['workflow_dispatch'], { push: { branches: ['main'] } }, { push: { 'branches-ignore': ['x'] } }, { workflow_dispatch: null }]) {
+    assert.equal(tagTriggered({ on }), false, JSON.stringify(on));
+  }
+  // The gate call in such a workflow must check main at the tagged sha.
+  const noRef = wf(gate().filter((l) => !/^ {6}(ref|sha):/.test(l)), publish('security-gate')).replace("on:\n  push:\n    tags: ['v*']", 'on: [push]');
+  assert.equal(violations('x.yml', noRef).filter((v) => /tag-triggered/.test(v)).length, 2);
 });

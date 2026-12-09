@@ -21,9 +21,22 @@ const STATUS_FN = /\b(cancelled|always|failure|success)\s*\(/i; // Actions funct
 
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
-function tagTriggered(doc) {
+/**
+ * Whether a tag push can trigger the workflow. Fails closed: every `push`
+ * spelling runs on tags (`on: push`, `on: [push]`, a bare `push:`, `tags` or
+ * `tags-ignore` filters, a paths-only filter) unless it filters on branches
+ * only, which GitHub documents as not running for tags.
+ */
+export function tagTriggered(doc) {
   const on = doc.on ?? doc[true]; // YAML 1.1 parsers may read `on` as true
-  return Boolean(on && typeof on === 'object' && on.push && asList(on.push.tags).length);
+  if (on == null) return false;
+  if (typeof on === 'string' || Array.isArray(on)) return asList(on).includes('push');
+  if (typeof on !== 'object' || !('push' in on)) return false;
+  const push = on.push;
+  if (push == null || typeof push !== 'object') return true;
+  const has = (k) => k in push;
+  if (has('tags') || has('tags-ignore')) return true;
+  return !(has('branches') || has('branches-ignore'));
 }
 
 /** Every job id `id` needs, directly or transitively. */
@@ -36,13 +49,19 @@ export function ancestors(jobs, id, seen = new Set()) {
   return seen;
 }
 
-/** Strip `${{ }}` and any parentheses that enclose the whole expression. */
+/**
+ * Strip `${{ }}` and any parentheses that enclose the whole expression.
+ * Parentheses inside quoted strings are ignored, as in `splitTop`.
+ */
 function unwrap(expr) {
   let e = expr.trim().replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').trim();
   for (;;) {
     if (!e.startsWith('(') || !e.endsWith(')')) return e;
     let depth = 0;
+    let quote = false;
     for (let i = 0; i < e.length; i += 1) {
+      if (e[i] === "'") quote = !quote;
+      if (quote) continue;
       if (e[i] === '(') depth += 1;
       else if (e[i] === ')') depth -= 1;
       if (depth === 0 && i < e.length - 1) return e;
@@ -81,6 +100,10 @@ function splitTop(expr, op) {
  */
 export function requiresSuccess(cond, gate) {
   const e = unwrap(cond);
+  // Interpolation delimiters left after unwrapping mean a mixed
+  // template/literal condition (`${{ always() }} && ...`), whose literal text
+  // makes the whole condition truthy: reject it.
+  if (/\$\{\{|\}\}/.test(e)) return false;
   if (splitTop(e, '||').length > 1) return false;
   const want = new RegExp(`^needs\\.${gate}\\.result\\s*==\\s*'success'$|^'success'\\s*==\\s*needs\\.${gate}\\.result$`);
   return splitTop(e, '&&').some((c) => want.test(unwrap(c)));

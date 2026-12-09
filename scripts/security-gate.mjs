@@ -622,10 +622,19 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // An analysis of the commit that completed between the wait and the recheck
   // may have changed the alerts after they were listed: fail closed. Applied to
   // complete and partial (pre-error) recheck pages alike.
+  // Likewise, an ancestor's first analysis in a new category (say Rust) that
+  // completed during collection makes that category required: if the commit
+  // has not been analysed by it, its alerts were never checked, so fail closed
+  // rather than pass without the warning the wait would have given.
   const staleAlerts = (data) => {
     const changed = analysesChanged(collected, data ?? [], sha);
-    return changed.length
-      ? fail(`code scanning finished a new analysis of ${sha.slice(0, 12)} (${changed.join(", ")}) while its alerts were being read, so they may be stale. Re-run this release.`)
+    if (changed.length) {
+      return fail(`code scanning finished a new analysis of ${sha.slice(0, 12)} (${changed.join(", ")}) while its alerts were being read, so they may be stale. Re-run this release.`);
+    }
+    const known = new Set([...coverage.expected, ...coverage.missing]);
+    const added = analysisCoverage(data ?? [], sha, ancestorShas).missing.filter((k) => !known.has(k));
+    return added.length
+      ? fail(`code scanning started analysing ${added.join(", ")} while the alerts of ${sha.slice(0, 12)} were being read, and ${sha.slice(0, 12)} has not been analysed by it. Re-run this release.`)
       : null;
   };
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
