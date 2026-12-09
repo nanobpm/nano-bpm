@@ -35,34 +35,86 @@
 /// kernel terminates on any input, including a cyclic `parent`.
 pub(crate) fn trigger_order(parent: &[usize], is_scope: &[bool]) -> Vec<(usize, usize)> {
     let n = parent.len();
+    let buckets = n.saturating_add(1);
+    // Dense child buckets (CSR), built once so the walk is linear: `start[s]..
+    // start[s + 1]` indexes `children`, which lists scope `s`'s subscriptions
+    // in creation order. Parents outside `0..=n` are unreachable and skipped.
+    let mut start: Vec<usize> = vec![0; buckets.saturating_add(1)];
+    let mut i = 0;
+    while i < n {
+        if let Some(p) = parent.get(i) {
+            if *p <= n {
+                if let Some(c) = start.get_mut(p.saturating_add(1)) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < buckets {
+        let prev = start.get(s).copied().unwrap_or(0);
+        if let Some(c) = start.get_mut(s.saturating_add(1)) {
+            *c = c.saturating_add(prev);
+        }
+        s += 1;
+    }
+    let mut fill: Vec<usize> = start.clone();
+    let mut children: Vec<usize> = vec![0; n];
+    i = 0;
+    while i < n {
+        if let Some(p) = parent.get(i) {
+            if *p <= n {
+                if let Some(f) = fill.get_mut(*p) {
+                    if let Some(slot) = children.get_mut(*f) {
+                        *slot = i;
+                    }
+                    *f = f.saturating_add(1);
+                }
+            }
+        }
+        i += 1;
+    }
     let mut order: Vec<(usize, usize)> = Vec::new();
     let mut taken: Vec<bool> = vec![false; n];
-    // (scope, next subscription index to look at). A frame is pushed only for
-    // the root and for a newly taken subscription, so there are at most n + 1
-    // frames, each advancing its cursor at most n times.
-    let mut stack: Vec<(usize, usize)> = vec![(n, 0)];
+    // (scope, next position in `children`, end of the scope's bucket). A frame
+    // is pushed only for the root and for a newly taken subscription, so there
+    // are at most n + 1 frames, and each child is looked at once per frame of
+    // its scope: O(n) for an acyclic parent mapping.
+    let (lo, hi) = bucket(&start, n);
+    let mut stack: Vec<(usize, usize, usize)> = vec![(n, lo, hi)];
     while let Some(top) = stack.last_mut() {
         let scope = top.0;
-        let cursor = top.1;
-        if cursor >= n {
+        let pos = top.1;
+        if pos >= top.2 {
             stack.pop();
             continue;
         }
-        top.1 = cursor.saturating_add(1);
-        let in_scope = parent.get(cursor).is_some_and(|p| *p == scope);
-        let already = taken.get(cursor).copied().unwrap_or(true);
-        if !in_scope || already {
+        top.1 = pos.saturating_add(1);
+        let Some(child) = children.get(pos).copied() else {
+            continue;
+        };
+        let already = taken.get(child).copied().unwrap_or(true);
+        if already {
             continue;
         }
-        if let Some(slot) = taken.get_mut(cursor) {
+        if let Some(slot) = taken.get_mut(child) {
             *slot = true;
         }
-        order.push((cursor, scope));
-        if is_scope.get(cursor).copied().unwrap_or(false) {
-            stack.push((cursor, 0));
+        order.push((child, scope));
+        if is_scope.get(child).copied().unwrap_or(false) {
+            let (lo, hi) = bucket(&start, child);
+            stack.push((child, lo, hi));
         }
     }
     order
+}
+
+/// The `children` range `start[scope]..start[scope + 1]` of `scope`'s bucket.
+fn bucket(start: &[usize], scope: usize) -> (usize, usize) {
+    let lo = start.get(scope).copied().unwrap_or(0);
+    let hi = start.get(scope.saturating_add(1)).copied().unwrap_or(lo);
+    (lo, hi)
 }
 
 #[cfg(test)]
@@ -165,6 +217,31 @@ mod tests {
 
     /// The Zeebe shape (#2711): creation order at the top, depth-first into a
     /// scope subscription as soon as it is reached.
+    /// Review on https://github.com/nanobpm/nano-bpm/pull/2755: a wide fan-out
+    /// (many completed sub-processes, each holding one subscription) must be
+    /// walked from dense buckets, not by rescanning every subscription per
+    /// scope. 20 000 sub-processes = 40 000 subscriptions; a quadratic walk
+    /// does ~8e8 parent checks here, the bucketed walk ~4e4.
+    #[test]
+    fn wide_fanout_is_walked_in_linear_time() {
+        let k = 20_000usize;
+        let n = 2 * k;
+        let mut parent = vec![0usize; n];
+        let mut is_scope = vec![false; n];
+        for j in 0..k {
+            parent[j] = n;
+            is_scope[j] = true;
+            parent[k + j] = j;
+        }
+        let order = trigger_order(&parent, &is_scope);
+        let mut expected = Vec::with_capacity(n);
+        for j in 0..k {
+            expected.push((j, n));
+            expected.push((k + j, j));
+        }
+        assert_eq!(order, expected);
+    }
+
     #[test]
     fn creation_order_depth_first() {
         // 0: a task nested in the sub-process (recorded first), 1: the
