@@ -70,8 +70,9 @@
 //!   activity, marks its attached activity compensable. A
 //!   `compensateEventDefinition` on an `intermediateThrowEvent`/`endEvent`
 //!   triggers compensation: the completed compensable activities in scope have
-//!   their handlers run (reverse completion order), and the throw event rests
-//!   until they finish before routing onward (single-activity path).
+//!   their handlers activated together, in completion order (oldest first,
+//!   depth-first into completed sub-processes — Zeebe parity), and the throw
+//!   event rests until they finish before routing onward.
 //! * Escalation (#1173): an `escalationEventDefinition` on an
 //!   `intermediateThrowEvent`/`endEvent` raises the referenced escalation code;
 //!   an `escalationEventDefinition` on a `boundaryEvent` (attached to an
