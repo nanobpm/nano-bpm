@@ -325,7 +325,11 @@ pub(crate) fn parse_with_captures(
                         // repeated definition of the same type (which would
                         // otherwise overwrite its field) is still detected as
                         // an ambiguous trigger at build (#1555).
-                        if let (Some(idx), true) = (cur_start, tag.ends_with("EventDefinition")) {
+                        // Vendor metadata under `<extensionElements>` (e.g. a
+                        // `<vendor:customEventDefinition/>`) is not a BPMN event
+                        // definition, so it is excluded from every counter.
+                        let is_event_def = extension_depth == 0 && tag.ends_with("EventDefinition");
+                        if let (Some(idx), true) = (cur_start, is_event_def) {
                             acc.nodes[idx].start_def_count += 1;
                             if tag == "conditionalEventDefinition" {
                                 acc.nodes[idx].has_conditional_def = true;
@@ -334,7 +338,7 @@ pub(crate) fn parse_with_captures(
                         // Likewise on an intermediate catch / boundary event
                         // (#2710): build rejects a multi-definition trigger
                         // rather than silently keep only one.
-                        if tag.ends_with("EventDefinition") {
+                        if is_event_def {
                             if let Some(idx) = cur_intermediate {
                                 acc.nodes[idx].catch_def_count += 1;
                             } else if let Some(b) = cur_boundary.as_mut() {

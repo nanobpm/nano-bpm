@@ -831,6 +831,40 @@ impl ProcessAcc {
                 });
             }
         }
+        // Multi-definition events (#2710), checked once for every placement
+        // BEFORE ad-hoc pruning, so a tool inside an ad-hoc sub-process or a
+        // boundary on a leaf tool cannot bypass it. Every builder below keeps
+        // ONE trigger and would silently drop the rest (e.g. a
+        // `parallelMultiple` message + timer start).
+        for node in &self.nodes {
+            let (count, what) = match node.kind {
+                NodeKind::Start => (node.start_def_count, "start event"),
+                NodeKind::IntermediateCatch => (node.catch_def_count, "intermediate catch event"),
+                _ => continue,
+            };
+            if count > 1 {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "{what} {} declares more than one event definition; a \
+                         multi-definition {what} is not supported (declare exactly one)",
+                        node.id
+                    ),
+                });
+            }
+        }
+        for boundary in &self.boundaries {
+            if boundary.def_count > 1 {
+                return Err(ParseError::InvalidBoundaryEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {} declares more than one event definition; \
+                         a multi-definition boundary event is not supported (declare exactly one)",
+                        boundary.id
+                    ),
+                });
+            }
+        }
         let mut adhoc_catalog: Vec<crate::model::AdHocSubProcessDef> = Vec::new();
         let adhoc_ids: std::collections::BTreeSet<String> = self
             .nodes

@@ -7757,3 +7757,138 @@ fn should_reject_message_throw_without_task_definition_inside_adhoc_subprocess()
         "{err:?}"
     );
 }
+
+/// Wraps `body` in a process `p` (start `s` → `body` → end `e`) with a signal
+/// and a message declared, for the #2710 multi-definition regressions.
+fn multi_def_xml(adhoc: bool, body: &str) -> String {
+    let inner = if adhoc {
+        format!(
+            r#"<bpmn:adHocSubProcess id="Agent">
+      <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+      <bpmn:serviceTask id="tool">
+        <bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      {body}
+    </bpmn:adHocSubProcess>"#
+        )
+    } else {
+        format!(
+            r#"<bpmn:serviceTask id="Agent">
+      <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    {body}"#
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+                  xmlns:vendor="urn:vendor">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:signal id="Sig" name="sig" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    {inner}
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+const SIGNAL_PLUS_TIMER: &str = r#"<bpmn:signalEventDefinition signalRef="Sig" />
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+
+/// #2710 review: a multi-definition catch that is an ad-hoc tool is pruned,
+/// so the check must run before pruning.
+#[test]
+fn should_reject_a_multi_definition_catch_inside_an_adhoc_subprocess() {
+    let xml = multi_def_xml(
+        true,
+        &format!(
+            r#"<bpmn:intermediateCatchEvent id="Bad">{SIGNAL_PLUS_TIMER}</bpmn:intermediateCatchEvent>"#
+        ),
+    );
+    let err = parse_bpmn(&xml).expect_err("ad-hoc multi-definition catch is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidProcess { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: a multi-definition boundary on a pruned leaf tool must be
+/// rejected before pruning.
+#[test]
+fn should_reject_a_multi_definition_boundary_on_an_adhoc_leaf_tool() {
+    let xml = multi_def_xml(
+        true,
+        &format!(
+            r#"<bpmn:boundaryEvent id="Bad" attachedToRef="tool">{SIGNAL_PLUS_TIMER}</bpmn:boundaryEvent>"#
+        ),
+    );
+    let err = parse_bpmn(&xml).expect_err("leaf-tool multi-definition boundary is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidBoundaryEvent { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: a root-level message + timer start must not deploy as a
+/// message start with its timer silently dropped.
+#[test]
+fn should_reject_a_root_level_message_plus_timer_start() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="Bad" parallelMultiple="true">
+      <bpmn:messageEventDefinition messageRef="Msg" />
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let err = parse_bpmn(xml).expect_err("message + timer start is rejected");
+    assert!(
+        matches!(&err, ParseError::InvalidProcess { reason, .. } if reason.contains("Bad")),
+        "{err:?}"
+    );
+}
+
+/// #2710 review: vendor metadata under `<extensionElements>` whose tag ends in
+/// `EventDefinition` is not an event definition and must not be counted.
+#[test]
+fn should_not_count_extension_metadata_as_event_definitions() {
+    let ext = r#"<bpmn:extensionElements><vendor:customEventDefinition /></bpmn:extensionElements>
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    let catch_xml = multi_def_xml(
+        false,
+        &format!(
+            r#"<bpmn:intermediateCatchEvent id="Wait">{ext}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e2" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Wait" targetRef="e2" />"#
+        ),
+    )
+    .replace(
+        r#"sourceRef="s" targetRef="Agent""#,
+        r#"sourceRef="s" targetRef="Wait""#,
+    )
+    .replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />"#,
+        "",
+    )
+    .replace(r#"<bpmn:endEvent id="e" />"#, "");
+    parse_bpmn(&catch_xml).expect("extension metadata does not make the catch multi-definition");
+    let boundary_xml = multi_def_xml(
+        false,
+        &format!(
+            r#"<bpmn:boundaryEvent id="Bnd" attachedToRef="Agent">{ext}</bpmn:boundaryEvent>
+    <bpmn:endEvent id="e2" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Bnd" targetRef="e2" />"#
+        ),
+    );
+    parse_bpmn(&boundary_xml)
+        .expect("extension metadata does not make the boundary multi-definition");
+}
