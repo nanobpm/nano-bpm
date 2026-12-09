@@ -515,3 +515,63 @@ fn invalid_compensation_reference_is_rejected_at_build_and_deploy() {
         .unwrap_err();
     assert!(err.to_string().contains("doesn't exist"), "{err}");
 }
+
+/// #2720 review: a same-scope `activityRef` naming a completed
+/// non-interrupting event sub-process is a valid target (it owns a token scope
+/// and records a scope subscription, like an embedded sub-process), and the
+/// throw compensates the handlers nested inside it.
+///
+/// ```text
+/// start -> hold -> throw(activityRef=esp) -> done
+/// esp (signal, non-interrupting) [ esp_start -> book(comp -> cancel) -> esp_end ]
+/// ```
+#[test]
+fn targeted_throw_on_a_completed_event_subprocess_compensates_its_inner_handlers() {
+    let def = ProcessBuilder::new("comp-ref-esp-target")
+        .start_event("start")
+        .service_task("hold", "hold")
+        .compensation_throw_event_for("throw", "esp")
+        .end_event("done")
+        .connect("start", "hold")
+        .connect("hold", "throw")
+        .connect("throw", "done")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "sig".into(),
+            },
+            false,
+        )
+        .start_event("esp_start")
+        .contained_in("esp_start", "esp")
+        .service_task("book", "book")
+        .contained_in("book", "esp")
+        .compensation_boundary_event("comp", "book", "cancel")
+        .contained_in("comp", "esp")
+        .service_task("cancel", "cancel")
+        .contained_in("cancel", "esp")
+        .end_event("esp_end")
+        .contained_in("esp_end", "esp")
+        .connect("esp_start", "book")
+        .connect("book", "esp_end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("comp-ref-esp-target"))
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "sig".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(complete_all(&mut engine, "book"), 1);
+    assert_eq!(complete_all(&mut engine, "hold"), 1);
+    assert_eq!(complete_all(&mut engine, "cancel"), 1);
+    assert!(engine.is_completed(instance_key));
+}

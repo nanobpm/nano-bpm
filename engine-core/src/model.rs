@@ -3517,8 +3517,8 @@ impl ProcessBuilder {
 /// `activity_ref` (Zeebe `CompensationEventDefinitionValidator`, same
 /// messages) — the single model-level check shared by the BPMN parser, the
 /// programmatic builder and direct deployment (#2709). The referenced activity
-/// must exist, carry a compensation boundary event or be an embedded
-/// sub-process, and be in the throw's scope — or, for a throw inside an event
+/// must exist, carry a compensation boundary event or be an embedded or
+/// event sub-process, and be in the throw's scope — or, for a throw inside an event
 /// sub-process, in the event sub-process's scope.
 pub(crate) fn validate_compensation_references(
     elements: &BTreeMap<ElementId, Element>,
@@ -3540,7 +3540,9 @@ pub(crate) fn validate_compensation_references(
             matches!(&b.kind, ElementKind::CompensationBoundaryEvent { attached_to, .. }
                 if attached_to == activity_ref)
         });
-        let is_subprocess = matches!(referenced.kind, ElementKind::SubProcess { .. });
+        // Embedded AND event sub-processes record a scope subscription
+        // (`owns_token_scope`, the same classification the runtime uses).
+        let is_subprocess = referenced.kind.owns_token_scope();
         if !has_compensation_boundary && !is_subprocess {
             return Err(invalid(format!(
                 "The referenced compensation activity '{activity_ref}' must have either a \
