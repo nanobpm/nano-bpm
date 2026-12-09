@@ -180,6 +180,22 @@ upgraded cluster runs with no grants or with default-open grants. A grant that c
 never silently dropped. Pre-identity records replayed by migration-by-replay carry no caller and are
 treated as internal (section 1), so replaying an old journal never fails an authorization check.
 
+**An administrator survives the migration.** Once TOML edits are ignored, the identity APIs are
+only useful if some principal may call them: creating an authorization needs `AUTHORIZATION/CREATE`
+and assigning a role needs `ROLE/UPDATE` (`spec/authorizations.yaml`, `spec/roles.yaml`). So
+initialization always produces an identity administrator. Every principal that today holds the
+gateway `ADMIN` action is made a member of Camunda's built-in `admin` role, which carries every
+permission on `AUTHORIZATION`, `ROLE`, `USER`, `GROUP`, `TENANT` and `MAPPING_RULE`, as Camunda's
+`camunda.security.initialization` does. If the TOML yields no such principal, initialization
+**fails closed**: partition 0 does not commit it, the node logs an error naming the missing binding,
+and the gateway check of today stays in force, until the operator names one explicitly
+(`[security.initialization] admins = [...]`). For a cluster that later loses its last administrator,
+there is an out-of-band recovery path: a node-local CLI command, run with filesystem access to the
+node (not over the API), submits a journaled internal command that adds a named principal to the
+`admin` role. Slice F's tests cover the upgrade case: migrating a fixture whose grants include an
+`ADMIN` principal leaves that principal able to create an authorization and assign a role through
+the API, and a fixture with no `ADMIN` principal leaves initialization uncommitted.
+
 ### 4. Checks run in the engine, per command, as `CslAuthorizationCheck` does
 
 Each command processor asks a single check before it changes state:
