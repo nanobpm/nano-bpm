@@ -7,8 +7,20 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  harnessSource,
+  changeSource,
   classify,
+  classifyFailures,
+  collectFailures,
+  canonicalTest,
+  relativeTestFile,
   drainRuns,
+  failureExcerpt,
+  nextestBlockMask,
+  namesPath,
+  referencedPaths,
+  testSourcePath,
+  inferredIdentity,
   drainWorkflows,
   watchedWorkflows,
   crateDirMatches,
@@ -23,6 +35,7 @@ import {
   parseNextestLog,
   parseNodeTapLog,
   planUpsert,
+  trackedFile,
   trackedName,
   gateOutcome,
   gatePrNumbers,
@@ -457,6 +470,306 @@ test("parseJunit: Maven Surefire failures map to their Java source; CI uploads t
 });
 
 // ---------------------------------------------------------------------------
+// #2680: classes of real red the name-only classifier filed as intermittent.
+// Every fixture is an excerpt of the real run that filed the false positive.
+// ---------------------------------------------------------------------------
+
+test("changeSource: a pull_request run with an empty pull_requests array is diffed as the whole PR, not its head commit", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596): the head commit
+  // only touched tests; the PR (https://github.com/nanobpm/nano-bpm/pull/2593) added the
+  // unregistered Kani harness two commits earlier.
+  const sha = "50c116f1603b780a46e9728c995da3f20763b0b9";
+  const run = { head_sha: sha, head_branch: "feat/m19-confirm-p0-2432", event: "pull_request", pull_requests: [] };
+  const pulls = [{ number: 2593, head: { sha, ref: "feat/m19-confirm-p0-2432" }, base: { ref: "main" }, state: "open" }];
+  assert.deepEqual(changeSource(run, pulls), { compare: `main...${sha}` });
+  // A stacked PR is diffed against ITS base (epic branch), not the default branch.
+  const stacked = [{ number: 2566, head: { sha: "06da", ref: "feat/phase2" }, base: { ref: "epic/security-provider" }, state: "open" }];
+  assert.deepEqual(changeSource({ head_sha: "06da", head_branch: "feat/phase2", event: "pull_request", pull_requests: [] }, stacked), { compare: "epic/security-provider...06da" });
+  // The payload's own PR still wins; no PR at all is a push: the head commit.
+  assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [{ base: { sha: "b" } }] }, pulls), { compare: "b...h" });
+  assert.deepEqual(changeSource({ head_sha: "h", pull_requests: [] }, []), { commit: "h" });
+});
+
+test("changeSource: a push/merge_group/schedule run on main is its head commit, never the merged PR's empty main...sha diff", () => {
+  const sha = "abc123";
+  const merged = [{ number: 1, head: { sha: "other", ref: "feat/x" }, base: { ref: "main" }, state: "closed" }];
+  for (const event of ["push", "merge_group", "schedule", undefined]) {
+    assert.deepEqual(changeSource({ head_sha: sha, head_branch: "main", event, pull_requests: [] }, merged), { commit: sha });
+  }
+  // A pull_request run never falls back to an unrelated PR, nor to its head commit alone.
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, merged), { unknown: true });
+  // A closed PR with exactly this head: the whole-PR diff from its pinned base sha.
+  const closedOwn = [{ head: { sha, ref: "feat/y" }, base: { ref: "main", sha: "base0" }, state: "closed" }];
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, closedOwn), { compare: `base0...${sha}` });
+  // Without a pinned base, the diff is unrecoverable: refuse, never one commit.
+  const noBase = [{ head: { sha, ref: "feat/y" }, base: { ref: "main" }, state: "closed" }];
+  assert.deepEqual(changeSource({ head_sha: sha, head_branch: "feat/y", event: "pull_request", pull_requests: [] }, noBase), { unknown: true });
+});
+
+test("classify: a composite action ties only a run whose workflow uses it", () => {
+  const t = { name: "latch", framework: "nextest", binary: "nano-server::latch", test: "latch_holds" };
+  const wf = "jobs:\n  test:\n    steps:\n      - uses: ./.github/actions/rust-setup\n";
+  assert.equal(classify(t, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, true);
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, false);
+  assert.equal(classify(t, [".github/actions/rust/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: wf }).intermittent, true, "prefix of a used action");
+});
+
+test("classify: a workspace lockfile ties its member crates", () => {
+  const t = { name: "guard", framework: "nextest", binary: "nano-tls::provider_guard", test: "g" };
+  const repoFiles = ["server/Cargo.toml", "server/crates/nano-tls/Cargo.toml", "engine-core/Cargo.toml"];
+  assert.equal(classify(t, ["server/Cargo.lock"], { repoFiles }).intermittent, false);
+  assert.equal(classify(t, ["engine-core/Cargo.lock"], { repoFiles }).intermittent, true);
+});
+
+test("failureExcerpt: a leaf shared by two failing node tests yields no excerpt", () => {
+  const log = ["\u2716 leaf (1ms)", "  a/changed.mjs broke", "\u2714 other"].join("\n");
+  const a = { name: "A > leaf", framework: "node", file: "a.test.mjs" };
+  const b = { name: "B > leaf", framework: "node", file: "b.test.mjs" };
+  assert.equal(failureExcerpt(log, b, [a, b]), "");
+  assert.match(failureExcerpt(log, b, [b]), /changed/);
+  // Same full name, different files: still two tests, still ambiguous.
+  const a2 = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const b2 = { name: "leaf", framework: "junit", file: "b/two.test.mjs" };
+  assert.equal(failureExcerpt(log, a2, [a2, b2]), "");
+  assert.equal(failureExcerpt(log, b2, [a2, b2]), "");
+});
+
+test("upsert: same-named failures in different files get distinct issues (#2680)", () => {
+  const a = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const b = { name: "leaf", framework: "junit", file: "b/two.test.mjs" };
+  const issues = [];
+  const pa = planUpsert(issues, a, run(1));
+  assert.equal(pa.action, "create");
+  issues.push({ number: 1, state: "OPEN", body: pa.body });
+  assert.equal(planUpsert(issues, b, run(1)).action, "create");
+  assert.equal(planUpsert(issues, a, run(1)).action, "noop");
+  issues.push({ number: 2, state: "OPEN", body: planUpsert(issues, b, run(1)).body });
+  // A file-less recurrence matching several same-named issues is ambiguous: fresh issue.
+  assert.equal(planUpsert(issues, { name: "leaf", framework: "cargo" }, run(2)).action, "create");
+});
+
+test("upsert: a JUnit run then a log-only recurrence update one issue, either order (#2680)", () => {
+  const filed = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const bare = { name: "leaf", framework: "cargo" };
+  const i1 = [{ number: 1, state: "CLOSED", body: planUpsert([], filed, run(1)).body }];
+  const p1 = planUpsert(i1, bare, run(2));
+  assert.equal(p1.action, "update");
+  assert.equal(p1.number, 1);
+  assert.equal(p1.reopen, true);
+  const i2 = [{ number: 2, state: "OPEN", body: planUpsert([], bare, run(1)).body }];
+  assert.equal(planUpsert(i2, filed, run(2)).number, 2);
+});
+
+test("classifyFailures: a group keeps a file supplied by any alias (#2680)", () => {
+  const out = classifyFailures([{ name: "m::leaf", framework: "junit" }, { name: "m::leaf", framework: "junit", file: "a/one.rs" }], () => ({ intermittent: true }));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].t.file, "a/one.rs");
+});
+
+test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/48011071822 (#2685): the PR added a workflow.
+  const t = { name: "Dependabot auto-queue workflow triggers and conditions (#2483)", framework: "node", file: "console/scripts/merge-gates.test.mjs" };
+  const changed = [".github/workflows/ci.yml", ".github/workflows/security-gate-check.yml", "scripts/security-gate.mjs"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { workflowPath: ".github/workflows/ci.yml" }).intermittent, false);
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47723397376 (#2597, #2598): a composite action.
+  const g = { name: "cache-bearing composite actions gate every cache step on the ci scope and forward it", framework: "node", file: "scripts/workflow-hardening.test.mjs" };
+  assert.equal(classify(g, [".github/actions/site-build/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: "      - uses: ./.github/actions/site-build\n" }).intermittent, false);
+  assert.equal(classify(g, ["docs/x.md"], { workflowPath: ".github/workflows/ci.yml" }).intermittent, true);
+});
+
+const NEXTEST_GUARD_LOG = [
+  "server (test)\tTest\t2026-12-07T14:12:38.5176278Z         FAIL [   0.056s] (1634/2849) nano-tls::provider_guard no_first_party_crate_enables_the_ring_provider",
+  "server (test)\tTest\t2026-12-07T14:12:38.5181024Z   stderr ───",
+  "server (test)\tTest\t2026-12-07T14:12:38.5181630Z     thread 'no_first_party_crate_enables_the_ring_provider' (9193) panicked at crates/nano-tls/tests/provider_guard.rs:327:5:",
+  "server (test)\tTest\t2026-12-07T14:12:38.5182460Z     first-party crates enable the rustls `ring` provider; use aws-lc-rs via nano_tls (#2451):",
+  'server (test)\tTest\t2026-12-07T14:12:38.5183249Z     /home/runner/work/nano-bpm/nano-bpm/server/crates/nano-server-net/Cargo.toml: reqwest: "rustls-tls"',
+  "server (test)\tTest\t2026-12-07T14:12:38.5184499Z   Cancelling due to test failure: 3 tests still running",
+  "server (test)\tTest\t2026-12-07T14:12:38.6000000Z         PASS [   0.292s] (1635/2849) nano-server-storage varspill::tests::x /home/runner/work/nano-bpm/nano-bpm/docs/x.md",
+].join("\n");
+
+const SPEC_GUARD_LOG = [
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6100000Z \u2716 failing tests:",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6108760Z test at scripts/clippy-matrix.test.mjs:35:1",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6109492Z \u2716 the live matrix covers every production crate, feature and cfg, and ci.yml runs it (3222.872217ms)",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6109972Z   AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6111307Z   +   'engine-core/src/engine/fanout_budget.rs: #[cfg(kani)] is compiled by no clippy-matrix entry for engine-core'",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6111912Z   - []",
+  "wasm\tUNKNOWN STEP\t2026-12-08T03:32:19.6200000Z \u2714 every entry denies warnings and is runnable (0.680675ms)",
+].join("\n");
+
+test("classify: a whole-tree guard whose failure output names a changed file is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47837644028 (#2615): the PR's Cargo.toml.
+  const [t] = parseNextestLog(NEXTEST_GUARD_LOG);
+  const excerpt = failureExcerpt(NEXTEST_GUARD_LOG, t);
+  assert.match(excerpt, /nano-server-net\/Cargo\.toml/);
+  assert.doesNotMatch(excerpt, /docs\/x\.md/, "the excerpt stops at the next test result");
+  const changed = ["server/crates/nano-server-net/Cargo.toml", "server/crates/nano-server-net/src/security/oidc.rs"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { excerpt }).intermittent, false);
+  assert.equal(classify(t, ["docs/x.md"], { excerpt }).intermittent, true);
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47978575097 (#2554): a new #[cfg(kani)] file.
+  const spec = parseLog(SPEC_GUARD_LOG).find((x) => x.name.startsWith("the live matrix"));
+  const ex2 = failureExcerpt(SPEC_GUARD_LOG, spec);
+  assert.equal(classify(spec, ["engine-core/src/engine/fanout_budget.rs"], { excerpt: ex2 }).intermittent, false);
+  assert.equal(classify(spec, ["engine-core/src/engine/fanout.rs"], { excerpt: ex2 }).intermittent, true, "a path prefix is not the path");
+});
+
+test("namesPath: whole paths only, repo-relative or under the runner checkout", () => {
+  assert.equal(namesPath("/home/runner/work/r/r/Cargo.toml: x", "Cargo.toml"), true);
+  assert.equal(namesPath("/home/runner/work/r/r/server/Cargo.toml: x", "Cargo.toml"), false);
+  assert.equal(namesPath("'engine-core/src/a.rs: x'", "engine-core/src/a.rs"), true);
+  assert.equal(namesPath("engine-core/src/a.rs.bak", "engine-core/src/a.rs"), false);
+});
+
+test("classify: a dependency bump of the test's own package is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47366942367 (#2548-#2552): dmn-moddle bump,
+  // node ran from spec-app/ so the failing file is named package-relative.
+  const t = { name: "test/feel.test.mjs", framework: "node", file: "test/feel.test.mjs" };
+  const changed = ["spec-app/package-lock.json", "spec-app/package.json"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { repoFiles: ["spec-app/test/feel.test.mjs"] }).intermittent, false);
+  assert.equal(classify(t, ["website/package.json"], { repoFiles: ["spec-app/test/feel.test.mjs"] }).intermittent, true, "another package's bump");
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47367079826 (#2553): website markdown-it bump.
+  const w = { name: "website markdown-it is pinned to the console's (one renderer, one version)", framework: "node", file: "website/build.test.mjs" };
+  assert.equal(classify(w, ["website/package.json"], {}).intermittent, false);
+  // A crate's own manifest ties its tests; another crate's does not.
+  const [r] = parseNextestLog("FAIL [ 1.0s] nano-tls::provider_guard x");
+  assert.equal(classify(r, ["server/crates/nano-tls/Cargo.toml"], {}).intermittent, false);
+  assert.equal(classify(r, ["engine-core/Cargo.toml"], {}).intermittent, true);
+});
+
+test("classify: a guard whose source names a sibling of a changed file is the change's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596): the guard reads
+  // formal/kani/check.sh; the PR added a harness and touched formal/kani/README.md.
+  const [t] = parseNextestLog("FAIL [ 0.1s] nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh");
+  const repoFiles = ["engine-core/tests/kani_harness_registry.rs", "formal/kani/check.sh"];
+  assert.equal(testSourcePath(t, repoFiles), "engine-core/tests/kani_harness_registry.rs");
+  const source = '//! `formal/kani/check.sh`\nlet s = fs::read_to_string(root.join("../formal/kani/check.sh"));';
+  const changed = ["engine-core/src/engine/resource_deletion/kani_proofs.rs", "formal/kani/README.md"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { repoFiles, source }).intermittent, false);
+  assert.equal(classify(t, ["formal/tla/x.tla"], { repoFiles, source }).intermittent, true);
+  assert.deepEqual(referencedPaths('x("../formal/kani/check.sh")'), ["formal/kani/check.sh"]);
+});
+
+test("nextest log: coloured FAIL lines keep their binary id, and the echoed libtest line is not a second test", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596 tracked the bare name)
+  // and https://github.com/nanobpm/nano-bpm/actions/runs/47243175887 (#2543 + #2544: one failure, two issues).
+  const E = "engine-core (clippy + test)\tUNKNOWN STEP\t2026-12-07T00:25:36.2677089Z ";
+  const log = [
+    // GitHub's log download spells ESC as the literal two characters `^[`.
+    `${E}^[[31;1m        FAIL^[[0m [   0.096s] (2316/2479) ^[[35;1mnanobpmn-engine-core::kani_harness_registry^[[0m ^[[34;1mevery_kani_harness_is_registered_in_check_sh^[[0m`,
+    `${E}    test every_kani_harness_is_registered_in_check_sh ... FAILED`,
+    `${E}    \u001b[0m\u001b[31;1mthread 'every_kani_harness_is_registered_in_check_sh' (8587) panicked at tests/kani_harness_registry.rs:56:5:\u001b[0m`,
+  ].join("\n");
+  assert.deepEqual(
+    parseLog(log).map((t) => t.name),
+    ["nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh"],
+  );
+  assert.equal(parseNextestLog("\u001b[31;1mFAIL\u001b[0m [ 1.0s] \u001b[35mc::t\u001b[0m x")[0].binary, "c::t", "a real ESC too");
+  // Plain `cargo test` output (no nextest) is still collected.
+  assert.deepEqual(parseLog(`${E}test a::b ... FAILED`).map((t) => t.name), ["a::b"]);
+});
+
+test("classify: a plain cargo-test failure that panics in tests/<x>.rs is an integration test, not tied to every crate root", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47969908550 (#2557): the upgrade harness runs
+  // only on PRs that touch server/src/main.rs, so a crate-root tie would hide every real recurrence.
+  const U = "upgrade\tUNKNOWN STEP\t2026-12-08T02:26:37.4636440Z ";
+  const log = [
+    `${U}thread 'partition_log_deployments_survive_a_real_quiesced_upgrade' (14337) panicked at tests/upgrade_e2e.rs:1414:9:`,
+    `${U}creates of after_upgrade through node 2 never covered every partition ([true, false, true])`,
+    `${U}test partition_log_deployments_survive_a_real_quiesced_upgrade ... FAILED`,
+  ].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  assert.equal(classify(t, ["server/src/main.rs"]).intermittent, false, "no evidence: any crate root still counts");
+  assert.equal(classify(t, ["server/src/main.rs"], { excerpt }).intermittent, true);
+  assert.equal(classify(t, ["server/tests/upgrade_e2e.rs"], { excerpt }).intermittent, false);
+});
+
+test("classify: a composite action reached only through another action ties the run", () => {
+  const t = { name: "latch", framework: "nextest", binary: "nano-server::latch", test: "latch_holds" };
+  const wf = "jobs:\n  t:\n    steps:\n      - uses: ./.github/actions/site-build\n";
+  const actions = {
+    "site-build": "runs:\n  steps:\n    - uses: ./.github/actions/engine-wasm-pkg\n",
+    "engine-wasm-pkg": "runs:\n  steps:\n    - uses: ./.github/actions/build-tools\n    - uses: ./.github/actions/site-build\n",
+    "build-tools": "runs:\n  steps: []\n",
+  };
+  const src = harnessSource(wf, (n) => actions[n] ?? null);
+  const ctx = { workflowPath: ".github/workflows/ci.yml", workflowSource: src };
+  assert.equal(classify(t, [".github/actions/build-tools/action.yml"], ctx).intermittent, false, "transitive action");
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], ctx).intermittent, true, "unreached action");
+  // An unreadable action leaves the closure unknown: every action ties.
+  assert.equal(harnessSource(wf, () => null), undefined);
+  assert.equal(classify(t, [".github/actions/rust-setup/action.yml"], { workflowPath: ".github/workflows/ci.yml", workflowSource: harnessSource(wf, () => null) }).intermittent, false);
+});
+
+test("parseLog: a same-named cargo failure outside nextest's block stays visible (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+    "--- STDOUT: crate-a::bin tests::round_trip ---",
+    "test tests::round_trip ... FAILED",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+    "test tests::round_trip ... FAILED",
+  ].join("\n");
+  assert.deepEqual(parseLog(log).map((t) => t.framework), ["nextest", "cargo"]);
+  assert.deepEqual(parseLog(log.split("\n").slice(0, 4).join("\n")).map((t) => t.framework), ["nextest"]);
+});
+
+test("failureExcerpt: nextest panics are not cross-attributed between binaries (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::x tests::checks_state",
+    "thread 'tests::checks_state' panicked at crate-a/src/a.rs:1:1",
+    "FAIL [ 1.0s] crate-b::y tests::checks_state",
+    "thread 'tests::checks_state' panicked at crate-b/src/changed.rs:1:1",
+    "PASS [ 0.1s] crate-b::y tests::z",
+  ].join("\n");
+  const [a, b] = parseNextestLog(log);
+  assert.doesNotMatch(failureExcerpt(log, a, [a, b]), /changed\.rs/);
+  assert.match(failureExcerpt(log, b, [a, b]), /changed\.rs/);
+});
+
+test("classify: a package-lock bump ties a Playwright test reported relative to e2e/ (#2680)", () => {
+  const t = { name: "rail.spec.ts > x", framework: "playwright", file: "rail.spec.ts" };
+  assert.equal(classify(t, ["console/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, false);
+  assert.equal(classify(t, ["website/package-lock.json"], { repoFiles: ["console/e2e/rail.spec.ts"] }).intermittent, true);
+});
+
+test("nextest final summary does not reopen a block over the next job's output (#2680)", () => {
+  const body = [
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+    "test tests::round_trip ... FAILED",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+    "------------",
+    "Summary [ 2.0s] 2 tests run: 1 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::round_trip",
+  ];
+  const cargo = ["test tests::other_job ... FAILED", "thread 'tests::other_job' panicked at crate-b/src/changed.rs:1:1"];
+  // Same section (plain log) and across a GitHub job/step boundary.
+  for (const log of [
+    [...body, ...cargo].join("\n"),
+    [...body.map((l) => `nextest\tTest\t${l}`), ...cargo.map((l) => `cargo\tTest\t${l}`)].join("\n"),
+  ]) {
+    const found = parseLog(log);
+    assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+    assert.doesNotMatch(failureExcerpt(log, found[0], found), /changed\.rs/);
+    assert.match(failureExcerpt(log, found[0], found), /round_trip \.\.\. FAILED/);
+  }
+});
+
+test("a nextest block ends at a job/step section change (#2680)", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin tests::t",
+    "nextest\tTest\tthread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "cargo\tTest\ttest tests::u ... FAILED",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+  assert.doesNotMatch(failureExcerpt(log, found[0], found), /tests::u/);
+});
+
+// ---------------------------------------------------------------------------
 // Age gate (#2531)
 // ---------------------------------------------------------------------------
 
@@ -623,4 +936,267 @@ test("gate: --enforce accepts only true/false; unset is report-only; a typo is r
   assert.equal(parseEnforce("false"), false);
   assert.equal(parseEnforce("true"), true);
   for (const bad of ["TRUE", "yes", "1", "ture"]) assert.throws(() => parseEnforce(bad), /--enforce/);
+});
+
+test("a panic in a dependency's code is attributed to the triggering test, not the dependency (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::uses_dep",
+    "thread 'tests::uses_dep' panicked at crate-dep/src/lib.rs:42:5:",
+    "called `Option::unwrap()` on a `None` value",
+    "PASS [ 0.1s] crate-a::bin tests::other",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => [t.framework, t.binary, t.test]), [["nextest", "crate-a::bin", "tests::uses_dep"]]);
+  const excerpt = failureExcerpt(log, found[0], found);
+  assert.match(excerpt, /crate-dep\/src\/lib\.rs/);
+  // The change to the dependency ties the failure (real red, not intermittent).
+  assert.equal(classify(found[0], ["crate-dep/src/lib.rs"], { excerpt }).intermittent, false);
+  // An unrelated change leaves the test a suspect.
+  assert.equal(classify(found[0], ["website/index.md"], { excerpt }).intermittent, true);
+});
+
+test("an independent cargo compile/test failure alongside nextest failures is reported, not suppressed (#2680)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "error[E0308]: mismatched types",
+    " --> crate-b/src/b.rs:3:5",
+    "error: could not compile `crate-b` (lib test) due to 1 previous error",
+    "test tests::u ... FAILED",
+    "thread 'tests::u' panicked at crate-c/src/c.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  assert.deepEqual(found.map((t) => t.framework), ["nextest", "cargo"]);
+  // The compile error stays outside the nextest block (not swallowed into it).
+  const mask = nextestBlockMask(log);
+  const lines = log.split("\n");
+  for (let i = 0; i < lines.length; i++) if (/error|tests::u/.test(lines[i])) assert.equal(mask[i], false, lines[i]);
+  assert.doesNotMatch(failureExcerpt(log, found[0], found), /E0308|tests::u/);
+});
+
+test("a cargo failure's excerpt never reads a same-named nextest block of another job (#2680)", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin round_trip",
+    "nextest\tTest\tthread 'round_trip' panicked at crate-a/src/changed.rs:1:1",
+    "cargo\tTest\ttest round_trip ... FAILED",
+    "cargo\tTest\tthread 'round_trip' panicked at crate-b/src/b.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  const cargo = found.find((t) => t.framework === "cargo");
+  assert.ok(cargo);
+  const excerpt = failureExcerpt(log, cargo, found);
+  assert.doesNotMatch(excerpt, /changed\.rs/);
+  assert.equal(classify(cargo, ["crate-a/src/changed.rs"], { excerpt }).intermittent, true);
+});
+
+test("a node:test excerpt matches the whole reported name, not a prefix of another (#2680)", () => {
+  const log = ["\u2716 guard (1.2ms)", "  boom in a.mjs", "\u2716 guard extra (1.0ms)", "  see scripts/changed.mjs"].join("\n");
+  const g = { name: "guard", framework: "node" };
+  const gx = { name: "guard extra", framework: "node" };
+  assert.doesNotMatch(failureExcerpt(log, g, [g, gx]), /changed\.mjs/);
+  assert.match(failureExcerpt(log, gx, [g, gx]), /changed\.mjs/);
+});
+
+test("classify: an inferred cargo integration-test file ties to its crate manifest (#2680)", () => {
+  const log = [
+    "thread 'upgrades' (1) panicked at tests/upgrade_e2e.rs:10:9:",
+    "test upgrades ... FAILED",
+  ].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  const repoFiles = ["server/Cargo.toml", "server/tests/upgrade_e2e.rs"];
+  assert.equal(classify(t, ["server/Cargo.toml"], { excerpt, repoFiles }).intermittent, false);
+  assert.equal(classify(t, ["other/Cargo.toml"], { excerpt, repoFiles }).intermittent, true);
+});
+
+test("failureExcerpt: an escaped TAP name matches its unescaped test name (#2680)", () => {
+  const log = ["not ok 1 - guard \\#309", "  ---", "  error: see scripts/changed.mjs"].join("\n");
+  const t = { name: "guard #309", framework: "node" };
+  assert.match(failureExcerpt(log, t, [t]), /changed\.mjs/);
+});
+
+test("failureExcerpt: a module-qualified panic before FAILED is the test's own (#2680)", () => {
+  const log = ["thread 'upgrade::checks_state' panicked at tests/upgrade_e2e.rs:3:1:", "boom", "test upgrade::checks_state ... FAILED"].join("\n");
+  const [t] = parseLog(log);
+  assert.match(failureExcerpt(log, t), /upgrade_e2e\.rs/);
+  const other = ["thread 'checks_state' panicked at tests/x.rs:3:1:", "test upgrade::checks_state ... FAILED"].join("\n");
+  assert.doesNotMatch(failureExcerpt(other, parseLog(other)[0]), /tests\/x\.rs/);
+});
+
+test("failureExcerpt: cargo scans stop at another test's panic and at a job boundary (#2680)", () => {
+  const adjacent = [
+    "thread 'alpha' panicked at src/a.rs:1:1:",
+    "test alpha ... FAILED",
+    "thread 'beta' panicked at src/changed.rs:1:1:",
+    "test beta ... FAILED",
+  ].join("\n");
+  const found = parseLog(adjacent);
+  const alpha = found.find((t) => t.name === "alpha");
+  assert.doesNotMatch(failureExcerpt(adjacent, alpha, found), /changed\.rs/);
+  const jobs = ["a\tTest\ttest alpha ... FAILED", "b\tTest\tsee src/changed.rs"].join("\n");
+  const [a] = parseLog(jobs);
+  assert.doesNotMatch(failureExcerpt(jobs, a), /changed\.rs/);
+});
+
+test("testSourcePath: an inferred cargo integration test finds its source (#2680)", () => {
+  const log = ["thread 'upgrades' (1) panicked at tests/upgrade_e2e.rs:10:9:", "test upgrades ... FAILED"].join("\n");
+  const [t] = parseLog(log);
+  const excerpt = failureExcerpt(log, t);
+  assert.equal(testSourcePath(t, ["server/tests/upgrade_e2e.rs"]), null);
+  assert.equal(testSourcePath(inferredIdentity(t, excerpt), ["server/tests/upgrade_e2e.rs"]), "server/tests/upgrade_e2e.rs");
+});
+
+// #2680 review: one identity per test, and an ambiguous match fails closed.
+test("a test reported under different identities in JUnit and the log maps to one identity", () => {
+  const xml = `<testsuites><testsuite name="/home/runner/work/r/r/scripts/guard.test.mjs"><testcase name="guard rejects x" file="/home/runner/work/r/r/scripts/guard.test.mjs"><failure/></testcase></testsuite></testsuites>`;
+  const junit = parseJunit(xml);
+  const log = "not ok 1 - guard rejects x\n  ---\n  location: '/home/runner/work/r/r/scripts/guard.test.mjs:3:1'\n  ...\n";
+  const fromLog = parseLog(log);
+  assert.equal(junit.length, 1);
+  assert.equal(fromLog.length, 1);
+  assert.notEqual(junit[0].name, fromLog[0].name, "the two sources name it differently");
+  const out = classifyFailures([...junit, ...fromLog], (t) => classify(t, ["scripts/guard.mjs"]));
+  assert.equal(out.length, 1, "one identity, so at most one issue");
+  assert.equal(out[0].c.intermittent, false, "the change touches the test's subject: a real failure");
+});
+
+test("one alias tied to the change keeps the whole test a real failure", () => {
+  const a = { name: "suite > leaf", framework: "junit", file: null };
+  const b = { name: "leaf", framework: "node", file: "x/leaf.test.mjs" };
+  const out = classifyFailures([a, b], (t) => (t === a || t.name === a.name ? { intermittent: true, reason: "no tie" } : { intermittent: false, reason: "tied" }));
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].c, { intermittent: false, reason: "tied" });
+});
+
+test("a cargo-test failure never merges with a same-named nextest failure of another job", () => {
+  const log = [
+    "nextest\tTest\tFAIL [ 1.0s] crate-a::bin round_trip",
+    "nextest\tTest\tthread 'round_trip' panicked at crate-a/src/changed.rs:1:1",
+    "cargo\tTest\ttest round_trip ... FAILED",
+    "cargo\tTest\tthread 'round_trip' panicked at crate-b/src/b.rs:1:1",
+  ].join("\n");
+  const found = parseLog(log);
+  const out = classifyFailures(found, (t) => classify(t, ["crate-a/src/changed.rs"], { excerpt: failureExcerpt(log, t, found) }));
+  assert.equal(out.length, 2, "two invocations, two identities");
+  assert.equal(out.find((o) => o.t.framework === "cargo").c.intermittent, true, "the unrelated cargo recurrence is kept");
+});
+
+test("two suites with the same leaf in one file stay separate identities", () => {
+  const xml = `<testsuites><testsuite name="A"><testcase name="leaf" file="x/a.test.mjs"><failure/></testcase></testsuite><testsuite name="B"><testcase name="leaf" file="x/a.test.mjs"><failure/></testcase></testsuite></testsuites>`;
+  const junit = parseJunit(xml);
+  assert.equal(junit.length, 2);
+  const out = classifyFailures(junit, () => ({ intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2, "each failure gets its own issue");
+  const bare = classifyFailures([...junit, { name: "leaf", framework: "node", file: "x/a.test.mjs" }], () => ({ intermittent: true, reason: "x" }));
+  assert.match(bare.find((o) => o.t.framework === "node").c.reason, /ambiguous/, "a leaf-only alias of either fails closed");
+  const one = classifyFailures([junit[0], { name: "leaf", framework: "node", file: "x/a.test.mjs" }], () => ({ intermittent: true, reason: "x" }));
+  assert.equal(one.length, 1, "a leaf-only alias of the one suite-qualified test merges");
+});
+
+test("two tests sharing a leaf name in different files stay separate identities", () => {
+  const a = { name: "fails closed", framework: "node", file: "a/one.test.mjs" };
+  const b = { name: "s > fails closed", framework: "junit", file: "b/two.test.mjs" };
+  const out = classifyFailures([a, b], (t) => (t.name === a.name && t.file === a.file && t.binary === a.binary ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2);
+  assert.equal(out.find((o) => o.t.file === "a/one.test.mjs").c.intermittent, false);
+  assert.equal(out.find((o) => o.t.file === "b/two.test.mjs").c.intermittent, true, "classified independently");
+});
+
+test("two Rust tests sharing a path in different binaries stay separate identities", () => {
+  const a = { name: "crate_a::it tests::works", framework: "nextest", binary: "crate_a::it", test: "tests::works", file: null };
+  const b = { name: "crate_b::it tests::works", framework: "nextest", binary: "crate_b::it", test: "tests::works", file: null };
+  const out = classifyFailures([a, b], (t) => (t.name === a.name && t.file === a.file && t.binary === a.binary ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2);
+  assert.equal(out.find((o) => o.t.binary === "crate_b::it").c.intermittent, true, "the other crate's intermittent is kept");
+});
+
+test("an alias without a file that matches several tests is ambiguous and fails closed", () => {
+  const n = { name: "leaf", framework: "junit", file: null };
+  const out2 = classifyFailures([{ name: "leaf", framework: "node", file: "a.test.mjs" }, { name: "leaf", framework: "node", file: "b.test.mjs" }, n], () => ({ intermittent: true, reason: "x" }));
+  const bare = out2.find((o) => !o.t.file);
+  assert.equal(bare.c.intermittent, false);
+  assert.match(bare.c.reason, /ambiguous/);
+});
+
+test("absolute-path test names map to the repo-relative identity on every runner layout", () => {
+  for (const p of [
+    "/home/runner/work/r/r/scripts/a.test.mjs",
+    "/__w/r/r/scripts/a.test.mjs",
+    "/opt/actions-runner/_work/r/r/scripts/a.test.mjs",
+    "D:\\a\\r\\r\\scripts\\a.test.mjs",
+    "file:///home/runner/work/r/r/scripts/a.test.mjs",
+  ])
+    assert.equal(relativeTestFile(p), "scripts/a.test.mjs", p);
+  const t = canonicalTest({ name: "/__w/r/r/scripts/a.test.mjs", framework: "junit", file: "/__w/r/r/scripts/a.test.mjs" });
+  assert.deepEqual([t.name, t.file], ["scripts/a.test.mjs", "scripts/a.test.mjs"]);
+  assert.equal(classify({ name: "/__w/r/r/scripts/a.test.mjs", framework: "junit", file: "/__w/r/r/scripts/a.test.mjs" }, ["scripts/a.mjs"]).intermittent, false);
+});
+
+test("an absolute path outside any checkout is ambiguous: a real failure, never a suspect", () => {
+  const c = classify({ name: "/srv/build/scripts/a.test.mjs", framework: "junit", file: "/srv/build/scripts/a.test.mjs" }, ["unrelated.md"]);
+  assert.equal(c.intermittent, false);
+  assert.match(c.reason, /ambiguous/);
+  assert.equal(classify({ name: "/srv/x.test.mjs > case", framework: "node", file: null }, ["unrelated.md"]).intermittent, false);
+});
+
+// #2680 review round 4: alias merges are checked group-wide, and run collection keeps file-distinct aliases.
+test("a partial alias never bridges conflicting suite ancestries", () => {
+  const a = { name: "A > leaf", framework: "junit", file: null };
+  const b = { name: "B > leaf", framework: "junit", file: "x/file.test.mjs" };
+  const l = { name: "leaf", framework: "node", file: "x/file.test.mjs" };
+  const out = classifyFailures([a, b, l], (t) => (t.name === b.name && t.file === b.file ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  const ofA = out.find((o) => o.t.name === "A > leaf");
+  assert.ok(ofA, "A keeps its own identity");
+  assert.notEqual(ofA.c.reason, "tied", "B's change-related failure never suppresses A");
+});
+
+test("a partial alias never bridges conflicting files", () => {
+  const a = { name: "S > leaf", framework: "junit", file: "x/one.test.mjs" };
+  const b = { name: "leaf", framework: "junit", file: null };
+  const c = { name: "S > leaf", framework: "node", file: "x/two.test.mjs" };
+  const out = classifyFailures([a, b, c], (t) => (t.name === c.name && t.file === c.file ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  const ofA = out.find((o) => o.t.file === "x/one.test.mjs");
+  assert.ok(ofA);
+  assert.notEqual(ofA.c.reason, "tied", "the other file's failure never suppresses this one");
+});
+
+test("run collection keeps file-distinct failures and richer log aliases", () => {
+  const junit = [{ name: "leaf", framework: "junit", file: null }];
+  const logged = [
+    { name: "leaf", framework: "node", file: "a/one.test.mjs" },
+    { name: "leaf", framework: "node", file: "b/two.test.mjs" },
+  ];
+  const got = collectFailures(junit, logged);
+  assert.equal(got.length, 3, "no alias is dropped by name");
+  assert.equal(collectFailures(junit, [...logged, ...logged]).length, 3, "exact duplicates collapse");
+});
+
+test("upsert: a filed failure adopting a file-less issue records its file, so a same-named test elsewhere gets its own issue", () => {
+  const leaf = { name: "leaf", framework: "node" };
+  const issues = [{ number: 11, state: "OPEN", body: issueBody(leaf, [run(1)]) }];
+  const a = planUpsert(issues, { ...leaf, file: "a/one.test.mjs" }, run(2));
+  assert.equal(a.action, "update");
+  assert.equal(trackedFile({ body: a.body }), "a/one.test.mjs");
+  issues[0].body = a.body;
+  // Same run, other file: no longer the adopted issue.
+  assert.equal(planUpsert(issues, { ...leaf, file: "b/two.test.mjs" }, run(2)).action, "create");
+  // Run already listed: still adopts the file (no noop), without re-listing the run.
+  const issues2 = [{ number: 12, state: "OPEN", body: issueBody(leaf, [run(3)]) }];
+  const c = planUpsert(issues2, { ...leaf, file: "a/one.test.mjs" }, run(3));
+  assert.equal(c.action, "update");
+  assert.equal(trackedFile({ body: c.body }), "a/one.test.mjs");
+  assert.equal(c.body.split(run(3).url).length, 2);
+  issues2[0].body = c.body;
+  assert.equal(planUpsert(issues2, { ...leaf, file: "a/one.test.mjs" }, run(3)).action, "noop");
+  // CLOSED issue, run already listed: adopt the file but do NOT reopen (backfill revisits old runs).
+  const closed = [{ number: 13, state: "CLOSED", body: issueBody(leaf, [run(4)]) }];
+  const d = planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(4));
+  assert.equal(d.action, "update");
+  assert.equal(trackedFile({ body: d.body }), "a/one.test.mjs");
+  assert.equal(d.reopen, false);
+  // A new run on that closed issue still reopens it.
+  assert.equal(planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(5)).reopen, true);
 });

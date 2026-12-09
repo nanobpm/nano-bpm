@@ -183,6 +183,27 @@ fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec
 #[derive(Default)]
 pub struct InflightIndex {
     active: Mutex<BTreeSet<Key>>,
+    /// Keys the reconcile sweep retired (#2634 review) whose terminal has not
+    /// been exported yet. A later exported terminal for one still reports the
+    /// key in `terminal_keys` (hot-state eviction, follower retirement) with a
+    /// zero gauge delta, then drops it. A key is kept while the engine still
+    /// holds the instance in ANY state, or while the exporter queue has not
+    /// been observed drained since the engine stopped holding it (snapshot
+    /// adoption evicts terminal shells whose completions are still queued).
+    /// Only then is its terminal either already exported or never coming, so
+    /// nothing leaks and no queued terminal loses its report.
+    retired: Mutex<BTreeSet<Key>>,
+    /// `true` while an applied batch created keys whose `+1` the exporter has
+    /// not yet added to the gauge (#2634 review). Read and written under the
+    /// `active` lock. While set, [`candidates`](Self::candidates) is empty, so
+    /// the sweep never retires (and decrements) a key whose increment is still
+    /// unpublished, e.g. while the export is blocked in the transport.
+    unpublished: std::sync::atomic::AtomicBool,
+    /// `true` from boot seeding until the boot tail has been redelivered
+    /// (#2634 review): while booting, the index may still hold instances the
+    /// tail completes but the post-tail gauge seed already excludes, so the
+    /// reconcile sweep must not see them as candidates.
+    booting: std::sync::atomic::AtomicBool,
 }
 
 impl InflightIndex {
@@ -201,14 +222,25 @@ impl InflightIndex {
                 Event::ProcessInstanceCreated { instance_key, .. } => {
                     if active.insert(*instance_key) {
                         inflight_delta += 1;
+                        self.unpublished
+                            .store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key }
-                    if active.remove(instance_key) =>
-                {
-                    inflight_delta -= 1;
-                    terminal_keys.push(*instance_key);
+                | Event::ProcessInstanceTerminated { instance_key } => {
+                    if active.remove(instance_key) {
+                        inflight_delta -= 1;
+                        terminal_keys.push(*instance_key);
+                    } else if self
+                        .retired
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(instance_key)
+                    {
+                        // Retired by the reconcile sweep ahead of its queued
+                        // terminal: already uncounted, still report it.
+                        terminal_keys.push(*instance_key);
+                    }
                 }
                 _ => {}
             }
@@ -219,9 +251,104 @@ impl InflightIndex {
         }
     }
 
+    /// An index whose Active set starts at `seed` (#2634): boot recovery seeds
+    /// it with the instances that were Active as of the acknowledged prefix
+    /// (see [`active_at_watermark`]) so the redelivered tail's terminals are
+    /// recognised as genuine transitions (retired, gauge-exact) even when their
+    /// creation was acknowledged before the crash.
+    pub fn seeded(seed: BTreeSet<Key>) -> Self {
+        Self {
+            active: Mutex::new(seed),
+            retired: Mutex::new(BTreeSet::new()),
+            booting: std::sync::atomic::AtomicBool::new(true),
+            unpublished: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the boot tail as fully redelivered, enabling the reconcile sweep.
+    pub fn finish_boot(&self) {
+        self.booting
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Called by the exporter once the outcome of every applied batch has been
+    /// added to the in-flight gauge, re-enabling the reconcile sweep.
+    pub fn outcome_published(&self) {
+        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.unpublished
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of reconcile-retired keys still awaiting a possible terminal.
+    pub fn retired_count(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Number of instances currently tracked as Active.
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The keys currently tracked as Active (#2634 reconcile, step 1). Take
+    /// this BEFORE collecting the engine's live set, then pass it to
+    /// [`retire_absent`](Self::retire_absent).
+    /// Empty while the boot tail is still being redelivered.
+    pub fn candidates(&self) -> Vec<Key> {
+        if self.booting.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.unpublished.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        active.iter().copied().collect()
+    }
+
+    /// Retires every `candidate` absent from the engine's `live` set and still
+    /// tracked, returning how many were removed (the gauge decrement). Corrects
+    /// keys the engine dropped without exporting a terminal (e.g. a newer Raft
+    /// snapshot adopted at startup that no longer holds them, #2634).
+    ///
+    /// Race-safe when `candidates` was taken before `live` was collected: an
+    /// instance tracked before the live snapshot and absent from it has
+    /// terminated (instance keys never become live again), and an instance
+    /// created after the candidate snapshot is never a candidate. A later
+    /// exported terminal for a retired key finds it gone and contributes zero,
+    /// so nothing is counted twice.
+    ///
+    /// `resident` is every instance key the engine still holds in any state
+    /// (collected with `live`). Residency alone is NOT a fence for a queued
+    /// terminal: snapshot adoption evicts terminal shells while their
+    /// completions may still sit in the exporter queue. So every retired key
+    /// is kept, and one absent from `resident` is dropped only when
+    /// `exporter_drained` holds: the exporter queue was observed empty AFTER
+    /// `resident` was collected, so every terminal enqueued before has been
+    /// applied (and reported), and a non-resident instance emits no more.
+    /// Callers must pass `false` when the queue is not observable (a journal
+    /// whose exporter batches are not counted in the gauge): retired keys are
+    /// then kept rather than dropped on a meaningless zero reading.
+    pub fn retire_absent(
+        &self,
+        candidates: &[Key],
+        live: &BTreeSet<Key>,
+        resident: &BTreeSet<Key>,
+        exporter_drained: bool,
+    ) -> usize {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if exporter_drained {
+            retired.retain(|key| resident.contains(key));
+        }
+        let mut removed = 0usize;
+        for key in candidates {
+            if !live.contains(key) && active.remove(key) {
+                if !exporter_drained || resident.contains(key) {
+                    retired.insert(*key);
+                }
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
     }
 }
 
@@ -608,13 +735,56 @@ impl BatchTransport for HttpBatchTransport {
     }
 }
 
+/// The instances Active as of the remote ack watermark on boot (#2634) —
+/// the seed for a recovering [`RemoteSink`]'s [`InflightIndex`].
+///
+/// `live` is the engine's authoritative live set for this shard after full
+/// journal replay (so it already reflects every event in `tail`), and `tail`
+/// is the log-ordered unacknowledged journal suffix about to be redelivered.
+/// Undoing the tail's effect on `live` yields the Active set at the watermark:
+///
+/// * a key created in the tail was not yet Active at the watermark (its
+///   creation is redelivered and counted then);
+/// * a key with a terminal in the tail but no creation in it was Active at the
+///   watermark (its creation was acknowledged before the crash), so its
+///   redelivered terminal is a genuine transition that retires it.
+///
+/// Applying `tail` to the result therefore ends exactly at `live`, and reports
+/// every instance the tail drives terminal. The function is pure and depends
+/// only on its inputs, so re-running boot recovery over the same
+/// unacknowledged tail (a second crash before the ack) is idempotent.
+pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key> {
+    let mut created_in_tail: BTreeSet<Key> = BTreeSet::new();
+    let mut seed: BTreeSet<Key> = BTreeSet::new();
+    for event in tail {
+        match event {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                created_in_tail.insert(*instance_key);
+            }
+            Event::ProcessInstanceCompleted { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key }
+                if !created_in_tail.contains(instance_key) =>
+            {
+                seed.insert(*instance_key);
+            }
+            _ => {}
+        }
+    }
+    seed.extend(
+        live.iter()
+            .filter(|k| !created_in_tail.contains(k))
+            .copied(),
+    );
+    seed
+}
+
 /// Remote-only projection sink: derive the engine-facing outcome locally from
 /// the in-flight index, hand the batch to the transport, and advance the local
 /// shard's compaction watermark once the remote target acknowledges it
 /// (ack-gated, #2271). See the module docs.
 pub struct RemoteSink {
     partition: u64,
-    index: InflightIndex,
+    index: Arc<InflightIndex>,
     /// Local shard retained ONLY to persist `exported_position` (the journal
     /// compaction watermark). Never receives the projected payload — that is
     /// offloaded to the remote target — so its per-batch disk cost is a single
@@ -635,11 +805,19 @@ impl RemoteSink {
         let acks = AckTracker::new(move |n| Ok(store.advance_exported(n)?));
         Self {
             partition,
-            index: InflightIndex::new(),
+            index: Arc::new(InflightIndex::new()),
             watermark,
             acks,
             transport,
         }
+    }
+
+    /// Seeds the in-flight index with the instances Active at the ack
+    /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
+    /// the first export.
+    pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
+        self.index = Arc::new(InflightIndex::seeded(seed));
+        self
     }
 
     /// Currently in-flight instance count on this shard (from the index).
@@ -647,6 +825,12 @@ impl RemoteSink {
     #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.index.active_count()
+    }
+
+    /// Shared handle to the in-flight index, for the runtime reconcile sweep
+    /// (#2634) that retires keys the engine dropped without a terminal event.
+    pub fn index_handle(&self) -> Arc<InflightIndex> {
+        self.index.clone()
     }
 
     /// Batches shipped but not yet acknowledged into the watermark.
@@ -661,6 +845,14 @@ impl RemoteSink {
 }
 
 impl ProjectionSink for RemoteSink {
+    fn boot_redelivered(&self) {
+        self.index.finish_boot();
+    }
+
+    fn outcome_published(&self) {
+        self.index.outcome_published();
+    }
+
     fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // Engine-facing outcome first: this drives terminal eviction and the
         // in-flight gauge, and must be exact and synchronous regardless of the
@@ -816,6 +1008,411 @@ mod tests {
 
     fn terminated(key: Key) -> Event {
         Event::ProcessInstanceTerminated { instance_key: key }
+    }
+
+    /// The engine's authoritative live set after replaying `journal`.
+    fn engine_live(journal: &[Event]) -> BTreeSet<Key> {
+        let mut live = BTreeSet::new();
+        for e in journal {
+            match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => {
+                    live.insert(*instance_key);
+                }
+                Event::ProcessInstanceCompleted { instance_key }
+                | Event::ProcessInstanceTerminated { instance_key } => {
+                    live.remove(instance_key);
+                }
+                _ => {}
+            }
+        }
+        live
+    }
+
+    /// One boot of a remote-mode node over `journal` (#2634): seed the index
+    /// from the engine's live set and the unacknowledged tail above the
+    /// persisted watermark, then redeliver that tail in `window`-sized
+    /// exports, exactly as `build_server` does. Returns the sink, the boot
+    /// gauge (seed + redelivery delta) and the merged outcome.
+    fn boot(
+        store: &Arc<ReadStore>,
+        base: usize,
+        journal: &[Event],
+        transport: Arc<HoldingTransport>,
+        window: usize,
+    ) -> (RemoteSink, usize, ExportOutcome) {
+        let live = engine_live(journal);
+        let tail = &journal[store.exported_position() - base..];
+        let seed = active_at_watermark(&live, tail);
+        let gauge_base = seed.len();
+        let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
+        let mut total = ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        };
+        for chunk in tail.chunks(window) {
+            let o = sink.export(&chunk.iter().collect::<Vec<_>>()).unwrap();
+            total.inflight_delta += o.inflight_delta;
+            total.terminal_keys.extend(o.terminal_keys);
+        }
+        let gauge = (gauge_base as i64 + total.inflight_delta) as usize;
+        assert_eq!(
+            gauge,
+            live.len(),
+            "boot gauge lands on the engine live count"
+        );
+        (sink, gauge, total)
+    }
+
+    /// Runs the pre-crash node: exports `journal`, acknowledging only the
+    /// first `acked` batches (one event each), then "crashes".
+    fn pre_crash(store: &Arc<ReadStore>, journal: &[Event], acked: usize) {
+        let transport = Arc::new(HoldingTransport::default());
+        let sink = RemoteSink::new(0, store.clone(), transport.clone());
+        for e in journal {
+            sink.export(&[e]).unwrap();
+        }
+        let held = std::mem::take(&mut *transport.held.lock().unwrap());
+        for (i, ack) in held.into_iter().enumerate() {
+            if i < acked {
+                ack.ack();
+            }
+        }
+    }
+
+    /// c1 c2 c3 | done1 c4 term2 — the first three were acknowledged before
+    /// the crash; 1 and 2 complete in the unacknowledged tail although their
+    /// creations were acknowledged; 4 is created in the tail.
+    fn crash_journal() -> Vec<Event> {
+        vec![
+            created(1),
+            created(2),
+            created(3),
+            completed(1),
+            created(4),
+            terminated(2),
+        ]
+    }
+
+    /// #2634 review: a newer Raft snapshot adopted at startup drops a live key
+    /// without exporting its terminal. The reconcile sweep must retire it from
+    /// the seeded index exactly once, never retire a still-live key, and a later
+    /// exported terminal for the retired key must not decrement again.
+    #[test]
+    fn retire_absent_drops_snapshot_removed_keys_once() {
+        let index = InflightIndex::seeded([1, 2, 3].into_iter().collect());
+        index.finish_boot();
+        let candidates = index.candidates();
+        // Snapshot adoption removed key 2; key 4 was created after the
+        // candidate snapshot (live, but not a candidate).
+        let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
+        // Key 2's terminal is still queued, so its shell is resident.
+        let resident: BTreeSet<Key> = [1, 2, 3, 4].into_iter().collect();
+        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 1);
+        assert_eq!(index.active_count(), 2);
+        // Idempotent: a second sweep retires nothing more.
+        assert_eq!(index.retire_absent(&candidates, &live, &resident, true), 0);
+        // A late terminal for the retired key contributes zero to the gauge
+        // but is still reported once, so eviction/retirement still happen.
+        let late = completed(2);
+        let o = index.apply(&[&late]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![2]));
+        let again = index.apply(&[&late]);
+        assert_eq!((again.inflight_delta, again.terminal_keys), (0, vec![]));
+    }
+
+    /// #2634 review: a retired key whose terminal is never exported (dropped by
+    /// snapshot adoption, so the engine no longer holds it) is not kept.
+    #[test]
+    fn retired_key_no_longer_resident_is_dropped() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        index.finish_boot();
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            1
+        );
+        assert_eq!(index.retired_count(), 0);
+        let late = completed(2);
+        let o = index.apply(&[&late]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![]));
+    }
+
+    /// #2634 review: a terminal queued behind a saturated transport keeps its
+    /// shell resident, so its retired key survives any number of sweeps and
+    /// the terminal is still reported; once the shell is gone it is dropped.
+    #[test]
+    fn queued_terminal_reported_after_many_sweeps() {
+        let index = InflightIndex::seeded([2].into_iter().collect());
+        index.finish_boot();
+        let live = BTreeSet::new();
+        let resident: BTreeSet<Key> = [2].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &resident, true),
+            1
+        );
+        for _ in 0..5 {
+            index.retire_absent(&index.candidates(), &live, &resident, true);
+        }
+        assert_eq!(index.retired_count(), 1);
+        let late = completed(2);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![2]);
+        assert_eq!(index.retired_count(), 0);
+        // A retired key whose shell later vanishes is forgotten by the sweep.
+        let index = InflightIndex::seeded([3].into_iter().collect());
+        index.finish_boot();
+        let resident: BTreeSet<Key> = [3].into_iter().collect();
+        index.retire_absent(&index.candidates(), &live, &resident, true);
+        assert_eq!(index.retired_count(), 1);
+        index.retire_absent(&index.candidates(), &live, &BTreeSet::new(), true);
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: snapshot adoption evicts a terminal shell while its
+    /// completion is still queued behind a blocked export. Until the exporter
+    /// queue is observed drained, the retired key is kept even though the
+    /// engine no longer holds it, so the late terminal is still reported.
+    #[test]
+    fn queued_terminal_survives_snapshot_eviction_until_exporter_drains() {
+        let index = InflightIndex::seeded([5, 6].into_iter().collect());
+        index.finish_boot();
+        let none = BTreeSet::new();
+        // Key 5 retired while its shell was already evicted, queue busy.
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &none, &none, false),
+            2
+        );
+        assert_eq!(index.retired_count(), 2);
+        // Further busy sweeps never drop them.
+        index.retire_absent(&index.candidates(), &none, &none, false);
+        assert_eq!(index.retired_count(), 2);
+        let late = completed(5);
+        assert_eq!(index.apply(&[&late]).terminal_keys, vec![5]);
+        // Once drained, the non-resident remainder is forgotten.
+        index.retire_absent(&index.candidates(), &none, &none, true);
+        assert_eq!(index.retired_count(), 0);
+    }
+
+    /// #2634 review: while an export's +1 is not yet in the gauge (e.g. the
+    /// send is blocked in transport) its key must not be retired, or the
+    /// decrement saturates at zero and the late +1 inflates the gauge.
+    #[test]
+    fn unpublished_create_is_not_a_reconcile_candidate() {
+        let index = InflightIndex::new();
+        let c = created(9);
+        assert_eq!(index.apply(&[&c]).inflight_delta, 1);
+        assert!(index.candidates().is_empty());
+        let empty = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &empty, &empty, true),
+            0
+        );
+        assert_eq!(index.active_count(), 1);
+        index.outcome_published();
+        assert_eq!(index.candidates(), vec![9]);
+    }
+
+    /// The remote sink forwards `outcome_published` to its index.
+    #[test]
+    fn remote_sink_outcome_published_enables_candidates() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
+        let c = created(4);
+        sink.export(&[&c]).expect("export");
+        assert!(sink.index_handle().candidates().is_empty());
+        sink.outcome_published();
+        assert_eq!(sink.index_handle().candidates(), vec![4]);
+    }
+
+    /// #2634 review: reconciliation overtaking a queued completion (already
+    /// absent from the engine's live set) must not suppress the terminal's
+    /// report when the completion is exported afterwards.
+    #[test]
+    fn reconcile_overtaking_queued_completion_still_reports_terminal() {
+        let index = InflightIndex::new();
+        let c = created(5);
+        index.apply(&[&c]);
+        index.outcome_published();
+        let candidates = index.candidates();
+        let resident: BTreeSet<Key> = [5].into_iter().collect();
+        assert_eq!(
+            index.retire_absent(&candidates, &BTreeSet::new(), &resident, true),
+            1
+        );
+        let done = completed(5);
+        let o = index.apply(&[&done]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![5]));
+    }
+
+    /// #2634 review: while the boot tail is still being redelivered the seeded
+    /// index may hold instances the tail completes (already excluded from the
+    /// gauge seed); the sweep must see no candidates until boot finishes.
+    #[test]
+    fn boot_in_progress_index_exposes_no_candidates() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        let live: BTreeSet<Key> = [2].into_iter().collect();
+        assert!(index.candidates().is_empty());
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            0
+        );
+        let done = completed(1);
+        assert_eq!(index.apply(&[&done]).inflight_delta, -1);
+        index.finish_boot();
+        assert_eq!(index.candidates(), vec![2]);
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true),
+            0
+        );
+    }
+
+    /// The remote sink finishes its index's boot when told the tail landed.
+    #[test]
+    fn remote_sink_boot_redelivered_enables_reconcile() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()))
+            .with_active_seed([1].into_iter().collect());
+        assert!(sink.index_handle().candidates().is_empty());
+        sink.boot_redelivered();
+        assert_eq!(sink.index_handle().candidates(), vec![1]);
+    }
+
+    /// A key created after the candidate snapshot is never retired, even if it
+    /// is absent from a live set collected before its creation.
+    #[test]
+    fn retire_absent_ignores_keys_created_after_candidates() {
+        let index = InflightIndex::new();
+        let candidates = index.candidates();
+        let created_late = created(7);
+        assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
+        assert_eq!(
+            index.retire_absent(&candidates, &BTreeSet::new(), &BTreeSet::new(), true),
+            0
+        );
+        assert_eq!(index.active_count(), 1);
+    }
+
+    /// #2634 (1): crash after some acks, restart, exports stall. The boot
+    /// in-flight count is the engine's true count, the recovered index agrees
+    /// with it, the watermark holds while stalled and catches up exactly once
+    /// exports resume.
+    #[test]
+    fn boot_after_partial_ack_with_stalled_exports_keeps_inflight_exact() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        assert_eq!(store.exported_position(), base + 3);
+
+        let transport = Arc::new(HoldingTransport::default());
+        let (sink, gauge, boot) = boot(&store, base, &journal, transport.clone(), 2);
+        // Stalled: nothing acknowledged, the watermark holds.
+        assert_eq!(store.exported_position(), base + 3);
+        assert_eq!(gauge, 2, "in-flight = {{3, 4}}, the engine's live set");
+        assert_eq!(sink.active_count(), gauge, "index agrees with the gauge");
+        // Exact accounting: seed {{1,2,3}} + tail delta = live set.
+        assert_eq!(3 + boot.inflight_delta, gauge as i64);
+        // Exports resume: the watermark reaches the journal end, no further.
+        for ack in std::mem::take(&mut *transport.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+        // Post-boot traffic stays exact: a pre-crash instance completing now
+        // is a genuine terminal, and a new create counts.
+        let o = outcome_of(&sink.index, &[created(5), completed(3)]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![3]));
+        assert_eq!(sink.active_count(), 2);
+    }
+
+    /// #2634 (2): an instance completed before the crash whose creation was
+    /// already acknowledged is retired by the boot redelivery.
+    #[test]
+    fn boot_retires_instance_whose_creation_was_acked_before_crash() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        let (_, _, boot) = boot(
+            &store,
+            base,
+            &journal,
+            Arc::new(HoldingTransport::default()),
+            1,
+        );
+        assert_eq!(boot.terminal_keys, vec![1, 2]);
+    }
+
+    /// #2634 (3): restarting twice in a row before any ack lands is
+    /// idempotent: the same tail, the same accounting, the same retirements,
+    /// and the watermark advances exactly once to the journal end.
+    #[test]
+    fn boot_redelivery_restart_twice_is_idempotent() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        // First restart stalls and crashes again: its acks never land.
+        let first_t = Arc::new(HoldingTransport::default());
+        let (first, g1, o1) = boot(&store, base, &journal, first_t.clone(), 2);
+        let first_count = first.active_count();
+        drop(std::mem::take(&mut *first_t.held.lock().unwrap()));
+        drop(first);
+        assert_eq!(store.exported_position(), base + 3);
+        // Second restart over the same watermark.
+        let second_t = Arc::new(HoldingTransport::default());
+        let (second, g2, o2) = boot(&store, base, &journal, second_t.clone(), 2);
+        assert_eq!((g1, first_count), (g2, second.active_count()));
+        assert_eq!(o1.inflight_delta, o2.inflight_delta);
+        assert_eq!(o1.terminal_keys, o2.terminal_keys);
+        for ack in std::mem::take(&mut *second_t.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+    }
+
+    /// The seed kernel over every small create/terminal interleaving: the tail
+    /// applied to the seed always lands on the live set, and reports exactly
+    /// the keys the tail drives terminal that were not already terminal.
+    #[test]
+    fn active_at_watermark_replays_to_the_live_set() {
+        // Three keys, each: never created / created only / created+terminal;
+        // every split point of the resulting journal is a possible watermark.
+        let shapes = [0u8, 1, 2];
+        for a in shapes {
+            for b in shapes {
+                for c in shapes {
+                    let mut journal = Vec::new();
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s >= 1 {
+                            journal.push(created(k));
+                        }
+                    }
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s == 2 {
+                            journal.push(completed(k));
+                        }
+                    }
+                    let live = engine_live(&journal);
+                    for w in 0..=journal.len() {
+                        let tail = &journal[w..];
+                        let idx = InflightIndex::seeded(active_at_watermark(&live, tail));
+                        let o = outcome_of(&idx, tail);
+                        let before = engine_live(&journal[..w]);
+                        assert_eq!(idx.active.lock().unwrap().clone(), live);
+                        assert_eq!(before.len() as i64 + o.inflight_delta, live.len() as i64);
+                        let want: Vec<Key> = tail
+                            .iter()
+                            .filter_map(|e| match e {
+                                Event::ProcessInstanceCompleted { instance_key } => {
+                                    Some(*instance_key)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(o.terminal_keys, want);
+                    }
+                }
+            }
+        }
     }
 
     fn outcome_of(idx: &InflightIndex, evs: &[Event]) -> ExportOutcome {

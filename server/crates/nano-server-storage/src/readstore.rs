@@ -124,6 +124,14 @@ pub trait ProjectionSink: Send + Sync {
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Called once the boot-staged tail has been fully redelivered (#2634),
+    /// before the first live batch. A no-op for sinks with no boot state.
+    fn boot_redelivered(&self) {}
+
+    /// Called after the exporter added an export's outcome to the in-flight
+    /// gauge (#2634 review). A no-op for sinks with no in-flight index.
+    fn outcome_published(&self) {}
 }
 
 impl ProjectionSink for ReadStore {
@@ -164,6 +172,10 @@ pub struct ReadModel {
     /// id to its index here.
     shards: Vec<Arc<ReadStore>>,
     slot_by_partition: BTreeMap<u64, usize>,
+    /// Per-partition unacknowledged journal tails staged by boot catch-up in
+    /// `remote` exporter mode (#2634), shipped through the configured
+    /// projection sink before its exporter thread starts.
+    boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
 }
 
 impl ReadModel {
@@ -184,6 +196,7 @@ impl ReadModel {
         Self {
             shards: list,
             slot_by_partition,
+            boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -230,6 +243,29 @@ impl ReadModel {
             out[idx] = Some((pid, Arc::clone(&self.shards[idx])));
         }
         out.into_iter().flatten().collect()
+    }
+
+    /// Stages `tail` for redelivery through partition `pid`'s projection sink
+    /// (#2634). Empty tails are ignored.
+    pub fn stage_boot_redelivery(&self, pid: u64, tail: Vec<Event>) {
+        if tail.is_empty() {
+            return;
+        }
+        self.boot_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pid)
+            .or_default()
+            .extend(tail);
+    }
+
+    /// Takes (and clears) partition `pid`'s staged boot-redelivery tail.
+    pub fn take_boot_redelivery(&self, pid: u64) -> Vec<Event> {
+        self.boot_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid)
+            .unwrap_or_default()
     }
 
     /// Number of shards (owned partitions).
@@ -968,6 +1004,20 @@ mod tests {
 
     fn shard() -> Arc<ReadStore> {
         Arc::new(ReadStore::open(None).expect("open in-memory read store"))
+    }
+
+    /// #2634: boot-staged redelivery tails are per partition, accumulate in
+    /// order, and are handed out exactly once.
+    #[test]
+    fn boot_redelivery_is_staged_per_partition_and_taken_once() {
+        let model = ReadModel::in_memory_partitions(&[0, 1]);
+        let ev = |k| Event::ProcessInstanceCompleted { instance_key: k };
+        model.stage_boot_redelivery(1, vec![ev(1)]);
+        model.stage_boot_redelivery(1, vec![ev(2)]);
+        model.stage_boot_redelivery(0, Vec::new());
+        assert!(model.take_boot_redelivery(0).is_empty());
+        assert_eq!(model.take_boot_redelivery(1), vec![ev(1), ev(2)]);
+        assert!(model.take_boot_redelivery(1).is_empty());
     }
 
     #[test]
