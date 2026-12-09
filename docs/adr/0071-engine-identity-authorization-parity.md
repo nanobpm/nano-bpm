@@ -195,11 +195,13 @@ initialization **fails closed**: partition 0 does not commit it, the node logs a
 missing binding, and the gateway check of today stays in force. For a cluster that later loses its
 last administrator, there is an out-of-band recovery path: a node-local CLI command, run with
 filesystem access to the node (not over the API), submits a journaled internal command that adds a
-named principal to the `admin` role. Slice F's tests cover both cases separately: migrating the
-golden fixture leaves every legacy principal, including the `SYSTEM/ADMIN` one, with exactly its
-golden-table decisions (still denied `Authorization/Create` and `Role/Update`); a fixture that also
-sets `admins` leaves only the named principal able to create an authorization and assign a role
-through the API; and a fixture with no `admins` binding leaves initialization uncommitted.
+named principal to the `admin` role. Slice F's tests cover the cases separately. The successful
+upgrade test migrates the golden fixture plus an `admins` binding naming a principal that is not
+among the golden table's legacy principals: every legacy principal, including the `SYSTEM/ADMIN`
+one, keeps exactly its golden-table decisions (still denied `Authorization/Create` and
+`Role/Update`), and only the named administrator can create an authorization and assign a role
+through the API. The unmodified golden fixture, which has no `admins` binding, is reserved for the
+failure test: it leaves initialization uncommitted.
 
 ### 4. Checks run in the engine, per command, as `CslAuthorizationCheck` does
 
@@ -338,7 +340,8 @@ a slice that comes after it:
 
 1. **In-place upgrade keeps identities and permissions** (slice F). A fixture of the previous
    release's on-disk state (journal, snapshot and TOML grants plus users file and static token file, with a token whose only access comes from a token-file group), checked in next to the
-   golden replay corpus, is started under the new build. The test asserts that every existing user and
+   golden replay corpus, is started under the new build with an added `admins` binding naming a
+   principal outside the fixture's legacy principals (the fixture alone must fail closed, section 3). The test asserts that every existing user and
    client keeps its id and password hash, that each grant became the mapped Camunda authorization, that
    a command allowed before the upgrade is still allowed and one denied is still denied, that a
    restart does not re-seed initialization, and that no command is accepted unchecked between start
