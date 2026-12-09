@@ -781,10 +781,12 @@ export function trackedFile(issue) {
  * `intermittent-test` issues (any state) as { number, state, body }.
  * Returns one of:
  *   { action: "create", title, body }
- *   { action: "update", number, body }   — the run is appended
+ *   { action: "update", number, body }   — the run is appended, or (for a
+ *     run already listed) only the Test file line is adopted
  *   { action: "noop", number, reason }   — the run is already listed
- * A closed issue for the same test is reopened by `update` (`reopen: true`):
- * the fix did not hold.
+ * A closed issue for the same test is reopened (`reopen: true`) only when a
+ * new run is appended: the fix did not hold. Adopting the file alone does
+ * not reopen.
  */
 export function planUpsert(issues, t, run) {
   // Identity is name + file: two same-named tests in different files are
