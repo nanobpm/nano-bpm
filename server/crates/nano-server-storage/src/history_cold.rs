@@ -285,42 +285,61 @@ fn retained_size(rec: &ArchivedInstance) -> u64 {
     n.0
 }
 
+/// Outcome of [`read_bounded_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLine {
+    /// End of input, nothing read.
+    Eof,
+    /// A whole line (at most `max` bytes, plus its `\n`) is in `buf`.
+    Line,
+    /// The line is longer than `max`. Reading stopped at the cap: the rest of
+    /// the line is never drained, so an oversized (or endless) line costs at
+    /// most `max` bytes of I/O, not its full length.
+    Overflow,
+    /// `expired` reported the deadline passed before the line was complete.
+    Deadline,
+}
+
 /// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
-/// `Ok(None)` at end of input; `Ok(Some(true))` when the line was longer than
-/// `max` (its bytes are consumed and dropped, never buffered).
+/// Bounded in both bytes read and time: it stops at the cap
+/// ([`BoundedLine::Overflow`]) and checks `expired` before every chunk
+/// ([`BoundedLine::Deadline`]), so a cold read never outlives its deadline
+/// draining one line while holding its admission slot.
 fn read_bounded_line(
     reader: &mut impl BufRead,
     max: usize,
     buf: &mut Vec<u8>,
-) -> io::Result<Option<bool>> {
+    expired: impl Fn() -> bool,
+) -> io::Result<BoundedLine> {
     buf.clear();
-    let mut overflow = false;
-    let mut any = false;
     loop {
+        if expired() {
+            return Ok(BoundedLine::Deadline);
+        }
         let chunk = match reader.fill_buf() {
             Ok(c) => c,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         if chunk.is_empty() {
-            return Ok(any.then_some(overflow));
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
         }
-        any = true;
         let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
             Some(i) => (i + 1, true),
             None => (chunk.len(), false),
         };
-        if !overflow {
-            if buf.len().saturating_add(take) > max.saturating_add(1) {
-                overflow = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(&chunk[..take]);
-            }
+        if buf.len().saturating_add(take) > max.saturating_add(1) {
+            buf.clear();
+            return Ok(BoundedLine::Overflow);
         }
+        buf.extend_from_slice(&chunk[..take]);
         reader.consume(take);
         if done {
-            return Ok(Some(overflow));
+            return Ok(BoundedLine::Line);
         }
     }
 }
@@ -406,9 +425,28 @@ fn load_segments(
                 coverage.truncated = Some(Truncation::Manifest);
                 break 'manifests;
             }
-            let overflow = match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf) {
-                Ok(None) => break,
-                Ok(Some(o)) => o,
+            let expired = || started.elapsed() >= budget.timeout;
+            match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf, expired) {
+                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::Line) => {}
+                Ok(BoundedLine::Deadline) => {
+                    coverage.truncated = Some(Truncation::Timeout);
+                    break 'manifests;
+                }
+                Ok(BoundedLine::Overflow) => {
+                    // Stop reading this manifest: draining the rest of the
+                    // line could outlast the deadline, and without it the
+                    // following lines cannot be framed.
+                    coverage.unavailable.push(Unavailable {
+                        file: name.clone(),
+                        reason: format!(
+                            "manifest line {} exceeds {MAX_MANIFEST_LINE} bytes; rest of \
+                             manifest not read",
+                            line_no + 1
+                        ),
+                    });
+                    break;
+                }
                 Err(e) => {
                     coverage.unavailable.push(Unavailable {
                         file: name.clone(),
@@ -416,16 +454,9 @@ fn load_segments(
                     });
                     break;
                 }
-            };
+            }
             line_no += 1;
             entries_read += 1;
-            if overflow {
-                coverage.unavailable.push(Unavailable {
-                    file: name.clone(),
-                    reason: format!("manifest line {line_no} exceeds {MAX_MANIFEST_LINE} bytes"),
-                });
-                continue;
-            }
             let line = String::from_utf8_lossy(&buf);
             if line.trim().is_empty() {
                 continue;
@@ -1251,6 +1282,24 @@ mod tests {
             cov.unavailable.iter().any(|u| u.reason.contains("exceeds")),
             "{cov:?}"
         );
+    }
+
+    #[test]
+    fn an_endless_line_stops_at_the_cap_instead_of_draining() {
+        // `io::repeat` never yields a newline: draining it would never return.
+        let mut r = io::BufReader::new(io::repeat(b'x'));
+        let mut buf = Vec::new();
+        let out = read_bounded_line(&mut r, MAX_MANIFEST_LINE, &mut buf, || false).unwrap();
+        assert_eq!(out, BoundedLine::Overflow);
+        assert!(buf.is_empty(), "an oversized line is never buffered");
+    }
+
+    #[test]
+    fn a_line_read_stops_at_the_deadline() {
+        let mut r = io::BufReader::new(io::repeat(b'x'));
+        let mut buf = Vec::new();
+        let out = read_bounded_line(&mut r, usize::MAX, &mut buf, || true).unwrap();
+        assert_eq!(out, BoundedLine::Deadline);
     }
 
     #[test]

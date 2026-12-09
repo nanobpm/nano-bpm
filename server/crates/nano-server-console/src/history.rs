@@ -895,6 +895,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_manifest_line_ends_the_read_within_its_deadline_and_frees_the_slot() {
+        static ADMISSION: ColdAdmission = ColdAdmission::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "nano-cold-oversized-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A 4 GiB (sparse) manifest "line" with no newline.
+        let f = std::fs::File::create(dir.join("manifest-p1.ndjson")).unwrap();
+        f.set_len(4 * 1024 * 1024 * 1024).unwrap();
+        drop(f);
+        let budget = ColdBudget {
+            timeout: std::time::Duration::from_millis(200),
+            ..ColdBudget::default()
+        };
+        let started = std::time::Instant::now();
+        let scan_dir = dir.clone();
+        let cov = run_cold_in(&ADMISSION, budget, move |b| {
+            nano_server_storage::history_cold::scan(&scan_dir, b, |_, _| {
+                std::ops::ControlFlow::Continue(())
+            })
+        })
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < budget.timeout,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            cov.unavailable.iter().any(|u| u.reason.contains("exceeds")),
+            "{cov:?}"
+        );
+        // The blocking task returned, so its slot is free for the next read.
+        assert_eq!(
+            ADMISSION
+                .in_flight
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(run_cold_in(&ADMISSION, budget, |_| ()).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_stalled_cold_read_keeps_its_slot_until_it_actually_finishes() {
         static ADMISSION: ColdAdmission = ColdAdmission::new(1);
         let budget = ColdBudget {
