@@ -37061,6 +37061,29 @@ fn body_preview(bytes: &[u8]) -> String {
 /// REST request and its response (method, URI, status, latency, and a preview
 /// of both bodies). Bodies are buffered so they can be logged and then handed
 /// on unchanged — intentionally opt-in, since buffering defeats streaming.
+/// Fails closed on the internal cluster listener for everything but `/cluster`
+/// and cluster-secret-authenticated GET peer probes (#2674); see
+/// [`nano_server_net::secret::internal_listener_admits`].
+async fn internal_listener_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let secret_accepted = req
+        .headers()
+        .get(nano_server_net::secret::CLUSTER_SECRET_HEADER)
+        .zip(nano_falcon_protocol::cluster_secrets())
+        .is_some_and(|(v, s)| s.accept(v.as_bytes()));
+    if nano_server_net::secret::internal_listener_admits(
+        req.method() == axum::http::Method::GET,
+        req.uri().path(),
+        secret_accepted,
+    ) {
+        next.run(req).await
+    } else {
+        axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+    }
+}
+
 async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -39419,7 +39442,14 @@ async fn main() {
     // a dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`, for true network
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = nano_falcon_protocol::cluster_secrets();
-    let internal_addr = falcon::internal_addr_from_env();
+    let internal_addr = match falcon::internal_addr_from_env() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
     // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
     // auto (secret-derived CA, the default with peers), files, off or plaintext.
     let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
@@ -40716,10 +40746,13 @@ async fn main() {
                     .expect("internal cluster TLS listener");
             // Under cluster TLS, peers' console health and metrics probes dial
             // this listener too (never the public port), so the secret they
-            // present always travels inside the cluster's mutual TLS. The
-            // public app's auth gate applies to those routes unchanged.
+            // present travels inside the cluster's TLS. This listener need not
+            // enforce the public listener's client-certificate policy (files
+            // mode may run without a client CA), so it serves only `/cluster`
+            // and secret-authenticated GET probes, never the general app.
             let peer_app = internal_cluster_router
                 .merge(app.clone())
+                .layer(axum::middleware::from_fn(internal_listener_guard))
                 .into_make_service_with_connect_info::<PeerAddr>();
             let rx = shutdown_rx.clone();
             drain_tasks.push((

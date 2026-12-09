@@ -51,7 +51,8 @@ pub fn advertised_port(base_url: &str) -> Option<u16> {
 
 /// The base URL of a node's internal cluster listener: `base_url` with its port
 /// replaced by the derived internal port (`http://h:8080` → `http://h:9080`).
-/// `None` when the port cannot be derived; callers must then fail rather than
+/// The public URL's path, query and fragment are dropped: the internal
+/// listener mounts `/cluster` and the peer probes at its root. `None` when the port cannot be derived; callers must then fail rather than
 /// dial the public port.
 pub fn internal_base_url(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -59,7 +60,7 @@ pub fn internal_base_url(base_url: &str) -> Option<String> {
     let (_, authority, tail) = split(trimmed);
     let (host, _) = host_and_port(authority);
     let prefix_len = trimmed.len() - authority.len() - tail.len();
-    Some(format!("{}{host}:{port}{tail}", &trimmed[..prefix_len]))
+    Some(format!("{}{host}:{port}", &trimmed[..prefix_len]))
 }
 
 #[cfg(test)]
@@ -94,9 +95,17 @@ mod tests {
         );
         assert_eq!(
             internal_base_url("http://u:pw@h:8080/base").as_deref(),
-            Some("http://u:pw@h:9080/base")
+            Some("http://u:pw@h:9080")
         );
         assert_eq!(internal_base_url("h:8080").as_deref(), Some("h:9080"));
+        assert_eq!(
+            internal_base_url("http://h:8080/base/?q=1#f").as_deref(),
+            Some("http://h:9080")
+        );
+        assert_eq!(
+            internal_base_url("http://h:8080?q").as_deref(),
+            Some("http://h:9080")
+        );
         assert_eq!(
             internal_base_url("HTTP://h:8080").as_deref(),
             Some("HTTP://h:9080")

@@ -708,12 +708,57 @@ pub fn cluster_router(
 /// listener's IP on the port derived from this node's `NANOBPMN_NODES` entry
 /// ([`nano_server_net::cluster_channel_kernel::internal_port`]). The override's
 /// port must equal that derived port, which is where peers dial. See ADR 0039
-/// and ADR 0070.
-pub fn internal_addr_from_env() -> Option<std::net::SocketAddr> {
-    std::env::var("NANOBPMN_INTERNAL_ADDR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok())
+/// and ADR 0070. A set but malformed value is an error (the caller refuses to
+/// boot) rather than a silent fall-back to the public bind IP.
+pub fn internal_addr_from_env() -> Result<Option<std::net::SocketAddr>, String> {
+    parse_internal_addr(std::env::var("NANOBPMN_INTERNAL_ADDR").ok().as_deref())
+}
+
+/// Parses a `NANOBPMN_INTERNAL_ADDR` value: unset or empty is `Ok(None)`; a
+/// value that is not a `SocketAddr` (including surrounding whitespace) is an
+/// error.
+pub fn parse_internal_addr(raw: Option<&str>) -> Result<Option<std::net::SocketAddr>, String> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(|e| {
+            format!(
+                "NANOBPMN_INTERNAL_ADDR={s:?} is not a socket address ({e}); refusing to fall \
+                 back to the public bind IP for the internal cluster listener"
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod internal_addr_tests {
+    use super::parse_internal_addr;
+
+    #[test]
+    fn unset_or_empty_is_none() {
+        assert_eq!(parse_internal_addr(None), Ok(None));
+        assert_eq!(parse_internal_addr(Some("")), Ok(None));
+    }
+
+    #[test]
+    fn valid_parses() {
+        assert_eq!(
+            parse_internal_addr(Some("10.0.0.2:9080")),
+            Ok(Some("10.0.0.2:9080".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn malformed_is_rejected_not_dropped() {
+        for bad in [
+            "10.0.0.2:9080 ",
+            " 10.0.0.2:9080",
+            "10.0.0.2",
+            "host:9080",
+            "x",
+        ] {
+            assert!(parse_internal_addr(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 }
 
 pub use nano_server_net::cluster_channel_kernel::{

@@ -7843,7 +7843,7 @@ mod peer_probe_credential_tests {
                 "http://node-a/base",
                 true,
                 true,
-                "https://node-a:1080/base",
+                "https://node-a:1080",
                 true,
             ),
             ("https://n1:8443", true, true, "https://n1:9443", true),
