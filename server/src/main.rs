@@ -4317,6 +4317,12 @@ pub struct ServerImpl {
     /// hot-state eviction, but is **not** the backpressure signal — a no-drain
     /// burst would pin it even though the engine is healthy.
     inflight: Arc<AtomicUsize>,
+    /// `true` when the remote read-model exporter owns `inflight` (#2634):
+    /// the gauge is seeded from the engine's live set and maintained by the
+    /// remote sink's in-flight index, so local-shard orphan reconciliation
+    /// (which retires stale local `Active` rows the remote sink never updates)
+    /// must not adjust it again. Set once at boot, see [`BootGaugePlan`].
+    inflight_remote_owned: Arc<std::sync::atomic::AtomicBool>,
     /// Lock-free gauge of create requests currently being *processed* by the
     /// engine (incremented when a create is submitted to the command thread,
     /// decremented the instant it is applied — typically tens of µs later). This
@@ -5372,6 +5378,7 @@ impl ServerImpl {
             // accounts for instances still in flight; a fresh/in-memory store
             // reports zero. The exporter maintains it from here on.
             inflight,
+            inflight_remote_owned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             processing,
             activity: Arc::new(AtomicU64::new(0)),
             backlog_cap,
@@ -7060,6 +7067,9 @@ fn build_server(
     if let Some(seed) = gauge_plan.seed {
         server.inflight.store(seed, Ordering::Relaxed);
     }
+    server
+        .inflight_remote_owned
+        .store(!gauge_plan.reconcile_adjusts_gauge, Ordering::Relaxed);
     for (pid, shard, rx, queued) in pending {
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
@@ -7340,7 +7350,8 @@ mod boot_redelivery_tests {
             plan,
             BootGaugePlan {
                 seed: Some(3),
-                apply_boot_delta: false
+                apply_boot_delta: false,
+                reconcile_adjusts_gauge: false,
             }
         );
         let gauge = AtomicUsize::new(0);
@@ -7362,10 +7373,35 @@ mod boot_redelivery_tests {
             plan,
             BootGaugePlan {
                 seed: None,
-                apply_boot_delta: true
+                apply_boot_delta: true,
+                reconcile_adjusts_gauge: true,
             }
         );
         assert_eq!(boot_inflight_delta(plan.apply_boot_delta, -4), -4);
+    }
+
+    /// #2634 review: after a remote-mode restart a retained local `Active` row
+    /// whose instance completes is decremented once by the remote sink; the
+    /// later orphan sweep retires that same local row and must not subtract
+    /// again. Local modes still reconcile the gauge.
+    #[test]
+    fn remote_reconcile_does_not_double_decrement() {
+        let plan = boot_gauge_plan(true, 2);
+        let gauge = AtomicUsize::new(0);
+        if let Some(seed) = plan.seed {
+            gauge.store(seed, Ordering::Relaxed);
+        }
+        inflight_saturating_add_signed(&gauge, -1); // remote sink: completion
+        inflight_saturating_add_signed(
+            &gauge,
+            reconcile_inflight_delta(plan.reconcile_adjusts_gauge, 1), // stale local row
+        );
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        let local = boot_gauge_plan(false, 0);
+        assert_eq!(
+            reconcile_inflight_delta(local.reconcile_adjusts_gauge, 3),
+            -3
+        );
     }
 
     /// #2634 adversarial review: a terminal in the recovered tail must reach
@@ -7495,6 +7531,10 @@ struct BootGaugePlan {
     seed: Option<usize>,
     /// Whether the exporter applies its boot-redelivery delta afterwards.
     apply_boot_delta: bool,
+    /// Whether local-shard orphan reconciliation may adjust the gauge. False
+    /// in remote mode, where the remote sink owns it and local `Active` rows
+    /// are never retired by completions (they would be counted twice).
+    reconcile_adjusts_gauge: bool,
 }
 
 /// Remote mode sets the gauge to the recovered engine's live count up front
@@ -7505,12 +7545,24 @@ fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
         BootGaugePlan {
             seed: Some(live_total),
             apply_boot_delta: false,
+            reconcile_adjusts_gauge: false,
         }
     } else {
         BootGaugePlan {
             seed: None,
             apply_boot_delta: true,
+            reconcile_adjusts_gauge: true,
         }
+    }
+}
+
+/// The gauge delta for `reconciled` retired orphan rows (#2634), per
+/// [`BootGaugePlan::reconcile_adjusts_gauge`].
+fn reconcile_inflight_delta(reconcile_adjusts_gauge: bool, reconciled: usize) -> i64 {
+    if reconcile_adjusts_gauge {
+        -(i64::try_from(reconciled).unwrap_or(i64::MAX))
+    } else {
+        0
     }
 }
 
@@ -29005,7 +29057,11 @@ impl ServerImpl {
         }
         let reconciled = self.store.reconcile_orphaned_active(&live);
         if reconciled > 0 {
-            inflight_saturating_add_signed(&self.inflight, -(reconciled as i64));
+            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
+            inflight_saturating_add_signed(
+                &self.inflight,
+                reconcile_inflight_delta(adjusts, reconciled),
+            );
             tracing::info!(
                 reconciled,
                 live = live.len(),
