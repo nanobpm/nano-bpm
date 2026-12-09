@@ -13,6 +13,7 @@
 //! [`Connected`]: axum::extract::connect_info::Connected
 
 pub mod cluster_ca;
+pub mod cluster_link;
 pub mod cluster_tls;
 pub mod cluster_tls_kernel;
 pub mod public_tls;

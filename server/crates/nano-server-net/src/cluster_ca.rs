@@ -1,48 +1,105 @@
-//! Certificate material for cluster mTLS (issue #2575): the auto-mode CA derived
-//! from the cluster secret, in-memory leaf issuance, inspection of operator
-//! supplied files (curve, validity), and the `cluster-tls init` / `cluster-tls
-//! issue` tooling of option A.
+//! Certificate material for cluster mTLS (issues #2575, #2454): the auto-mode
+//! CA derived from the cluster secret, in-memory leaf issuance, inspection of
+//! operator supplied files (key type, validity), and the `cluster-tls init` /
+//! `cluster-tls issue` tooling of option A.
 //!
-//! Every key this module generates is **ECDSA P-384** (CNSA 1.0). There is no
-//! P-256 option anywhere (see the "No P-256" scope of #2575). The decisions
-//! (scalar validity, expiry, curve policy) live in the pure
-//! [`crate::cluster_tls_kernel`]; this module gathers the inputs and acts.
+//! Every key this module generates is **ECDSA P-384** (CNSA 1.0, the default
+//! in this release, which the previous release verifies) or **ML-DSA-65**
+//! (FIPS 204, opt-in, issue #2454).
+//! There is no P-256 option anywhere (see the "No P-256" scope of #2575). The
+//! decisions (scalar validity, expiry, curve policy, algorithm parsing,
+//! signature cap) live in the pure [`crate::cluster_tls_kernel`]; this module
+//! gathers the inputs and acts.
 //!
-//! ## Auto-mode derivation (`nanobpm/cluster-ca/v1`)
+//! ## Auto-mode derivation
 //!
+//! **ML-DSA-65 (`nanobpm/cluster-ca/mldsa65/v1`, opt-in).**
+//! `prk = HKDF-Extract(SHA-384, salt = "nanobpm/cluster-ca/mldsa65/v1", ikm = secret)`,
+//! `seed = HKDF-Expand(prk, "ca-key", 32)`, and the CA key pair is FIPS 204
+//! `ML-DSA.KeyGen_internal(seed)` (aws-lc-rs `PqdsaKeyPair::from_seed`). Every
+//! seed is a valid key, so no rejection sampling is needed.
+//!
+//! **ECDSA P-384 (`nanobpm/cluster-ca/v1`).**
 //! `prk = HKDF-Extract(SHA-384, salt = "nanobpm/cluster-ca/v1", ikm = secret)`,
 //! then `scalar = HKDF-Expand(prk, "ca-key" || counter, 48)` for
 //! `counter = 0, 1, …` until the 48 bytes are a valid P-384 scalar
 //! ([`crate::cluster_tls_kernel::is_valid_p384_scalar`]; a retry has
-//! probability ~2⁻¹⁹⁰). Every node holding the same secret derives the same CA
-//! key pair and builds a CA certificate with the same subject and key, so a
-//! leaf one node signs verifies against the CA certificate another node built.
-//! The label is versioned: a change of scheme (e.g. ML-DSA, #2454) uses a new
-//! label, never a silent reinterpretation of `v1`.
+//! probability ~2⁻¹⁹⁰).
+//!
+//! Every node holding the same secret derives the same CA key pair and builds
+//! a CA certificate with the same subject and key, so a leaf one node signs
+//! verifies against the CA certificate another node built. Labels are
+//! versioned: a change of scheme uses a new label, never a silent
+//! reinterpretation of an existing one.
+//!
+//! ## The CA key never signs handshakes
+//!
+//! A derived CA key is held only inside [`Issuer`], which has no accessor for
+//! its private key: it can sign leaf certificates and nothing else. Leaves get
+//! a fresh, random key, and [`Issuer::issue_leaf`] refuses (defensively) to
+//! return a leaf whose public key equals the CA's. So the CA key is never
+//! handed to rustls, and no peer can make it sign on demand (issue #2454,
+//! ePrint 2026/472).
 
 use std::path::{Path, PathBuf};
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, SanType, SerialNumber,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_65, PublicKeyData as _, SanType,
+    SerialNumber, SignatureAlgorithm,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::OffsetDateTime;
 
+pub use crate::cluster_tls_kernel::SigAlg;
 use crate::cluster_tls_kernel::{self as kernel, KeyCurve, P384_SCALAR_LEN};
 
-/// The HKDF salt (domain-separation label) of the auto-mode CA derivation.
+/// The HKDF salt (domain-separation label) of the ECDSA P-384 CA derivation.
 pub const CA_DERIVATION_LABEL: &[u8] = b"nanobpm/cluster-ca/v1";
+/// The HKDF salt of the ML-DSA-65 CA derivation (issue #2454).
+pub const MLDSA65_CA_DERIVATION_LABEL: &[u8] = b"nanobpm/cluster-ca/mldsa65/v1";
+/// The length of an ML-DSA key-generation seed (FIPS 204 `ξ`).
+pub const MLDSA_SEED_LEN: usize = 32;
 /// The DNS name every auto-mode leaf carries, and the name the auto-mode
 /// uplink verifies, whatever host the peer URL names. In auto mode identity is
 /// cluster membership (holding the secret), not a host name; see ADR 0068.
 pub const AUTO_SERVER_NAME: &str = "cluster.nanobpm.internal";
-/// The subject common name of the derived CA.
+/// The subject common name of the derived ECDSA P-384 CA.
 pub const AUTO_CA_COMMON_NAME: &str = "nanobpm cluster CA (auto, v1)";
+/// The subject common name of the derived ML-DSA-65 CA.
+pub const AUTO_MLDSA65_CA_COMMON_NAME: &str = "nanobpm cluster CA (auto, ML-DSA-65, v1)";
 /// Lifetime of an auto-mode leaf certificate.
 pub const AUTO_LEAF_LIFETIME: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 /// Back-dating of a fresh leaf, to absorb clock skew between peers.
 const CLOCK_SKEW: time::Duration = time::Duration::minutes(5);
+
+/// Every signature algorithm, in trust order. Auto mode trusts the derived CA
+/// of each, so a node presenting either kind of leaf joins (see ADR 0069).
+pub const ALL_SIG_ALGS: [SigAlg; 2] = [SigAlg::MlDsa65, SigAlg::EcdsaP384];
+
+/// The rcgen algorithm for `alg`.
+fn rcgen_alg(alg: SigAlg) -> &'static SignatureAlgorithm {
+    match alg {
+        SigAlg::MlDsa65 => &PKCS_ML_DSA_65,
+        SigAlg::EcdsaP384 => &PKCS_ECDSA_P384_SHA384,
+    }
+}
+
+/// The operator-facing name of `alg` (`NANOBPMN_CLUSTER_TLS_SIG` spelling).
+pub fn sig_alg_name(alg: SigAlg) -> &'static str {
+    match alg {
+        SigAlg::MlDsa65 => "mldsa65",
+        SigAlg::EcdsaP384 => "ecdsa-p384",
+    }
+}
+
+/// The TLS 1.3 signature scheme a key of `alg` signs handshakes with.
+pub fn sig_alg_scheme(alg: SigAlg) -> rustls::SignatureScheme {
+    match alg {
+        SigAlg::MlDsa65 => rustls::SignatureScheme::ML_DSA_65,
+        SigAlg::EcdsaP384 => rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+    }
+}
 
 /// Why certificate material could not be produced or inspected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,50 +117,93 @@ fn err(context: &str, e: impl std::fmt::Display) -> CaError {
     CaError(format!("{context}: {e}"))
 }
 
-/// A CA able to sign leaves: its certificate and key pair.
+/// A CA able to sign leaves: its certificate and (private) signing key.
+///
+/// Deliberately exposes no way to read or export the CA's private key: it
+/// signs leaf certificates and nothing else (module docs).
 pub struct Issuer {
-    cert: Certificate,
-    key: KeyPair,
+    alg: SigAlg,
+    cert: CertificateDer<'static>,
+    cert_pem: String,
+    spki: Vec<u8>,
+    issuer: rcgen::Issuer<'static, KeyPair>,
 }
 
 impl std::fmt::Debug for Issuer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Issuer").finish_non_exhaustive()
+        f.debug_struct("Issuer")
+            .field("alg", &self.alg)
+            .finish_non_exhaustive()
     }
 }
 
+/// A freshly issued leaf: its certificate and its own (random) private key.
+pub struct Leaf {
+    pub cert: CertificateDer<'static>,
+    pub key: PrivateKeyDer<'static>,
+}
+
 impl Issuer {
+    fn from_parts(
+        alg: SigAlg,
+        issuer: rcgen::Issuer<'static, KeyPair>,
+        cert: CertificateDer<'static>,
+        cert_pem: String,
+    ) -> Self {
+        Self {
+            alg,
+            cert,
+            cert_pem,
+            spki: issuer.key().subject_public_key_info(),
+            issuer,
+        }
+    }
+
+    /// The CA's signature algorithm.
+    pub fn alg(&self) -> SigAlg {
+        self.alg
+    }
+
     /// The CA certificate (DER).
     pub fn cert_der(&self) -> CertificateDer<'static> {
-        self.cert.der().clone()
+        self.cert.clone()
     }
 
     /// The CA certificate (PEM).
     pub fn cert_pem(&self) -> String {
-        self.cert.pem()
+        self.cert_pem.clone()
     }
 
-    /// Issues a P-384 leaf valid for server and client authentication.
+    /// The CA's SubjectPublicKeyInfo (DER).
+    pub fn spki_der(&self) -> &[u8] {
+        &self.spki
+    }
+
+    /// Issues a leaf of the CA's algorithm, valid for server and client
+    /// authentication, with a fresh random key.
     pub fn issue_leaf(
         &self,
         common_name: &str,
         sans: &[String],
         not_before: OffsetDateTime,
         not_after: OffsetDateTime,
-    ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), CaError> {
-        let (cert, key) = self.issue_leaf_pem(common_name, sans, not_before, not_after)?;
-        let der = CertificateDer::from(cert.der().to_vec());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        Ok((der, key_der))
+    ) -> Result<Leaf, CaError> {
+        let (cert, key) =
+            self.issue_leaf_pem(self.alg, common_name, sans, not_before, not_after)?;
+        Ok(Leaf {
+            cert: cert.der().clone(),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        })
     }
 
     fn issue_leaf_pem(
         &self,
+        leaf_alg: SigAlg,
         common_name: &str,
         sans: &[String],
         not_before: OffsetDateTime,
         not_after: OffsetDateTime,
-    ) -> Result<(Certificate, KeyPair), CaError> {
+    ) -> Result<(rcgen::Certificate, KeyPair), CaError> {
         let mut params = CertificateParams::default();
         params.subject_alt_names = sans.iter().map(|s| san(s)).collect::<Result<Vec<_>, _>>()?;
         params
@@ -118,10 +218,16 @@ impl Issuer {
         params.use_authority_key_identifier_extension = true;
         params.not_before = not_before;
         params.not_after = not_after;
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-            .map_err(|e| err("generate P-384 leaf key", e))?;
+        let key =
+            KeyPair::generate_for(rcgen_alg(leaf_alg)).map_err(|e| err("generate leaf key", e))?;
+        // Structural guard (#2454): a handshake key is never the CA key.
+        if key.subject_public_key_info() == self.spki {
+            return Err(CaError(
+                "refusing to issue a leaf with the CA's own key".into(),
+            ));
+        }
         let cert = params
-            .signed_by(&key, &self.cert, &self.key)
+            .signed_by(&key, &self.issuer)
             .map_err(|e| err("sign leaf certificate", e))?;
         Ok((cert, key))
     }
@@ -162,20 +268,21 @@ fn ca_params(
     params
 }
 
+struct HkdfLen(usize);
+impl aws_lc_rs::hkdf::KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
 /// The 48-byte P-384 scalar derived from `secret` (module docs).
 pub fn derive_ca_scalar(secret: &[u8]) -> Result<[u8; P384_SCALAR_LEN], CaError> {
     use aws_lc_rs::hkdf;
-    struct Len48;
-    impl hkdf::KeyType for Len48 {
-        fn len(&self) -> usize {
-            P384_SCALAR_LEN
-        }
-    }
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, CA_DERIVATION_LABEL).extract(secret);
     for counter in 0u8..=u8::MAX {
         let info = [b"ca-key".as_slice(), &[counter]];
         let mut out = [0u8; P384_SCALAR_LEN];
-        prk.expand(&info, Len48)
+        prk.expand(&info, HkdfLen(P384_SCALAR_LEN))
             .and_then(|okm| okm.fill(&mut out))
             .map_err(|_| CaError("HKDF expand failed".into()))?;
         if kernel::is_valid_p384_scalar(&out) {
@@ -183,6 +290,17 @@ pub fn derive_ca_scalar(secret: &[u8]) -> Result<[u8; P384_SCALAR_LEN], CaError>
         }
     }
     Err(CaError("no valid P-384 scalar derived".into()))
+}
+
+/// The 32-byte ML-DSA-65 key-generation seed derived from `secret` (module docs).
+pub fn derive_mldsa65_seed(secret: &[u8]) -> Result<[u8; MLDSA_SEED_LEN], CaError> {
+    use aws_lc_rs::hkdf;
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, MLDSA65_CA_DERIVATION_LABEL).extract(secret);
+    let mut out = [0u8; MLDSA_SEED_LEN];
+    prk.expand(&[b"ca-key".as_slice()], HkdfLen(MLDSA_SEED_LEN))
+        .and_then(|okm| okm.fill(&mut out))
+        .map_err(|_| CaError("HKDF expand failed".into()))?;
+    Ok(out)
 }
 
 /// RFC 5915 `ECPrivateKey` for a P-384 scalar (the public key is omitted; it
@@ -195,29 +313,55 @@ fn sec1_der(scalar: &[u8; P384_SCALAR_LEN]) -> Vec<u8> {
     der
 }
 
-/// The auto-mode CA for `secret` (module docs). Deterministic in its key
-/// pair, subject and validity window.
-pub fn derive_ca(secret: &[u8]) -> Result<Issuer, CaError> {
-    use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
-    let scalar = derive_ca_scalar(secret)?;
-    let pair =
-        EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_ASN1_SIGNING, &sec1_der(&scalar))
+/// The derived CA key pair of `alg` for `secret`, as PKCS#8.
+fn derive_ca_pkcs8(secret: &[u8], alg: SigAlg) -> Result<Vec<u8>, CaError> {
+    match alg {
+        SigAlg::EcdsaP384 => {
+            use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
+            let scalar = derive_ca_scalar(secret)?;
+            let pair = EcdsaKeyPair::from_private_key_der(
+                &ECDSA_P384_SHA384_ASN1_SIGNING,
+                &sec1_der(&scalar),
+            )
             .map_err(|e| err("load derived CA key", e))?;
-    let pkcs8 = pair
-        .to_pkcs8v1()
-        .map_err(|e| err("encode derived CA key", e))?;
+            let doc = pair
+                .to_pkcs8v1()
+                .map_err(|e| err("encode derived CA key", e))?;
+            Ok(doc.as_ref().to_vec())
+        }
+        SigAlg::MlDsa65 => {
+            use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+            let seed = derive_mldsa65_seed(secret)?;
+            let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+                .map_err(|e| err("derive ML-DSA-65 CA key from seed", e))?;
+            let doc = pair
+                .to_pkcs8v1()
+                .map_err(|e| err("encode derived CA key", e))?;
+            Ok(doc.as_ref().to_vec())
+        }
+    }
+}
+
+/// The auto-mode CA of `alg` for `secret` (module docs). Deterministic in its
+/// key pair, subject and validity window.
+pub fn derive_ca(secret: &[u8], alg: SigAlg) -> Result<Issuer, CaError> {
+    let pkcs8 = derive_ca_pkcs8(secret, alg)?;
     let key = KeyPair::from_pkcs8_der_and_sign_algo(
-        &PrivatePkcs8KeyDer::from(pkcs8.as_ref()),
-        &PKCS_ECDSA_P384_SHA384,
+        &PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
+        rcgen_alg(alg),
     )
     .map_err(|e| err("load derived CA key", e))?;
+    let common_name = match alg {
+        SigAlg::EcdsaP384 => AUTO_CA_COMMON_NAME,
+        SigAlg::MlDsa65 => AUTO_MLDSA65_CA_COMMON_NAME,
+    };
     let mut params = ca_params(
-        AUTO_CA_COMMON_NAME,
+        common_name,
         time::macros::datetime!(2025-01-01 0:00 UTC),
         time::macros::datetime!(2125-01-01 0:00 UTC),
     );
     // A serial derived from the public key keeps the certificate stable.
-    let digest = <sha2::Sha384 as sha2::Digest>::digest(key.public_key_der());
+    let digest = <sha2::Sha384 as sha2::Digest>::digest(key.subject_public_key_info());
     let mut serial = digest.get(..16).map(<[u8]>::to_vec).unwrap_or_default();
     if let Some(first) = serial.first_mut() {
         *first &= 0x7f;
@@ -226,16 +370,17 @@ pub fn derive_ca(secret: &[u8]) -> Result<Issuer, CaError> {
     let cert = params
         .self_signed(&key)
         .map_err(|e| err("self-sign derived CA", e))?;
-    Ok(Issuer { cert, key })
+    Ok(Issuer::from_parts(
+        alg,
+        rcgen::Issuer::new(params, key),
+        cert.der().clone(),
+        cert.pem(),
+    ))
 }
 
 /// A fresh auto-mode leaf for this node, signed by `ca`, valid from a few
 /// minutes ago for [`AUTO_LEAF_LIFETIME`].
-pub fn auto_leaf(
-    ca: &Issuer,
-    node_label: &str,
-    now: OffsetDateTime,
-) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), CaError> {
+pub fn auto_leaf(ca: &Issuer, node_label: &str, now: OffsetDateTime) -> Result<Leaf, CaError> {
     let lifetime =
         time::Duration::try_from(AUTO_LEAF_LIFETIME).map_err(|e| err("leaf lifetime", e))?;
     ca.issue_leaf(
@@ -267,6 +412,24 @@ pub fn cert_curve(der: &[u8]) -> Result<KeyCurve, CaError> {
     })
 }
 
+/// The ML-DSA-65 public key algorithm OID (FIPS 204, RFC 9881).
+const OID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
+
+/// The cluster signature algorithm of a certificate's public key, or `None`
+/// when it is neither ML-DSA-65 nor ECDSA P-384.
+pub fn cert_sig_alg(der: &[u8]) -> Result<Option<SigAlg>, CaError> {
+    if cert_curve(der)? == KeyCurve::P384 {
+        return Ok(Some(SigAlg::EcdsaP384));
+    }
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(der).map_err(|e| err("parse certificate", e))?;
+    let oid = &cert.public_key().algorithm.algorithm;
+    let is_mldsa65 = oid
+        .iter()
+        .is_some_and(|arcs| arcs.eq(OID_ML_DSA_65.iter().copied()));
+    Ok(is_mldsa65.then_some(SigAlg::MlDsa65))
+}
+
 /// A certificate's SubjectPublicKeyInfo, DER.
 pub fn cert_spki_der(der: &[u8]) -> Result<Vec<u8>, CaError> {
     let (_, cert) =
@@ -289,13 +452,15 @@ pub fn cert_validity(der: &[u8]) -> Result<(i64, i64), CaError> {
 /// `cluster-tls` usage text.
 pub const CLI_USAGE: &str = "\
 usage:
-  cluster-tls init  --out <dir>
-      writes <dir>/ca.pem and <dir>/ca-key.pem (ECDSA P-384, mode 0600); refuses to overwrite
-  cluster-tls issue --ca <dir> --node <name> --san <dns-or-ip>[,...] [--days 365] --out <dir>
+  cluster-tls init  --out <dir> [--alg mldsa65|ecdsa-p384]
+      writes <dir>/ca.pem and <dir>/ca-key.pem (mode 0600); refuses to overwrite
+  cluster-tls issue --ca <dir> --node <name> --san <dns-or-ip>[,...] [--days 365]
+                    [--alg mldsa65|ecdsa-p384] --out <dir>
       writes <dir>/<name>.pem and <dir>/<name>-key.pem signed by <dir>/ca.pem, then prints
       the NANOBPMN_CLUSTER_TLS_CERT/KEY/CA lines for the node
 
-Certificates are ECDSA P-384 (CNSA 1.0). There is no P-256 option.
+--alg defaults to ecdsa-p384 (CNSA 1.0), which the previous release can verify.
+mldsa65 (ML-DSA-65, FIPS 204, post-quantum) is opt-in. There is no P-256 option.
 See docs/security/cluster.md.";
 
 /// Default validity of a `cluster-tls issue` certificate, in days.
@@ -369,13 +534,17 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
     match args.first().map(String::as_str) {
         Some("init") => {
             let rest = args.get(1..).unwrap_or_default();
-            check_flags(rest, &["--out"])?;
+            check_flags(rest, &["--out", "--alg"])?;
             let out = flag(rest, "--out")?.ok_or("init needs --out <dir>")?;
-            cli_init(Path::new(out), now)
+            cli_init(Path::new(out), alg_flag(rest)?, now)
         }
         Some("issue") => {
             let rest = args.get(1..).unwrap_or_default();
-            check_flags(rest, &["--ca", "--node", "--san", "--days", "--out"])?;
+            check_flags(
+                rest,
+                &["--ca", "--node", "--san", "--days", "--out", "--alg"],
+            )?;
+            let alg = alg_flag(rest)?;
             let ca = flag(rest, "--ca")?.ok_or("issue needs --ca <dir>")?;
             let node = flag(rest, "--node")?.ok_or("issue needs --node <name>")?;
             let sans = flag(rest, "--san")?.ok_or("issue needs --san <dns-or-ip>[,...]")?;
@@ -388,7 +557,17 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
                 None => DEFAULT_ISSUE_DAYS,
             };
             let out = flag(rest, "--out")?.ok_or("issue needs --out <dir>")?;
-            cli_issue(Path::new(ca), node, sans, days, Path::new(out), now)
+            cli_issue(
+                &IssueArgs {
+                    ca_dir: Path::new(ca),
+                    node,
+                    sans,
+                    days,
+                    alg,
+                    out: Path::new(out),
+                },
+                now,
+            )
         }
         Some("-h" | "--help" | "help") | None => Ok(CLI_USAGE.to_string()),
         Some(other) => Err(format!(
@@ -397,7 +576,23 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
     }
 }
 
-fn cli_init(out: &Path, now: OffsetDateTime) -> Result<String, String> {
+/// `--alg`, defaulting to [`kernel::DEFAULT_SIG_ALG`].
+fn alg_flag(args: &[String]) -> Result<SigAlg, String> {
+    match flag(args, "--alg")? {
+        None => Ok(kernel::DEFAULT_SIG_ALG),
+        Some(v) => kernel::parse_sig_alg(v.as_bytes())
+            .ok_or_else(|| "--alg must be `mldsa65` or `ecdsa-p384` (there is no P-256)".into()),
+    }
+}
+
+fn alg_label(alg: SigAlg) -> &'static str {
+    match alg {
+        SigAlg::MlDsa65 => "ML-DSA-65",
+        SigAlg::EcdsaP384 => "ECDSA P-384",
+    }
+}
+
+fn cli_init(out: &Path, alg: SigAlg, now: OffsetDateTime) -> Result<String, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let (ca_pem, key_pem) = (out.join("ca.pem"), out.join("ca-key.pem"));
     for p in [&ca_pem, &key_pem] {
@@ -408,7 +603,7 @@ fn cli_init(out: &Path, now: OffsetDateTime) -> Result<String, String> {
             ));
         }
     }
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|e| e.to_string())?;
+    let key = KeyPair::generate_for(rcgen_alg(alg)).map_err(|e| e.to_string())?;
     let cert = ca_params(
         "nanobpm cluster CA",
         now - CLOCK_SKEW,
@@ -419,20 +614,31 @@ fn cli_init(out: &Path, now: OffsetDateTime) -> Result<String, String> {
     write_new(&key_pem, &key.serialize_pem(), 0o600)?;
     write_new(&ca_pem, &cert.pem(), 0o600)?;
     Ok(format!(
-        "wrote {} and {} (ECDSA P-384). Keep ca-key.pem offline.",
+        "wrote {} and {} ({}). Keep ca-key.pem offline.",
         absolute(&ca_pem).display(),
-        absolute(&key_pem).display()
+        absolute(&key_pem).display(),
+        alg_label(alg)
     ))
 }
 
-fn cli_issue(
-    ca_dir: &Path,
-    node: &str,
-    sans: &str,
+struct IssueArgs<'a> {
+    ca_dir: &'a Path,
+    node: &'a str,
+    sans: &'a str,
     days: i64,
-    out: &Path,
-    now: OffsetDateTime,
-) -> Result<String, String> {
+    alg: SigAlg,
+    out: &'a Path,
+}
+
+fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
+    let IssueArgs {
+        ca_dir,
+        node,
+        sans,
+        days,
+        alg,
+        out,
+    } = *a;
     if node.is_empty()
         || !node
             .chars()
@@ -457,13 +663,14 @@ fn cli_issue(
         .map_err(|e| format!("cannot load ca-key.pem: {e}"))?;
     let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())
         .map_err(|e| format!("cannot parse ca.pem: {e}"))?;
-    if cert_curve(&ca_der).map_err(|e| e.to_string())? != KeyCurve::P384 {
+    let Some(ca_alg) = cert_sig_alg(&ca_der).map_err(|e| e.to_string())? else {
         return Err(
-            "the CA in ca.pem is not ECDSA P-384; create one with `cluster-tls init`".into(),
+            "the CA in ca.pem is neither ML-DSA-65 nor ECDSA P-384; create one with `cluster-tls init`"
+                .into(),
         );
-    }
+    };
     // Every precondition is checked before any output is written.
-    if cert_spki_der(&ca_der).map_err(|e| e.to_string())? != ca_key.public_key_der() {
+    if cert_spki_der(&ca_der).map_err(|e| e.to_string())? != ca_key.subject_public_key_info() {
         return Err("ca-key.pem does not match ca.pem (different key pair)".into());
     }
     let (ca_not_before, ca_not_after) = cert_validity(&ca_der).map_err(|e| e.to_string())?;
@@ -472,23 +679,17 @@ fn cli_issue(
     {
         return Err("the CA in ca.pem is not valid now (expired or not yet valid)".into());
     }
-    // Re-signing the CA's own parameters yields an issuer with the same
-    // subject and key, so issued leaves chain to the on-disk ca.pem.
-    let params = CertificateParams::from_ca_cert_pem(&ca_pem)
+    // An issuer with the on-disk CA's subject and key, so issued leaves chain
+    // to ca.pem.
+    let rc_issuer = rcgen::Issuer::from_ca_cert_der(&ca_der, ca_key)
         .map_err(|e| format!("cannot load ca.pem: {e}"))?;
-    let ca_cert = params
-        .self_signed(&ca_key)
-        .map_err(|e| format!("ca-key.pem does not match ca.pem: {e}"))?;
-    let issuer = Issuer {
-        cert: ca_cert,
-        key: ca_key,
-    };
+    let issuer = Issuer::from_parts(ca_alg, rc_issuer, ca_der.clone(), ca_pem.clone());
     let mut not_after = now + time::Duration::days(days);
     if not_after.unix_timestamp() > ca_not_after {
         not_after = OffsetDateTime::from_unix_timestamp(ca_not_after).map_err(|e| e.to_string())?;
     }
     let (cert, key) = issuer
-        .issue_leaf_pem(node, &sans, now - CLOCK_SKEW, not_after)
+        .issue_leaf_pem(alg, node, &sans, now - CLOCK_SKEW, not_after)
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let (cert_path, key_path) = (
@@ -519,20 +720,31 @@ mod tests {
 
     #[test]
     fn derivation_is_deterministic_and_secret_bound() {
-        let a = derive_ca(b"cluster-secret-one").unwrap();
-        let b = derive_ca(b"cluster-secret-one").unwrap();
-        let c = derive_ca(b"cluster-secret-two").unwrap();
-        assert_eq!(
-            a.key.public_key_der(),
-            b.key.public_key_der(),
-            "same secret, same CA key"
-        );
-        assert_ne!(
-            a.key.public_key_der(),
-            c.key.public_key_der(),
-            "other secret, other CA"
-        );
-        assert_eq!(cert_curve(&a.cert_der()).unwrap(), KeyCurve::P384);
+        for alg in ALL_SIG_ALGS {
+            let a = derive_ca(b"cluster-secret-one", alg).unwrap();
+            let b = derive_ca(b"cluster-secret-one", alg).unwrap();
+            let c = derive_ca(b"cluster-secret-two", alg).unwrap();
+            assert_eq!(
+                a.spki_der(),
+                b.spki_der(),
+                "{alg:?}: same secret, same CA key"
+            );
+            // The CA certificate's subject and key are identical; its bytes
+            // may not be: ML-DSA signing is hedged (randomized), so the
+            // self-signature differs per derivation. Trust anchors are subject
+            // plus key, so every node still trusts every other node's leaves.
+            assert_ne!(
+                a.spki_der(),
+                c.spki_der(),
+                "{alg:?}: other secret, other CA"
+            );
+            assert_eq!(cert_sig_alg(&a.cert_der()).unwrap(), Some(alg));
+        }
+        // The two algorithms' CAs are distinct (domain-separated labels).
+        let m = derive_ca(b"cluster-secret-one", SigAlg::MlDsa65).unwrap();
+        let e = derive_ca(b"cluster-secret-one", SigAlg::EcdsaP384).unwrap();
+        assert_ne!(m.spki_der(), e.spki_der());
+        assert_eq!(cert_curve(&e.cert_der()).unwrap(), KeyCurve::P384);
         assert_eq!(
             derive_ca_scalar(b"cluster-secret-one").unwrap(),
             derive_ca_scalar(b"cluster-secret-one").unwrap()
@@ -546,20 +758,58 @@ mod tests {
         let scalar = derive_ca_scalar(b"nanobpm-known-answer").unwrap();
         let hex: String = scalar.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, KNOWN_ANSWER);
+        let seed = derive_mldsa65_seed(b"nanobpm-known-answer").unwrap();
+        let hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, MLDSA65_KNOWN_ANSWER);
     }
 
     /// Cross-checked against an independent HKDF (Python `hmac`/`hashlib`).
     const KNOWN_ANSWER: &str = "c6a376c65a7570daf0fb1c245896e6894914f9dde4491b8741cddaec1456742c33865610648165fb7b848a53e2da019b";
+    /// Cross-checked the same way: `HKDF-Expand(HKDF-Extract(SHA-384,
+    /// "nanobpm/cluster-ca/mldsa65/v1", secret), "ca-key", 32)`.
+    const MLDSA65_KNOWN_ANSWER: &str =
+        "8f2e4f86ec1cb785c17927ae79c26a77a32e7afdac3b006daa325c5885f547eb";
+
+    /// The ML-DSA CA key is a pure function of the seed (FIPS 204
+    /// `KeyGen_internal`): the same seed yields the same public key through
+    /// aws-lc-rs directly, independent of our PKCS#8 round trip.
+    #[test]
+    fn mldsa_key_is_seed_deterministic() {
+        use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let seed = derive_mldsa65_seed(b"s").unwrap();
+        let a = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        let b = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        assert_eq!(a.public_key().as_ref(), b.public_key().as_ref());
+        let ca = derive_ca(b"s", SigAlg::MlDsa65).unwrap();
+        let spki = ca.spki_der();
+        let raw = a.public_key().as_ref();
+        assert!(spki.ends_with(raw), "derived CA carries the seed's key");
+    }
 
     #[test]
-    fn leaf_is_p384_and_short_lived() {
-        let ca = derive_ca(b"s").unwrap();
-        let now = OffsetDateTime::now_utc();
-        let (cert, _) = auto_leaf(&ca, "0", now).unwrap();
-        assert_eq!(cert_curve(&cert).unwrap(), KeyCurve::P384);
-        let (nb, na) = cert_validity(&cert).unwrap();
-        assert!(nb <= now.unix_timestamp());
-        assert!(na - now.unix_timestamp() <= 7 * 86_400);
+    fn leaf_matches_alg_and_is_short_lived() {
+        for alg in ALL_SIG_ALGS {
+            let ca = derive_ca(b"s", alg).unwrap();
+            let now = OffsetDateTime::now_utc();
+            let leaf = auto_leaf(&ca, "0", now).unwrap();
+            assert_eq!(cert_sig_alg(&leaf.cert).unwrap(), Some(alg));
+            let (nb, na) = cert_validity(&leaf.cert).unwrap();
+            assert!(nb <= now.unix_timestamp());
+            assert!(na - now.unix_timestamp() <= 7 * 86_400);
+        }
+    }
+
+    /// #2454 scope item 11 (defect class: the CA key signing handshakes): no
+    /// issued leaf ever carries the CA's key, for either algorithm.
+    #[test]
+    fn leaf_key_is_never_the_ca_key() {
+        for alg in ALL_SIG_ALGS {
+            let ca = derive_ca(b"s", alg).unwrap();
+            for _ in 0..4 {
+                let leaf = auto_leaf(&ca, "0", OffsetDateTime::now_utc()).unwrap();
+                assert_ne!(cert_spki_der(&leaf.cert).unwrap(), ca.spki_der());
+            }
+        }
     }
 
     #[test]
@@ -602,7 +852,13 @@ mod tests {
         assert!(printed.contains("NANOBPMN_CLUSTER_TLS_KEY="), "{printed}");
         assert!(printed.contains("NANOBPMN_CLUSTER_TLS_CA="), "{printed}");
         let leaf = CertificateDer::from_pem_file(out.join("node-a.pem")).unwrap();
-        assert_eq!(cert_curve(&leaf).unwrap(), KeyCurve::P384);
+        assert_eq!(
+            cert_sig_alg(&leaf).unwrap(),
+            Some(SigAlg::EcdsaP384),
+            "ECDSA P-384 by default"
+        );
+        let ca_der = CertificateDer::from_pem_file(ca_dir.join("ca.pem")).unwrap();
+        assert_eq!(cert_sig_alg(&ca_der).unwrap(), Some(SigAlg::EcdsaP384));
         let (_, na) = cert_validity(&leaf).unwrap();
         assert!(na <= now.unix_timestamp() + 30 * 86_400);
         // The issued pair loads as a files-mode cluster identity.
@@ -618,6 +874,46 @@ mod tests {
             run_cli(&s(&["init", "--p256"]), now).is_err(),
             "no P-256 option"
         );
+        assert!(
+            run_cli(&s(&["init", "--out", "x", "--alg", "ecdsa-p256"]), now).is_err(),
+            "no P-256 option"
+        );
+    }
+
+    /// The classical default: `--alg ecdsa-p384` CA and leaf, and an
+    /// ML-DSA leaf under a P-384 CA, both load as files-mode identities.
+    #[test]
+    fn cli_ecdsa_escape_hatch_and_mixed_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        let now = OffsetDateTime::now_utc();
+        let mut init: Vec<String> = ["init", "--out", ca.to_str().unwrap(), "--alg", "ecdsa-p384"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        run_cli(&init, now).unwrap();
+        let ca_der = CertificateDer::from_pem_file(ca.join("ca.pem")).unwrap();
+        assert_eq!(cert_curve(&ca_der).unwrap(), KeyCurve::P384);
+        for (alg, want) in [
+            ("ecdsa-p384", SigAlg::EcdsaP384),
+            ("mldsa65", SigAlg::MlDsa65),
+        ] {
+            let out = dir.path().join(alg);
+            let mut args = issue_args(&ca, &out);
+            args.extend(["--alg".to_string(), alg.to_string()]);
+            run_cli(&args, now).unwrap();
+            let leaf = CertificateDer::from_pem_file(out.join("node-a.pem")).unwrap();
+            assert_eq!(cert_sig_alg(&leaf).unwrap(), Some(want));
+            let paths = crate::cluster_tls::ClusterTlsPaths {
+                cert: Some(out.join("node-a.pem")),
+                key: Some(out.join("node-a-key.pem")),
+                ca: Some(ca.join("ca.pem")),
+            };
+            crate::cluster_tls::server_config(&paths).unwrap().unwrap();
+            crate::cluster_tls::client_config(&paths).unwrap();
+        }
+        init[1] = "--bogus".into();
+        assert!(run_cli(&init, now).is_err());
     }
 
     fn issue_args(ca: &Path, out: &Path) -> Vec<String> {
