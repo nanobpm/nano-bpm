@@ -156,6 +156,12 @@ impl PartialEq for TokenSet {
 impl Eq for TokenSet {}
 
 impl TokenSet {
+    /// Every entry (names, groups and tenants; hashes stay private), for
+    /// the identity initialization (#2701).
+    pub fn entries(&self) -> &[NamedToken] {
+        &self.tokens
+    }
+
     /// The token names, in file order.
     pub fn names(&self) -> Vec<&str> {
         self.tokens.iter().map(|t| t.name.as_str()).collect()

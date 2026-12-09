@@ -531,6 +531,13 @@ pub enum IdentityRecord {
     /// Identity was initialized (the defaults and initial config are
     /// written); a later `Initialize` is a no-op.
     Initialized,
+    /// The whole identity state as partition 0 holds it, replacing the
+    /// receiver's. Only the deployment reconcile and replica seed emit it
+    /// (never a command), so a partition that missed a live copy converges;
+    /// live copies are idempotent and installed in partition 0's commit order
+    /// under the deployment pipeline, so a late one re-applied after a sync
+    /// ends at partition 0's state.
+    Synced(Box<IdentityState>),
 }
 
 impl IdentityRecord {
@@ -558,6 +565,9 @@ impl IdentityRecord {
             IdentityRecord::MemberAdded(_)
             | IdentityRecord::MemberRemoved(_)
             | IdentityRecord::Initialized => 0,
+            // The highest key the state carries, so a replica's allocator
+            // never reissues one.
+            IdentityRecord::Synced(state) => state.max_key(),
         }
     }
 
@@ -572,6 +582,11 @@ impl IdentityRecord {
         | IdentityRecord::UserDeleted(u) = &mut r
         {
             u.password_hash.clear();
+        }
+        if let IdentityRecord::Synced(state) = &mut r {
+            for u in state.users.values_mut() {
+                u.password_hash.clear();
+            }
         }
         r
     }
@@ -608,6 +623,7 @@ impl IdentityRecord {
                 s(&m.target_id) + s(&m.entity_id)
             }
             IdentityRecord::Initialized => 0,
+            IdentityRecord::Synced(state) => state.approx_bytes(),
         }
     }
 }
@@ -646,6 +662,54 @@ impl IdentityState {
     /// Whether nothing was ever folded (snapshot elision).
     pub fn is_unused(&self) -> bool {
         self == &IdentityState::default()
+    }
+
+    /// The highest entity key held.
+    pub fn max_key(&self) -> Key {
+        let users = self.users.values().map(|u| u.key);
+        let named = self
+            .groups
+            .values()
+            .chain(self.roles.values())
+            .chain(self.tenants.values())
+            .map(|e| e.key);
+        let rules = self.mapping_rules.values().map(|r| r.key);
+        let auths = self.authorizations.keys().copied();
+        users
+            .chain(named)
+            .chain(rules)
+            .chain(auths)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Approximate serialized size, for install batching.
+    pub fn approx_bytes(&self) -> u64 {
+        let mut n: u64 = 64;
+        n = n.saturating_add(
+            self.users
+                .values()
+                .map(|u| IdentityRecord::UserCreated(u.clone()).approx_bytes())
+                .sum(),
+        );
+        for e in self
+            .groups
+            .values()
+            .chain(self.roles.values())
+            .chain(self.tenants.values())
+        {
+            n = n.saturating_add(64 + (e.id.len() + e.name.len() + e.description.len()) as u64);
+        }
+        for r in self.mapping_rules.values() {
+            n = n.saturating_add(IdentityRecord::MappingRuleCreated(r.clone()).approx_bytes());
+        }
+        for a in self.authorizations.values() {
+            n = n.saturating_add(64 + a.owner_id.len() as u64 + 16 * a.permissions.len() as u64);
+        }
+        for m in &self.memberships {
+            n = n.saturating_add(64 + (m.target_id.len() + m.entity_id.len()) as u64);
+        }
+        n
     }
 
     /// Folds one record. Idempotent: every create/update is an upsert of the
@@ -696,6 +760,7 @@ impl IdentityState {
                 self.memberships.remove(m);
             }
             IdentityRecord::Initialized => self.initialized = true,
+            IdentityRecord::Synced(state) => *self = (**state).clone(),
         }
     }
 

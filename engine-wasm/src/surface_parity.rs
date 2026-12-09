@@ -169,6 +169,9 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         Command::DeleteProcessInstanceHistory { .. } => Surface::NotSurfaced {
             reason: "audit-only read-model history deletion (#1948); no core engine state, irrelevant in-browser",
         },
+        Command::Identity { .. } => Surface::NotSurfaced {
+            reason: "cluster identity (users, roles, authorizations, #2701) is server-side security state; the in-browser test engine has no authentication",
+        },
         Command::CreateClusterVariable { .. }
         | Command::UpdateClusterVariable { .. }
         | Command::DeleteClusterVariable { .. } => Surface::NotSurfaced {

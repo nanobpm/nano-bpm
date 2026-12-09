@@ -884,3 +884,50 @@ fn password_hashes_never_leave_the_log() {
     // The log keeps it, so every partition can authenticate.
     assert!(!e.state().identity.users["alice"].password_hash.is_empty());
 }
+
+/// A partition that missed a live copy converges from the reconcile's
+/// whole-state sync; a late live copy re-applied after it ends at
+/// partition 0's state (idempotent deltas in commit order).
+#[test]
+fn a_whole_state_sync_repairs_a_partition_that_missed_a_copy() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let install = |p: &mut Engine, events: Vec<Event>| {
+        p.apply_command(Command::InstallDeployment {
+            events,
+            stage: Default::default(),
+            fragment: None,
+        })
+        .expect("an install is never rejected")
+    };
+    let init = ok(&mut p0, IdentityCommand::Initialize(init_config()));
+    install(&mut p1, init);
+    let created = ok(&mut p0, user("bob"));
+    // p1 misses `created`; p0 moves on.
+    let deleted = ok(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "demo".into(),
+        },
+    );
+    install(&mut p1, deleted.clone());
+    assert_ne!(p1.state().identity, p0.state().identity);
+    let sync = Event::IdentityChanged {
+        record: IdentityRecord::Synced(Box::new(p0.state().identity.clone())),
+    };
+    install(&mut p1, vec![sync.clone()]);
+    assert_eq!(p1.state().identity, p0.state().identity);
+    // Late live copies after the sync change nothing.
+    install(&mut p1, created);
+    install(&mut p1, deleted);
+    assert_eq!(p1.state().identity, p0.state().identity);
+    // The sync carries hashes in the log, never in an export.
+    match sync.redacted_for_export().as_ref() {
+        Event::IdentityChanged {
+            record: IdentityRecord::Synced(s),
+        } => assert!(s.users.values().all(|u| u.password_hash.is_empty())),
+        other => panic!("{other:?}"),
+    }
+    // Its key covers every entity key, so a replica's allocator stays ahead.
+    assert_eq!(sync.max_key(), p0.state().identity.max_key());
+}

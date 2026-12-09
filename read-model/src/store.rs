@@ -10836,6 +10836,9 @@ fn project_event(
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. }
+        // Identity (#2701) is served from replicated engine state, like
+        // cluster variables; it is never projected (and carries secrets).
+        | Event::IdentityChanged { .. }
         | Event::ScopedCompensationCleared { .. }
         | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }

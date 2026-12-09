@@ -1,0 +1,546 @@
+//! Identity initialization config (ADR 0071 slice F, #2701): builds the
+//! engine's [`IdentityInitialization`] from `[security.initialization]` and
+//! migrates today's management surfaces into it — the
+//! `[[security.authorizations.grants]]`, the basic users file and the static
+//! token file's groups and tenants.
+//!
+//! Pure over its inputs (the parsed files are passed in), so every mapping is
+//! unit-tested here; the server only reads the files and submits the result
+//! as `Command::Identity` on partition 0 (see `ServerImpl::spawn_identity_bootstrap`).
+//!
+//! The legacy-action table ([`translate`]) is the published mapping of the
+//! 13 gateway actions to Camunda permissions (`docs/security/authorizations.md`).
+//! An action with no Camunda equivalent is not migrated and stays a gateway
+//! check; an id-restricted grant (inert today) migrates disabled, never as an
+//! effective authorization. Both are named in [`Migration::warnings`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nano_server_net::security::authz::{Action, ResourceType};
+use nano_server_net::security::basic::UsersFile;
+use nano_server_net::security::config::{
+    InitializationSection, OwnerType as LegacyOwner, SecurityConfig,
+};
+use nano_server_net::security::static_tokens::NamedToken;
+use nanobpmn_engine_core::identity::{
+    ADMIN_ROLE_ID, AuthorizationResourceType as R, AuthorizationSpec, DEFAULT_TENANT_ID,
+    EntityType, IdentityInitialization, InitialMappingRule, InitialUser, Membership,
+    MembershipTarget, OwnerType, PermissionType as P, ResourceMatcher,
+};
+
+/// The built initialization plus what the operator must be told.
+#[derive(Debug)]
+pub struct Migration {
+    pub init: IdentityInitialization,
+    /// Grants not migrated (no Camunda equivalent: they stay gateway checks)
+    /// or migrated disabled (id-restricted). Logged at startup.
+    pub warnings: Vec<String>,
+}
+
+/// The Camunda permission(s) a legacy `(resource type, action)` grant maps
+/// to, or `None` when Camunda has no equivalent (the grant stays a gateway
+/// check). The one published table (ADR 0071 §3).
+pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> {
+    use Action as A;
+    use ResourceType as T;
+    Some(match (rt, action) {
+        (T::ProcessDefinition, A::Read) => (R::ProcessDefinition, &[P::ReadProcessDefinition]),
+        (T::ProcessDefinition | T::ProcessInstance, A::CreateProcessInstance)
+        | (T::ProcessInstance, A::Create) => (R::ProcessDefinition, &[P::CreateProcessInstance]),
+        (T::ProcessDefinition | T::ProcessInstance, A::UpdateProcessInstance)
+        | (T::ProcessInstance, A::Update) => (R::ProcessDefinition, &[P::UpdateProcessInstance]),
+        (T::ProcessDefinition | T::ProcessInstance, A::DeleteProcessInstance)
+        | (T::ProcessInstance, A::Delete) => (R::ProcessDefinition, &[P::DeleteProcessInstance]),
+        (T::ProcessDefinition | T::ProcessInstance, A::CancelProcessInstance) => {
+            (R::ProcessDefinition, &[P::CancelProcessInstance])
+        }
+        (T::ProcessInstance, A::Read) => (R::ProcessDefinition, &[P::ReadProcessInstance]),
+        (T::ProcessDefinition, A::Delete) => (R::Resource, &[P::DeleteProcess]),
+        (T::UserTask, A::Read) => (R::UserTask, &[P::Read]),
+        (T::UserTask, A::Update) => (R::UserTask, &[P::Update]),
+        (T::Decision, A::Read) => (R::DecisionDefinition, &[P::ReadDecisionDefinition]),
+        (T::Decision, A::Evaluate) => (R::DecisionDefinition, &[P::CreateDecisionInstance]),
+        (T::Decision, A::Delete) => (R::Resource, &[P::DeleteDrd]),
+        (T::Message, A::Correlate | A::Create) => (R::Message, &[P::Create]),
+        (T::Message, A::Read) => (R::Message, &[P::Read]),
+        (T::Deployment | T::Resource, A::Create) => (R::Resource, &[P::Create]),
+        (T::Deployment | T::Resource, A::Read) => (R::Resource, &[P::Read]),
+        (T::Deployment | T::Resource, A::Delete) => (R::Resource, &[P::DeleteResource]),
+        (T::Document, A::Create) => (R::Document, &[P::Create]),
+        (T::Document, A::Read) => (R::Document, &[P::Read]),
+        (T::Document, A::Delete) => (R::Document, &[P::Delete]),
+        (T::AuditLog, A::Read) => (R::AuditLog, &[P::Read]),
+        (T::System, A::Read) => (R::System, &[P::Read]),
+        (T::Tenant, a) => (R::Tenant, crud(a)?),
+        (T::User, a) => (R::User, crud(a)?),
+        (T::Group, a) => (R::Group, crud(a)?),
+        (T::Role, a) => (R::Role, crud(a)?),
+        (T::Authorization, a) => (R::Authorization, crud(a)?),
+        (T::ClusterVariable, a) => (R::ClusterVariable, crud(a)?),
+        _ => return None,
+    })
+}
+
+fn crud(a: Action) -> Option<&'static [P]> {
+    Some(match a {
+        Action::Create => &[P::Create],
+        Action::Read => &[P::Read],
+        Action::Update => &[P::Update],
+        Action::Delete => &[P::Delete],
+        _ => return None,
+    })
+}
+
+/// The engine owner types a provider-qualified principal id maps to: a
+/// basic user is a `USER`, a static token a `CLIENT`, and an OIDC principal
+/// both (today a grant on `oidc:<issuer>:<id>` authorizes a user token and a
+/// client token alike, so neither kind may lose access).
+fn principal_kinds(id: &str) -> &'static [EntityType] {
+    if id.starts_with("static:") {
+        &[EntityType::Client]
+    } else if id.starts_with("oidc:") {
+        &[EntityType::User, EntityType::Client]
+    } else {
+        &[EntityType::User]
+    }
+}
+
+fn owner_of(kind: EntityType) -> OwnerType {
+    match kind {
+        EntityType::Client => OwnerType::Client,
+        EntityType::Group => OwnerType::Group,
+        EntityType::Role => OwnerType::Role,
+        EntityType::MappingRule => OwnerType::MappingRule,
+        EntityType::User => OwnerType::User,
+    }
+}
+
+/// Why initialization cannot run (it then fails closed: nothing is
+/// committed and the gateway check of today stays in force).
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitError {
+    /// `[security.initialization] admins` is absent or empty.
+    MissingAdmins,
+    /// An initial user names no password, or both forms.
+    Password(String),
+    /// A role membership's member is not a principal, `group:` or
+    /// `mapping-rule:` id.
+    Member(String),
+}
+
+impl std::fmt::Display for InitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InitError::MissingAdmins => write!(
+                f,
+                "identity initialization refused: `[security.initialization] admins` is empty; \
+                 name at least one provider-qualified principal for the built-in `admin` role"
+            ),
+            InitError::Password(user) => write!(
+                f,
+                "identity initialization refused: initial user `{user}` needs exactly one of \
+                 `password` or `password-hash`"
+            ),
+            InitError::Member(m) => write!(
+                f,
+                "identity initialization refused: role member `{m}` must be a provider-qualified \
+                 principal, `group:<id>` or `mapping-rule:<id>`"
+            ),
+        }
+    }
+}
+
+/// Builds the initialization. `hash` turns a plaintext initial password
+/// into an argon2id PHC string (the gateway hashes; the engine never sees a
+/// plaintext password).
+pub fn build(
+    security: &SecurityConfig,
+    users_file: Option<&UsersFile>,
+    tokens: &[NamedToken],
+    hash: impl Fn(&str) -> Result<String, String>,
+) -> Result<Migration, InitError> {
+    let section: &InitializationSection = &security.initialization;
+    if section.admins.iter().all(|a| a.trim().is_empty()) {
+        return Err(InitError::MissingAdmins);
+    }
+    let mut warnings = Vec::new();
+    let mut groups = BTreeSet::new();
+    let mut tenants = BTreeSet::new();
+    let mut memberships = BTreeSet::new();
+    let mut users = Vec::new();
+    let mut member = |target, target_id: &str, entity_type, entity_id: &str| {
+        memberships.insert(Membership {
+            target,
+            target_id: target_id.to_string(),
+            entity_type,
+            entity_id: entity_id.to_string(),
+        });
+    };
+
+    // Configured initial users (Camunda `initialization.users`).
+    for u in &section.users {
+        let password_hash = match (&u.password, &u.password_hash) {
+            (Some(p), None) => hash(p).map_err(|_| InitError::Password(u.username.clone()))?,
+            (None, Some(h)) => h.clone(),
+            _ => return Err(InitError::Password(u.username.clone())),
+        };
+        users.push(InitialUser {
+            username: u.username.clone(),
+            name: u.name.clone(),
+            email: u.email.clone(),
+            password_hash,
+        });
+    }
+    // The basic users file: the same provider-qualified id the gateway
+    // authenticates (`basic:<name>`), the stored hash, its groups and tenants.
+    for u in users_file.map(|f| f.user.as_slice()).unwrap_or_default() {
+        let id = format!("basic:{}", u.username);
+        users.push(InitialUser {
+            username: id.clone(),
+            name: u.username.clone(),
+            email: String::new(),
+            password_hash: u.hash.clone(),
+        });
+        for g in &u.groups {
+            groups.insert(g.clone());
+            member(MembershipTarget::Group, g, EntityType::User, &id);
+        }
+        for t in &u.tenants {
+            tenants.insert(t.clone());
+            member(MembershipTarget::Tenant, t, EntityType::User, &id);
+        }
+    }
+    // Static tokens: their file groups and tenants as CLIENT memberships, so
+    // a token that gets access through a group keeps it.
+    for t in tokens {
+        let id = format!("static:{}", t.name);
+        for g in &t.groups {
+            groups.insert(g.clone());
+            member(MembershipTarget::Group, g, EntityType::Client, &id);
+        }
+        for tn in &t.tenants {
+            tenants.insert(tn.clone());
+            member(MembershipTarget::Tenant, tn, EntityType::Client, &id);
+        }
+    }
+    // Identity administrators, never by elevating a migrated grant.
+    for a in section.admins.iter().filter(|a| !a.trim().is_empty()) {
+        for kind in principal_kinds(a) {
+            member(MembershipTarget::Role, ADMIN_ROLE_ID, *kind, a);
+        }
+    }
+    for m in &section.role_memberships {
+        if let Some(g) = m.member.strip_prefix("group:") {
+            groups.insert(g.to_string());
+            member(MembershipTarget::Role, &m.role_id, EntityType::Group, g);
+        } else if let Some(r) = m.member.strip_prefix("mapping-rule:") {
+            member(
+                MembershipTarget::Role,
+                &m.role_id,
+                EntityType::MappingRule,
+                r,
+            );
+        } else if m.member.contains(':') {
+            for kind in principal_kinds(&m.member) {
+                member(MembershipTarget::Role, &m.role_id, *kind, &m.member);
+            }
+        } else {
+            return Err(InitError::Member(m.member.clone()));
+        }
+    }
+
+    // Grants: merged per (owner, resource type), so two grants on the same
+    // owner never collide as Camunda's overlapping-permission rejection.
+    type GrantKey = (String, &'static str, String);
+    let mut grants: BTreeMap<GrantKey, (OwnerType, R, BTreeSet<P>)> = BTreeMap::new();
+    for (i, g) in security.authorizations.grants.iter().enumerate() {
+        let any = g.resource_ids.is_empty() || g.resource_ids.iter().any(|r| r == "*");
+        if !any {
+            warnings.push(format!(
+                "grant #{i} (owner `{}`) is id-restricted ({:?}); it is inert today and is \
+                 migrated disabled, not as an effective authorization",
+                g.owner_id, g.resource_ids
+            ));
+            continue;
+        }
+        let owners: Vec<OwnerType> = match g.owner_type {
+            LegacyOwner::Principal => principal_kinds(&g.owner_id)
+                .iter()
+                .map(|k| owner_of(*k))
+                .collect(),
+            LegacyOwner::Group => {
+                groups.insert(g.owner_id.clone());
+                vec![OwnerType::Group]
+            }
+            LegacyOwner::Tenant => {
+                tenants.insert(g.owner_id.clone());
+                vec![OwnerType::Tenant]
+            }
+        };
+        for action in &g.permissions {
+            let Some((rt, perms)) = translate(g.resource_type, *action) else {
+                warnings.push(format!(
+                    "grant #{i} (owner `{}`): {:?} on {:?} has no Camunda equivalent and \
+                     stays a gateway check",
+                    g.owner_id, action, g.resource_type
+                ));
+                continue;
+            };
+            for owner in &owners {
+                grants
+                    .entry((g.owner_id.clone(), owner.as_str(), rt.as_str().to_string()))
+                    .or_insert_with(|| (*owner, rt, BTreeSet::new()))
+                    .2
+                    .extend(perms.iter().copied());
+            }
+        }
+    }
+    let authorizations = grants
+        .into_iter()
+        .map(
+            |((owner_id, ..), (owner_type, resource_type, permissions))| AuthorizationSpec {
+                owner_type,
+                owner_id,
+                resource_type,
+                resource: ResourceMatcher::Any,
+                permissions,
+            },
+        )
+        .collect();
+
+    tenants.remove(DEFAULT_TENANT_ID);
+    let mut init = IdentityInitialization {
+        users,
+        groups: groups.into_iter().collect(),
+        tenants: tenants.into_iter().collect(),
+        mapping_rules: section
+            .mapping_rules
+            .iter()
+            .map(|r| InitialMappingRule {
+                mapping_rule_id: r.mapping_rule_id.clone(),
+                name: if r.name.is_empty() {
+                    r.mapping_rule_id.clone()
+                } else {
+                    r.name.clone()
+                },
+                claim_name: r.claim_name.clone(),
+                claim_value: r.claim_value.clone(),
+            })
+            .collect(),
+        memberships: memberships.into_iter().collect(),
+        authorizations,
+    };
+    // The default tenant exists already; a duplicate would be rejected.
+    init.tenants.retain(|t| t != DEFAULT_TENANT_ID);
+    Ok(Migration { init, warnings })
+}
+
+/// [`build`] over the loaded config file: reads the basic users file and
+/// the static token file it names (the same bytes the gateway serves) and
+/// hashes plaintext initial passwords with argon2id.
+pub fn from_loaded(loaded: &crate::config_file::Loaded) -> Result<Migration, String> {
+    let security = &loaded.file.security;
+    let users = match &security.basic.file {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("identity initialization: reading the users file: {e}"))?;
+            Some(UsersFile::parse(&bytes)?)
+        }
+        None => None,
+    };
+    let tokens = match &security.static_tokens.file {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("identity initialization: reading the tokens file: {e}"))?;
+            nano_server_net::security::static_tokens::parse_tokens_file(&bytes)?
+        }
+        None => Default::default(),
+    };
+    build(security, users.as_ref(), tokens.entries(), |p| {
+        nano_server_net::security::basic::hash_secret(p).map_err(|e| e.to_string())
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use nano_server_net::security::config::FileConfig;
+
+    use super::*;
+
+    fn parse(toml: &str) -> SecurityConfig {
+        toml::from_str::<FileConfig>(toml).unwrap().security
+    }
+
+    fn fake_hash(p: &str) -> Result<String, String> {
+        Ok(format!("$argon2id$fake${p}"))
+    }
+
+    #[test]
+    fn missing_admins_fails_closed() {
+        let cfg = parse("[security.initialization]\nenabled = true\n");
+        assert_eq!(
+            build(&cfg, None, &[], fake_hash).unwrap_err(),
+            InitError::MissingAdmins
+        );
+    }
+
+    #[test]
+    fn grants_users_and_tokens_migrate() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["oidc:corp:root"]
+
+[[security.initialization.users]]
+username = "demo"
+password = "pw"
+
+[[security.initialization.mapping-rules]]
+mapping-rule-id = "eng"
+claim-name = "groups"
+claim-value = "eng"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "mapping-rule:eng"
+
+[[security.authorizations.grants]]
+owner-type = "group"
+owner-id = "workers"
+resource-type = "JOB"
+permissions = ["WORK"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "PROCESS_DEFINITION"
+permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "oidc:corp:bob"
+resource-type = "PROCESS_INSTANCE"
+resource-ids = ["order"]
+permissions = ["READ"]
+"#,
+        );
+        let users = UsersFile::parse(
+            br#"
+[[user]]
+username = "alice"
+hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"
+groups = ["workers"]
+tenants = ["acme"]
+"#,
+        )
+        .unwrap();
+        let m = build(&cfg, Some(&users), &[], fake_hash).unwrap();
+        let init = &m.init;
+        assert_eq!(init.users[0].password_hash, "$argon2id$fake$pw");
+        assert_eq!(init.users[1].username, "basic:alice");
+        assert!(init.users[1].password_hash.starts_with("$argon2id$v=19"));
+        assert_eq!(init.groups, vec!["workers".to_string()]);
+        assert_eq!(init.tenants, vec!["acme".to_string()]);
+        // OIDC admin joins `admin` as both USER and CLIENT.
+        let admin: Vec<_> = init
+            .memberships
+            .iter()
+            .filter(|m| m.target_id == ADMIN_ROLE_ID)
+            .map(|m| m.entity_type)
+            .collect();
+        assert_eq!(admin, vec![EntityType::User, EntityType::Client]);
+        assert!(
+            init.memberships
+                .iter()
+                .any(|m| m.target_id == "task-worker" && m.entity_type == EntityType::MappingRule)
+        );
+        // alice's two actions merge into one authorization.
+        assert_eq!(init.authorizations.len(), 1);
+        let a = &init.authorizations[0];
+        assert_eq!(
+            (a.owner_type, a.owner_id.as_str(), a.resource_type),
+            (OwnerType::User, "basic:alice", R::ProcessDefinition)
+        );
+        assert_eq!(
+            a.permissions,
+            [P::ReadProcessDefinition, P::CreateProcessInstance]
+                .into_iter()
+                .collect()
+        );
+        // `work` stays a gateway check; the id-restricted grant is disabled.
+        assert_eq!(m.warnings.len(), 2, "{:?}", m.warnings);
+    }
+
+    /// The published table only ever produces permissions the resource type
+    /// supports (else initialization would be rejected).
+    #[test]
+    fn every_translation_is_supported_by_its_resource_type() {
+        for rt in ResourceType::ALL {
+            for a in Action::ALL {
+                if let Some((crt, perms)) = translate(rt, a) {
+                    for p in perms {
+                        assert!(crt.supports(*p), "{rt:?}/{a:?} -> {crt:?}/{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The built initialization is accepted by the engine as-is.
+    #[test]
+    fn the_engine_accepts_the_migration() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:alice", "static:ci"]
+
+[[security.authorizations.grants]]
+owner-type = "tenant"
+owner-id = "acme"
+resource-type = "USER_TASK"
+permissions = ["READ", "UPDATE"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        engine
+            .apply_command(nanobpmn_engine_core::Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
+            })
+            .unwrap();
+        assert!(engine.state().identity.initialized);
+        assert!(engine.state().identity.tenants.contains_key("acme"));
+    }
+
+    /// The reconcile/replica seed carries identity as one whole-state record
+    /// once initialized, and nothing before (old-binary decodable).
+    #[test]
+    fn the_deployment_seed_carries_identity_once_used() {
+        let mut engine = nanobpmn_engine_core::Engine::new();
+        assert!(
+            !crate::deployment_replication_events_from_state(engine.state())
+                .iter()
+                .any(|e| matches!(e, nanobpmn_engine_core::Event::IdentityChanged { .. }))
+        );
+        let cfg = parse("[security.initialization]\nenabled = true\nadmins = [\"basic:a\"]\n");
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        engine
+            .apply_command(nanobpmn_engine_core::Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
+            })
+            .unwrap();
+        let seed = crate::deployment_replication_events_from_state(engine.state());
+        let mut replica = nanobpmn_engine_core::Engine::with_partition(1);
+        replica
+            .apply_command(nanobpmn_engine_core::Command::InstallDeployment {
+                events: seed,
+                stage: Default::default(),
+                fragment: None,
+            })
+            .unwrap();
+        assert_eq!(replica.state().identity, engine.state().identity);
+    }
+}
