@@ -188,8 +188,11 @@ Each command processor asks a single check before it changes state:
    command differently, breaking ADR 0066's deterministic apply. The enforcement mode is written on
    partition 0 by a journaled policy command and distributed like other identity state; the config
    flags only seed that command at initialization. The enforcement cutover (section 3) is the commit
-   of that policy command, and every partition applies it at the same log position, so all replicas
-   switch at once. Re-applying a command evaluates it against the policy in force at its log
+   of that policy command. Partitions have independent logs, so there is no shared position: all
+   replicas of one partition switch at the distributed copy's position in that partition's log, and
+   different partitions switch at different times. Until the policy is installed on every partition,
+   the gateway check stays in force (section 3), so no partition runs unchecked meanwhile. The policy
+   command is delivered by slice B and seeded by slice F. Re-applying a command evaluates it against the policy in force at its log
    position, never against node config.
 5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`; a resource the caller's
    tenants cannot see is `404 NOT_FOUND` (so its existence does not leak). Error bodies use Camunda's
@@ -262,18 +265,19 @@ in this order:
 
 ```text
 A. Caller claims on commands (+ record field, replay)      ──┐
-B. Identity state + commands on partition 0, distributed   ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
+B. Identity state + policy commands on p0, distributed     ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
 C. Permission table as one generated source of truth       ──┘        │
                                                                        ├─> E. Per-command checks wired, gateway mapping reduced
 B ─> F. Initialization config + migration of TOML grants              │
 B ─> G. Default roles at bootstrap                                     ├─> H. User-task property grants (8.9)
 B ─> I. /v2 identity APIs (users, groups, roles, tenants,              ├─> J. Read-model filtering by permission
         mapping rules, authorizations)                                 │
-A ─> K. Audit-log projection + /v2/audit-logs (8.9)                    └─> L. Tenant check hook (handed to #2613)
+A, E ─> K. Audit-log projection + /v2/audit-logs (8.9)                 └─> L. Tenant check hook (handed to #2613)
 ```
 
 A, B and C are independent and can run in parallel. D needs all three. E is the switch that moves
-enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants).
+enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants)
+and on the replicated enforcement-policy command (section 4, rule 4) that B delivers and F seeds.
 K needs A for the caller on each record and consumes the rejection records E produces, so its
 rejection-audit test (test 3 below) lands with K, after E.
 
