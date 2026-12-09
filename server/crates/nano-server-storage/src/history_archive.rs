@@ -440,6 +440,20 @@ impl BoundedArchive {
         )
     }
 
+    /// Wraps an [`crate::history_archive_s3::S3Archive`] (S3-compatible object
+    /// storage as the archive target, #2270); each batch is stamped with
+    /// `now_ms()` (its object keys carry it).
+    pub fn s3(
+        mut archive: crate::history_archive_s3::S3Archive,
+        timeout: std::time::Duration,
+        now_ms: fn() -> u64,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
+            timeout,
+        )
+    }
+
     /// Wraps any append function (the seam the tests use to simulate a hang).
     pub fn spawn(mut append: AppendFn, timeout: std::time::Duration) -> io::Result<Self> {
         let (requests, worker_requests) = std::sync::mpsc::sync_channel::<Vec<String>>(1);

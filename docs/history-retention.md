@@ -17,7 +17,7 @@ Set the mode with `NANOBPMN_HISTORY_RETENTION`.
 | Mode | When it applies | What happens to old terminal instances |
 |---|---|---|
 | `off` | **The default when no archive directory is set** | Kept. Disk use is bounded by disk-pressure degradation (see below). |
-| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
+| `archive` | **The default when `NANOBPMN_HISTORY_ARCHIVE_DIR`, `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` or `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT` is set** | Written to the archive and acknowledged (`fsync`ed, acked by every object-storage PUT and read back intact, or acked by nano-exporter), then deleted. If the archive fails, nothing is deleted. |
 | `drop` (`adaptive`, `auto` and `dynamic` are legacy aliases) | Opt-in | Deleted without an archive. Each batch is logged at WARN and counted. |
 | fixed cap (`NANOBPMN_HISTORY_MAX_INSTANCES=<n>`) | Opt-in, legacy | The newest `n` terminal instances are kept and the rest are deleted without an archive. Each batch is logged and counted. |
 
@@ -113,6 +113,71 @@ column name.
 The node deletes a batch only after the segment and the manifest line are
 `fsync`ed. A crash between the archive write and the delete can archive a
 batch twice. Deduplicate on `instanceKey`.
+
+## Archive to S3-compatible object storage
+
+Set `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` to archive evicted history to an
+S3-compatible bucket: AWS S3, Cloudflare R2, Backblaze B2, MinIO and others.
+Precedence when several targets are set: directory, then bucket, then
+nano-exporter.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NANOBPMN_HISTORY_ARCHIVE_S3_BUCKET` | (unset) | Bucket name. Selects this target. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_ENDPOINT` | `https://s3.<region>.amazonaws.com` | Endpoint URL, e.g. `http://minio:9000`, `https://<account>.r2.cloudflarestorage.com`, `https://s3.<region>.backblazeb2.com`. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_REGION` | `AWS_REGION`, else `us-east-1` | SigV4 signing region (R2: `auto`). |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_PREFIX` | `nanobpm-history` | Key prefix. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_ACCESS_KEY_ID` | `AWS_ACCESS_KEY_ID` | Required. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_SECRET_ACCESS_KEY` | `AWS_SECRET_ACCESS_KEY` | Required. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | Optional (temporary credentials). |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_PATH_STYLE` | `true` | Path-style URLs (`<endpoint>/<bucket>/<key>`); `false` for virtual-hosted style. |
+| `NANOBPMN_HISTORY_ARCHIVE_S3_MAX_ATTEMPTS` | `5` | PUT attempts per object. |
+
+A bucket without credentials, or with an invalid value, is logged as an error
+at startup and ignored: it never causes history to be deleted.
+
+Each eviction batch is split by partition key and written as one
+zstd-compressed NDJSON object per key, holding the same versioned records as a
+directory segment:
+
+```
+<prefix>/date=YYYY-MM-DD/processDefinitionId=<id>/p<partition>-<digest>.ndjson.zst
+```
+
+`<digest>` is the first 128 bits of the SHA-256 of the object's content, so
+independent writers sharing a bucket, prefix and partition never overwrite each
+other's different batches, and re-uploading identical content reuses the key.
+
+`date` is the UTC day the instance **started**, so a record's location does not
+depend on when it was evicted. Bytes of the process definition id outside
+`[A-Za-z0-9_-]` are percent-escaped (`ordér` becomes `ord%C3%A9r`), the
+escaping Hive-style partition discovery decodes, so distinct ids never share a
+directory. A record without an id goes to `__HIVE_DEFAULT_PARTITION__`. The
+Hive-style layout lets query engines prune by date and definition, for example
+DuckDB:
+
+```sql
+SELECT * FROM read_json('s3://bucket/nanobpm-history/**/*.ndjson.zst',
+                        hive_partitioning = true)
+WHERE date = '2026-12-01' AND processDefinitionId = 'order';
+```
+
+- Every request is signed with AWS Signature V4. An object counts as
+  acknowledged only after its `PUT` returned a `2xx` **and** a signed read-back
+  `GET` returned the same bytes (SHA-256) and, when the store sends one, the
+  same `ETag`. The node deletes a batch only once **every** object of it was
+  acknowledged; a failed or mismatched read-back is retried like a failed
+  `PUT`. The node needs `s3:GetObject` as well as `s3:PutObject` on the prefix.
+- Transport errors, `429` and `5xx` are retried with exponential backoff
+  (200 ms, doubling, capped at 5 s) up to the attempt limit, reusing the same
+  key so a retry overwrites. Other statuses (a wrong bucket or credential) fail
+  at once. A failed or timed-out batch is rolled back and retried on a later
+  pass; objects the node already saw acknowledged are skipped, so a large
+  batch makes progress across passes instead of restarting. A group whose
+  records changed gets a new key, so duplicates remain possible: deduplicate on
+  `instanceKey`.
+- The timeout and stall behaviour below applies unchanged; keep
+  `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` above the total retry time.
 
 ## Archive to nano-exporter
 
@@ -210,6 +275,9 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
+| `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
+| `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
+| `nanobpm_history_archive_uploaded_bytes_total` | Compressed bytes acknowledged by object storage |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
 

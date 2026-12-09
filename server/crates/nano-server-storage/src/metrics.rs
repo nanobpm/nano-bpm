@@ -109,6 +109,9 @@ struct Metrics {
     history_archive_failures_total: IntCounter,
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
+    history_archive_lag_seconds: prometheus::IntGaugeVec,
+    history_archive_retries_total: IntCounter,
+    history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
     history_retention_mode: prometheus::IntGaugeVec,
     disk_pressure_degraded: IntGauge,
@@ -654,6 +657,28 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          (0 = none yet). Archive lag = now minus this while evictions are due (#1781).",
     )
     .expect("valid gauge");
+    let history_archive_lag_seconds = prometheus::IntGaugeVec::new(
+        Opts::new(
+            "nanobpm_history_archive_lag_seconds",
+            "Seconds since a partition's history archive last acknowledged a batch, \
+             while its evictions are failing to archive (0 while the archive keeps up). \
+             Alert when it grows (#2270).",
+        ),
+        &["partition"],
+    )
+    .expect("valid gauge");
+    let history_archive_retries_total = IntCounter::new(
+        "nanobpm_history_archive_retries_total",
+        "History archive uploads retried after a transient failure (object-storage \
+         target, #2270).",
+    )
+    .expect("valid counter");
+    let history_archive_uploaded_bytes_total = IntCounter::new(
+        "nanobpm_history_archive_uploaded_bytes_total",
+        "Compressed bytes of history archive objects acknowledged by the object-storage \
+         target (#2270).",
+    )
+    .expect("valid counter");
     let history_storage_bytes = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "nanobpm_history_storage_bytes",
@@ -1147,6 +1172,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_archive_failures_total.clone())))
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
+        .and(registry.register(Box::new(history_archive_lag_seconds.clone())))
+        .and(registry.register(Box::new(history_archive_retries_total.clone())))
+        .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
         .and(registry.register(Box::new(history_retention_mode.clone())))
         .and(registry.register(Box::new(disk_pressure_degraded.clone())))
@@ -1238,6 +1266,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_archive_failures_total,
         history_archive_stalled,
         history_archive_last_success_seconds,
+        history_archive_lag_seconds,
+        history_archive_retries_total,
+        history_archive_uploaded_bytes_total,
         history_storage_bytes,
         history_retention_mode,
         disk_pressure_degraded,
@@ -2052,6 +2083,38 @@ pub fn record_history_archive_success(unix_secs: u64) {
         .set(unix_secs.min(i64::MAX as u64) as i64);
 }
 
+/// Sets `partition`'s history archive lag in seconds (#2270): time since its
+/// archive last acknowledged a batch while evictions are failing, else 0.
+pub fn set_history_archive_lag_seconds(partition: u64, secs: u64) {
+    METRICS
+        .history_archive_lag_seconds
+        .with_label_values(&[&partition.to_string()])
+        .set(secs.min(i64::MAX as u64) as i64);
+}
+
+/// The `nanobpm_history_archive_lag_seconds` value for `partition` (#2270).
+pub fn history_archive_lag_seconds(partition: u64) -> i64 {
+    METRICS
+        .history_archive_lag_seconds
+        .with_label_values(&[&partition.to_string()])
+        .get()
+}
+
+/// Records one retried history archive upload (#2270).
+pub fn record_history_archive_retry() {
+    METRICS.history_archive_retries_total.inc();
+}
+
+/// The `nanobpm_history_archive_retries_total` value (#2270).
+pub fn history_archive_retries_total() -> u64 {
+    METRICS.history_archive_retries_total.get()
+}
+
+/// Records `bytes` of history archive objects acknowledged by object storage.
+pub fn record_history_archive_uploaded_bytes(bytes: u64) {
+    METRICS.history_archive_uploaded_bytes_total.inc_by(bytes);
+}
+
 /// Sets one read-model history storage figure (`read_model`, `budget`,
 /// `disk_free`, `reserve`) in bytes (#1781).
 pub fn set_history_storage_bytes(kind: &str, bytes: u64) {
@@ -2352,6 +2415,14 @@ mod tests {
         super::set_history_archive_stalled(90_002, false);
         assert_eq!(super::history_archive_stalled(90_001), 1);
         assert_eq!(super::history_archive_stalled(90_002), 0);
+    }
+
+    #[test]
+    fn history_archive_lag_is_per_partition() {
+        super::set_history_archive_lag_seconds(90_011, 42);
+        super::set_history_archive_lag_seconds(90_012, 0);
+        assert_eq!(super::history_archive_lag_seconds(90_011), 42);
+        assert_eq!(super::history_archive_lag_seconds(90_012), 0);
     }
 
     /// Drift guard: every literal reason passed to `record_admission_shed`
