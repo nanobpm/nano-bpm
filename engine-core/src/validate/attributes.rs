@@ -110,12 +110,11 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
         ],
     ),
     (
+        // A receive task is parsed as an inert pass-through (it does not wait
+        // for a message yet), so its `messageRef` is not listed: rejecting it
+        // beats deploying a task that silently never waits.
         "receiveTask",
-        &[
-            ACTIVITY,
-            IMPLEMENTED_TASK,
-            &[("messageRef", Rule::Modelled)],
-        ],
+        &[ACTIVITY, IMPLEMENTED_TASK],
     ),
     (
         "callActivity",
@@ -174,7 +173,10 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
     ),
     ("timerEventDefinition", &[]),
     ("errorEventDefinition", &[&[("errorRef", Rule::Modelled)]]),
-    ("signalEventDefinition", &[&[("signalRef", Rule::Modelled)]]),
+    (
+        "signalEventDefinition",
+        &[&[("signalRef", Rule::Value(signal_ref_placement))]],
+    ),
     (
         "escalationEventDefinition",
         &[&[("escalationRef", Rule::Modelled)]],
@@ -188,7 +190,59 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
         &[&[("waitForCompletion", Rule::Value(wait_for_completion))]],
     ),
     ("terminateEventDefinition", &[]),
+    // Expression children the parser reads. Their BPMN `language` /
+    // `evaluatesToTypeRef` are ignored by Zeebe too (every expression is FEEL
+    // or a literal), so ignoring them cannot diverge.
+    ("conditionExpression", &[EXPRESSION]),
+    ("condition", &[EXPRESSION]),
+    ("timeDuration", &[EXPRESSION]),
+    ("timeCycle", &[EXPRESSION]),
+    ("timeDate", &[EXPRESSION]),
+    ("completionCondition", &[EXPRESSION]),
+    ("loopCardinality", &[EXPRESSION]),
 ];
+
+/// `tFormalExpression` attributes; see the table comment.
+const EXPRESSION: &[(&str, Rule)] = &[
+    ("language", Rule::NoEffect),
+    ("evaluatesToTypeRef", Rule::NoEffect),
+];
+
+/// Child tags the parser reads whose attributes must be judged. A tag missing
+/// from [`ATTRIBUTE_TABLE`] is exempt from the guard, so this list pins the
+/// table's completeness (see `parser_read_children_are_in_the_table`).
+#[cfg(test)]
+pub(crate) const PARSER_READ_CHILDREN: &[&str] = &[
+    "conditionExpression",
+    "condition",
+    "timeDuration",
+    "timeCycle",
+    "timeDate",
+    "completionCondition",
+    "loopCardinality",
+    "multiInstanceLoopCharacteristics",
+    "messageEventDefinition",
+    "timerEventDefinition",
+    "errorEventDefinition",
+    "signalEventDefinition",
+    "escalationEventDefinition",
+    "conditionalEventDefinition",
+    "linkEventDefinition",
+    "compensateEventDefinition",
+    "terminateEventDefinition",
+];
+
+/// Nano executes signal catch, boundary and start events only; a signal throw
+/// or end event is built as a plain event that broadcasts nothing, so its
+/// `signalRef` would be silently dropped.
+fn signal_ref_placement(site: &AttributeSite) -> Option<&'static str> {
+    match site.parent_tag.as_str() {
+        "intermediateThrowEvent" | "endEvent" => {
+            Some("Signal throw and end events are not supported yet")
+        }
+        _ => None,
+    }
+}
 
 /// Zeebe parses `waitForCompletion` with `Boolean.parseBoolean` and rejects
 /// anything but `true` on a compensation throw or end event
@@ -388,6 +442,70 @@ mod tests {
              </bpmn:process>
            </bpmn:definitions>"#;
         assert!(parse_bpmn(xml).is_ok(), "{:?}", parse_bpmn(xml).err());
+    }
+
+    #[test]
+    fn receive_task_message_ref_is_rejected() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:receiveTask id="r" messageRef="M"><bpmn:incoming>f1</bpmn:incoming></bpmn:receiveTask>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="r" />
+             </bpmn:process>
+           </bpmn:definitions>"#;
+        assert!(
+            matches!(
+                parse_bpmn(xml),
+                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
+                    if attribute == "messageRef" && element_id == "r"
+            ),
+            "{:?}",
+            parse_bpmn(xml)
+        );
+    }
+
+    #[test]
+    fn signal_ref_on_throw_and_end_events_is_rejected() {
+        for tag in ["intermediateThrowEvent", "endEvent"] {
+            let xml = compensation_throw(tag, "").replace(
+                "<bpmn:compensateEventDefinition  />",
+                "<bpmn:signalEventDefinition signalRef=\"S\" />",
+            );
+            assert!(
+                matches!(
+                    parse_bpmn(&xml),
+                    Err(ParseError::InvalidAttributeValue { ref attribute, ref element_id, .. })
+                        if attribute == "signalRef" && element_id == "throw"
+                ),
+                "{tag}: {:?}",
+                parse_bpmn(&xml)
+            );
+        }
+        assert!(super::rule_for("signalEventDefinition", "signalRef").is_some());
+    }
+
+    #[test]
+    fn parser_read_children_are_in_the_table() {
+        for tag in super::PARSER_READ_CHILDREN {
+            assert!(
+                rule_for(tag, "id").is_some(),
+                "{tag} missing from ATTRIBUTE_TABLE"
+            );
+        }
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:endEvent id="e"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="e">
+                 <bpmn:conditionExpression bogus="x">=true</bpmn:conditionExpression>
+               </bpmn:sequenceFlow>
+             </bpmn:process>
+           </bpmn:definitions>"#;
+        assert!(
+            matches!(parse_bpmn(xml), Err(ParseError::UnsupportedAttribute { ref attribute, .. }) if attribute == "bogus"),
+            "{:?}",
+            parse_bpmn(xml)
+        );
     }
 
     /// The table is the one source of truth: no tag appears twice, and no
