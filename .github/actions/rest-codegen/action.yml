@@ -22,7 +22,7 @@ runs:
       with:
         distribution: temurin
         java-version: '17'
-    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         # setup-uv caches by default on hosted runners under a key with no
         # scope prefix, which CI writes; only the 'ci' scope may use it (#2286).
