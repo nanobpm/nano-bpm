@@ -99,7 +99,7 @@ test("harness rejects an explicit straddling tag", () => {
 // scripts, a ledger with one boundary at 0.2.0, tag v0.1.0 lacking the feature
 // and tag v0.2.0 carrying it. Exercises cmd_old_ref's boundary filtering for
 // real instead of grepping its source.
-function harnessFixture() {
+function harnessFixture({ bigFeatureFile = false } = {}) {
   const dir = mkdtempSync(resolve(tmpdir(), "ub-repo-"));
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" });
   git("init", "-q");
@@ -120,7 +120,10 @@ function harnessFixture() {
   git("add", "-A");
   git("commit", "-qm", "old");
   git("tag", "v0.1.0");
-  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n');
+  // bigFeatureFile: the feature name sits at the top of a file far larger than
+  // a pipe buffer, so a `git show | grep -q` probe dies of SIGPIPE (#2669).
+  const pad = bigFeatureFile ? "// pad\n".repeat(400_000) : "";
+  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n' + pad);
   git("commit", "-qam", "new");
   git("tag", "v0.2.0");
   const sh = resolve(dir, "scripts/upgrade-harness.sh");
@@ -138,6 +141,18 @@ test("old-ref returns a compatible feature-lacking tag", () => {
     const r = f.run(["old-ref"], "0.1.5");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout.trim(), "v0.1.0");
+  } finally { f.cleanup(); }
+});
+
+test("old-ref never mistakes a feature-carrying tag for one lacking it (pipefail + grep -q SIGPIPE)", () => {
+  const f = harnessFixture({ bigFeatureFile: true });
+  try {
+    // v0.2.0 carries feat-x; v0.1.0 straddles the 0.2.0 boundary -> no candidate.
+    for (let i = 0; i < 5; i++) {
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "", "a tag carrying the feature must never be the old ref");
+    }
   } finally { f.cleanup(); }
 });
 
