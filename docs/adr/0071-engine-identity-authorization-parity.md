@@ -159,7 +159,8 @@ so a user's password hash is part of the replicated user record, and every gatew
 basic users against engine state. That makes an API-created user able to log in, and a password
 change reaches every node through the same replicated path. The basic users file is read only at
 initialization; the hash is stored, never the plaintext (see Risks). A startup warning names migrated grants whose later TOML edits are ignored because the cluster
-is already initialized. Gateway-only grants (no Camunda equivalent, below) are never migrated, so
+is already initialized. F ships in the same release as, or after, the /v2 identity APIs (slice I),
+so the API is always there once the files stop being authoritative. Gateway-only grants (no Camunda equivalent, below) are never migrated, so
 the TOML stays their authoritative store: editing or removing them in `[security.authorizations]`
 still changes or revokes them, as today.
 
@@ -280,7 +281,7 @@ A. Caller claims on commands (+ record field, replay)      ──┐
 B. Identity state + policy commands on p0, distributed     ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
 C. Permission table as one generated source of truth       ──┘        │
                                                                        ├─> E. Per-command checks wired, gateway mapping reduced (also needs F, I)
-B ─> F. Initialization config + migration of TOML grants              │
+B, I ─> F. Initialization config + migration of TOML grants           │
 B ─> G. Default roles at bootstrap                                     ├─> H. User-task property grants (8.9)
 B ─> I. /v2 identity APIs (users, groups, roles, tenants,              ├─> J. Read-model filtering by permission
         mapping rules, authorizations)                                 │
@@ -293,7 +294,9 @@ and on the replicated enforcement-policy command (section 4, rule 4) that B deli
 E is also gated on I: once F migrates the TOML grants and basic-user file into the log, edits to
 those files no longer take effect, so the /v2 identity APIs must work before E ships. Otherwise an
 upgraded deployment would have no supported way to revoke a migrated grant or change a password.
-Until I lands, F's migration stays behind E's switch and the files remain the management surface.
+For the same reason F itself does not ship before I: F's initialization runs on the first start of
+the release that contains it, so that release must already contain I. Until then no migration runs
+and the files remain the management surface.
 K needs A for the caller on each record and consumes the rejection records E produces, so its
 rejection-audit test (test 3 below) lands with K, after E.
 
