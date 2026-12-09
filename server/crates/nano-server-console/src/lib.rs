@@ -2484,8 +2484,12 @@ fn probe_base_url(base_url: &str, auto_mode: bool, cluster_tls: bool) -> Option<
     }
     let internal = nano_server_net::cluster_addr::internal_base_url(base_url)?;
     if !auto_mode {
+        // Explicit cluster TLS: the internal listener is TLS-only, so the probe
+        // must speak https:// whatever the public scheme is (as peer ws_url does).
+        let url =
+            nano_server_net::cluster_tls::upgrade_plaintext_url(&internal).unwrap_or(internal);
         return Some(ProbeBase {
-            url: internal,
+            url,
             auto_tls: false,
         });
     }
@@ -7853,6 +7857,7 @@ mod peer_probe_credential_tests {
             ),
             ("Https://n1:8443", true, true, "Https://n1:9443", true),
             ("https://n1:8443", false, true, "https://n1:9443", false),
+            ("http://h:8080", false, true, "https://h:9080", false),
             (
                 "http://10.0.0.2:8080",
                 false,
