@@ -139,13 +139,35 @@ export function parseNodeTapLog(log, { repoRoot } = {}) {
 
 export const unescapeTap = (s) => s.replace(/\\([#\\])/g, "$1");
 
+// A runner checkout prefix → the repo-relative path (#2680): GitHub-hosted
+// `/home/runner/work/<r>/<r>/`, container jobs `/__w/<r>/<r>/`, self-hosted
+// `<anything>/_work/<r>/<r>/`, Windows `D:\a\<r>\<r>\`.
+const CHECKOUT_PREFIX = /^(?:\/home\/runner\/work|\/__w|.*\/_work|[A-Za-z]:\/a)\/[^/]+\/[^/]+\/(.+)$/;
+
 // `/home/runner/work/<repo>/<repo>/a/b.test.mjs` → `a/b.test.mjs`.
 export function relativeTestFile(path, repoRoot) {
-  const p = path.replace(/^file:\/\//, "");
-  if (repoRoot && p.startsWith(`${repoRoot}/`)) return p.slice(repoRoot.length + 1);
-  const gha = p.match(/^\/home\/runner\/work\/[^/]+\/[^/]+\/(.*)$/);
+  const p = String(path).replace(/^file:\/\//, "").replace(/^\/([A-Za-z]:\/)/, "$1");
+  const fwd = /^[A-Za-z]:\\/.test(p) ? p.replace(/\\/g, "/") : p;
+  if (repoRoot && fwd.startsWith(`${repoRoot}/`)) return fwd.slice(repoRoot.length + 1);
+  const gha = fwd.match(CHECKOUT_PREFIX);
   if (gha) return gha[1];
-  return p;
+  return fwd;
+}
+
+/** Whether a path (or a test-name segment) is still absolute: no repo-relative identity. */
+export const isAbsolutePath = (p) => typeof p === "string" && (/^\//.test(p) || /^[A-Za-z]:[\\/]/.test(p) || /^file:\/\//.test(p));
+
+/**
+ * A failure's ONE identity (#2680): every path in its name and file made
+ * repo-relative, so the JUnit report and the log name a whole-file failure
+ * the same way. A path that stays absolute is kept, and classify then fails
+ * closed on it (an identity it cannot tie to the change is never a suspect).
+ */
+export function canonicalTest(t) {
+  const segs = String(t.name).split(" > ").map((s) => (isAbsolutePath(s) ? relativeTestFile(s) : s));
+  const name = t.framework === "nextest" ? t.name : segs.join(" > ");
+  const file = t.file ? relativeTestFile(t.file) : t.file;
+  return { ...t, name, file };
 }
 
 const decodeXml = (s) =>
@@ -577,7 +599,11 @@ export function classify(t, changedFiles, ctx = {}) {
   // PR-scoped harness (upgrade_e2e runs only on PRs touching main.rs) could
   // never surface a real intermittent failure once the whole PR diff is used.
   // Inferred before both classifiers, so the manifest tie sees the file too.
-  const u = inferredIdentity(t, ctx.excerpt);
+  const u = inferredIdentity(canonicalTest(t), ctx.excerpt);
+  // Fail closed: a path that is still absolute cannot be compared with the
+  // repo-relative diff, so no tie could ever be found.
+  if (isAbsolutePath(u.file) || String(u.name).split(" > ").some(isAbsolutePath))
+    return { intermittent: false, reason: `ambiguous identity: ${u.file ?? u.name} is an absolute path outside the checkout` };
   const tied = classifyByContext(u, changedFiles, ctx);
   if (tied) return { intermittent: false, reason: tied };
   return classifyByName(u, changedFiles);
@@ -893,6 +919,64 @@ export function updateCommands(repo, plan) {
   return cmds;
 }
 
+/**
+ * Keys under which two parsed failures are the same test, reported by two
+ * sources (JUnit report and log, or two log formats): a Rust test path
+ * (nextest `binary test` and cargo `test` share it), else the leaf name.
+ */
+export function identityKeys(t) {
+  const c = canonicalTest(t);
+  if (c.framework === "nextest" || c.framework === "cargo") return [`rust:${c.test}`];
+  return [`leaf:${String(c.name).split(" > ").pop()}`];
+}
+
+/**
+ * Merge the failures of one run into one identity per test (#2680) and
+ * classify each identity once. `classifyOne(t)` returns { intermittent,
+ * reason }. A group is a suspect only when EVERY alias is: one alias tied to
+ * the change makes the whole test the change's own failure (fail closed).
+ * Aliases that name different files are ambiguous, and so not suspects.
+ * Returns [{ t, c }], one per identity; `t` is the first alias (JUnit first).
+ */
+export function classifyFailures(failures, classifyOne) {
+  const list = [...failures].map(canonicalTest);
+  const parent = list.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const byKey = new Map();
+  list.forEach((t, i) => {
+    for (const k of identityKeys(t)) {
+      if (byKey.has(k)) parent[find(i)] = find(byKey.get(k));
+      else byKey.set(k, i);
+    }
+  });
+  const groups = new Map();
+  list.forEach((t, i) => {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(t);
+  });
+  const out = [];
+  for (const members of groups.values()) {
+    const t = members[0];
+    const files = new Set(members.map((m) => m.file).filter(Boolean));
+    if (files.size > 1) {
+      out.push({ t, c: { intermittent: false, reason: `ambiguous identity: aliases name different files (${[...files].join(", ")})` } });
+      continue;
+    }
+    let c = null;
+    for (const m of members) {
+      const mc = classifyOne(m);
+      if (!mc.intermittent) {
+        c = mc;
+        break;
+      }
+      c ??= mc;
+    }
+    out.push({ t, c });
+  }
+  return out;
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -902,7 +986,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   }
   const failures = new Map();
   const logText = runLogs(repo, id);
-  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(logText)]) if (!failures.has(t.name)) failures.set(t.name, t);
+  for (const t of [...junitFromArtifacts(repo, id), ...parseLog(logText)].map(canonicalTest)) if (!failures.has(t.name)) failures.set(t.name, t);
   if (failures.size === 0) {
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
@@ -916,15 +1000,17 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
     : undefined;
   if (!dryRun) ensureLabel(repo);
-  for (const t of failures.values()) {
-    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, [...failures.values()]) };
-    let c = classify(t, changed, ctx);
-    if (c.intermittent) {
-      // Only a suspect costs the tree and source lookups.
-      repoFiles ??= repoFilesAt(repo, run.head_sha);
-      const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-      c = classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
-    }
+  const all = [...failures.values()];
+  const classifyOne = (t) => {
+    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
+    const c = classify(t, changed, ctx);
+    if (!c.intermittent) return c;
+    // Only a suspect costs the tree and source lookups.
+    repoFiles ??= repoFilesAt(repo, run.head_sha);
+    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
+    return classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
+  };
+  for (const { t, c } of classifyFailures(all, classifyOne)) {
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;

@@ -10,6 +10,9 @@ import {
   harnessSource,
   changeSource,
   classify,
+  classifyFailures,
+  canonicalTest,
+  relativeTestFile,
   drainRuns,
   failureExcerpt,
   nextestBlockMask,
@@ -1005,4 +1008,64 @@ test("testSourcePath: an inferred cargo integration test finds its source (#2680
   const excerpt = failureExcerpt(log, t);
   assert.equal(testSourcePath(t, ["server/tests/upgrade_e2e.rs"]), null);
   assert.equal(testSourcePath(inferredIdentity(t, excerpt), ["server/tests/upgrade_e2e.rs"]), "server/tests/upgrade_e2e.rs");
+});
+
+// #2680 review: one identity per test, and an ambiguous match fails closed.
+test("a test reported under different identities in JUnit and the log maps to one identity", () => {
+  const xml = `<testsuites><testsuite name="/home/runner/work/r/r/scripts/guard.test.mjs"><testcase name="guard rejects x" file="/home/runner/work/r/r/scripts/guard.test.mjs"><failure/></testcase></testsuite></testsuites>`;
+  const junit = parseJunit(xml);
+  const log = "not ok 1 - guard rejects x\n  ---\n  location: '/home/runner/work/r/r/scripts/guard.test.mjs:3:1'\n  ...\n";
+  const fromLog = parseLog(log);
+  assert.equal(junit.length, 1);
+  assert.equal(fromLog.length, 1);
+  assert.notEqual(junit[0].name, fromLog[0].name, "the two sources name it differently");
+  const out = classifyFailures([...junit, ...fromLog], (t) => classify(t, ["scripts/guard.mjs"]));
+  assert.equal(out.length, 1, "one identity, so at most one issue");
+  assert.equal(out[0].c.intermittent, false, "the change touches the test's subject: a real failure");
+});
+
+test("one alias tied to the change keeps the whole test a real failure", () => {
+  const a = { name: "suite > leaf", framework: "junit", file: null };
+  const b = { name: "leaf", framework: "node", file: "x/leaf.test.mjs" };
+  const out = classifyFailures([a, b], (t) => (t === a || t.name === a.name ? { intermittent: true, reason: "no tie" } : { intermittent: false, reason: "tied" }));
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].c, { intermittent: false, reason: "tied" });
+});
+
+test("nextest JUnit and a cargo log line for the same test path are one identity", () => {
+  const n = { name: "crate::it mod_a::t", framework: "nextest", binary: "crate::it", test: "mod_a::t", file: null };
+  const c = { name: "mod_a::t", framework: "cargo", binary: null, test: "mod_a::t", file: null };
+  const out = classifyFailures([n, c], (t) => (t.framework === "cargo" ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].c.intermittent, false);
+});
+
+test("aliases naming different files are ambiguous and fail closed", () => {
+  const a = { name: "leaf", framework: "node", file: "a/one.test.mjs" };
+  const b = { name: "s > leaf", framework: "junit", file: "b/two.test.mjs" };
+  const out = classifyFailures([a, b], () => ({ intermittent: true, reason: "x" }));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].c.intermittent, false);
+  assert.match(out[0].c.reason, /ambiguous/);
+});
+
+test("absolute-path test names map to the repo-relative identity on every runner layout", () => {
+  for (const p of [
+    "/home/runner/work/r/r/scripts/a.test.mjs",
+    "/__w/r/r/scripts/a.test.mjs",
+    "/opt/actions-runner/_work/r/r/scripts/a.test.mjs",
+    "D:\\a\\r\\r\\scripts\\a.test.mjs",
+    "file:///home/runner/work/r/r/scripts/a.test.mjs",
+  ])
+    assert.equal(relativeTestFile(p), "scripts/a.test.mjs", p);
+  const t = canonicalTest({ name: "/__w/r/r/scripts/a.test.mjs", framework: "junit", file: "/__w/r/r/scripts/a.test.mjs" });
+  assert.deepEqual([t.name, t.file], ["scripts/a.test.mjs", "scripts/a.test.mjs"]);
+  assert.equal(classify({ name: "/__w/r/r/scripts/a.test.mjs", framework: "junit", file: "/__w/r/r/scripts/a.test.mjs" }, ["scripts/a.mjs"]).intermittent, false);
+});
+
+test("an absolute path outside any checkout is ambiguous: a real failure, never a suspect", () => {
+  const c = classify({ name: "/srv/build/scripts/a.test.mjs", framework: "junit", file: "/srv/build/scripts/a.test.mjs" }, ["unrelated.md"]);
+  assert.equal(c.intermittent, false);
+  assert.match(c.reason, /ambiguous/);
+  assert.equal(classify({ name: "/srv/x.test.mjs > case", framework: "node", file: null }, ["unrelated.md"]).intermittent, false);
 });
