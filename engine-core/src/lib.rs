@@ -70,6 +70,7 @@
 //! ```
 
 mod agent;
+mod caller;
 mod cluster_vars;
 mod command;
 mod engine;
@@ -146,6 +147,7 @@ pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
+pub use caller::CallerClaims;
 pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;

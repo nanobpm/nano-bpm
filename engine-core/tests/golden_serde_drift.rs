@@ -1438,6 +1438,22 @@ fn build_event_witnesses() -> Vec<Event> {
             generation: 2,
         },
         // #1949 activation latch record (additive variant).
+        // The #2700 caller attribution: a command's lead record. One
+        // witness with every claim set, so each member's wire name is pinned.
+        Event::CallerAttributed {
+            command: "cancel_instance".to_string(),
+            caller: nanobpmn_engine_core::CallerClaims {
+                authorized_username: Some("oidc:corp:alice".to_string()),
+                authorized_client_id: None,
+                authorized_anonymous_user: false,
+                authorized_tenants: vec!["t1".to_string()],
+                user_token_claims: BTreeMap::from([(
+                    "department".to_string(),
+                    "\"ops\"".to_string(),
+                )]),
+                user_groups_claims: vec!["admins".to_string()],
+            },
+        },
         Event::RemoteBufferedDeliveryActivated { partition: 1 },
         // #2004 event-gateway-runtime-v1 latch record (additive variant).
         Event::EventGatewayRuntimeActivated { partition: 1 },

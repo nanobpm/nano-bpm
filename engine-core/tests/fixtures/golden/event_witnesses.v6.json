@@ -293,6 +293,23 @@
     }
   },
   {
+    "CallerAttributed": {
+      "caller": {
+        "authorized_tenants": [
+          "t1"
+        ],
+        "authorized_username": "oidc:corp:alice",
+        "user_groups_claims": [
+          "admins"
+        ],
+        "user_token_claims": {
+          "department": "\"ops\""
+        }
+      },
+      "command": "cancel_instance"
+    }
+  },
+  {
     "RemoteBufferedDeliveryActivated": {
       "partition": 1
     }

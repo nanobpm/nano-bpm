@@ -2598,6 +2598,18 @@ pub enum Event {
         subscription_key: Key,
         delivery_key: Key,
     },
+    /// The authenticated caller of the command whose records follow (#2700,
+    /// ADR 0071 section 1): the command's lead record, emitted ONCE per
+    /// command that carried a caller and produced at least one record, never
+    /// on the follow-up records. `command` is the command's stable kind
+    /// ([`Command::kind`](crate::Command::kind)). Attribution only: it changes
+    /// no state, so replay folds it as a no-op, and exporters carry it to the
+    /// audit log. Additive: a journal written before #2700 never contains it,
+    /// and a command without a caller (engine- or cluster-generated) emits none.
+    CallerAttributed {
+        command: String,
+        caller: crate::CallerClaims,
+    },
     /// A replicated envelope enabled remote buffered delivery on this
     /// partition for the first time (#1949). Recorded in the journal so event
     /// replay (not only a snapshot) restores the one-way activation latch:
@@ -3130,6 +3142,7 @@ impl Event {
             | Event::StartInstanceDispatchDelivered { .. }
             | Event::StartInstanceDispatchAcknowledged { .. }
             | Event::StartInstanceDispatchSettled { .. }
+            | Event::CallerAttributed { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
