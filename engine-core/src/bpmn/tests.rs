@@ -7718,3 +7718,42 @@ fn attribute_capture_shares_inherited_owner_id() {
         "an inherited owner id must be shared, not copied"
     );
 }
+
+/// A message intermediate throw without `zeebe:taskDefinition` is rejected
+/// even as a direct child (tool) of an ad-hoc sub-process: tools are pruned
+/// into the non-executable catalog, so the rejection must run before pruning
+/// (#2710).
+#[test]
+fn should_reject_message_throw_without_task_definition_inside_adhoc_subprocess() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:message id="Msg" name="m" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="Agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="agent" />
+      </bpmn:extensionElements>
+      <bpmn:serviceTask id="tool">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="tool" />
+        </bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:intermediateThrowEvent id="Throw">
+        <bpmn:messageEventDefinition messageRef="Msg" />
+      </bpmn:intermediateThrowEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+    let err =
+        parse_bpmn(xml).expect_err("tool message throw without taskDefinition must be rejected");
+    assert!(
+        matches!(err, ParseError::InvalidMessageEvent { .. }),
+        "{err:?}"
+    );
+}
