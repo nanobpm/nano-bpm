@@ -51,7 +51,7 @@ attached to every engine command:
 | `authorized_username` | a basic user, or an OIDC token admitted as a `User` (by `username-claim`, whether it was preferred or the only claim present, `security/oidc.rs`) |
 | `authorized_client_id` | an OIDC token admitted as a `Client` (by `client-id-claim`), or the static token name |
 | `authorized_anonymous_user` | the `none` provider, and the built-in `anonymous` principal |
-| `authorized_tenants` | the principal's tenants |
+| `authorized_tenants` | the caller's tenant memberships resolved from engine state, never from the principal. Static-token clients' token-file tenants (copied into `Principal.tenants` today, `security/static_tokens.rs`) are initialization-only, like file groups: initialization seeds them as engine memberships, and after that removing a membership through the API revokes it even though the token file still lists the tenant |
 | `user_groups_claims` | the OIDC `groups-claim` only. Basic users and static-token clients get no group claims: initialization seeds their file groups (users file for basic users, token file for static tokens, `security/static_tokens.rs`) as engine memberships, and after that their memberships come only from engine state, so removing one from a group through the API revokes access even though its file still lists the group (today `security/basic.rs` and `security/static_tokens.rs` copy file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
 
@@ -317,6 +317,17 @@ a slice that comes after it:
    engine's check (with the gateway check kept for untranslatable actions) and must produce a
    byte-identical table: any lost grant shows as an `ALLOW` turned `DENY`, any widened grant as a
    `DENY` turned `ALLOW`. The fixture and golden table are never regenerated to make slice F pass.
+   The abstract table is necessary but not sufficient: today's gateway actions do not map 1:1 to
+   Camunda's. For example the fixture grants Alice `USER_TASK`/`UPDATE` but not `WORK`, so assignment
+   is denied today (`server/src/security_mapping.rs`), while Camunda's `USER_TASK`/`UPDATE` alone
+   would allow it (`spec/user-tasks.yaml`). Migration therefore maps each legacy grant to the exact
+   set of Camunda permissions whose operations it allowed, never to a coarser one: a legacy permission
+   that covers only part of a Camunda permission's operations is not migrated as that permission, and
+   the operations Camunda would add stay denied (the gateway check is kept for them as a compatibility
+   check until an operator grants the wider permission explicitly). Slice F's test also replays every
+   REST and Falcon operation in the fixture's operation catalogue for every principal before and
+   after migration and asserts identical status codes, so a widening hidden by the action mapping
+   fails the gate.
 2. **The authenticated OIDC principal is used for authorization** (slices A and E). An OIDC caller
    sends a command through a node that is not the partition leader (forwarded) and through Falcon. The
    test asserts that the claims on the journaled command and on the exported record are the OIDC
