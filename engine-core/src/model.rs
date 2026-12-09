@@ -1983,6 +1983,13 @@ impl ProcessDefinition {
         validate_event_subprocesses(&self.elements)
     }
 
+    /// Validates every targeted compensation throw's `activityRef` (#2709).
+    /// [`ProcessBuilder::build`] runs this; deployment re-runs it for
+    /// definitions handed straight to `DeployProcess`.
+    pub fn validate_compensation_references(&self) -> Result<(), BuildError> {
+        validate_compensation_references(&self.elements)
+    }
+
     /// Enumerates the event sub-processes ([`ElementKind::EventSubProcess`])
     /// **directly contained** in `scope`: pass `None` for the process-level
     /// scope, or `Some(id)` for the embedded sub-process whose id is `id`.
@@ -3457,6 +3464,7 @@ impl ProcessBuilder {
             }
         }
         validate_event_subprocesses(&elements)?;
+        validate_compensation_references(&elements)?;
 
         // The process-level start event is a start event that is not contained in
         // any sub-process (sub-process inner start events have a parent and start
@@ -3503,6 +3511,57 @@ impl ProcessBuilder {
             start_form_id: None,
         })
     }
+}
+
+/// Validation of every [`ElementKind::CompensationActivityThrowEvent`]'s
+/// `activity_ref` (Zeebe `CompensationEventDefinitionValidator`, same
+/// messages) — the single model-level check shared by the BPMN parser, the
+/// programmatic builder and direct deployment (#2709). The referenced activity
+/// must exist, carry a compensation boundary event or be an embedded
+/// sub-process, and be in the throw's scope — or, for a throw inside an event
+/// sub-process, in the event sub-process's scope.
+pub(crate) fn validate_compensation_references(
+    elements: &BTreeMap<ElementId, Element>,
+) -> Result<(), BuildError> {
+    for throw in elements.values() {
+        let ElementKind::CompensationActivityThrowEvent { activity_ref } = &throw.kind else {
+            continue;
+        };
+        let invalid = |reason: String| BuildError::InvalidCompensationReference {
+            id: throw.id.clone(),
+            reason,
+        };
+        let Some(referenced) = elements.get(activity_ref).filter(|e| e.kind.is_activity()) else {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' doesn't exist"
+            )));
+        };
+        let has_compensation_boundary = elements.values().any(|b| {
+            matches!(&b.kind, ElementKind::CompensationBoundaryEvent { attached_to, .. }
+                if attached_to == activity_ref)
+        });
+        let is_subprocess = matches!(referenced.kind, ElementKind::SubProcess { .. });
+        if !has_compensation_boundary && !is_subprocess {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must have either a \
+                 compensation boundary event or be a subprocess"
+            )));
+        }
+        let throw_scope = throw.parent.as_ref();
+        let esp_scope = throw_scope
+            .and_then(|p| elements.get(p))
+            .filter(|p| matches!(p.kind, ElementKind::EventSubProcess { .. }))
+            .map(|esp| esp.parent.as_ref());
+        let same_scope = referenced.parent.as_ref() == throw_scope
+            || esp_scope.is_some_and(|s| referenced.parent.as_ref() == s);
+        if !same_scope {
+            return Err(invalid(format!(
+                "The referenced compensation activity '{activity_ref}' must be in the same \
+                 scope as the compensation throw event"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
@@ -3666,6 +3725,16 @@ pub enum BuildError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A targeted compensation throw ([`ElementKind::CompensationActivityThrowEvent`])
+    /// names an `activityRef` that does not exist, is not compensable (neither
+    /// a compensation boundary nor an embedded sub-process), or is outside
+    /// the throw's scope (#2709).
+    InvalidCompensationReference {
+        /// The offending compensation throw event.
+        id: ElementId,
+        /// Human-readable reason (Zeebe's validator message).
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for BuildError {
@@ -3717,6 +3786,9 @@ impl std::fmt::Display for BuildError {
             }
             BuildError::InvalidEventSubProcess { id, reason } => {
                 write!(f, "event sub-process {id}: {reason}")
+            }
+            BuildError::InvalidCompensationReference { id, reason } => {
+                write!(f, "compensation throw event {id}: {reason}")
             }
             BuildError::UnknownNameElement(id) => {
                 write!(f, "name declared on unknown element {id}")

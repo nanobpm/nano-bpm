@@ -376,12 +376,13 @@ impl Engine {
         // and the BPMN parser, so re-run the shared event-sub-process
         // validation here before anything is emitted (atomic for a batch).
         for process in &processes {
-            process.validate_event_subprocesses().map_err(|e| {
-                EngineError::InvalidProcessModel {
+            process
+                .validate_event_subprocesses()
+                .and_then(|()| process.validate_compensation_references())
+                .map_err(|e| EngineError::InvalidProcessModel {
                     process_id: process.id.clone(),
                     reason: e.to_string(),
-                }
-            })?;
+                })?;
         }
 
         // Preflight EVERY process's typed start expressions before anything

@@ -403,3 +403,115 @@ fn targeted_throw_on_an_empty_multi_instance_runs_no_handler() {
         assert!(engine.is_completed(instance_key), "sequential={sequential}");
     }
 }
+
+/// #2720 review: an event-sub-process throw targeting its enclosing scope
+/// activates the handler in the ENCLOSING scope, so a job-type expression
+/// reads that scope's variables, not a shadowing event-sub-process local.
+#[test]
+fn targeted_throw_in_an_event_subprocess_activates_the_handler_in_the_enclosing_scope() {
+    let def = ProcessBuilder::new("comp-ref-esp-shadow")
+        .start_event("start")
+        .service_task("book", "book")
+        .compensation_boundary_event("comp", "book", "cancel")
+        .service_task("cancel", "=\"cancel-\" + kind")
+        .service_task("hold", "hold")
+        .end_event("done")
+        .connect("start", "book")
+        .connect("book", "hold")
+        .connect("hold", "done")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "sig".into(),
+            },
+            false,
+        )
+        .with_io(
+            "esp",
+            crate::model::IoMapping {
+                inputs: vec![crate::model::Mapping {
+                    source: "=\"inner\"".to_string(),
+                    target: "kind".to_string(),
+                }],
+                outputs: Vec::new(),
+            },
+        )
+        .start_event("esp_start")
+        .contained_in("esp_start", "esp")
+        .compensation_throw_event_for("throw", "book")
+        .contained_in("throw", "esp")
+        .end_event("esp_end")
+        .contained_in("esp_end", "esp")
+        .connect("esp_start", "throw")
+        .connect("throw", "esp_end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("kind".to_string(), Value::Str("outer".into()));
+    let created = engine
+        .apply_command(Command::create_instance_with("comp-ref-esp-shadow", vars))
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+    complete_all(&mut engine, "book");
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "sig".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(activate_all(&mut engine, "cancel-inner").is_empty());
+    assert_eq!(complete_all(&mut engine, "cancel-outer"), 1);
+    assert_eq!(complete_all(&mut engine, "hold"), 1);
+    assert!(engine.is_completed(instance_key));
+}
+
+/// #2720 review: a builder-made definition whose targeted throw names a
+/// missing / non-compensable / out-of-scope activity is rejected at build
+/// AND at direct deployment (which bypasses the builder).
+#[test]
+fn invalid_compensation_reference_is_rejected_at_build_and_deploy() {
+    use crate::model::BuildError;
+    let missing = ProcessBuilder::new("bad-ref")
+        .start_event("start")
+        .compensation_throw_event_for("throw", "missing")
+        .end_event("done")
+        .connect("start", "throw")
+        .connect("throw", "done");
+    let not_compensable = ProcessBuilder::new("bad-ref")
+        .start_event("start")
+        .service_task("plain", "plain")
+        .compensation_throw_event_for("throw", "plain")
+        .end_event("done")
+        .connect("start", "plain")
+        .connect("plain", "throw")
+        .connect("throw", "done");
+    for (builder, needle) in [
+        (missing, "doesn't exist"),
+        (
+            not_compensable,
+            "compensation boundary event or be a subprocess",
+        ),
+    ] {
+        let err = builder.build().map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, BuildError::InvalidCompensationReference { reason, .. } if reason.contains(needle)),
+            "{err}"
+        );
+    }
+    // Direct deployment bypasses the builder: corrupt a valid definition's
+    // throw reference after build.
+    let mut def = two_compensable("bookA");
+    if let Some(e) = def.elements.get_mut("throw") {
+        e.kind = ElementKind::CompensationActivityThrowEvent {
+            activity_ref: "missing".into(),
+        };
+    }
+    let err = Engine::new()
+        .apply_command(Command::DeployProcess(def))
+        .unwrap_err();
+    assert!(err.to_string().contains("doesn't exist"), "{err}");
+}

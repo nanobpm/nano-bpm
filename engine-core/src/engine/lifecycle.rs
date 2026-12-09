@@ -1509,7 +1509,11 @@ impl Engine {
                     // #1424 (Zeebe parity): every triggered compensation
                     // boundary event runs its full element lifecycle — in the
                     // throw's scope, in trigger order — before any handler
-                    // activates. A boundary is a pass-through here: it opens
+                    // activates. Boundaries and handlers run in `fanout_scope`
+                    // (the referenced activity's scope, which differs from the
+                    // throw's for an event-sub-process throw targeting its
+                    // enclosing scope), so they see that scope's variables
+                    // (#2720 review). A boundary is a pass-through here: it opens
                     // no scope and carries no state beyond the live token the
                     // lifecycle registers and retires.
                     for (boundary, boundary_key) in boundaries {
@@ -1517,7 +1521,7 @@ impl Engine {
                             instance_key,
                             boundary_key,
                             boundary,
-                            scope,
+                            fanout_scope,
                         ));
                     }
                     // Subscriptions consumed but no handler to run (a
@@ -1526,8 +1530,12 @@ impl Engine {
                     // it completes now instead of waiting forever (#2720).
                     let no_handlers = handlers.is_empty();
                     for (handler, handler_key) in handlers.into_iter().zip(handler_keys) {
-                        let (handler_events, handler_followups) =
-                            self.activate_with_key(instance_key, handler, scope, handler_key);
+                        let (handler_events, handler_followups) = self.activate_with_key(
+                            instance_key,
+                            handler,
+                            fanout_scope,
+                            handler_key,
+                        );
                         events.extend(handler_events);
                         followups.extend(handler_followups);
                     }
