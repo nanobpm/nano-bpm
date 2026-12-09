@@ -132,11 +132,16 @@ pub(crate) struct ProcessCapture {
 #[derive(Clone, Debug)]
 pub(crate) struct AttributeSite {
     /// Local name of the element carrying the attribute.
-    pub tag: String,
+    ///
+    /// The three name fields are shared (`Arc<str>`), not copied: every
+    /// attribute of an id-less element inherits its nearest owner's id, so a
+    /// per-record `String` copy would make memory quadratic in the input
+    /// (a long process id times many anonymous children).
+    pub tag: std::sync::Arc<str>,
     /// Local name of its parent element (empty at the top).
-    pub parent_tag: String,
+    pub parent_tag: std::sync::Arc<str>,
     /// The element's own `id`, or the nearest identified ancestor's.
-    pub element_id: String,
+    pub element_id: std::sync::Arc<str>,
     /// The attribute name.
     pub attribute: String,
     /// The raw attribute value.

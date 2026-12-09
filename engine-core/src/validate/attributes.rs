@@ -247,17 +247,14 @@ pub(crate) const PARSER_READ_CHILDREN: &[&str] = &[
 /// or end event is built as a plain event that broadcasts nothing, so its
 /// `signalRef` would be silently dropped.
 fn signal_ref_placement(site: &AttributeSite) -> bool {
-    !matches!(
-        site.parent_tag.as_str(),
-        "intermediateThrowEvent" | "endEvent"
-    )
+    !matches!(&*site.parent_tag, "intermediateThrowEvent" | "endEvent")
 }
 
 /// Nano throws errors from end events and catches them on boundary and
 /// (event-subprocess) start events; an error intermediate throw event is built
 /// as a plain pass-through, so its `errorRef` would be silently dropped.
 fn error_ref_placement(site: &AttributeSite) -> bool {
-    site.parent_tag != "intermediateThrowEvent"
+    &*site.parent_tag != "intermediateThrowEvent"
 }
 
 /// Zeebe parses `waitForCompletion` with `Boolean.parseBoolean` and rejects
@@ -268,7 +265,7 @@ fn wait_for_completion(site: &AttributeSite) -> Option<&'static str> {
     if site.value.eq_ignore_ascii_case("true") {
         return None;
     }
-    match site.parent_tag.as_str() {
+    match &*site.parent_tag {
         "intermediateThrowEvent" => Some(
             "A compensation intermediate throwing event waitForCompletion attribute must be true or not present",
         ),
@@ -302,7 +299,7 @@ pub(crate) fn validate(input: &ValidationInput<'_>) -> Result<(), ParseError> {
                 if let Some(reason) = check(site) {
                     return Err(ParseError::InvalidAttributeValue {
                         process_id: process_id.clone(),
-                        element_id: site.element_id.clone(),
+                        element_id: site.element_id.to_string(),
                         attribute: site.attribute.clone(),
                         value: site.value.clone(),
                         reason,
@@ -313,8 +310,8 @@ pub(crate) fn validate(input: &ValidationInput<'_>) -> Result<(), ParseError> {
             Some(None | Some(Rule::Placement(_))) => {
                 return Err(ParseError::UnsupportedAttribute {
                     process_id: process_id.clone(),
-                    element_id: site.element_id.clone(),
-                    tag: site.tag.clone(),
+                    element_id: site.element_id.to_string(),
+                    tag: site.tag.to_string(),
                     attribute: site.attribute.clone(),
                 });
             }

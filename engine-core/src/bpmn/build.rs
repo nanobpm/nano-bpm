@@ -535,7 +535,7 @@ impl ProcessAcc {
     /// *before* `build` so reference sites are seen against the raw parsed flows
     /// (before ad-hoc pruning), mirroring what Zeebe validates at deploy.
     pub(super) fn capture(
-        &self,
+        &mut self,
         errors: &BTreeMap<String, String>,
         messages: &BTreeMap<String, MessageDecl>,
         signals: &BTreeMap<String, String>,
@@ -663,7 +663,9 @@ impl ProcessAcc {
             signal_names: signals.clone(),
             declared_escalations: escalations.keys().cloned().collect(),
             task_definitions,
-            attributes: self.attributes.clone(),
+            // Moved, not cloned: `build` never reads the attribute sites, so
+            // the capture takes sole ownership instead of doubling them.
+            attributes: std::mem::take(&mut self.attributes),
         }
     }
 

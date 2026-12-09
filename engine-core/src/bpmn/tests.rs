@@ -7672,3 +7672,49 @@ fn should_reject_an_error_intermediate_throw_event() {
         );
     }
 }
+
+/// #2710 review: attribute capture must not copy an owner's id into every
+/// record (quadratic memory for a long id with many anonymous children), and
+/// must not record attributes of tags the validator does not judge.
+#[test]
+fn attribute_capture_shares_inherited_owner_id() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+         <bpmn:process id="p" isExecutable="true">
+           <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+           <bpmn:endEvent id="e"><bpmn:incoming>f1</bpmn:incoming>
+             <bpmn:terminateEventDefinition /></bpmn:endEvent>
+           <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="e">
+             <bpmn:conditionExpression language="feel">=true</bpmn:conditionExpression>
+           </bpmn:sequenceFlow>
+           <bpmn:textAnnotation id="a" textFormat="text/plain" />
+         </bpmn:process>
+       </bpmn:definitions>"#;
+    let capture = &parse_with_captures(xml).unwrap()[0].0;
+    assert!(
+        capture
+            .attributes
+            .iter()
+            .all(|s| &*s.tag != "textAnnotation"),
+        "unjudged tags must not be captured: {:?}",
+        capture
+            .attributes
+            .iter()
+            .map(|s| &*s.tag)
+            .collect::<Vec<_>>()
+    );
+    let flow: Vec<_> = capture
+        .attributes
+        .iter()
+        .filter(|s| &*s.tag == "sequenceFlow")
+        .collect();
+    let cond = capture
+        .attributes
+        .iter()
+        .find(|s| &*s.tag == "conditionExpression")
+        .expect("conditionExpression is judged and captured");
+    assert_eq!(&*cond.element_id, "f1");
+    assert!(
+        std::sync::Arc::ptr_eq(&flow[0].element_id, &cond.element_id),
+        "an inherited owner id must be shared, not copied"
+    );
+}

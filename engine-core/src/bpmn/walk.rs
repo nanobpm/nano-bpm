@@ -199,7 +199,7 @@ pub(crate) fn parse_with_captures(
     // carries an `id`) to its nearest identified ancestor, and to record the
     // parent tag a value rule may depend on (`waitForCompletion` is judged per
     // owning throw/end event).
-    let mut attr_owner_stack: Vec<(String, String)> = Vec::new();
+    let mut attr_owner_stack: Vec<(std::sync::Arc<str>, std::sync::Arc<str>)> = Vec::new();
 
     for token in &tokens {
         match token {
@@ -1831,27 +1831,35 @@ pub(crate) fn parse_with_captures(
                 // recorded. Which tags are judged lives in the validator's
                 // table, not here.
                 let tag = local_name(name);
-                let own_id = attr(attrs, "id").map(str::to_string);
-                let element_id = own_id.clone().unwrap_or_else(|| {
-                    attr_owner_stack
+                // Names are shared (`Arc<str>`) between the owner stack and
+                // every recorded site, so an id inherited by many anonymous
+                // children is stored once, not copied per attribute.
+                let element_id: std::sync::Arc<str> = match attr(attrs, "id") {
+                    Some(id) => std::sync::Arc::from(id),
+                    None => attr_owner_stack
                         .last()
-                        .map(|(_, id)| id.clone())
-                        .unwrap_or_default()
-                });
-                if extension_depth == 0 {
+                        .map(|(_, id)| std::sync::Arc::clone(id))
+                        .unwrap_or_else(|| std::sync::Arc::from("")),
+                };
+                let tag_shared: std::sync::Arc<str> = std::sync::Arc::from(tag);
+                // Only tags the validator judges are recorded: an exempt tag's
+                // attributes would be skipped anyway, so capturing them only
+                // costs memory.
+                let judged = crate::validate::attributes::rule_for(tag, "id").is_some();
+                if extension_depth == 0 && judged {
                     if let Some(acc) = current.as_mut() {
                         let parent_tag = attr_owner_stack
                             .last()
-                            .map(|(t, _)| t.clone())
-                            .unwrap_or_default();
+                            .map(|(t, _)| std::sync::Arc::clone(t))
+                            .unwrap_or_else(|| std::sync::Arc::from(""));
                         for (key, value) in attrs {
                             if key.contains(':') || key == "xmlns" {
                                 continue;
                             }
                             acc.attributes.push(crate::validate::AttributeSite {
-                                tag: tag.to_string(),
-                                parent_tag: parent_tag.clone(),
-                                element_id: element_id.clone(),
+                                tag: std::sync::Arc::clone(&tag_shared),
+                                parent_tag: std::sync::Arc::clone(&parent_tag),
+                                element_id: std::sync::Arc::clone(&element_id),
                                 attribute: key.clone(),
                                 value: value.clone(),
                             });
@@ -1859,7 +1867,7 @@ pub(crate) fn parse_with_captures(
                     }
                 }
                 if !self_closing {
-                    attr_owner_stack.push((tag.to_string(), element_id));
+                    attr_owner_stack.push((tag_shared, element_id));
                 }
                 // Track the open-element stack for `<incoming>`/`<outgoing>`
                 // attribution. A self-closing tag never contains children, so it
@@ -2248,7 +2256,7 @@ pub(crate) fn parse_with_captures(
 
     processes
         .into_iter()
-        .map(|acc| {
+        .map(|mut acc| {
             // Snapshot the raw parse data for post-parse validation before the
             // builder consumes the accumulator.
             let capture = acc.capture(&errors, &messages, &signals, &escalations);
