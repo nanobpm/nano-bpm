@@ -17,8 +17,8 @@
 //! implementation backs the connection. Only [`backend::open_connection`] differs
 //! per backend.
 
-mod backend;
 pub mod audit_log;
+mod backend;
 mod store;
 
 pub use store::*;

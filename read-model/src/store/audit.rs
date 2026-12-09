@@ -186,7 +186,10 @@ pub(super) fn project_audit(
     } = event
     {
         // A new command ends any entry still open (a truncated command).
-        tx.cexecute("UPDATE audit_logs SET remaining = 0 WHERE remaining > 0", [])?;
+        tx.cexecute(
+            "UPDATE audit_logs SET remaining = 0 WHERE remaining > 0",
+            [],
+        )?;
         if let Some(d) = audit_descriptor(command)
             && *records > 0
         {
@@ -398,7 +401,10 @@ mod tests {
         ));
         let rows = store.audit_logs();
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r.result == "FAIL" && r.entity_key == Some(42)));
+        assert!(
+            rows.iter()
+                .all(|r| r.result == "FAIL" && r.entity_key == Some(42))
+        );
         assert_ne!(rows[0].key, rows[1].key);
         assert!(rows.iter().all(|r| r.key >= super::AUDIT_FAIL_KEY_BASE));
     }

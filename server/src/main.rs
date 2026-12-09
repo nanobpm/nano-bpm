@@ -6954,6 +6954,10 @@ fn build_server(
         let pid = journal.partition_id();
         if let Some((tx, queued)) = senders.get(&pid) {
             journal.set_exporter(tx.clone(), queued.clone());
+            // #2705: rejected commands record their FAIL audit entry here.
+            if let Some(shard) = store.shard_for_partition(pid) {
+                journal.set_audit_store(shard);
+            }
         } else {
             debug_assert!(false, "journal partition {pid} has no read-model shard");
         }
@@ -17262,7 +17266,7 @@ impl ServerImpl {
     {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let mut outcome = engine.with_low(apply).await;
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
@@ -19265,6 +19269,62 @@ impl ServerImpl {
                 ),
             ))),
         }
+    }
+
+    /// `GET /v2/audit-logs/{auditLogKey}` (#2705): one entry of the
+    /// user-operations audit log, from this node's read model.
+    pub(crate) async fn get_audit_log_impl(
+        &self,
+        path_params: &models::GetAuditLogPathParams,
+    ) -> Result<apis::audit_log::GetAuditLogResponse, ()> {
+        use apis::audit_log::GetAuditLogResponse as Resp;
+        let raw = &path_params.audit_log_key;
+        let row = raw
+            .parse::<u64>()
+            .ok()
+            .and_then(|k| self.store.audit_log(k));
+        Ok(match row {
+            Some(row) => Resp::Status200_TheAuditLogEntryIsSuccessfullyReturned(
+                nanobpmn_search::audit_log::audit_log_result(&row),
+            ),
+            None => Resp::Status404_TheAuditLogWithTheGivenKeyWasNotFound(rejection(
+                ProblemKind::NotFound,
+                format!("Audit log with key '{raw}' not found"),
+            )),
+        })
+    }
+
+    /// `POST /v2/audit-logs/search` (#2705).
+    pub(crate) async fn search_audit_logs_impl(
+        &self,
+        body: &Option<models::AuditLogSearchQueryRequest>,
+    ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
+        use apis::audit_log::SearchAuditLogsResponse as Resp;
+        let rows = self.store.audit_logs();
+        Ok(Resp::Status200_TheAuditLogsSearchResult(
+            nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+        ))
+    }
+
+    /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
+    /// audit entries of one user task.
+    pub(crate) async fn search_user_task_audit_logs_impl(
+        &self,
+        path_params: &models::SearchUserTaskAuditLogsPathParams,
+        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
+        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
+        let raw = &path_params.user_task_key;
+        let Ok(key) = raw.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("User task key '{raw}' is not a valid key."),
+            )));
+        };
+        let rows = self.store.audit_logs_for_user_task(key);
+        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
+            nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
+        ))
     }
 
     pub(crate) async fn get_incident_impl(
@@ -25444,7 +25504,7 @@ impl ServerImpl {
             let requested =
                 nano_server_raft::deploy_resolution::DeploymentRequestIds::of_command(&command)
                     .unwrap_or_default();
-            let task = tokio::spawn(async move {
+            let task = nano_server_storage::caller_scope::spawn(async move {
                 // Released when this owner finishes (#1932).
                 let _owner_permit = owner_permit;
                 // Held until the fan-out finishes: a retry's owner queues
@@ -82364,3 +82424,7 @@ mod shared_shutdown_tests {
             .expect("released");
     }
 }
+
+#[cfg(test)]
+#[path = "audit_log_tests.rs"]
+mod audit_log_tests;

@@ -1785,3 +1785,129 @@ mod tests {
         assert!(match_job_key_opt(&None, None));
     }
 }
+
+/// Defines a key-filter matcher over a possibly-absent key's decimal string
+/// (the `*KeyFilterProperty` shape: a bare key or an advanced filter).
+macro_rules! key_filter_opt {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $key:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(k)) => value == Some(k.0.as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |k: &models::$key| k.0.clone()).matches(value)
+                }
+            }
+        }
+    };
+}
+
+/// Defines an enum-filter matcher over an enum's wire spelling (a bare enum
+/// value or an advanced filter carrying `$like` but no `$notIn`).
+macro_rules! enum_filter {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $enum:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(e)) => value == Some(e.to_string().as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |e: &models::$enum| e.to_string(), like_no_notin).matches(value)
+                }
+            }
+        }
+    };
+}
+
+key_filter_opt!(
+    /// Matches an `AuditLogKeyFilterProperty` (#2705).
+    match_audit_log_key, AuditLogKeyFilterProperty, AuditLogKey, AdvancedAuditLogKeyFilter,
+    AuditLogKey
+);
+key_filter_opt!(
+    /// Matches a `DeploymentKeyFilterProperty` against a possibly-absent key.
+    match_deployment_key_opt, DeploymentKeyFilterProperty, DeploymentKey,
+    AdvancedDeploymentKeyFilter, DeploymentKey
+);
+key_filter_opt!(
+    /// Matches a `FormKeyFilterProperty` against a possibly-absent key.
+    match_form_key_opt, FormKeyFilterProperty, FormKey, AdvancedFormKeyFilter, FormKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionEvaluationKeyFilterProperty` against a possibly-absent key.
+    match_decision_evaluation_key_opt, DecisionEvaluationKeyFilterProperty,
+    DecisionEvaluationKey, AdvancedDecisionEvaluationKeyFilter, DecisionEvaluationKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_decision_definition_key_opt, DecisionDefinitionKeyFilterProperty,
+    DecisionDefinitionKey, AdvancedDecisionDefinitionKeyFilter, DecisionDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionRequirementsKeyFilterProperty` against a possibly-absent key.
+    match_decision_requirements_key_opt, DecisionRequirementsKeyFilterProperty,
+    DecisionRequirementsKey, AdvancedDecisionRequirementsKeyFilter, DecisionRequirementsKey
+);
+key_filter_opt!(
+    /// Matches a `ProcessDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_process_definition_key_opt, ProcessDefinitionKeyFilterProperty,
+    ProcessDefinitionKey, AdvancedProcessDefinitionKeyFilter, ProcessDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `ResourceKeyFilterProperty` against a possibly-absent key.
+    match_resource_key_opt, ResourceKeyFilterProperty, ResourceKey, AdvancedResourceKeyFilter,
+    ResourceKey
+);
+enum_filter!(
+    /// Matches an audit-log `operationType` filter (#2705).
+    match_audit_operation_type, OperationTypeFilterProperty, AuditLogOperationTypeEnum,
+    AdvancedOperationTypeFilter, AuditLogOperationTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `entityType` filter (#2705).
+    match_audit_entity_type, EntityTypeFilterProperty, AuditLogEntityTypeEnum,
+    AdvancedEntityTypeFilter, AuditLogEntityTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `category` filter (#2705).
+    match_audit_category, CategoryFilterProperty, AuditLogCategoryEnum, AdvancedCategoryFilter,
+    AuditLogCategoryEnum
+);
+enum_filter!(
+    /// Matches an audit-log `result` filter (#2705).
+    match_audit_result, AuditLogResultFilterProperty, AuditLogResultEnum, AdvancedResultFilter,
+    AuditLogResultEnum
+);
+enum_filter!(
+    /// Matches an audit-log `actorType` filter (#2705).
+    match_audit_actor_type, AuditLogActorTypeFilterProperty, AuditLogActorTypeEnum,
+    AdvancedActorTypeFilter, AuditLogActorTypeEnum
+);
+
+/// Matches an `AuditLogEntityKeyFilterProperty` against a possibly-absent
+/// entity key (#2705).
+pub fn match_audit_entity_key(
+    filter: &Option<models::AuditLogEntityKeyFilterProperty>,
+    value: Option<&str>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(models::AuditLogEntityKeyFilterProperty::String(k)) => value == Some(k.as_str()),
+        Some(models::AuditLogEntityKeyFilterProperty::AdvancedAuditLogEntityKeyFilter(a)) => Ops {
+            eq: a.dollar_eq.clone(),
+            neq: a.dollar_neq.clone(),
+            exists: a.dollar_exists,
+            in_: a
+                .dollar_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            not_in: a
+                .dollar_not_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            like: None,
+        }
+        .matches(value),
+    }
+}

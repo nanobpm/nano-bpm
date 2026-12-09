@@ -133,9 +133,7 @@ pub fn audit_descriptor(command_kind: &str) -> Option<AuditDescriptor> {
         "migrate_instance" => (O::Migrate, E::ProcessInstance, C::DeployedResources),
         "suspend_instance" => (O::Suspend, E::ProcessInstance, C::DeployedResources),
         "resume_instance" => (O::Resume, E::ProcessInstance, C::DeployedResources),
-        "delete_process_instance_history" => {
-            (O::Delete, E::ProcessInstance, C::DeployedResources)
-        }
+        "delete_process_instance_history" => (O::Delete, E::ProcessInstance, C::DeployedResources),
         "set_variables" => (O::Update, E::Variable, C::DeployedResources),
         "resolve_incident" => (O::Resolve, E::Incident, C::DeployedResources),
         "update_job_retries" | "update_job_timeout" | "update_job" => {
@@ -280,8 +278,8 @@ impl AuditFacts {
                 f.decision_definition_id = Some(decision_id.clone());
                 f.decision_evaluation_key = nz(*decision_evaluation_key);
                 f.decision_requirements_key = nz(*decision_requirements_key);
-                f.decision_requirements_id =
-                    (!decision_requirements_id.is_empty()).then(|| decision_requirements_id.clone());
+                f.decision_requirements_id = (!decision_requirements_id.is_empty())
+                    .then(|| decision_requirements_id.clone());
             }
             Event::DecisionInstanceDeleted {
                 decision_evaluation_key,
