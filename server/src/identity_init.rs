@@ -11,8 +11,8 @@
 //! The legacy-action table ([`translate`]) is the published mapping of the
 //! 13 gateway actions to Camunda permissions (`docs/security/authorizations.md`).
 //! An action with no Camunda equivalent is not migrated and stays a gateway
-//! check; an id-restricted grant (inert today) migrates disabled, never as an
-//! effective authorization. Both are named in [`Migration::warnings`].
+//! check; an id-restricted grant (inert today) is not migrated either (it
+//! stays a gateway check), never becoming an effective authorization. Both are named in [`Migration::warnings`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,7 +33,7 @@ use nanobpmn_engine_core::identity::{
 pub struct Migration {
     pub init: IdentityInitialization,
     /// Grants not migrated (no Camunda equivalent: they stay gateway checks)
-    /// or migrated disabled (id-restricted). Logged at startup.
+    /// or id-restricted (inert today; also not migrated). Logged at startup.
     pub warnings: Vec<String>,
 }
 
@@ -95,14 +95,31 @@ fn crud(a: Action) -> Option<&'static [P]> {
 /// basic user is a `USER`, a static token a `CLIENT`, and an OIDC principal
 /// both (today a grant on `oidc:<issuer>:<id>` authorizes a user token and a
 /// client token alike, so neither kind may lose access).
-fn principal_kinds(id: &str) -> &'static [EntityType] {
-    if id.starts_with("static:") {
-        &[EntityType::Client]
-    } else if id.starts_with("oidc:") {
-        &[EntityType::User, EntityType::Client]
+///
+/// `None` (fail closed) for anything that is not `basic:`, `static:` or
+/// `oidc:` followed by a non-empty id: an unknown provider prefix must never
+/// silently become a `USER`.
+fn principal_kinds(id: &str) -> Option<&'static [EntityType]> {
+    let qualified = |prefix: &str| {
+        id.strip_prefix(prefix)
+            .is_some_and(|r| !r.trim().is_empty())
+    };
+    if qualified("static:") {
+        Some(&[EntityType::Client])
+    } else if qualified("oidc:") {
+        Some(&[EntityType::User, EntityType::Client])
+    } else if qualified("basic:") {
+        Some(&[EntityType::User])
     } else {
-        &[EntityType::User]
+        None
     }
+}
+
+/// A non-empty, non-blank id after a `group:` / `mapping-rule:` prefix.
+fn prefixed_id<'a>(member: &'a str, prefix: &str) -> Option<Result<&'a str, ()>> {
+    member
+        .strip_prefix(prefix)
+        .map(|r| if r.trim().is_empty() { Err(()) } else { Ok(r) })
 }
 
 fn owner_of(kind: EntityType) -> OwnerType {
@@ -148,6 +165,15 @@ impl std::fmt::Display for InitError {
             ),
         }
     }
+}
+
+/// Whether a failed partition-0 `Initialize` submission is worth retrying.
+/// Only transient failures are (5xx, which covers not-leader / unavailable,
+/// plus 408 and 429); any other 4xx is a deterministic engine rejection of
+/// the configuration that no retry can fix, so the bootstrap must fail closed
+/// and report it instead of looping silently.
+pub fn bootstrap_retryable(status: u16) -> bool {
+    status >= 500 || status == 408 || status == 429
 }
 
 /// Builds the initialization. `hash` turns a plaintext initial password
@@ -225,27 +251,29 @@ pub fn build(
     }
     // Identity administrators, never by elevating a migrated grant.
     for a in section.admins.iter().filter(|a| !a.trim().is_empty()) {
-        for kind in principal_kinds(a) {
+        let kinds = principal_kinds(a).ok_or_else(|| InitError::Member(a.clone()))?;
+        for kind in kinds {
             member(MembershipTarget::Role, ADMIN_ROLE_ID, *kind, a);
         }
     }
     for m in &section.role_memberships {
-        if let Some(g) = m.member.strip_prefix("group:") {
+        let bad = || InitError::Member(m.member.clone());
+        if let Some(g) = prefixed_id(&m.member, "group:") {
+            let g = g.map_err(|()| bad())?;
             groups.insert(g.to_string());
             member(MembershipTarget::Role, &m.role_id, EntityType::Group, g);
-        } else if let Some(r) = m.member.strip_prefix("mapping-rule:") {
+        } else if let Some(r) = prefixed_id(&m.member, "mapping-rule:") {
+            let r = r.map_err(|()| bad())?;
             member(
                 MembershipTarget::Role,
                 &m.role_id,
                 EntityType::MappingRule,
                 r,
             );
-        } else if m.member.contains(':') {
-            for kind in principal_kinds(&m.member) {
+        } else {
+            for kind in principal_kinds(&m.member).ok_or_else(bad)? {
                 member(MembershipTarget::Role, &m.role_id, *kind, &m.member);
             }
-        } else {
-            return Err(InitError::Member(m.member.clone()));
         }
     }
 
@@ -258,16 +286,23 @@ pub fn build(
         if !any {
             warnings.push(format!(
                 "grant #{i} (owner `{}`) is id-restricted ({:?}); it is inert today and is \
-                 migrated disabled, not as an effective authorization",
+                 not migrated (it stays a gateway check)",
                 g.owner_id, g.resource_ids
             ));
             continue;
         }
         let owners: Vec<OwnerType> = match g.owner_type {
-            LegacyOwner::Principal => principal_kinds(&g.owner_id)
-                .iter()
-                .map(|k| owner_of(*k))
-                .collect(),
+            LegacyOwner::Principal => {
+                let Some(kinds) = principal_kinds(&g.owner_id) else {
+                    warnings.push(format!(
+                        "grant #{i} (owner `{}`): the principal is not provider-qualified \
+                         (basic:/static:/oidc:<id>); not migrated (it stays a gateway check)",
+                        g.owner_id
+                    ));
+                    continue;
+                };
+                kinds.iter().map(|k| owner_of(*k)).collect()
+            }
             LegacyOwner::Group => {
                 groups.insert(g.owner_id.clone());
                 vec![OwnerType::Group]
@@ -374,6 +409,71 @@ mod tests {
 
     fn fake_hash(p: &str) -> Result<String, String> {
         Ok(format!("$argon2id$fake${p}"))
+    }
+
+    #[test]
+    fn bootstrap_retries_only_transient_failures() {
+        for s in [500, 502, 503, 504, 408, 429] {
+            assert!(bootstrap_retryable(s), "{s} is transient");
+        }
+        for s in [400, 401, 403, 404, 409, 422] {
+            assert!(!bootstrap_retryable(s), "{s} is a permanent rejection");
+        }
+    }
+
+    #[test]
+    fn id_restricted_grants_are_not_migrated() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:a"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "PROCESS_DEFINITION"
+resource-ids = ["order"]
+permissions = ["READ"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        assert!(m.init.authorizations.is_empty());
+        assert!(m.warnings.iter().any(|w| w.contains("not migrated")));
+    }
+
+    #[test]
+    fn malformed_members_fail_closed() {
+        for bad in [
+            "foo:bar",
+            "group:",
+            "mapping-rule:",
+            "group: ",
+            "basic:",
+            "oidc:",
+            "static:",
+            "bob",
+        ] {
+            let role = format!(
+                "[security.initialization]\nenabled = true\nadmins = [\"basic:a\"]\n\
+                 [[security.initialization.role-memberships]]\nrole-id = \"admin\"\nmember = \"{bad}\"\n"
+            );
+            assert_eq!(
+                build(&parse(&role), None, &[], fake_hash).unwrap_err(),
+                InitError::Member(bad.to_string()),
+                "role member {bad}"
+            );
+            let admin =
+                format!("[security.initialization]\nenabled = true\nadmins = [\"{bad}\"]\n");
+            if bad.trim().is_empty() {
+                continue;
+            }
+            assert_eq!(
+                build(&parse(&admin), None, &[], fake_hash).unwrap_err(),
+                InitError::Member(bad.to_string()),
+                "admin {bad}"
+            );
+        }
     }
 
     #[test]

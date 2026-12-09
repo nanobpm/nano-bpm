@@ -23985,6 +23985,15 @@ impl ServerImpl {
                         }
                         return;
                     }
+                    Err((status, detail)) if !identity_init::bootstrap_retryable(status) => {
+                        tracing::error!(
+                            status,
+                            %detail,
+                            "identity initialization rejected by the engine; nothing committed \
+                             (fail closed): fix `[security.initialization]` and restart"
+                        );
+                        return;
+                    }
                     Err((status, detail)) => {
                         if !warned {
                             tracing::warn!(status, %detail, "identity initialization not committed yet; retrying");
