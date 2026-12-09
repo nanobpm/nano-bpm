@@ -130,6 +130,7 @@ pub use engine::{
     SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;
+pub use caller::CallerClaims;
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
@@ -147,7 +148,6 @@ pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
-pub use caller::CallerClaims;
 pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;

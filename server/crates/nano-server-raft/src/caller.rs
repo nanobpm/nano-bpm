@@ -12,9 +12,8 @@
 
 use nano_server_net::security::loopback::EXEMPT_NAME;
 use nano_server_net::security::{Principal, PrincipalKind};
-use nanobpmn_engine_core::CallerClaims;
-
 pub use nano_server_storage::caller_scope::{current, scope, spawn};
+use nanobpmn_engine_core::CallerClaims;
 
 /// The token-claim allow-list (`[security.caller-claims] token-claims`).
 /// Token claims are persisted in the replicated log, snapshots and exports,
@@ -84,8 +83,8 @@ mod tests {
     use super::*;
 
     fn oidc_user() -> Principal {
-        let mut p = Principal::new("alice", PrincipalKind::User, "oidc")
-            .with_namespace("oidc:corp");
+        let mut p =
+            Principal::new("alice", PrincipalKind::User, "oidc").with_namespace("oidc:corp");
         p.groups = vec!["ops".into()];
         p.tenants = vec!["t1".into()];
         p.claims.insert("dept".into(), serde_json::json!("eng"));
@@ -107,7 +106,10 @@ mod tests {
     #[test]
     fn token_claims_are_filtered_to_the_allow_list() {
         let none = claims_of(&oidc_user(), &TokenClaimAllowList::default()).unwrap();
-        assert!(none.user_token_claims.is_empty(), "default records no claim");
+        assert!(
+            none.user_token_claims.is_empty(),
+            "default records no claim"
+        );
         let allow = TokenClaimAllowList::new(["dept".to_string(), "absent".to_string()]);
         let c = claims_of(&oidc_user(), &allow).unwrap();
         assert_eq!(
@@ -118,13 +120,16 @@ mod tests {
 
     #[test]
     fn clients_loopback_and_anonymous_get_a_client_id() {
-        let mut st = Principal::new("ci", PrincipalKind::Client, "static-tokens")
-            .with_namespace("static");
+        let mut st =
+            Principal::new("ci", PrincipalKind::Client, "static-tokens").with_namespace("static");
         st.groups = vec!["file-group".into()];
         let c = claims_of(&st, &TokenClaimAllowList::default()).unwrap();
         assert_eq!(c.authorized_client_id.as_deref(), Some("static:ci"));
         assert_eq!(c.authorized_username, None);
-        assert!(c.user_groups_claims.is_empty(), "file groups are not claims");
+        assert!(
+            c.user_groups_claims.is_empty(),
+            "file groups are not claims"
+        );
 
         let lo = Principal::builtin("loopback", PrincipalKind::Loopback, "loopback");
         let c = claims_of(&lo, &TokenClaimAllowList::default()).unwrap();

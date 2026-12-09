@@ -123,9 +123,18 @@ fn attributed_records_round_trip_the_journal_and_replay_identically() {
     let mut live = Engine::new();
     let mut journal: Vec<String> = Vec::new();
     let mut plain_events: Vec<Event> = Vec::new();
-    for command in [Command::DeployProcess(def), Command::create_instance("wait")] {
+    for command in [
+        Command::DeployProcess(def),
+        Command::create_instance("wait"),
+    ] {
         let records = live
-            .apply_command_records_attributed_at(command, 1, Some(3), &BTreeMap::new(), Some(&caller))
+            .apply_command_records_attributed_at(
+                command,
+                1,
+                Some(3),
+                &BTreeMap::new(),
+                Some(&caller),
+            )
             .unwrap();
         assert!(matches!(records[0].event, Event::CallerAttributed { .. }));
         for record in records {
@@ -183,10 +192,16 @@ fn claims_wire_form_is_compact_and_old_records_decode() {
     );
     // An empty claims object decodes with every claim unset.
     let empty = decode_record_json(r#"{"CallerAttributed":{"command":"x","caller":{}}}"#).unwrap();
-    assert!(matches!(empty.event, Event::CallerAttributed { caller, .. } if caller == CallerClaims::default()));
+    assert!(
+        matches!(empty.event, Event::CallerAttributed { caller, .. } if caller == CallerClaims::default())
+    );
     // A pre-#2700 line is untouched.
-    let legacy = decode_record_json(r#"{"RemoteBufferedDeliveryActivated":{"partition":1}}"#).unwrap();
-    assert_eq!(legacy.event, Event::RemoteBufferedDeliveryActivated { partition: 1 });
+    let legacy =
+        decode_record_json(r#"{"RemoteBufferedDeliveryActivated":{"partition":1}}"#).unwrap();
+    assert_eq!(
+        legacy.event,
+        Event::RemoteBufferedDeliveryActivated { partition: 1 }
+    );
 }
 
 #[test]
@@ -196,7 +211,9 @@ fn the_plain_apply_entry_point_attributes_like_the_record_path() {
     let events = engine
         .apply_command_attributed(Command::cancel_instance(key), Some(&caller))
         .unwrap();
-    assert!(matches!(events.first(), Some(Event::CallerAttributed { caller: c, .. }) if *c == caller));
+    assert!(
+        matches!(events.first(), Some(Event::CallerAttributed { caller: c, .. }) if *c == caller)
+    );
     let attributed = events
         .iter()
         .filter(|e| matches!(e, Event::CallerAttributed { .. }))

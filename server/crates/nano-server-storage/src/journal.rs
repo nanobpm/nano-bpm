@@ -4464,7 +4464,13 @@ impl Journal {
         operation_reference: Option<i64>,
         caller: Option<&nanobpmn_engine_core::CallerClaims>,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
-        self.apply_command_attributed_at(command, now, operation_reference, &BTreeMap::new(), caller)
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            &BTreeMap::new(),
+            caller,
+        )
     }
 
     /// [`apply_command_stamped_at`](Self::apply_command_stamped_at) with the
@@ -4765,7 +4771,10 @@ impl Journal {
         self.arm_local_start_admission(&command);
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
-        let events = Arc::new(self.engine.apply_command_attributed(command, caller.as_ref())?);
+        let events = Arc::new(
+            self.engine
+                .apply_command_attributed(command, caller.as_ref())?,
+        );
         let commit = self.persist(&events)?;
         self.maybe_spill();
         Ok((events, commit))
@@ -7166,18 +7175,27 @@ mod tests {
                     .unwrap()
             });
             commit.blocking_wait();
-            assert!(matches!(events.first(), Some(Event::CallerAttributed { .. })));
+            assert!(matches!(
+                events.first(),
+                Some(Event::CallerAttributed { .. })
+            ));
             let (events, commit) = journal
                 .apply_command(Command::create_instance("demo"))
                 .unwrap();
             commit.blocking_wait();
-            assert!(!events.iter().any(|e| matches!(e, Event::CallerAttributed { .. })));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::CallerAttributed { .. }))
+            );
         }
         let persisted = Journal::read_events(&path).unwrap();
         let callers: Vec<_> = persisted
             .iter()
             .filter_map(|e| match e {
-                Event::CallerAttributed { caller, command } => Some((command.clone(), caller.clone())),
+                Event::CallerAttributed { caller, command } => {
+                    Some((command.clone(), caller.clone()))
+                }
                 _ => None,
             })
             .collect();

@@ -125,7 +125,9 @@ async fn optional_body_operations_accept_a_bodyless_request() {
         ops.len()
     );
 
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server());
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    );
     let mut failures = Vec::new();
     for (method, path, op_id) in &ops {
         let response = app
@@ -175,7 +177,9 @@ async fn optional_body_operations_accept_a_bodyless_request() {
 async fn present_optional_body_still_requires_json_content_type() {
     let ops = optional_body_operations();
     assert!(ops.len() >= 50, "derived only {} operations", ops.len());
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server());
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    );
     let mut failures = Vec::new();
     for (method, path, op_id) in &ops {
         for content_type in [Some("text/plain"), None] {
@@ -214,7 +218,9 @@ async fn present_optional_body_still_requires_json_content_type() {
 /// explicit `null` for an unknown property is tolerated by both.
 #[tokio::test]
 async fn strict_agent_write_body_unknown_property_is_a_problem_detail() {
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server());
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    );
     let turn = serde_json::json!({
         "historyItemId": "h1",
         "loopIteration": 1,
@@ -288,7 +294,9 @@ async fn strict_agent_write_body_unknown_property_is_a_problem_detail() {
 /// plain-text rejection. Covers every migrated route through the real router.
 #[tokio::test]
 async fn strict_body_unknown_property_is_a_problem_detail() {
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server());
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    );
     for path in [
         "/v2/agent-instances/search",
         "/v2/agent-instances/2251799813685249/history/search",
@@ -335,7 +343,9 @@ async fn strict_body_unknown_property_is_a_problem_detail() {
 
 #[tokio::test]
 async fn bodyless_job_completion_reaches_the_handler() {
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server());
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    );
     let response = app
         .oneshot(
             Request::builder()
@@ -368,8 +378,10 @@ async fn bodyless_job_completion_reaches_the_handler() {
 /// `{"variables": {"pad": "<3 MiB>"}}` is schema-valid and must be decoded.
 #[tokio::test]
 async fn optional_body_above_default_limit_is_accepted_when_router_raises_it() {
-    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server())
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        server(),
+    )
+    .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
     let body = format!(
         "{{\"variables\": {{\"pad\": \"{}\"}}}}",
         "x".repeat(3 * 1024 * 1024)

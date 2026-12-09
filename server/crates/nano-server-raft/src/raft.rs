@@ -5591,7 +5591,10 @@ async fn propose_orphan(
         stamp: Some(stamp),
     };
     // No caller operationReference for an internal quarantine proposal (#1556).
-    let failure = match batcher.submit(command, orphan_now_millis(), None, None).await {
+    let failure = match batcher
+        .submit(command, orphan_now_millis(), None, None)
+        .await
+    {
         Ok(item) => item
             .error
             .map(|(status, message)| format!("{status}: {message}")),
@@ -13499,8 +13502,9 @@ mod tests {
     /// no caller.
     #[tokio::test]
     async fn rf3_leader_and_followers_record_the_same_caller() {
-        use crate::raft_net::LocalCluster;
         use nanobpmn_engine_core::CallerClaims;
+
+        use crate::raft_net::LocalCluster;
 
         let cluster = LocalCluster::default();
         let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());

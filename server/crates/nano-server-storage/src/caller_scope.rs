@@ -103,7 +103,11 @@ mod tests {
         assert_eq!(inside, Some(alice.clone()));
         assert_eq!(spawned, Some(alice));
         assert_eq!(bare, None, "a plain spawn is engine work: no caller");
-        let shadowed = scope(Some(CallerClaims::client("x")), scope(None, async { current() })).await;
+        let shadowed = scope(
+            Some(CallerClaims::client("x")),
+            scope(None, async { current() }),
+        )
+        .await;
         assert_eq!(shadowed, None, "a `None` scope shadows an outer caller");
     }
 
