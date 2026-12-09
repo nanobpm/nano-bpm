@@ -61,6 +61,15 @@ pub fn attr_is_true(attrs: &[(String, String)], local: &str) -> bool {
     attr(attrs, local).is_some_and(is_true)
 }
 
+/// `true` when the attribute is present and is NOT a case-insensitive `true`.
+/// This is the reading for BPMN booleans that default to `true`
+/// (`cancelActivity`, `isInterrupting`, ...): Zeebe parses them with
+/// `Boolean.parseBoolean`, so a present value like `FALSE` (or anything other
+/// than `true`) means `false`, while an absent attribute keeps the default.
+pub fn attr_is_false(attrs: &[(String, String)], local: &str) -> bool {
+    attr(attrs, local).is_some_and(|v| !is_true(v))
+}
+
 /// A tiny, allocation-light XML scanner. Handles elements, attributes (single or
 /// double quoted), self-closing tags, comments, processing instructions,
 /// `DOCTYPE`, and `CDATA`. It does not validate the document.
@@ -447,6 +456,18 @@ pub fn parse_tree(xml: &str) -> Result<Element, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attr_is_false_is_case_insensitive_and_absent_is_not_false() {
+        let one = |v: &str| vec![("x".to_string(), v.to_string())];
+        for v in ["false", "FALSE", "False", "no", ""] {
+            assert!(super::attr_is_false(&one(v), "x"), "{v}");
+        }
+        for v in ["true", "TRUE", "True"] {
+            assert!(!super::attr_is_false(&one(v), "x"), "{v}");
+        }
+        assert!(!super::attr_is_false(&[], "x"));
+    }
+
     #[test]
     fn attr_prefers_unprefixed_and_is_true_is_case_insensitive() {
         let a = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {

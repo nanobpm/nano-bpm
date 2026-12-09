@@ -828,6 +828,52 @@ fn should_parse_an_interrupting_escalation_boundary_by_default() {
     );
 }
 
+/// Default-`true` BPMN booleans follow Zeebe's `Boolean.parseBoolean`: any
+/// present value other than a case-insensitive `true` (e.g. `FALSE`, `False`)
+/// is false, while `TRUE`/`True` stay true.
+#[test]
+fn should_read_cancel_activity_case_insensitively() {
+    for (value, expected) in [
+        ("false", false),
+        ("FALSE", false),
+        ("False", false),
+        ("TRUE", true),
+        ("True", true),
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:escalation id="Esc" name="Overload" escalationCode="OVERLOAD" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:subProcess id="Sub">
+      <bpmn:startEvent id="ss" />
+      <bpmn:endEvent id="se" />
+      <bpmn:sequenceFlow id="if1" sourceRef="ss" targetRef="se" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="Bnd" attachedToRef="Sub" cancelActivity="{value}">
+      <bpmn:escalationEventDefinition escalationRef="Esc" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="Handler" />
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Sub" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Sub" targetRef="e" />
+    <bpmn:sequenceFlow id="f3" sourceRef="Bnd" targetRef="Handler" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let def = &parse_bpmn(&xml).unwrap()[0];
+        assert_eq!(
+            def.element("Bnd").unwrap().kind,
+            ElementKind::EscalationBoundaryEvent {
+                attached_to: "Sub".to_string(),
+                escalation_code: "OVERLOAD".to_string(),
+                interrupting: expected,
+            },
+            "cancelActivity={value}"
+        );
+    }
+}
+
 #[test]
 fn should_parse_a_catch_all_escalation_boundary_without_a_ref() {
     // A boundary escalation carrier with no `escalationRef` is a catch-all

@@ -379,8 +379,8 @@ pub(crate) fn parse_with_captures(
                                 // `true`). Recorded only as an explicit "false";
                                 // build applies the default (and rejects the
                                 // non-interrupting combinations Zeebe forbids).
-                                if let (Some(i), Some("false")) =
-                                    (idx, attr(attrs, "isInterrupting"))
+                                if let (Some(i), true) =
+                                    (idx, crate::xml::attr_is_false(attrs, "isInterrupting"))
                                 {
                                     acc.nodes[i].esp_interrupting = Some(false);
                                 }
@@ -575,10 +575,16 @@ pub(crate) fn parse_with_captures(
                                     // absent (left `None`) so the builder applies
                                     // the Zeebe `true` default, avoiding redundant
                                     // `Some(true)` values.
-                                    if attr(attrs, "propagateAllParentVariables") == Some("false") {
+                                    if crate::xml::attr_is_false(
+                                        attrs,
+                                        "propagateAllParentVariables",
+                                    ) {
                                         acc.nodes[idx].propagate_all_parent_variables = Some(false);
                                     }
-                                    if attr(attrs, "propagateAllChildVariables") == Some("false") {
+                                    if crate::xml::attr_is_false(
+                                        attrs,
+                                        "propagateAllChildVariables",
+                                    ) {
                                         acc.nodes[idx].propagate_all_child_variables = Some(false);
                                     }
                                 }
@@ -622,7 +628,10 @@ pub(crate) fn parse_with_captures(
                                     // BPMN `cancelRemainingInstances` defaults to
                                     // `true`; only an explicit "false" defers.
                                     acc.nodes[i].adhoc_cancel_remaining_instances =
-                                        attr(attrs, "cancelRemainingInstances") != Some("false");
+                                        !crate::xml::attr_is_false(
+                                            attrs,
+                                            "cancelRemainingInstances",
+                                        );
                                 }
                                 if !self_closing {
                                     cur_service_task = idx;
@@ -665,8 +674,10 @@ pub(crate) fn parse_with_captures(
                                             timer_repeating: false,
                                             timer_expr: None,
                                             message_ref: None,
-                                            interrupting: attr(attrs, "cancelActivity")
-                                                != Some("false"),
+                                            interrupting: !crate::xml::attr_is_false(
+                                                attrs,
+                                                "cancelActivity",
+                                            ),
                                             signal_ref: None,
                                             condition: None,
                                             compensation: false,
@@ -1371,8 +1382,10 @@ pub(crate) fn parse_with_captures(
                                     // BPMN `cancelRemainingInstances` defaults to
                                     // `true`; only an explicit "false" defers the
                                     // body's completion until its children drain.
-                                    let cancel_remaining_instances =
-                                        attr(attrs, "cancelRemainingInstances") != Some("false");
+                                    let cancel_remaining_instances = !crate::xml::attr_is_false(
+                                        attrs,
+                                        "cancelRemainingInstances",
+                                    );
                                     acc.nodes[idx].multi_instance =
                                         Some(crate::model::MultiInstance {
                                             sequential,
