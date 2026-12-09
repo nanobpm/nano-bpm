@@ -63,9 +63,86 @@ pub fn internal_base_url(base_url: &str) -> Option<String> {
     Some(format!("{}{host}:{port}", &trimmed[..prefix_len]))
 }
 
+/// Whether a node base URL names a loopback host (`localhost`, `127.0.0.0/8`,
+/// `::1`). Anything else (another IP or a DNS name) is treated as remote.
+pub fn is_loopback_host(base_url: &str) -> bool {
+    let (_, authority, _) = split(base_url.trim());
+    let (host, _) = host_and_port(authority);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The peers (other than `self_id`) a node bound on `bind_ip` cannot be
+/// reached by: every peer on another host when `bind_ip` is loopback, else
+/// none. Used for the startup warning that a cross-host cluster is bound to
+/// loopback only (the default, issue #2299), which would never form.
+pub fn remote_peers_unreachable_from_loopback(
+    bind_ip: std::net::IpAddr,
+    peers: &[String],
+    self_id: usize,
+) -> Vec<&str> {
+    if !bind_ip.is_loopback() {
+        return Vec::new();
+    }
+    peers
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i != self_id && !is_loopback_host(p))
+        .map(|(_, p)| p.as_str())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_host_detection() {
+        for u in [
+            "http://127.0.0.1:8080",
+            "http://localhost:1",
+            "https://[::1]:8443/x",
+            "127.0.0.5:80",
+            "http://u@127.0.0.1:1",
+        ] {
+            assert!(is_loopback_host(u), "{u}");
+        }
+        for u in [
+            "http://10.0.0.2:8080",
+            "http://node-a:8080",
+            "https://[2001:db8::1]:1",
+            "http://0.0.0.0:1",
+        ] {
+            assert!(!is_loopback_host(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn loopback_bind_with_remote_peers_is_reported() {
+        let peers: Vec<String> = [
+            "http://10.0.0.1:8080",
+            "http://10.0.0.2:8080",
+            "http://127.0.0.1:8082",
+        ]
+        .map(String::from)
+        .to_vec();
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let any: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(
+            remote_peers_unreachable_from_loopback(lo, &peers, 0),
+            vec!["http://10.0.0.2:8080"]
+        );
+        assert!(remote_peers_unreachable_from_loopback(any, &peers, 0).is_empty());
+        let local: Vec<String> = ["http://127.0.0.1:1", "http://localhost:2"]
+            .map(String::from)
+            .to_vec();
+        assert!(remote_peers_unreachable_from_loopback(lo, &local, 0).is_empty());
+    }
 
     #[test]
     fn derives_the_internal_base_url_on_the_same_host() {

@@ -116,7 +116,7 @@ else
   command -v cargo-zigbuild >/dev/null 2>&1 || die "cargo-zigbuild not found — 'cargo install cargo-zigbuild'"
 fi
 
-if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
+if ! grep -qx "$TARGET" <<<"$(rustup target list --installed 2>/dev/null)"; then
   echo "cross-build: adding rust std for $TARGET (rustup target add $TARGET)"
   rustup target add "$TARGET"
 fi

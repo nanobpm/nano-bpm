@@ -686,7 +686,7 @@ a transient outage, so no operator action is needed.
 | Variable | Effect |
 | --- | --- |
 | `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. |
-| `NANOBPMN_INTERNAL_ADDR=<ip:port>` | Multi-node only: overrides the **bind address** of the dedicated internal cluster listener. `/cluster` is never served on the client port; it is always on this node's `NANOBPMN_NODES` port + 1000 (e.g. 8080 → 9080), which must be open between nodes, and an override must use that port (ADR 0070). |
+| `NANOBPMN_INTERNAL_ADDR=<ip:port>` | Multi-node only: overrides the **bind address** of the dedicated internal cluster listener. `/cluster` is never served on the client port; it is always on this node's `NANOBPMN_NODES` port + 1000 (e.g. 8080 → 9080), which must be open between nodes, and an override must use that port (ADR 0070). The default bind is loopback only, so a cluster with nodes on different hosts needs `--listen <ip>` / `NANOBPM_LISTEN` or this override set to a reachable address; a loopback-bound node with peers on other hosts warns at startup (see [Cluster security](docs/security/cluster.md#ports-the-internal-cluster-listener)). |
 | `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. |
 | `NANOBPMN_CLUSTER_SECRET=<secret>` | Shared secret peers present on the intra-cluster `/cluster` channel. **Required** for a multi-node topology: the node refuses to start without it. |
 | `NANOBPMN_CLUSTER_TLS=auto\|files\|off` | Cluster transport mode (#2575, ADR 0068). **Default `auto`** on a node with peers: every node derives the same ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, issues itself a short-lived certificate in memory and speaks **mutual TLS** on `/cluster`, whatever the scheme of the `NANOBPMN_NODES` URLs (plaintext is refused). `files` uses the PEM files below; `off` is plaintext with a startup warning (trusted networks only). `[cluster.mtls] mode` in the config file wins. See [`docs/security/cluster.md`](docs/security/cluster.md). |
@@ -747,8 +747,22 @@ recorded traffic against "harvest now, decrypt later".
   outbound HTTPS to a third-party server that supports *only* P-256 key
   exchange fails the handshake. This should be very rare, since X25519 is
   supported by every modern TLS stack.
-- Post-quantum signatures and certificates (ML-DSA) are not in use yet: the
-  certificate ecosystem is not ready.
+- **Post-quantum signatures on the cluster channel (opt-in).** With
+  `NANOBPMN_CLUSTER_TLS_SIG=mldsa65`, cluster peers (auto mode) authenticate
+  each other with **ML-DSA-65** (FIPS 204) certificates derived from the
+  cluster secret, so the peer channel is post-quantum for both key exchange
+  and authentication. The default in this release is `ecdsa-p384`, so a
+  rolling upgrade from the previous release needs no configuration; a later
+  release will make `mldsa65` the default. The post-quantum authentication
+  claim holds only when every node has opted in and
+  `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is off: an `mldsa65` node then trusts
+  only the ML-DSA CA. To roll a cluster from P-384 to ML-DSA, run each node
+  with `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then remove the
+  flag once every node has rotated. See
+  [`docs/security/cluster.md`](docs/security/cluster.md#rolling-to-ml-dsa).
+- **The public API listener stays classical.** Browsers and SDK TLS stacks
+  cannot verify ML-DSA certificates yet, so client-facing certificates (at
+  your reverse proxy) remain classical.
 
 ## Falcon protocol (WebSocket)
 

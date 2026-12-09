@@ -181,7 +181,12 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   assert.match(run, /node scripts\/dependabot-auto-queue\.mjs/);
   assert.match(
     run,
-    /--json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments/,
+    /--json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup >/,
+  );
+  // Comment authors come from REST, which spells the App `<slug>[bot]` (#2686).
+  assert.match(
+    run,
+    /gh api --paginate "repos\/\$REPO\/issues\/\$pr\/comments"/,
   );
   assert.match(rerun.if, /workflow_run\.name == 'Dependabot push'/);
   assert.match(rerun.if, /workflow_run\.event == 'pull_request'/);

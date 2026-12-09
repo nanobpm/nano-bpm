@@ -35992,6 +35992,11 @@ async fn metrics_body(server: &ServerImpl) -> String {
         );
     }
 
+    // `/cluster` TLS link security (#2454): negotiated signature scheme and
+    // key-exchange group per link, leaf signature-cap rotations, and
+    // connections refused before the handshake.
+    body.push_str(&nano_server_net::cluster_link::prometheus_text());
+
     // Scrape-computed active-instance COUNT. Deliberately not an always-on gauge
     // (kept out of the hot path); computed here so a scrape reports the true
     // count rather than the created−completed backlog proxy.
@@ -39462,6 +39467,9 @@ async fn main() {
         }
     };
     let topology = server.engine.topology();
+    // Kept owned for the loopback-bind warning after the listener binds.
+    let cluster_peers: Vec<String> = topology.peers.clone();
+    let self_node_index = topology.node_id as usize;
     let advertised_port = topology
         .peer_addr(topology.node_id)
         .and_then(nano_server_net::cluster_addr::advertised_port);
@@ -40726,6 +40734,26 @@ async fn main() {
         #[cfg(feature = "console")]
         if let Ok(a) = internal_listener.local_addr() {
             nano_server_console::local_operator::register_self_port(a.port());
+        }
+        // A cross-host cluster bound to loopback (the default, #2299) never
+        // forms: peers on other hosts cannot reach this node's internal
+        // listener. Say so at startup instead of failing silently.
+        let unreachable = nano_server_net::cluster_addr::remote_peers_unreachable_from_loopback(
+            internal_addr.ip(),
+            &cluster_peers,
+            self_node_index,
+        );
+        if !unreachable.is_empty() {
+            let msg = format!(
+                "the internal cluster listener is bound to loopback ({internal_addr}) but \
+                 NANOBPMN_NODES lists peers on other hosts ({}); they cannot reach it. For a \
+                 multi-host cluster set --listen <ip> (or NANOBPM_LISTEN) to an address the \
+                 peers can reach, or NANOBPMN_INTERNAL_ADDR=<ip>:{}",
+                unreachable.join(", "),
+                internal_addr.port()
+            );
+            tracing::warn!("{msg}");
+            eprintln!("nanobpm: warning: {msg}");
         }
         let bound = internal_listener
             .local_addr()

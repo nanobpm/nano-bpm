@@ -2194,7 +2194,16 @@ pub async fn connect_cluster_ws(
     ),
     tokio_tungstenite::tungstenite::Error,
 > {
-    tokio_tungstenite::connect_async_tls_with_config(
+    // Host and port only: the full URI may carry userinfo or credentials.
+    let peer = {
+        let uri = request.uri();
+        let host = uri.host().unwrap_or("?");
+        match uri.port_u16() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        }
+    };
+    let connected = tokio_tungstenite::connect_async_tls_with_config(
         request,
         Some(
             tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2206,7 +2215,17 @@ pub async fn connect_cluster_ws(
         true,
         Some(connector),
     )
-    .await
+    .await?;
+    // Log and count the negotiated signature scheme and key-exchange group
+    // of every TLS peer link (#2454).
+    if let tokio_tungstenite::MaybeTlsStream::Rustls(tls) = connected.0.get_ref() {
+        nano_server_net::cluster_link::record_link(
+            nano_server_net::cluster_link::LinkDirection::Outbound,
+            tls.get_ref().1,
+            &peer,
+        );
+    }
+    Ok(connected)
 }
 
 /// Maps a peer's public base URL (its `NANOBPMN_NODES` entry) to the WebSocket
