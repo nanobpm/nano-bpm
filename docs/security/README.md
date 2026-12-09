@@ -2,6 +2,8 @@
 
 This page is part of the pluggable security provider epic (https://github.com/nanobpm/nano-bpm/issues/2533).
 
+The planned move of identity and authorization into the engine, with Camunda 8.8/8.9 parity, is recorded in [ADR 0071](../adr/0071-engine-identity-authorization-parity.md) (Proposed).
+
 ## Overview
 
 All inbound traffic passes through one choke point, `server/src/security_gate.rs`. That covers:
@@ -153,3 +155,10 @@ echo -n "$PASSWORD" | nanobpm-gateway-rest-server security hash --kind password 
 
 - `server/tests/support/security_parity.rs` provides `assert_rest_falcon_same_decision(server_cfg, request_credentials, expected)`, which checks that REST and Falcon reach the same decision.
 - `server/tests/security_chain.rs` covers the provider chain end to end.
+- `server/crates/nano-server-net/tests/authz_migration_baseline.rs` pins the allow/deny decision of every principal x resource type x operation (resources as today's REST/Falcon mappings produce them: no id, no tenant) for a bootable previous-release `[security.authorizations]` state (`tests/fixtures/authz-migration/`). It is the contract for the migration to engine identity state in [ADR 0071](../adr/0071-engine-identity-authorization-parity.md) (section 3, required test 1): the migrated state must reproduce `decisions.golden` exactly, so no grant is lost and no denied operation becomes allowed. Regenerate the table only for a deliberate fixture change: `UPDATE_GOLDEN=1 cargo test -p nano-server-net --test authz_migration_baseline`.
+
+## Migrating authorizations (ADR 0071)
+
+Before upgrading, add a nonempty `[security.initialization] admins = [...]` binding naming the principals that become identity administrators (members of the built-in `admin` role). Migrated grants are never elevated to administrator. Without that binding the migration does not run: partition 0 leaves initialization uncommitted, logs an error naming the missing binding, and the gateway check of today (with the TOML grants and credential files as the management surface) stays in force.
+
+With the binding in place, on the first start of a release that carries engine identity state, `[security.authorizations]` grants and the basic users file become initialization config: partition 0 seeds them once (with the static token file's groups and tenants as client memberships), as journaled identity commands, keeping each provider-qualified id (`basic:alice`, `oidc:corp:alice`, `static:ci`) and password hash. Engine enforcement switches on only after that seed is installed on every partition; until then today's gateway check stays in force. Grants for actions with no Camunda equivalent (`CLUSTER_PEER`, clock or backups `ADMIN`) stay gateway checks, are named in the startup log and stay managed in the TOML: edit or remove them there to change or revoke them. After initialization, edit migrated identity through the `/v2` API; later TOML edits of migrated grants are ignored with a startup warning.
