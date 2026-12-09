@@ -6791,8 +6791,10 @@ fn event_subprocess_rejects_a_start_event_with_multiple_definitions() {
     ));
     let err = parse_bpmn(&xml).expect_err("multi-definition esp start rejected");
     assert!(
-        matches!(err, ParseError::InvalidProcess { .. }),
-        "expected InvalidProcess, got {err:?}"
+        matches!(&err, ParseError::InvalidProcess { reason, .. }
+            if reason.starts_with("event sub-process ")
+                && reason.contains("more than one event definition")),
+        "expected the event-sub-process-specific rejection, got {err:?}"
     );
 }
 
@@ -6807,7 +6809,8 @@ fn event_subprocess_rejects_repeated_same_type_definitions() {
         let xml = esp_process(&esp_decl(defs, ""));
         let err = parse_bpmn(&xml).expect_err("same-type duplicate definitions rejected");
         assert!(
-            err.to_string().contains("more than one event definition"),
+            err.to_string().contains("more than one event definition")
+                && err.to_string().contains("event sub-process "),
             "{defs}: {err:?}"
         );
     }

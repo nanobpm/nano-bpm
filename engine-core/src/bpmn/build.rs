@@ -843,6 +843,24 @@ impl ProcessAcc {
                 _ => continue,
             };
             if count > 1 {
+                // Name the event sub-process when the start triggers one, so
+                // the rejection points at the construct, not a bare start.
+                let esp = node.parent.as_deref().filter(|p| {
+                    self.nodes
+                        .iter()
+                        .any(|n| n.is_event_subprocess && n.id == *p)
+                });
+                if let (NodeKind::Start, Some(esp)) = (&node.kind, esp) {
+                    return Err(ParseError::InvalidProcess {
+                        process_id: self.id.clone(),
+                        reason: format!(
+                            "event sub-process {esp} start event {} declares more than one \
+                             event definition; exactly one trigger (message, timer, signal, \
+                             error, escalation or conditional) is supported",
+                            node.id
+                        ),
+                    });
+                }
                 return Err(ParseError::InvalidProcess {
                     process_id: self.id.clone(),
                     reason: format!(
@@ -1595,7 +1613,7 @@ impl ProcessAcc {
                     esp.id, start.id
                 )));
             }
-            if trigger_count > 1 || start.start_def_count > 1 {
+            if trigger_count > 1 {
                 return Err(invalid(format!(
                     "event sub-process {} start event {} declares more than one event \
                      definition; exactly one trigger (message, timer, signal, error, \
@@ -1766,12 +1784,8 @@ impl ProcessAcc {
                             process_id: self.id.clone(),
                             reason: format!("conditional start event {} {reason}", node.id),
                         };
-                        if node.start_def_count > 1 {
-                            return Err(invalid(
-                                "declares more than one event definition; exactly one \
-                                 conditionalEventDefinition is supported",
-                            ));
-                        }
+                        // Multi-definition starts are rejected by the early
+                        // pre-pruning pass (#2710).
                         let Some(condition) = node.esp_condition else {
                             return Err(invalid(
                                 "has a conditionalEventDefinition without a non-blank \
@@ -1926,20 +1940,8 @@ impl ProcessAcc {
                 }
                 NodeKind::User => builder.user_task_with(node.id, node.user_task),
                 NodeKind::IntermediateCatch => {
-                    // A multi-definition catch (#2710): the dispatch below
-                    // builds ONE trigger and would silently drop the rest (e.g.
-                    // a `parallelMultiple` signal + timer catch).
-                    if node.catch_def_count > 1 {
-                        return Err(ParseError::InvalidProcess {
-                            process_id: self.id.clone(),
-                            reason: format!(
-                                "intermediate catch event {} declares more than one event \
-                                 definition; a multi-definition catch event is not supported \
-                                 (declare exactly one)",
-                                node.id
-                            ),
-                        });
-                    }
+                    // Multi-definition catches are rejected by the early
+                    // pre-pruning pass (#2710).
                     // Ordering: a link catch (linkEventDefinition) is a
                     // pass-through activated by its throw and carries no
                     // message/signal/timer/condition ref; a conditional catch
@@ -2125,19 +2127,8 @@ impl ProcessAcc {
             .map(|b| (b.id.clone(), b.properties.clone()))
             .collect();
         for boundary in self.boundaries {
-            // Any multi-definition boundary (#2710): the cascade below builds a
-            // single trigger and would silently drop the rest (e.g. a
-            // `parallelMultiple` timer + message boundary).
-            if boundary.def_count > 1 {
-                return Err(ParseError::InvalidBoundaryEvent {
-                    process_id: self.id.clone(),
-                    reason: format!(
-                        "boundary event {} declares more than one event definition; \
-                         a multi-definition boundary event is not supported (declare exactly one)",
-                        boundary.id
-                    ),
-                });
-            }
+            // Multi-definition boundaries are rejected by the early
+            // pre-pruning pass (#2710).
             let attached_to =
                 boundary
                     .attached_to
