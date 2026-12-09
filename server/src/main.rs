@@ -6838,12 +6838,18 @@ fn build_server(
         boot_tails.insert(pid, store.take_boot_redelivery(pid));
         pending.push((pid, shard, rx, queued));
     }
-    // #2634: each partition's engine live set after replay, used to seed a
-    // remote sink's in-flight index at the ack watermark.
+    // #2634: each partition's engine live set after replay, used (remote mode
+    // only) to seed a remote sink's in-flight index at the ack watermark and to
+    // set the in-flight gauge to the recovered live count.
+    let exporter_mode = ReadExporterCfg::from_env();
+    let remote_mode = matches!(exporter_mode, ReadExporterCfg::Remote { .. });
     let mut live_by_pid: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
-        std::collections::HashMap::with_capacity(journals.len());
-    for journal in journals.iter() {
-        journal.collect_live_instance_keys(live_by_pid.entry(journal.partition_id()).or_default());
+        std::collections::HashMap::new();
+    if remote_mode {
+        for journal in journals.iter() {
+            journal
+                .collect_live_instance_keys(live_by_pid.entry(journal.partition_id()).or_default());
+        }
     }
     for journal in journals.iter_mut() {
         let pid = journal.partition_id();
@@ -6974,7 +6980,6 @@ fn build_server(
         let local_gauges: Vec<Arc<AtomicU64>> = ordered.iter().map(|p| gauges[p].clone()).collect();
         server.engine.set_exporter_backpressure(local_gauges, high);
     }
-    let exporter_mode = ReadExporterCfg::from_env();
     match &exporter_mode {
         ReadExporterCfg::Sqlite => {}
         ReadExporterCfg::Tee { endpoint } => tracing::info!(
@@ -6987,20 +6992,19 @@ fn build_server(
         ),
     }
     // #2634: in remote mode seed each sink's in-flight index with the Active set
-    // at the ack watermark, and base the gauge on those seeds (the local shard
-    // holds no projection) BEFORE any exporter thread starts, so each boot
-    // redelivery's delta lands it exactly on the live count.
+    // at the ack watermark, and set the gauge to the recovered engine's live
+    // count BEFORE any exporter thread starts. The gauge is then already exact,
+    // so the boot redelivery delta is not applied again (see
+    // `boot_inflight_delta`): a remote transport that stalls mid-tail can no
+    // longer leave the gauge stale.
     let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
         std::collections::HashMap::new();
-    if matches!(exporter_mode, ReadExporterCfg::Remote { .. }) {
+    if remote_mode {
         let mut total = 0usize;
         for (pid, tail) in boot_tails.iter() {
-            let seed = remote_sink::active_at_watermark(
-                &live_by_pid.remove(pid).unwrap_or_default(),
-                tail,
-            );
-            total = total.saturating_add(seed.len());
-            active_seeds.insert(*pid, seed);
+            let live = live_by_pid.remove(pid).unwrap_or_default();
+            total = total.saturating_add(live.len());
+            active_seeds.insert(*pid, remote_sink::active_at_watermark(&live, tail));
         }
         server.inflight.store(total, Ordering::Relaxed);
     }
@@ -7021,6 +7025,7 @@ fn build_server(
         spawn_exporter(
             pid,
             boot_tail,
+            !remote_mode,
             rx,
             sink,
             queued,
@@ -7273,6 +7278,21 @@ mod boot_redelivery_tests {
         );
     }
 
+    /// #2634 review: in remote mode the gauge is set to the recovered live
+    /// count up front, so a redelivery that stalls mid-tail leaves it exact and
+    /// the boot delta is never re-applied when it finally returns.
+    #[test]
+    fn remote_boot_delta_is_not_reapplied() {
+        let gauge = AtomicUsize::new(3); // recovered engine live count
+        // Transport blocked mid-tail: nothing returned yet, gauge already exact.
+        assert_eq!(gauge.load(Ordering::Relaxed), 3);
+        let delta = redeliver_boot_tail(0, tail(), &BlockingSink { delta: 2 }).inflight_delta;
+        inflight_saturating_add_signed(&gauge, boot_inflight_delta(false, delta));
+        assert_eq!(gauge.load(Ordering::Relaxed), 3);
+        assert_eq!(boot_inflight_delta(true, delta), delta);
+        assert_eq!(boot_inflight_delta(false, -4), 0);
+    }
+
     /// #2634 adversarial review: a terminal in the recovered tail must reach
     /// the caller so it is evicted/retired like a live batch's terminal.
     #[test]
@@ -7398,6 +7418,15 @@ fn retire_terminal_keys(
 /// delta) and by the reconciliation sweep (orphan retirement), which are
 /// concurrent writers of the same gauge; a compare-exchange loop lets both
 /// compose without losing an update, while still clamping at zero defensively.
+/// The boot-redelivery delta to apply to the in-flight gauge (#2634). In remote
+/// mode the gauge is set to the recovered engine's live count before the
+/// exporter starts, so the delta is already reflected and must not be applied
+/// twice; the local modes start from the shard's (pre-tail) active count and
+/// need it.
+fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
+    if apply_boot_delta { delta } else { 0 }
+}
+
 fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
@@ -7457,6 +7486,7 @@ fn retry_until_ok<T, E>(
 fn spawn_exporter(
     partition: u64,
     boot_tail: Vec<Event>,
+    apply_boot_delta: bool,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -7488,8 +7518,9 @@ fn spawn_exporter(
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's.
             let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
-            if boot.inflight_delta != 0 {
-                inflight_saturating_add_signed(&inflight, boot.inflight_delta);
+            let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
+            if delta != 0 {
+                inflight_saturating_add_signed(&inflight, delta);
             }
             if !boot.terminal_keys.is_empty() {
                 instances_changed.notify_waiters();
