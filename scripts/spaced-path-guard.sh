@@ -82,7 +82,7 @@ fi
 
 # The fmt/fmt-check loops iterate over $(FMT_CRATES) into $$d and cd into it;
 # that cd must be quoted too.
-if grep -nP '^\t' "${MAKEFILE}" | grep -qP '\bcd \$\$d\b'; then
+if grep -qP '\bcd \$\$d\b' <<<"$(grep -nP '^\t' "${MAKEFILE}")"; then
 	fail "fmt/fmt-check loop uses 'cd \$\$d' unquoted — quote it (cd \"\$\$d\") so a spaced FMT_CRATES entry survives (#1716)"
 fi
 
@@ -91,10 +91,10 @@ fi
 # $(abspath), $(dir …), and $(lastword $(MAKEFILE_LIST)) word-split a spaced
 # checkout path — guard against a regression to any of them.
 project_root_line=$(grep -nP '^PROJECT_ROOT\s*:?=' "${MAKEFILE}" || true)
-if printf '%s' "${project_root_line}" | grep -qP 'abspath|MAKEFILE_LIST|\$\(dir\b'; then
+if grep -qP 'abspath|MAKEFILE_LIST|\$\(dir\b' <<<"${project_root_line}"; then
 	fail "PROJECT_ROOT derives from \$(abspath)/\$(dir)/\$(MAKEFILE_LIST), which word-split a spaced checkout path (#1716) — use PROJECT_ROOT := \$(CURDIR) (make sets it with the spaced path intact)"
 fi
-if ! printf '%s' "${project_root_line}" | grep -qP 'CURDIR'; then
+if ! grep -qP 'CURDIR' <<<"${project_root_line}"; then
 	fail "PROJECT_ROOT is not \$(CURDIR) (#1716) — use PROJECT_ROOT := \$(CURDIR) so a spaced checkout path survives"
 fi
 

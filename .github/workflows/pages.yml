@@ -83,7 +83,7 @@ jobs:
     name: build _site
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build site (the one build, shared with ci.yml's PR gate)
         # .github/actions/site-build is the single definition of the site
         # build; ci.yml's `site (pages build)` job runs the same action on PRs
@@ -124,7 +124,7 @@ jobs:
       RESULT: ${{ (needs.build.result == 'success' && needs.deploy.result == 'success') && 'success' || 'failure' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts/pages-deploy-alert.sh
           sparse-checkout-cone-mode: false

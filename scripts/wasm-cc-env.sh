@@ -49,7 +49,7 @@ HOMEBREW_LLVM=/opt/homebrew/opt/llvm/bin
 cc_bin="${CC_wasm32_unknown_unknown:-}"
 if [ -z "$cc_bin" ]; then
   for c in "$HOMEBREW_LLVM/clang" "$(command -v clang-18 || true)" "$(command -v clang || true)"; do
-    if [ -n "$c" ] && [ -x "$c" ] && "$c" --print-targets 2>/dev/null | grep -q wasm32; then
+    if [ -n "$c" ] && [ -x "$c" ] && grep -q wasm32 <<<"$("$c" --print-targets 2>/dev/null)"; then
       cc_bin="$c"
       break
     fi
