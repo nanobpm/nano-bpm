@@ -48,7 +48,7 @@ mod stub_impls;
 /// The startup warning for a loopback-bound internal cluster listener with
 /// peers on other hosts (#2674). Peer URLs come from `NANOBPMN_NODES` and may
 /// carry credentials, so each is redacted before it reaches the log.
-fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[String]) -> String {
+fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[&str]) -> String {
     let peers: Vec<String> = unreachable
         .iter()
         .map(|u| nano_server_runtime::secret_env::redact_value(u))
@@ -72,7 +72,7 @@ mod loopback_peers_warning_tests {
     #[test]
     fn loopback_warning_redacts_peer_credentials() {
         let addr: std::net::SocketAddr = "127.0.0.1:9080".parse().unwrap();
-        let peers = vec!["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t".to_string()];
+        let peers = ["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t"];
         let msg = super::loopback_peers_warning(addr, &peers);
         tracing::warn!("{msg}");
         assert!(logs_contain("10.0.0.2:8080"));
