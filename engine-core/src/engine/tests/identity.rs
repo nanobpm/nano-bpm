@@ -885,6 +885,52 @@ fn password_hashes_never_leave_the_log() {
     assert!(!e.state().identity.users["alice"].password_hash.is_empty());
 }
 
+/// Hashes nested in a staged install batch or a staged fragment are
+/// redacted too, one event out for one event in (export positions hold).
+#[test]
+fn nested_password_hashes_never_leave_the_log() {
+    let mut e = Engine::new();
+    let created = ok(&mut e, user("alice"));
+    let hash = e.state().identity.users["alice"].password_hash.clone();
+    assert!(!hash.is_empty());
+    let staged = Event::DeploymentInstallStaged {
+        records: created.clone(),
+        unit: 3,
+        seq: 1,
+        marked: true,
+    };
+    let fragment = Event::DeploymentInstallFragmentStaged {
+        unit: 3,
+        seq: 2,
+        bytes: format!("{{\"IdentityChanged\":{{\"password_hash\":\"{hash}"),
+    };
+    for ev in [&staged, &fragment] {
+        let exported = ev.redacted_for_export();
+        assert!(
+            !format!("{:?}", exported.as_ref()).contains(&hash),
+            "{ev:?}"
+        );
+        assert!(format!("{ev:?}").contains(&hash), "the log keeps it");
+    }
+    match staged.redacted_for_export().as_ref() {
+        Event::DeploymentInstallStaged {
+            records,
+            unit: 3,
+            seq: 1,
+            marked: true,
+        } => assert_eq!(records.len(), created.len()),
+        other => panic!("{other:?}"),
+    }
+    match fragment.redacted_for_export().as_ref() {
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 2,
+            bytes,
+        } => assert!(bytes.is_empty()),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A partition that missed a live copy converges from the reconcile's
 /// whole-state sync; a late live copy re-applied after it ends at
 /// partition 0's state (idempotent deltas in commit order).

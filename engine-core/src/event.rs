@@ -2972,12 +2972,52 @@ impl Event {
     /// identity user record's password hash (#2701), which the log keeps so
     /// every partition can authenticate against it but which no export ever
     /// carries. Every other event is returned unchanged.
+    ///
+    /// Nested records are redacted too: a staged install batch
+    /// ([`Event::DeploymentInstallStaged`]) carries identity records inside
+    /// `records`, and a staged fragment
+    /// ([`Event::DeploymentInstallFragmentStaged`]) carries an arbitrary slice
+    /// of one record's JSON, which cannot be parsed to redact, so its `bytes`
+    /// are blanked. Nothing is lost: the record a fragment belongs to is
+    /// exported whole (and redacted) in the `DeploymentInstallStaged` its
+    /// last fragment emits. The result is always exactly one event for one
+    /// event, so export positions and counts are unchanged.
     pub fn redacted_for_export(&self) -> std::borrow::Cow<'_, Event> {
+        use std::borrow::Cow;
         match self {
-            Event::IdentityChanged { record } => std::borrow::Cow::Owned(Event::IdentityChanged {
+            Event::IdentityChanged { record } => Cow::Owned(Event::IdentityChanged {
                 record: record.redacted(),
             }),
-            _ => std::borrow::Cow::Borrowed(self),
+            Event::DeploymentInstallStaged {
+                records,
+                unit,
+                seq,
+                marked,
+            } => {
+                let mut owned: Option<Vec<Event>> = None;
+                for (i, record) in records.iter().enumerate() {
+                    if let Cow::Owned(r) = record.redacted_for_export() {
+                        owned.get_or_insert_with(|| records.clone())[i] = r;
+                    }
+                }
+                match owned {
+                    Some(records) => Cow::Owned(Event::DeploymentInstallStaged {
+                        records,
+                        unit: *unit,
+                        seq: *seq,
+                        marked: *marked,
+                    }),
+                    None => Cow::Borrowed(self),
+                }
+            }
+            Event::DeploymentInstallFragmentStaged { unit, seq, bytes } if !bytes.is_empty() => {
+                Cow::Owned(Event::DeploymentInstallFragmentStaged {
+                    unit: *unit,
+                    seq: *seq,
+                    bytes: String::new(),
+                })
+            }
+            _ => Cow::Borrowed(self),
         }
     }
 

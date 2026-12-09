@@ -6997,6 +6997,11 @@ fn stage_install_records(
     records: &[Event],
 ) -> rusqlite::Result<()> {
     for (idx, record) in records.iter().enumerate() {
+        // Identity state has no read-model projection, and its records carry
+        // password hashes: never write them to SQLite, not even transiently.
+        if matches!(record, Event::IdentityChanged { .. }) {
+            continue;
+        }
         let json = serde_json::to_string(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.cexecute(
@@ -25491,6 +25496,68 @@ mod staged_install_marker_tests {
             .unwrap();
         assert!(!suspended(&baseline), "legacy ends resumed");
         assert!(!suspended(&store), "marker must end resumed too");
+    }
+
+    /// Identity records riding a marker-published staged unit (live copies
+    /// and the reseed path alike) carry password hashes: they have no
+    /// read-model projection and must never reach SQLite's staging buffer.
+    #[test]
+    fn staged_identity_records_never_reach_sqlite() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityInitialization, InitialUser,
+        };
+        const SECRET: &str = "$argon2id$v=19$m=19456,t=2,p=1$SECRETSALT$SECRETHASH";
+        let mut p0 = Engine::new();
+        let identity: Vec<Event> = p0
+            .apply_command(Command::Identity {
+                command: IdentityCommand::Initialize(IdentityInitialization {
+                    users: vec![InitialUser {
+                        username: "demo".into(),
+                        name: String::new(),
+                        email: String::new(),
+                        password_hash: SECRET.into(),
+                    }],
+                    ..Default::default()
+                }),
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e, Event::IdentityChanged { .. }))
+            .collect();
+        assert!(
+            serde_json::to_string(&identity).unwrap().contains(SECRET),
+            "precondition: the staged records carry the hash"
+        );
+        let mut recs = records();
+        recs.extend(identity);
+        let mut p1 = Engine::with_partition(1);
+        let journal = stage(&mut p1, recs, InstallStage::MarkedBegin { unit: 6 });
+        // Live export path.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let rows = staged_rows(&store);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains("IdentityChanged") && !r.contains(SECRET))
+        );
+        // Snapshot reseed path.
+        let reseeded = ReadStore::open(None).unwrap();
+        reseeded.seed_from_engine_state(p1.state()).unwrap();
+        let rows = staged_rows(&reseeded);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains("IdentityChanged") && !r.contains(SECRET))
+        );
+        // The unit still projects once committed.
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 6, seq: 1 },
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
     }
 
     #[test]

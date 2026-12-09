@@ -904,7 +904,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -1007,6 +1007,12 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             if item.fanout_bounds && !required.contains(&FEATURE_FANOUT_BOUNDS) {
                 required.push(FEATURE_FANOUT_BOUNDS);
             }
+            // #2701: identity records (a command, or an install carrying a
+            // live copy or a whole-state sync, possibly as a fragment) are
+            // undecodable on a peer without identity.
+            if command_carries_identity(&item.command) && !required.contains(&FEATURE_IDENTITY) {
+                required.push(FEATURE_IDENTITY);
+            }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
                 Command::CreateClusterVariable { .. }
@@ -1078,6 +1084,39 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         }
     }
     required
+}
+
+/// Whether `command` carries identity content an identity-less binary
+/// cannot decode (#2701): an identity command, or an install whose records
+/// (nested staged ones included) or fragment hold an `IdentityChanged`.
+/// A fragment is an arbitrary slice of one record's JSON: the record's
+/// externally-tagged variant name opens its FIRST fragment, which is matched
+/// here; a later fragment may not name it, but Raft ships entries in log
+/// order, so a peer refused the first fragment never receives the rest.
+pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool {
+    use nanobpmn_engine_core::{Command, Event};
+    fn event_carries(e: &Event) -> bool {
+        match e {
+            Event::IdentityChanged { .. } => true,
+            Event::DeploymentInstallStaged { records, .. } => records.iter().any(event_carries),
+            Event::DeploymentInstallFragmentStaged { bytes, .. } => {
+                bytes.contains("IdentityChanged")
+            }
+            _ => false,
+        }
+    }
+    match command {
+        Command::Identity { .. } => true,
+        Command::InstallDeployment {
+            events, fragment, ..
+        } => {
+            events.iter().any(event_carries)
+                || fragment
+                    .as_ref()
+                    .is_some_and(|f| f.bytes.contains("IdentityChanged"))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1689,6 +1728,51 @@ mod codec_tests {
                     call_releases,
                 })])),
                 Vec::<&str>::new()
+            );
+        }
+        // #2701: an identity command, and an install carrying identity
+        // (top-level, nested in a staged batch, or as a fragment), never
+        // ship to a peer without identity; a plain install requires nothing.
+        {
+            use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY as ID;
+            use nanobpmn_engine_core::Event;
+            use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
+            let id_event = Event::IdentityChanged {
+                record: IdentityRecord::Initialized,
+            };
+            let install = |events: Vec<Event>, fragment| Command::InstallDeployment {
+                events,
+                stage: Default::default(),
+                fragment,
+            };
+            for command in [
+                Command::Identity {
+                    command: IdentityCommand::Initialize(Default::default()),
+                },
+                install(vec![id_event.clone()], None),
+                install(
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![id_event.clone()],
+                        unit: 1,
+                        seq: 0,
+                        marked: true,
+                    }],
+                    None,
+                ),
+            ] {
+                assert_eq!(required_features_for(&req(vec![entry(command)])), vec![ID]);
+            }
+            let first_fragment = serde_json::to_string(&id_event).unwrap();
+            let fragment = install(
+                Vec::new(),
+                Some(nanobpmn_engine_core::InstallFragment {
+                    bytes: first_fragment[..first_fragment.len() / 2].to_string(),
+                    last: false,
+                }),
+            );
+            assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
+            assert!(
+                !required_features_for(&req(vec![entry(install(Vec::new(), None))])).contains(&ID)
             );
         }
         // #2614: a variables-bearing failure never ships to a peer that

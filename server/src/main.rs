@@ -23922,6 +23922,7 @@ impl ServerImpl {
         &self,
         command: nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        self.identity_cluster_ready().await?;
         let owner = self.clone();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
@@ -23944,6 +23945,29 @@ impl ServerImpl {
         });
         task.await
             .map_err(|e| (500, format!("identity owner task failed: {e}")))?
+    }
+
+    /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
+    /// command is refused 503 (retryable, before any proposal) while a peer
+    /// does not advertise
+    /// [`FEATURE_IDENTITY`](nano_falcon_protocol::cluster_join::FEATURE_IDENTITY),
+    /// because an older binary cannot deserialize `Command::Identity` in the
+    /// log nor `IdentityChanged` in an install, and would diverge. Trivially
+    /// ready on a single node.
+    pub(crate) async fn identity_cluster_ready(&self) -> Result<(), (u16, String)> {
+        if self
+            .peers
+            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY)
+            .await
+        {
+            return Ok(());
+        }
+        Err((
+            503,
+            "identity unavailable: a peer does not support it yet (rolling upgrade in \
+             progress) or is unreachable"
+                .to_string(),
+        ))
     }
 
     /// Whether this node is where partition 0 accepts writes: its Raft
@@ -29044,8 +29068,8 @@ impl ServerImpl {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
-            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
@@ -29058,8 +29082,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 13] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF,
+        const FEATURES: [&str; 14] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29100,6 +29124,10 @@ impl ServerImpl {
                         engine.deployment_install_commit_marker_ever_used(),
                         // #2420: likewise a half-staged record fragment.
                         engine.deployment_install_fragment_ever_used(),
+                        // #2701: identity, once initialized, is in the log,
+                        // the snapshot and every reconcile seed; an
+                        // identity-less binary decodes none of them.
+                        !engine.state().identity.is_unused(),
                     ]
                 }),
             )
@@ -44266,6 +44294,56 @@ mod clustered_startup_tests {
             server.peers.seed_link_with_features(node, &[F]).await;
         }
         assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
+    }
+
+    /// #2701 rolling upgrade: an identity command (initialization included)
+    /// is refused 503 before any proposal while a peer lacks identity; a
+    /// fully upgraded cluster accepts it.
+    #[tokio::test]
+    async fn identity_gates_on_peer_capability() {
+        use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY as F;
+        let topology = || cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[]).await;
+        }
+        let err = server
+            .identity_cluster_ready()
+            .await
+            .expect_err("legacy peers must refuse identity");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(
+            identity_init::bootstrap_retryable(err.0),
+            "the bootstrap waits"
+        );
+        let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+        match server.apply_identity_command(init).await {
+            Err((status, detail)) => assert_eq!(status, 503, "{detail}"),
+            Ok(_) => panic!("the identity write path is gated"),
+        }
+        assert!(
+            server
+                .engine_handle_for(0)
+                .expect("hosted")
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+                .await
+                .unwrap(),
+            "nothing was applied"
+        );
+
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[F]).await;
+        }
+        assert!(server.identity_cluster_ready().await.is_ok());
     }
 
     /// Applies `command` on this server's partition `p`.

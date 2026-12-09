@@ -277,6 +277,14 @@ pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-
 /// carrying one is never sent to a peer that does not.
 pub const FEATURE_FAIL_JOB_VARIABLES: &str = "fail-job-variables-v1";
 
+/// Engine-level identity (#2701, ADR 0071): this binary decodes
+/// `Command::Identity` and `Event::IdentityChanged`. An older binary cannot
+/// deserialize either, so an identity command is refused until every peer
+/// advertises this, an entry or install carrying identity never ships to a
+/// peer that does not, and once identity is used (initialized) a peer
+/// without it can no longer join.
+pub const FEATURE_IDENTITY: &str = "identity-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -309,6 +317,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FAIL_JOB_VARIABLES,
     FEATURE_FANOUT_BOUNDS,
     FEATURE_START_ADMISSION_SHED,
+    FEATURE_IDENTITY,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

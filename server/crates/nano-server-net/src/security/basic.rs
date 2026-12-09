@@ -168,7 +168,7 @@ impl BasicProvider {
 /// `true` when `hash` is a complete, verifiable argon2id PHC string: the
 /// argon2id identifier, version 0x13, valid parameters, a salt and an output.
 /// Generic PHC syntax alone (e.g. a bare `$argon2id`) is not enough.
-fn is_complete_argon2id(hash: &str) -> bool {
+pub fn is_complete_argon2id(hash: &str) -> bool {
     let Ok(h) = PasswordHash::new(hash) else {
         return false;
     };

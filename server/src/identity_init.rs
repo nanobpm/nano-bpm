@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nano_server_net::security::authz::{Action, ResourceType};
-use nano_server_net::security::basic::UsersFile;
+use nano_server_net::security::basic::{UsersFile, is_complete_argon2id};
 use nano_server_net::security::config::{
     InitializationSection, OwnerType as LegacyOwner, SecurityConfig,
 };
@@ -115,6 +115,20 @@ fn principal_kinds(id: &str) -> Option<&'static [EntityType]> {
     }
 }
 
+/// The engine owner types a legacy *grant* owner maps to: a
+/// [`principal_kinds`] id, or one of the gateway's built-in principals
+/// `loopback` / `anonymous`, which are non-human callers and so migrate to a
+/// `CLIENT` authorization with the same id (ADR 0071). `metrics` is internal
+/// (a scrape endpoint, no engine resource) and is never migrated: `None`.
+fn grant_owner_kinds(id: &str) -> Option<&'static [EntityType]> {
+    use nano_server_net::security::PrincipalKind;
+    if id == PrincipalKind::Loopback.as_str() || id == PrincipalKind::Anonymous.as_str() {
+        Some(&[EntityType::Client])
+    } else {
+        principal_kinds(id)
+    }
+}
+
 /// A non-empty, non-blank id after a `group:` / `mapping-rule:` prefix.
 fn prefixed_id<'a>(member: &'a str, prefix: &str) -> Option<Result<&'a str, ()>> {
     member
@@ -140,6 +154,9 @@ pub enum InitError {
     MissingAdmins,
     /// An initial user names no password, or both forms.
     Password(String),
+    /// An initial user's password hash is not a complete, verifiable
+    /// argon2id PHC string (empty, plaintext, truncated, another algorithm).
+    Hash(String),
     /// A role membership's member is not a principal, `group:` or
     /// `mapping-rule:` id.
     Member(String),
@@ -157,6 +174,11 @@ impl std::fmt::Display for InitError {
                 f,
                 "identity initialization refused: initial user `{user}` needs exactly one of \
                  `password` or `password-hash`"
+            ),
+            InitError::Hash(user) => write!(
+                f,
+                "identity initialization refused: the password hash of initial user `{user}` is \
+                 not a complete argon2id PHC string (`nanobpm security hash --kind password`)"
             ),
             InitError::Member(m) => write!(
                 f,
@@ -185,25 +207,22 @@ pub fn build(
     tokens: &[NamedToken],
     hash: impl Fn(&str) -> Result<String, String>,
 ) -> Result<Migration, InitError> {
-    let section: &InitializationSection = &security.initialization;
-    if section.admins.iter().all(|a| a.trim().is_empty()) {
-        return Err(InitError::MissingAdmins);
-    }
-    let mut warnings = Vec::new();
-    let mut groups = BTreeSet::new();
-    let mut tenants = BTreeSet::new();
-    let mut memberships = BTreeSet::new();
-    let mut users = Vec::new();
-    let mut member = |target, target_id: &str, entity_type, entity_id: &str| {
-        memberships.insert(Membership {
-            target,
-            target_id: target_id.to_string(),
-            entity_type,
-            entity_id: entity_id.to_string(),
-        });
-    };
+    let users = initial_users(&security.initialization, users_file, hash)?;
+    build_with_users(security, users_file, tokens, users)
+}
 
-    // Configured initial users (Camunda `initialization.users`).
+/// Every initial user (configured ones, then the basic users file's), each
+/// with a password hash checked by the basic provider's own rule
+/// ([`is_complete_argon2id`]): whichever path produced it (a supplied
+/// `password-hash`, the hasher's output, the users file), an unverifiable
+/// hash would commit unusable credentials (or a plaintext secret) to every
+/// partition and mark initialization done for good, so it fails closed.
+fn initial_users(
+    section: &InitializationSection,
+    users_file: Option<&UsersFile>,
+    hash: impl Fn(&str) -> Result<String, String>,
+) -> Result<Vec<InitialUser>, InitError> {
+    let mut users = Vec::new();
     for u in &section.users {
         let password_hash = match (&u.password, &u.password_hash) {
             (Some(p), None) => hash(p).map_err(|_| InitError::Password(u.username.clone()))?,
@@ -218,15 +237,49 @@ pub fn build(
         });
     }
     // The basic users file: the same provider-qualified id the gateway
-    // authenticates (`basic:<name>`), the stored hash, its groups and tenants.
+    // authenticates (`basic:<name>`) and the stored hash.
     for u in users_file.map(|f| f.user.as_slice()).unwrap_or_default() {
-        let id = format!("basic:{}", u.username);
         users.push(InitialUser {
-            username: id.clone(),
+            username: format!("basic:{}", u.username),
             name: u.username.clone(),
             email: String::new(),
             password_hash: u.hash.clone(),
         });
+    }
+    for u in &users {
+        if !is_complete_argon2id(&u.password_hash) {
+            return Err(InitError::Hash(u.username.clone()));
+        }
+    }
+    Ok(users)
+}
+
+fn build_with_users(
+    security: &SecurityConfig,
+    users_file: Option<&UsersFile>,
+    tokens: &[NamedToken],
+    users: Vec<InitialUser>,
+) -> Result<Migration, InitError> {
+    let section: &InitializationSection = &security.initialization;
+    if section.admins.iter().all(|a| a.trim().is_empty()) {
+        return Err(InitError::MissingAdmins);
+    }
+    let mut warnings = Vec::new();
+    let mut groups = BTreeSet::new();
+    let mut tenants = BTreeSet::new();
+    let mut memberships = BTreeSet::new();
+    let mut member = |target, target_id: &str, entity_type, entity_id: &str| {
+        memberships.insert(Membership {
+            target,
+            target_id: target_id.to_string(),
+            entity_type,
+            entity_id: entity_id.to_string(),
+        });
+    };
+
+    // The basic users file's groups and tenants (its users are in `users`).
+    for u in users_file.map(|f| f.user.as_slice()).unwrap_or_default() {
+        let id = format!("basic:{}", u.username);
         for g in &u.groups {
             groups.insert(g.clone());
             member(MembershipTarget::Group, g, EntityType::User, &id);
@@ -293,10 +346,11 @@ pub fn build(
         }
         let owners: Vec<OwnerType> = match g.owner_type {
             LegacyOwner::Principal => {
-                let Some(kinds) = principal_kinds(&g.owner_id) else {
+                let Some(kinds) = grant_owner_kinds(&g.owner_id) else {
                     warnings.push(format!(
                         "grant #{i} (owner `{}`): the principal is not provider-qualified \
-                         (basic:/static:/oidc:<id>); not migrated (it stays a gateway check)",
+                         (basic:/static:/oidc:<id>, `loopback` or `anonymous`); not migrated \
+                         (it stays a gateway check)",
                         g.owner_id
                     ));
                     continue;
@@ -407,8 +461,93 @@ mod tests {
         toml::from_str::<FileConfig>(toml).unwrap().security
     }
 
-    fn fake_hash(p: &str) -> Result<String, String> {
-        Ok(format!("$argon2id$fake${p}"))
+    /// A complete argon2id PHC string (not the hash of anything in particular).
+    const VALID_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+
+    fn fake_hash(_: &str) -> Result<String, String> {
+        Ok(VALID_HASH.to_string())
+    }
+
+    const BAD_HASHES: [&str; 6] = [
+        "",
+        "hunter2",
+        "$argon2id",
+        "$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g",
+        "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0",
+        "$2b$12$abcdefghijklmnopqrstuuJ1yJ0Z6R1a9cQm6m6m6m6m6m6m6m6m6",
+    ];
+
+    /// Every path that yields an initial user's hash is checked by the
+    /// basic provider's rule: a supplied `password-hash`, the hasher's output
+    /// and a users-file record.
+    #[test]
+    fn unverifiable_password_hashes_fail_closed() {
+        let base = "[security.initialization]\nenabled = true\nadmins = [\"basic:a\"]\n";
+        for bad in BAD_HASHES {
+            let supplied = format!(
+                "{base}[[security.initialization.users]]\nusername = \"demo\"\npassword-hash = '{bad}'\n"
+            );
+            assert_eq!(
+                build(&parse(&supplied), None, &[], fake_hash).unwrap_err(),
+                InitError::Hash("demo".into()),
+                "supplied {bad:?}"
+            );
+            let hashed = format!(
+                "{base}[[security.initialization.users]]\nusername = \"demo\"\npassword = \"pw\"\n"
+            );
+            assert_eq!(
+                build(&parse(&hashed), None, &[], |_| Ok(bad.to_string())).unwrap_err(),
+                InitError::Hash("demo".into()),
+                "hasher output {bad:?}"
+            );
+            let file = UsersFile {
+                user: vec![nano_server_net::security::basic::UserRecord {
+                    username: "alice".into(),
+                    hash: bad.into(),
+                    groups: vec![],
+                    tenants: vec![],
+                }],
+            };
+            assert_eq!(
+                build(&parse(base), Some(&file), &[], fake_hash).unwrap_err(),
+                InitError::Hash("basic:alice".into()),
+                "users file {bad:?}"
+            );
+        }
+    }
+
+    /// The built-in `loopback` / `anonymous` grants migrate as CLIENT
+    /// authorizations with the same id; `metrics` stays internal.
+    #[test]
+    fn builtin_principal_grants_migrate_as_clients() {
+        let mut toml =
+            String::from("[security.initialization]\nenabled = true\nadmins = [\"basic:a\"]\n");
+        for owner in ["loopback", "anonymous", "metrics"] {
+            toml.push_str(&format!(
+                "[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
+                 owner-id = \"{owner}\"\nresource-type = \"PROCESS_DEFINITION\"\n\
+                 permissions = [\"READ\"]\n"
+            ));
+        }
+        let m = build(&parse(&toml), None, &[], fake_hash).unwrap();
+        let owners: Vec<_> = m
+            .init
+            .authorizations
+            .iter()
+            .map(|a| (a.owner_type, a.owner_id.as_str(), a.resource_type))
+            .collect();
+        assert_eq!(
+            owners,
+            vec![
+                (OwnerType::Client, "anonymous", R::ProcessDefinition),
+                (OwnerType::Client, "loopback", R::ProcessDefinition),
+            ]
+        );
+        assert!(
+            m.warnings.iter().any(|w| w.contains("`metrics`")),
+            "{:?}",
+            m.warnings
+        );
     }
 
     #[test]
@@ -538,7 +677,7 @@ tenants = ["acme"]
         .unwrap();
         let m = build(&cfg, Some(&users), &[], fake_hash).unwrap();
         let init = &m.init;
-        assert_eq!(init.users[0].password_hash, "$argon2id$fake$pw");
+        assert_eq!(init.users[0].password_hash, VALID_HASH);
         assert_eq!(init.users[1].username, "basic:alice");
         assert!(init.users[1].password_hash.starts_with("$argon2id$v=19"));
         assert_eq!(init.groups, vec!["workers".to_string()]);
