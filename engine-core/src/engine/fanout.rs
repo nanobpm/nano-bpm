@@ -48,6 +48,22 @@ impl Engine {
         )
     }
 
+    /// Whether `command` is decided by a chunked cancel (#2578) without
+    /// reading any instance tree: a command the pending cancel rejects, or a
+    /// repeated `CancelInstance` (a no-op). Hosts skip residency preparation
+    /// for it, so an unreadable cold descendant cannot turn a deterministic
+    /// rejection or no-op into a replica-local `InstanceUnavailable`. The one
+    /// source of truth is [`Self::pending_cancel_rejection`], which the engine
+    /// itself applies first.
+    pub fn decided_by_pending_cancel(&self, command: &crate::Command) -> bool {
+        match command {
+            crate::Command::CancelInstance { instance_key, .. } => {
+                self.cancel_is_pending(*instance_key)
+            }
+            _ => self.pending_cancel_rejection(command).is_some(),
+        }
+    }
+
     /// The rejection a command against an instance under a chunked cancel
     /// gets (#2578). The instance is terminating from the first chunk, and
     /// Zeebe terminates an element's job, user task and variable scope with

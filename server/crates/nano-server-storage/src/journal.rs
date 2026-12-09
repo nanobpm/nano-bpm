@@ -3354,6 +3354,13 @@ impl Journal {
         }
         // Timer holds are per-tick: never let one leak into a later command.
         self.engine.clear_timer_holds();
+        // #2578 review: a command the pending cancel rejects (or a repeated
+        // cancel, a no-op) reads no instance tree; preparing one could turn
+        // that deterministic outcome into `InstanceUnavailable` on a replica
+        // with an unreadable cold descendant and halt Raft apply.
+        if self.engine.decided_by_pending_cancel(command) {
+            return Ok(());
+        }
         let Some(cold) = self.cold.as_ref() else {
             return self.ensure_variables_resident_for_command(command);
         };
@@ -13416,6 +13423,94 @@ mod tests {
         for p in paths {
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
         }
+    }
+
+    // #2578 review: between cancel chunks, a command the pending cancel
+    // rejects (or a repeated cancel) reads no instance tree, so an unreadable
+    // cold call-activity descendant must not turn its deterministic outcome
+    // into `InstanceUnavailable` (which halts Raft apply).
+    #[test]
+    fn pending_cancel_rejection_skips_cold_descendant_preparation() {
+        let child = ProcessBuilder::new("pcchild")
+            .start_event("s")
+            .user_task("wait")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("pctop")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("c", "pcchild")
+            .service_task("w1", "pc-work")
+            .service_task("w2", "pc-work")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "fork")
+            .connect("fork", "c")
+            .connect("fork", "w1")
+            .connect("fork", "w2")
+            .connect("c", "e1")
+            .connect("w1", "e2")
+            .connect("w2", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("pending-cancel-cold-child-2578");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [child, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("pctop"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let child_key = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        journal.set_fanout_cap(1);
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .unwrap();
+        assert!(
+            journal.engine.cancel_is_pending(top_key),
+            "the cancel is chunked"
+        );
+        let job_key = *journal
+            .engine
+            .state()
+            .jobs
+            .iter()
+            .find(|(_, j)| j.instance_key == top_key)
+            .expect("precondition: a job of the cancelling instance is left")
+            .0;
+        assert!(
+            journal.instance(child_key).is_some(),
+            "precondition: the child outlives the first chunk"
+        );
+        force_mixed_residency(&mut journal, &[child_key], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child_key);
+        journal.set_replicated_apply(true);
+        assert_eq!(
+            journal.apply_command(Command::complete_job(job_key)).err(),
+            Some(EngineError::JobNotFound { job_key }),
+            "a rejected command must not prepare the cold descendant"
+        );
+        journal
+            .apply_synced(Command::cancel_instance(top_key))
+            .expect("a repeated cancel is a no-op, not InstanceUnavailable");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     // Timer, message and job waits in parallel, so a cap-1 cancel is chunked
