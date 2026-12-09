@@ -171,7 +171,14 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     for (const [name, path] of Object.entries(step.save ?? {})) {
       const v = pick(body, path);
       if (v === undefined) setupFailures.push({ step: label, problem: `save ${name}: no value at ${path}`, status, body });
-      else ctx.vars[name] = v;
+      else {
+        ctx.vars[name] = v;
+        // Register a saved key in the normalisation context now, so a later
+        // response that echoes (or fails to echo) this exact key is compared
+        // by its relation to the created resource, not just by first
+        // appearance among the compared bodies.
+        normalise(v, ctx, name);
+      }
     }
     if (step.compare === false) {
       if (step.expect !== undefined && status !== step.expect) {
@@ -196,8 +203,12 @@ function untilHolds(until, status, body) {
 // `fields` narrows a compared body to the named top-level fields (for example
 // only `items` of a search page, whose `page.endCursor` is an opaque,
 // backend-specific cursor).
+// With `fields` set, the view is always an object, so an empty body and a JSON
+// body without the selected fields compare equal (`fields: []` compares the
+// status alone).
 function bodyView(body, step) {
-  if (!step.fields || body == null || typeof body !== 'object') return body;
+  if (!step.fields) return body;
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) return {};
   const out = {};
   for (const f of step.fields) if (f in body) out[f] = body[f];
   return out;

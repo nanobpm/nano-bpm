@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 
-import { authzEnums, diff, isEntryPoint, newContext, normalise, substitute, validateScenarios } from './lib.mjs';
+import { authzEnums, compareResults, diff, isEntryPoint, newContext, normalise, substitute, validateScenarios } from './lib.mjs';
 import { compareDefaults, flattenConfigprops } from './observe-defaults.mjs';
 import { main } from './run.mjs';
 import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
@@ -223,4 +223,38 @@ test('a poll that exhausts its limit with the condition unmet is a setup failure
   const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 3 });
   assert.equal(out.setupFailures.length, 1);
   assert.match(out.setupFailures[0].problem, /not met after 3 polls/);
+});
+
+test('a saved setup key is registered, so a compared response echoing a different key mismatches', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const mk = (created, echoed) => ({
+    baseUrl: 'http://x',
+    fetch: async (url) => new Response(JSON.stringify(url.endsWith('/c') ? { thingKey: created } : { thingKey: echoed }), { status: 200 }),
+  });
+  const scenario = { name: 's', steps: [
+    { method: 'POST', path: '/c', body: {}, compare: false, expect: 200, save: { thingKey: 'thingKey' } },
+    { method: 'GET', path: '/r' },
+  ] };
+  const opts = { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '' };
+  const nano = await playScenario(scenario, mk('100', '999'), opts);
+  const camunda = await playScenario(scenario, mk('2251799813685249', '2251799813685249'), opts);
+  assert.equal(compareResults(nano, camunda).ok, false);
+});
+
+test('fields: [] compares status only: an empty body equals a JSON body', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const mk = (text) => ({ baseUrl: 'http://x', fetch: async () => new Response(text, { status: 401 }) });
+  const scenario = { name: 's', steps: [{ method: 'GET', path: '/t', as: 'anonymous', fields: [] }] };
+  const opts = { run: 'r', actors: {}, bpmn: '' };
+  const a = await playScenario(scenario, mk(''), opts);
+  const b = await playScenario(scenario, mk('{"title":"Unauthorized"}'), opts);
+  assert.equal(compareResults(a, b).ok, true);
+});
+
+test('every compared GET/search after setup writes is preceded by an admin visibility poll', () => {
+  for (const name of ['grant-through-group', 'grant-through-role', 'mapping-rule-grant-wiring', 'wildcard-resource-id']) {
+    const s = SCENARIOS.find((x) => x.name === name);
+    const firstCompared = s.steps.findIndex((st) => st.compare !== false);
+    assert.ok(s.steps.slice(0, firstCompared).some((st) => st.until), `${name} has no visibility poll`);
+  }
 });

@@ -111,6 +111,12 @@ const completeServiceTask = [
   setup('POST', '/v2/jobs/${jobKey}/completion', {}, { expect: 204 }),
 ];
 
+// Setup writes reach the (eventually consistent) read model later; wait, as
+// admin, until the written entity is visible before a compared read depends on
+// it. Admin polls never mask an actor's authorization denial.
+const visible = (path) => setup('GET', path, undefined, { expect: 200, until: { status: 200 } });
+const listed = (path, body = {}) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems: 1 } });
+
 const pending = (issues, reason) => ({ issues, reason });
 
 export const SCENARIOS = [
@@ -172,6 +178,7 @@ export const SCENARIOS = [
       setup('POST', '/v2/groups', { groupId: 'g-${run}', name: 'G' }),
       setup('PUT', '/v2/groups/g-${run}/users/alice-${run}', undefined, { expect: 204 }),
       grant('GROUP', 'g-${run}', 'GROUP', ['READ']),
+      visible('/v2/groups/g-${run}'),
       { name: 'read a group through group membership', method: 'GET', path: '/v2/groups/g-${run}', as: 'alice' },
     ],
   },
@@ -184,6 +191,7 @@ export const SCENARIOS = [
       setup('POST', '/v2/roles', { roleId: 'r-${run}', name: 'R' }),
       setup('PUT', '/v2/roles/r-${run}/users/alice-${run}', undefined, { expect: 204 }),
       grant('ROLE', 'r-${run}', 'ROLE', ['READ']),
+      visible('/v2/roles/r-${run}'),
       { name: 'read a role through role membership', method: 'GET', path: '/v2/roles/r-${run}', as: 'alice' },
       { name: 'my roles', method: 'GET', path: '/v2/authentication/me', as: 'alice', fields: ['username', 'roles', 'groups', 'tenants'] },
     ],
@@ -200,6 +208,9 @@ export const SCENARIOS = [
       setup('POST', '/v2/roles', { roleId: 'r-${run}', name: 'R' }),
       setup('PUT', '/v2/roles/r-${run}/mapping-rules/m-${run}', undefined, { expect: 204 }),
       grant('MAPPING_RULE', 'm-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_DEFINITION']),
+      visible('/v2/mapping-rules/m-${run}'),
+      listed('/v2/roles/r-${run}/mapping-rules/search'),
+      listed('/v2/authorizations/search', { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }),
       { name: 'read the mapping rule', method: 'GET', path: '/v2/mapping-rules/m-${run}' },
       { name: 'role lists its mapping rule', method: 'POST', path: '/v2/roles/r-${run}/mapping-rules/search', body: {}, fields: ['items'] },
       { name: 'grant is listed for the mapping rule', method: 'POST', path: '/v2/authorizations/search', body: { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }, fields: ['items'] },
@@ -214,6 +225,8 @@ export const SCENARIOS = [
       setup('POST', '/v2/roles', { roleId: 'ra-${run}', name: 'A' }),
       setup('POST', '/v2/roles', { roleId: 'rb-${run}', name: 'B' }),
       grant('USER', 'alice-${run}', 'ROLE', ['READ'], { resourceId: 'ra-${run}' }),
+      visible('/v2/roles/ra-${run}'),
+      visible('/v2/roles/rb-${run}'),
       { name: 'specific id: granted role', method: 'GET', path: '/v2/roles/ra-${run}', as: 'alice' },
       { name: 'specific id: other role', method: 'GET', path: '/v2/roles/rb-${run}', as: 'alice' },
       grant('USER', 'alice-${run}', 'ROLE', ['READ']),
