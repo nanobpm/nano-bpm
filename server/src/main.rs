@@ -4613,6 +4613,9 @@ pub struct ServerImpl {
     /// never-reaped `Active` shells (the RF>1 leader-local-completion hot-state
     /// leak). Empty (and never populated) at RF=1 / single-node.
     pending_retirements: Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<Key>>>>,
+    /// Where this node reads archived (evicted) history for the fused history
+    /// view (#1783): the local archive directory, or why it cannot.
+    pub(crate) history_cold: nano_server_storage::history_cold::ColdSource,
     /// Replication durability tier for the partition Raft log (`NANOBPMN_REPLICATION`,
     /// ADR 0003). [`ReplicationMode::Quorum`] (default) acks after majority commit;
     /// [`ReplicationMode::LeaderDurable`] forms each led group with the leader as the
@@ -5410,6 +5413,7 @@ impl ServerImpl {
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
@@ -6981,7 +6985,20 @@ fn build_server(
             high / 1024 / 1024
         ),
     }
-    let server = ServerImpl::new(journals, store, topology);
+    let mut server = ServerImpl::new(journals, store, topology);
+    // Reading archived history does not depend on whether pruning is on now:
+    // with retention turned off, an archive written earlier must stay
+    // visible (#1783).
+    // A separate binding: `archive_target` is the retention-policy target the
+    // pruner below must keep (with `RETENTION=drop` it is `None` even when an
+    // archive is configured), so it must not be shadowed here.
+    let cold_target = archive_target_from_env();
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
+    // Tombstones are recorded whether or not cold reads are on, so they are
+    // reclaimed against a readable archive either way.
+    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
+        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+    }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
@@ -9656,6 +9673,94 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     )
 }
 
+/// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
+/// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
+fn archive_target_from_env() -> Option<ArchiveTarget> {
+    resolve_archive_target(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The single resolution of the archive target from its two settings: the
+/// directory wins; blank values are unset.
+fn resolve_archive_target(
+    archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
+) -> Option<ArchiveTarget> {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+}
+
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the history archive's retention: at boot and then hourly, drops every
+/// tombstone whose key no retained archive segment can still hold.
+fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("history-tombstone-sweep".to_string())
+        .spawn(move || {
+            loop {
+                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store,
+                    &dir,
+                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+                ) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        dropped = n,
+                        "dropped instance-history tombstones no archive segment still covers"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the instance-history tombstone sweeper");
+    }
+}
+
+/// `NANOBPMN_HISTORY_COLD_READS` (default off): serve archived history on
+/// get-by-key and `include=archive`. Experimental: deletion coverage is
+/// incomplete (#1783), so it stays off until that is closed.
+fn cold_reads_from_env() -> bool {
+    parse_cold_reads(std::env::var("NANOBPMN_HISTORY_COLD_READS").ok().as_deref())
+}
+
+/// Only an explicit `1`/`true`/`on`/`yes` enables cold reads (fail closed).
+fn parse_cold_reads(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Where this node reads archived history (#1783): derived from the archive
+/// target and the experimental cold-read flag, never from the retention mode.
+fn cold_source(
+    target: Option<&ArchiveTarget>,
+    cold_reads: bool,
+) -> nano_server_storage::history_cold::ColdSource {
+    use nano_server_storage::history_cold::ColdSource;
+    match target {
+        None => ColdSource::Off,
+        // Off: hot-only for every target, so a hot miss is a plain 404.
+        Some(_) if !cold_reads => ColdSource::Disabled,
+        Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
+        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
+            "the history archive is held by nano-exporter ({target}); this node cannot read it"
+        )),
+    }
+}
+
 /// Pure policy selection for [`retention_from_env`] (unit-testable without
 /// mutating process env). See there for the table.
 fn resolve_retention(
@@ -9665,12 +9770,7 @@ fn resolve_retention(
     archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    fn non_blank(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|d| !d.is_empty())
-    }
-    let archive = non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive = resolve_archive_target(archive_dir, archive_endpoint);
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
         target,
@@ -9696,7 +9796,65 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
+    use super::{
+        ArchiveTarget, RetentionCfg, cold_source, parse_cold_reads, resolve_archive_target,
+        resolve_retention,
+    };
+
+    #[test]
+    fn archive_reads_stay_on_when_retention_is_off() {
+        use nano_server_storage::history_cold::ColdSource;
+        // Retention off with an archive dir: nothing is pruned…
+        assert_eq!(
+            resolve_retention(Some("off"), 0, Some("/arch"), None, BUDGET),
+            RetentionCfg::Off
+        );
+        // …but what was archived before stays readable.
+        let target = resolve_archive_target(Some("/arch"), None);
+        assert_eq!(
+            cold_source(target.as_ref(), true),
+            ColdSource::Dir(PathBuf::from("/arch"))
+        );
+        assert_eq!(cold_source(None, true), ColdSource::Off);
+        assert!(matches!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                true
+            ),
+            ColdSource::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn cold_reads_are_off_by_default() {
+        use nano_server_storage::history_cold::ColdSource;
+        let target = resolve_archive_target(Some("/arch"), None);
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("bogus"),
+        ] {
+            assert!(!parse_cold_reads(v), "{v:?} must not enable cold reads");
+            assert_eq!(
+                cold_source(target.as_ref(), parse_cold_reads(v)),
+                ColdSource::Disabled
+            );
+        }
+        // An exporter-held archive is hot-only too (404, not 503) while off.
+        assert_eq!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                false
+            ),
+            ColdSource::Disabled
+        );
+        for v in ["1", "true", "ON", " yes "] {
+            assert!(parse_cold_reads(Some(v)), "{v:?} enables cold reads");
+        }
+    }
 
     const BUDGET: u64 = 4096;
 
