@@ -273,6 +273,28 @@ test("a tag carrying the feature is never misread as lacking it (SIGPIPE under p
   } finally { f.cleanup(); }
 });
 
+for (const what of ["blob", "tree"]) {
+  test(`an unreadable ${what} at a tag fails closed, never reads as "lacking the feature" (#2691)`, () => {
+    // `cat-file -e` fails for a corrupt/missing object as well as for an
+    // absent path; treating that as "absent" picked the tag as the old binary.
+    const f = harnessFixture();
+    try {
+      const git = (...a) => execFileSync("git", ["-C", f.dir, ...a], { encoding: "utf8" });
+      const featRel = "server/crates/nano-falcon-protocol/src/cluster_join.rs";
+      writeFileSync(resolve(f.dir, featRel), 'const F: &[&str] = &["feat-x"]; // unique\n');
+      git("commit", "-qam", "unique");
+      git("tag", "v0.2.1");
+      const oid = what === "blob"
+        ? git("rev-parse", `v0.2.1:${featRel}`).trim()
+        : git("rev-parse", `v0.2.1:${dirname(featRel)}`).trim();
+      rmSync(resolve(f.dir, ".git/objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+      const r = f.run(["old-ref"], "0.2.5");
+      assert.notEqual(r.status, 0, `unreadable ${what} accepted: ${r.stdout}`);
+      assert.doesNotMatch(r.stdout, /v0\.2\.1/);
+    } finally { f.cleanup(); }
+  });
+}
+
 test("no `producer | grep -q` in a pipefail shell script (SIGPIPE reads a match as failure, #2691)", () => {
   // Defect class guard: under `set -o pipefail`, an early-exiting `grep -q`
   // makes a still-writing producer die of SIGPIPE, so a MATCH can turn the

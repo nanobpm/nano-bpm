@@ -91,14 +91,19 @@ check_straddle() {
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
-# Whether REF's capability list names FEATURE. A ref without the file lacks
-# it; an unreadable file fails closed. Never `git show | grep -q` here: under
+# Whether REF's capability list names FEATURE. A ref whose (successfully
+# listed) tree has no such path lacks it; a tree-listing or read error fails
+# closed rather than counting as "absent". Never `git show | grep -q` here: under
 # pipefail grep's early exit SIGPIPEs git show, so a MATCH read as "lacking"
 # and the harness picked a build that already ships the latch as the old
 # binary (#2691).
 ref_has_feature() {
-  local ref="$1" feature="$2" src
-  git -C "$ROOT" cat-file -e "$ref:$FEATURES_SRC" 2>/dev/null || return 1
+  local ref="$1" feature="$2" src listing
+  if ! listing="$(git -C "$ROOT" ls-tree --name-only "$ref" -- "$FEATURES_SRC")"; then
+    echo "::error::could not list $FEATURES_SRC at $ref" >&2
+    exit 1
+  fi
+  [ -n "$listing" ] || return 1
   if ! src="$(git -C "$ROOT" show "$ref:$FEATURES_SRC")"; then
     echo "::error::could not read $FEATURES_SRC at $ref" >&2
     exit 1
