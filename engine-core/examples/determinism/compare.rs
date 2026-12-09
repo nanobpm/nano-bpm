@@ -1419,6 +1419,8 @@ fn is_field_name(key: &str) -> bool {
 pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/command.rs"),
     include_str!("../../src/event.rs"),
+    // `CallerClaims::user_token_claims` (#2700), carried by `Event::CallerAttributed`.
+    include_str!("../../src/caller.rs"),
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
     include_str!("../../src/engine/mod.rs"),

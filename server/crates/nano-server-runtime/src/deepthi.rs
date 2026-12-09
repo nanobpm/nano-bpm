@@ -567,12 +567,16 @@ impl DeepthiHandle {
             return None;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        // #2700: the job runs on the engine thread, not this task, so carry
+        // the request's caller across for the journal apply to record.
+        let caller = nano_server_storage::caller_scope::current_shared();
         let job: Job = Box::new(move |journal| {
+            let reply = nano_server_storage::caller_scope::run_as(caller, || f(journal));
             // A dropped receiver (caller cancelled) is fine; the command still ran.
             // The undeliverable reply may own pending commit receipts; nobody is
             // left to wait on them, so drop it as detached rather than tripping
             // the #1855 drop bomb on (and killing) the engine thread.
-            if let Err(undelivered) = reply_tx.send(f(journal)) {
+            if let Err(undelivered) = reply_tx.send(reply) {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
@@ -603,12 +607,16 @@ impl DeepthiHandle {
         R: Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
+        // #2700: the job runs on the engine thread, not this task, so carry
+        // the request's caller across for the journal apply to record.
+        let caller = nano_server_storage::caller_scope::current_shared();
         let job: Job = Box::new(move |journal| {
+            let reply = nano_server_storage::caller_scope::run_as(caller, || f(journal));
             // A dropped receiver (caller cancelled) is fine; the command still ran.
             // The undeliverable reply may own pending commit receipts; nobody is
             // left to wait on them, so drop it as detached rather than tripping
             // the #1855 drop bomb on (and killing) the engine thread.
-            if let Err(undelivered) = reply_tx.send(f(journal)) {
+            if let Err(undelivered) = reply_tx.send(reply) {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });

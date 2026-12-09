@@ -10796,6 +10796,9 @@ fn project_event(
         | Event::StartInstanceDispatchDelivered { .. }
         | Event::StartInstanceDispatchAcknowledged { .. }
         | Event::StartInstanceDispatchSettled { .. }
+        // Caller attribution (#2700) is for exporters / the audit log
+        // (slice K, ADR 0071); the read model projects no state from it.
+        | Event::CallerAttributed { .. }
         // The activation latch (#1949) is partition bookkeeping.
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
