@@ -38,6 +38,11 @@ pub(crate) enum Rule {
     /// Only some values are valid; the check returns Zeebe's rejection message
     /// for an invalid one.
     Value(fn(&AttributeSite) -> Option<&'static str>),
+    /// Nano honours the attribute only on some parent elements; the check
+    /// returns `false` where it would be silently dropped, and the attribute is
+    /// then rejected as [`ParseError::UnsupportedAttribute`] (a Nano-only
+    /// divergence, not a Zeebe-invalid value).
+    Placement(fn(&AttributeSite) -> bool),
 }
 
 /// A group of `(attribute, rule)` rows shared between elements.
@@ -172,10 +177,13 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
         ]],
     ),
     ("timerEventDefinition", &[]),
-    ("errorEventDefinition", &[&[("errorRef", Rule::Modelled)]]),
+    (
+        "errorEventDefinition",
+        &[&[("errorRef", Rule::Placement(error_ref_placement))]],
+    ),
     (
         "signalEventDefinition",
-        &[&[("signalRef", Rule::Value(signal_ref_placement))]],
+        &[&[("signalRef", Rule::Placement(signal_ref_placement))]],
     ),
     (
         "escalationEventDefinition",
@@ -235,13 +243,18 @@ pub(crate) const PARSER_READ_CHILDREN: &[&str] = &[
 /// Nano executes signal catch, boundary and start events only; a signal throw
 /// or end event is built as a plain event that broadcasts nothing, so its
 /// `signalRef` would be silently dropped.
-fn signal_ref_placement(site: &AttributeSite) -> Option<&'static str> {
-    match site.parent_tag.as_str() {
-        "intermediateThrowEvent" | "endEvent" => {
-            Some("Signal throw and end events are not supported yet")
-        }
-        _ => None,
-    }
+fn signal_ref_placement(site: &AttributeSite) -> bool {
+    !matches!(
+        site.parent_tag.as_str(),
+        "intermediateThrowEvent" | "endEvent"
+    )
+}
+
+/// Nano throws errors from end events and catches them on boundary and
+/// (event-subprocess) start events; an error intermediate throw event is built
+/// as a plain pass-through, so its `errorRef` would be silently dropped.
+fn error_ref_placement(site: &AttributeSite) -> bool {
+    site.parent_tag != "intermediateThrowEvent"
 }
 
 /// Zeebe parses `waitForCompletion` with `Boolean.parseBoolean` and rejects
@@ -293,7 +306,8 @@ pub(crate) fn validate(input: &ValidationInput<'_>) -> Result<(), ParseError> {
                     });
                 }
             }
-            Some(None) => {
+            Some(Some(Rule::Placement(supported))) if supported(site) => {}
+            Some(None | Some(Rule::Placement(_))) => {
                 return Err(ParseError::UnsupportedAttribute {
                     process_id: process_id.clone(),
                     element_id: site.element_id.clone(),
@@ -465,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_ref_on_throw_and_end_events_is_rejected() {
+    fn signal_and_error_refs_on_unsupported_placements_are_rejected() {
         for tag in ["intermediateThrowEvent", "endEvent"] {
             let xml = compensation_throw(tag, "").replace(
                 "<bpmn:compensateEventDefinition  />",
@@ -474,13 +488,33 @@ mod tests {
             assert!(
                 matches!(
                     parse_bpmn(&xml),
-                    Err(ParseError::InvalidAttributeValue { ref attribute, ref element_id, .. })
+                    Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
                         if attribute == "signalRef" && element_id == "throw"
                 ),
                 "{tag}: {:?}",
                 parse_bpmn(&xml)
             );
         }
+        // An error intermediate throw is a pass-through: its errorRef would be
+        // dropped. (An error end event is supported.)
+        let xml = compensation_throw("intermediateThrowEvent", "")
+            .replace(
+                "<bpmn:compensateEventDefinition  />",
+                "<bpmn:errorEventDefinition errorRef=\"Err\" />",
+            )
+            .replace(
+                "<bpmn:process ",
+                "<bpmn:error id=\"Err\" errorCode=\"E\" /><bpmn:process ",
+            );
+        assert!(
+            matches!(
+                parse_bpmn(&xml),
+                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
+                    if attribute == "errorRef" && element_id == "throw"
+            ),
+            "error throw: {:?}",
+            parse_bpmn(&xml)
+        );
         assert!(super::rule_for("signalEventDefinition", "signalRef").is_some());
     }
 
