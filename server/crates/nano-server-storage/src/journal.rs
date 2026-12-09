@@ -4440,6 +4440,44 @@ impl Journal {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        // #2700: the caller of the engine job (or task) applying it; `None`
+        // for engine-generated work outside any request scope.
+        let caller = crate::caller_scope::engine_caller();
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            caller.as_ref(),
+        )
+    }
+
+    /// [`apply_command_ref_at`](Self::apply_command_ref_at) for a command
+    /// carrying its authenticated caller (#2700): the engine records it once,
+    /// as the command's lead record
+    /// ([`Engine::apply_command_records_attributed_at`](nanobpmn_engine_core::Engine::apply_command_records_attributed_at)),
+    /// which this journal persists and exports like any other record.
+    pub fn apply_command_caller_ref_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        self.apply_command_attributed_at(command, now, operation_reference, &BTreeMap::new(), caller)
+    }
+
+    /// [`apply_command_stamped_at`](Self::apply_command_stamped_at) with the
+    /// command's authenticated caller (#2700); the one journal apply body
+    /// every variant delegates to.
+    pub fn apply_command_attributed_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        terminal_deadlines: &BTreeMap<Key, u64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         // Environmental + retryable: a peer (or this replica once rebuilt
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
@@ -4461,11 +4499,12 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
-        let records = self.engine.apply_command_records_stamped_at(
+        let records = self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
+            caller,
         )?;
         // #2578 review: persist the EFFECTIVE reference the engine stamped,
         // not the caller's argument — a tick-proposed `ContinueFanout` chunk

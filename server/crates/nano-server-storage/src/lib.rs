@@ -14,6 +14,7 @@
 //! `coldspill`/`memory`/`metrics`/`seglog`/`varspill`/`varstore`, and
 //! `remote_sink` on `metrics`/`readstore`.
 
+pub mod caller_scope;
 pub mod coldspill;
 pub mod digest;
 pub mod disk_pressure;

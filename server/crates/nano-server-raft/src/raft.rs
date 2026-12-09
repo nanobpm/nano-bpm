@@ -110,6 +110,16 @@ pub struct ReplicatedCommand {
     pub now: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_reference: Option<i64>,
+    /// The command's authenticated caller (#2700, ADR 0071): the claims the
+    /// gateway built from the admitted principal, replicated next to the
+    /// `operation_reference` so every replica records the same
+    /// [`Event::CallerAttributed`](nanobpmn_engine_core::Event::CallerAttributed)
+    /// lead record. Additive on the wire: absent (every pre-#2700 entry, and
+    /// every engine-generated command) decodes as `None`; omitted when `None`
+    /// so an unattributed entry stays byte-identical. An older replica ignores
+    /// the unknown member and applies the command unattributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<nanobpmn_engine_core::CallerClaims>,
     /// Authoritative live deadlines of soft-activated jobs this command may
     /// terminate by cascade (#1570), resolved on the proposing leader before
     /// entering the Raft log. Additive on the wire: absent decodes as empty,
@@ -247,6 +257,8 @@ struct ReplicatedCommandWireOut<'a> {
     now: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_reference: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller: Option<&'a nanobpmn_engine_core::CallerClaims>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -291,6 +303,7 @@ impl Serialize for ReplicatedCommand {
             call_tree_command,
             now: self.now,
             operation_reference: self.operation_reference,
+            caller: self.caller.as_ref(),
             terminal_deadlines: &self.terminal_deadlines,
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
@@ -720,6 +733,8 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     operation_reference: Option<i64>,
     #[serde(default)]
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    #[serde(default)]
     terminal_deadlines: std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(default)]
     remote_buffered_delivery: bool,
@@ -837,6 +852,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             command,
             now: wire.now,
             operation_reference: wire.operation_reference.or(nested_reference),
+            caller: wire.caller,
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
@@ -860,6 +876,7 @@ impl ReplicatedCommand {
             command,
             now,
             operation_reference: None,
+            caller: None,
             terminal_deadlines: std::collections::BTreeMap::new(),
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
@@ -3358,6 +3375,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 command,
                                 now,
                                 operation_reference,
+                                caller,
                                 terminal_deadlines,
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
@@ -3423,11 +3441,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     crate::deploy_resolution::DeploymentRequestIds::of_command(
                                         &command,
                                     );
-                                let outcome = journal.apply_command_stamped_at(
+                                let outcome = journal.apply_command_attributed_at(
                                     command,
                                     now,
                                     operation_reference,
                                     &terminal_deadlines,
+                                    caller.as_ref(),
                                 );
                                 crate::cmd_profile::finish(timer, kind);
                                 match outcome {
@@ -5345,6 +5364,7 @@ impl Batcher {
         command: Command,
         now: u64,
         operation_reference: Option<i64>,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
         let (resp, rx) = tokio::sync::oneshot::channel();
@@ -5362,6 +5382,7 @@ impl Batcher {
                 command,
                 now,
                 operation_reference,
+                caller,
                 terminal_deadlines,
                 // Decided by the batcher at proposal time (#1949, #2037).
                 remote_buffered_delivery: false,
@@ -5570,7 +5591,7 @@ async fn propose_orphan(
         stamp: Some(stamp),
     };
     // No caller operationReference for an internal quarantine proposal (#1556).
-    let failure = match batcher.submit(command, orphan_now_millis(), None).await {
+    let failure = match batcher.submit(command, orphan_now_millis(), None, None).await {
         Ok(item) => item
             .error
             .map(|(status, message)| format!("{status}: {message}")),
@@ -6556,7 +6577,7 @@ impl RaftPartition {
     /// [`Batcher`], so a flood of concurrent proposes coalesces into batched
     /// entries; a lone proposer forms a batch of one.
     pub async fn propose(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
-        Ok(self.batcher.submit(command, now, None).await?.events)
+        Ok(self.propose_result_ref(command, now, None).await?.events)
     }
 
     /// Whether the batcher would stamp the disk-pressure start-admission
@@ -6604,7 +6625,28 @@ impl RaftPartition {
         now: u64,
         operation_reference: Option<i64>,
     ) -> Result<ReplicatedItem, ProposeError> {
-        self.batcher.submit(command, now, operation_reference).await
+        // #2700: every propose funnels through here, so the caller of the
+        // proposing task (the REST request / Falcon frame scope) is
+        // replicated with the command; engine-generated proposals (ticks,
+        // routing) run outside any scope and carry none.
+        self.propose_result_caller_ref(command, now, operation_reference, crate::caller::current())
+            .await
+    }
+
+    /// [`propose_result_ref`](Self::propose_result_ref) for a command
+    /// carrying its authenticated caller (#2700), replicated on the command
+    /// envelope next to the `operationReference` so every replica records the
+    /// same caller.
+    pub async fn propose_result_caller_ref(
+        &self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<ReplicatedItem, ProposeError> {
+        self.batcher
+            .submit(command, now, operation_reference, caller)
+            .await
     }
 
     /// Whether this partition's Raft core has entered `Shutdown` — it has

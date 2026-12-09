@@ -1941,6 +1941,70 @@ pub enum PressureLevel {
     Green,
 }
 
+/// The top-level member a forwarding node adds to a [`ClientFrame`] it sends
+/// to a peer, carrying the original command's authenticated caller (#2700,
+/// ADR 0071): the peer records that caller, never the forwarding node.
+/// Additive: a peer predating #2700 ignores the unknown member, and a frame
+/// without it decodes with no caller. It is honoured ONLY on the
+/// authenticated cluster channel; a client-supplied `caller` is ignored.
+pub const CALLER_MEMBER: &str = "caller";
+
+/// Encodes `frame` for a peer, with `caller` as the [`CALLER_MEMBER`] when
+/// present. Without a caller this is exactly the frame's own wire form.
+pub fn encode_attributed_frame(
+    frame: &ClientFrame,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+) -> serde_json::Result<String> {
+    let Some(caller) = caller else {
+        return serde_json::to_string(frame);
+    };
+    let mut value = serde_json::to_value(frame)?;
+    if let Value::Object(members) = &mut value {
+        members.insert(CALLER_MEMBER.to_string(), serde_json::to_value(caller)?);
+    }
+    serde_json::to_string(&value)
+}
+
+/// The [`CALLER_MEMBER`] of a received frame's text, if any. Only the
+/// `caller` member is read; the frame itself is decoded separately, so a
+/// frame without the member (every client frame, every pre-#2700 peer)
+/// decodes exactly as before. A malformed `caller` is an error, never a
+/// silently unattributed command.
+pub fn decode_frame_caller(
+    text: &str,
+) -> Result<Option<nanobpmn_engine_core::CallerClaims>, String> {
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(default)]
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    }
+    serde_json::from_str::<Probe>(text)
+        .map(|p| p.caller)
+        .map_err(|e| format!("malformed `{CALLER_MEMBER}`: {e}"))
+}
+
+#[cfg(test)]
+mod caller_member_tests {
+    use super::*;
+
+    #[test]
+    fn caller_member_round_trips_and_is_additive() {
+        let frame = ClientFrame::Heartbeat;
+        let plain = encode_attributed_frame(&frame, None).unwrap();
+        assert_eq!(plain, serde_json::to_string(&frame).unwrap());
+        assert_eq!(decode_frame_caller(&plain).unwrap(), None);
+        let alice = nanobpmn_engine_core::CallerClaims::user("basic:alice");
+        let text = encode_attributed_frame(&frame, Some(&alice)).unwrap();
+        // The frame still decodes as itself (an old peer ignores `caller`).
+        assert!(matches!(
+            serde_json::from_str::<ClientFrame>(&text).unwrap(),
+            ClientFrame::Heartbeat
+        ));
+        assert_eq!(decode_frame_caller(&text).unwrap(), Some(alice));
+        assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
+    }
+}
+
 /// The JSON Schema derived from [`ClientFrame`] (#2536): the single source of
 /// truth `docs/falcon.asyncapi.yaml` is checked against field by field.
 pub fn client_frame_schema() -> Value {
