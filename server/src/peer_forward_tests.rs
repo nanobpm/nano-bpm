@@ -10,6 +10,12 @@
 
 use crate::peer::{PeerLink, PeerSet};
 
+/// The internal cluster listener's base URL for a node advertised at `base`
+/// (#2674): raw `/cluster` dials target it, as `PeerLink` does.
+fn internal(base: &str) -> String {
+    nano_server_net::cluster_addr::internal_base_url(base).expect("derivable internal port")
+}
+
 /// Serves a real intra-cluster falcon endpoint on an ephemeral port and
 /// returns its HTTP base URL. Models a peer node: a `PeerLink` connects to
 /// its `/cluster` channel exactly as a forwarding gateway would in a cluster.
@@ -29,7 +35,7 @@ async fn serve(server: crate::ServerImpl) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 /// The uplink drives a peer's engine over the Falcon protocol: a forwarded
@@ -129,7 +135,7 @@ async fn serve_multi_partition_peer(num_partitions: u64) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 /// #1307: a forwarded `PublishMessage` must apply on ONLY the partitions the
@@ -279,7 +285,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let link = PeerLink::connect(&format!("http://127.0.0.1:{port}"))
+    let link = PeerLink::connect(&crate::test_peer_url::peer_url(port))
         .await
         .expect("connect to peer");
 
@@ -567,7 +573,7 @@ async fn serve_cluster_node(
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    (format!("http://127.0.0.1:{port}"), server)
+    (crate::test_peer_url::peer_url(port), server)
 }
 
 /// An unreachable base URL (a bound-then-dropped ephemeral port).
@@ -577,7 +583,7 @@ async fn unreachable_peer() -> String {
         .expect("bind ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
     drop(listener);
-    format!("http://127.0.0.1:{port}")
+    crate::test_peer_url::peer_url(port)
 }
 
 fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
@@ -758,7 +764,10 @@ async fn join_with_mismatched_partition_count_is_rejected() {
 async fn join_from_incompatible_binary_is_rejected_once_feature_is_in_use() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let base = serve_peer_lenient(true).await;
-    let url = format!("{}/cluster", base.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&base).replacen("http://", "ws://", 1)
+    );
     let request = url.clone().into_client_request().expect("request");
     let err = match tokio_tungstenite::connect_async(request).await {
         Ok(_) => panic!("a featureless (pre-#1661) binary must be refused"),
@@ -772,7 +781,10 @@ async fn join_from_incompatible_binary_is_rejected_once_feature_is_in_use() {
     // negotiation only, and a versionless joiner fails closed at every
     // determinism boundary on a stamped release build (#1702).
     let plain = serve_peer_lenient(false).await;
-    let url = format!("{}/cluster", plain.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&plain).replacen("http://", "ws://", 1)
+    );
     let mut request = url.into_client_request().expect("request");
     request.headers_mut().insert(
         nano_falcon_protocol::cluster_join::CLUSTER_VERSION_HEADER,
@@ -811,7 +823,10 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
     // acceptors whose advertised versions are fixed per server.
     cj::set_advertised_version_override(Some("0.0.28"));
     let base = serve_peer().await;
-    let url = format!("{}/cluster", base.replacen("http://", "ws://", 1));
+    let url = format!(
+        "{}/cluster",
+        internal(&base).replacen("http://", "ws://", 1)
+    );
 
     async fn dial_with_version(
         url: &str,
@@ -946,7 +961,7 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
         .advertise_cluster_version
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let legacy_base = serve(legacy).await;
-    let legacy_url = format!("{legacy_base}/cluster").replacen("http://", "ws://", 1);
+    let legacy_url = format!("{}/cluster", internal(&legacy_base)).replacen("http://", "ws://", 1);
     let (_ws, legacy_resp) = dial_with_version(&legacy_url, Some("0.0.29"))
         .await
         .expect("a versionless acceptor still upgrades the socket");
@@ -1004,7 +1019,7 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
             });
         }
     });
-    format!("http://{addr}")
+    crate::test_peer_url::peer_url(addr.port())
 }
 
 /// #1661 (outbound direction): once this node's replicated state requires a
@@ -1178,7 +1193,7 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let link = PeerLink::connect(&format!("http://127.0.0.1:{port}"))
+    let link = PeerLink::connect(&crate::test_peer_url::peer_url(port))
         .await
         .expect("connect to peer");
 

@@ -7,6 +7,22 @@ Nodes in a cluster talk to each other over the `/cluster` WebSocket channel. Tha
 - **The cluster secret.** It is required for any multi-node cluster. A peer presents it in the `x-nano-cluster-secret` header on the upgrade. Without an accepted secret the upgrade gets `401`.
 - **Mutual TLS.** It is **on by default** for any node with peers (`auto` mode, https://github.com/nanobpm/nano-bpm/issues/2575): every node derives the same cluster CA from the cluster secret and connects only to peers holding a certificate from it. This also keeps the secret off the wire. Operators who want their own CA use `files` mode. `off` is the explicit plaintext escape hatch. See [ADR 0068](../adr/0068-cluster-mtls-auto-ca.md).
 
+## Ports: the internal cluster listener
+
+Since v0.19.0 (https://github.com/nanobpm/nano-bpm/issues/2674, [ADR 0070](../adr/0070-dedicated-internal-cluster-listener.md)) a multi-node node **never** serves intra-cluster traffic on its client port. `/cluster` is served only on a dedicated **internal cluster listener**, bound on a port derived from the node's own `NANOBPMN_NODES` entry:
+
+```
+internal port = the port in the node's NANOBPMN_NODES URL + 1000
+```
+
+The port of a URL without one is its scheme default (80 for `http`, 443 for `https`). With `NANOBPMN_NODES=http://10.0.0.1:8080,http://10.0.0.2:8080`, every node serves clients on 8080 and `/cluster` on **9080**, and peers dial `10.0.0.x:9080`. Peers derive the port the same way, so there is nothing to configure — but **open the internal port between the nodes** (firewall, security groups, Kubernetes `NetworkPolicy`, container port mappings). It does not need to be reachable by clients; keep it closed to them. A node whose derived port would exceed 65535 refuses to start.
+
+The listener binds on the client listener's IP (`--listen <ip>` / `NANOBPM_LISTEN`, port from `PORT`). `NANOBPMN_INTERNAL_ADDR` optionally overrides the **bind address** (for example a private interface, `10.0.0.1:9080`); its port must be the derived one, otherwise the node refuses to start, because peers would dial a port nothing listens on. A single node with no peers has no internal listener.
+
+**Binding for multi-host clusters.** The default bind address is `127.0.0.1` (loopback only, issue #2299), so by default both the client port and the internal cluster port are reachable only from the same host. That is enough for nodes that share one host, but a cluster whose nodes run on **different hosts never forms** on the default: peers cannot reach a loopback listener. For a multi-host cluster, bind each node to an address its peers can reach: `--listen <ip>` (or `NANOBPM_LISTEN=<ip>`; `--listen-all` for `0.0.0.0`), typically the node's own private IP from its `NANOBPMN_NODES` entry. To keep the client port on loopback and expose only `/cluster`, leave `--listen` unset and set `NANOBPMN_INTERNAL_ADDR=<private-ip>:<client port + 1000>` instead. A node whose internal listener is bound to loopback while `NANOBPMN_NODES` lists peers on other hosts logs a startup warning naming those peers.
+
+The public port answers `404` to `/cluster` in every mode, plaintext or TLS; there is no first-byte TLS detection on it.
+
 ## Cluster secret
 
 ### One secret (shorthand)
@@ -102,11 +118,11 @@ In every TLS mode the cluster secret is still checked inside the tunnel: mTLS ad
 Every node derives the **same** CA key pair from the cluster secret (HKDF-SHA384 into a 32-byte ML-DSA-65 key-generation seed, label `nanobpm/cluster-ca/mldsa65/v1`; for `ecdsa-p384`, a P-384 scalar under label `nanobpm/cluster-ca/v1`), then issues itself a 7-day node certificate signed by that CA, in memory, and serves and dials mutual TLS with it. An `ecdsa-p384` node trusts the CA of both algorithms for every accepted secret. An `mldsa65` node trusts **only** the ML-DSA-65 CA, unless `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` also adds the P-384 CA for a rolling upgrade ([Rolling to ML-DSA](#rolling-to-ml-dsa)).
 
 - Peers dial TLS **whatever the scheme** of their `NANOBPMN_NODES` URL, so existing `http://` peer lists keep working, now encrypted. A plaintext connection to `/cluster` is refused.
-- Without `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served on the public port, but only to connections that open with a TLS handshake and present a cluster certificate. Ordinary HTTP clients on the same port are unaffected, and a plaintext request for `/cluster` gets `404`. With `NANOBPMN_INTERNAL_ADDR`, `/cluster` is served with TLS on that listener.
+- `/cluster` is served with TLS on the [internal cluster listener](#ports-the-internal-cluster-listener) only. The public port never serves it: a request for `/cluster` there gets `404`.
 - Peers are verified by their chain to the derived CA, not by host name, so IP addresses and renamed hosts need nothing extra.
 - The node certificate is re-issued at half its lifetime (about every 3.5 days) and whenever the secret set changes. Only new connections use the new certificate; established peer links are not dropped.
 - Trust model: whoever holds the cluster secret can mint a certificate every node accepts. That is the same trust as before, since the secret already admits peers; what auto mode adds is that the secret is never sent in the clear and a passive observer learns nothing. If you want CA authority kept apart from the runtime secret, use `files` mode.
-- The console's health and metrics probes of `http://` peers use the same mutual TLS on the same port: the TLS side of the public port serves `/cluster` and, to authenticated peers, the public routes (under the usual auth gate). With `NANOBPMN_INTERNAL_ADDR` set, peer URLs point at the internal listener, which serves only `/cluster`, so the console probe limitation of [files mode](#setup) applies.
+- The console's health and metrics probes of peers use the same mutual TLS on the internal listener, which serves `/cluster` and, to authenticated peers, the public routes (under the usual auth gate). The probe's cluster secret therefore never reaches the public port.
 
 #### Secret rotation in auto mode
 
@@ -124,7 +140,7 @@ ca   = "/etc/nanobpm/tls/cluster-ca.pem"  # the cluster CA bundle (PEM)
 
 The same can be set with `NANOBPMN_CLUSTER_TLS_CERT`, `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA`. The node loads the material at startup. A missing file, a key that does not match its certificate, an expired node certificate or a P-256 CA stops the node. A node certificate that expires within 30 days logs a warning. TLS is never silently dropped to plaintext. Once enabled:
 
-- The internal listener (`NANOBPMN_INTERNAL_ADDR`, required in files mode) terminates TLS and **requires** a client certificate signed by `ca`. A peer with no certificate, or a certificate from another CA, is dropped during the handshake, before any HTTP is read.
+- The [internal cluster listener](#ports-the-internal-cluster-listener) terminates TLS and **requires** a client certificate signed by `ca`. A peer with no certificate, or a certificate from another CA, is dropped during the handshake, before any HTTP is read.
 - The peer uplink trusts only `ca`, checks the peer's host name against its certificate, and presents `cert` as its client certificate.
 - Peers must be listed with `https://` URLs in `NANOBPMN_NODES`. A plaintext peer URL is refused, so the secret is never sent in the clear.
 - Certificates are loaded once. Restart a node to pick up new certificates.
@@ -146,10 +162,8 @@ nanobpm-gateway-rest-server cluster-tls issue --ca ./cluster-ca --node node-0 \
 #### Setup
 
 1. Create the CA and one certificate per node (above). The SAN must match the host name in that node's `NANOBPMN_NODES` URL.
-2. Copy the node's certificate, key and `ca.pem` to it (`chmod 600` on the key). Add the `[cluster.mtls]` section (or the variables) and set `NANOBPMN_INTERNAL_ADDR`.
-3. Point peers at the internal TLS listener. Peers dial the URLs in `NANOBPMN_NODES`, not `NANOBPMN_INTERNAL_ADDR`, so each node's entry must be an `https://` URL that reaches **that node's internal listener directly** (host:port of `NANOBPMN_INTERNAL_ADDR`), not the public gateway listener, which does not terminate files-mode TLS (ADR 0039). Do not put a TLS-terminating proxy in between: it would break end-to-end mTLS.
-
-   **Known limitation:** the console's node health and metrics probes also dial the `NANOBPMN_NODES` URL. The internal listener serves only `/cluster`, so once peers point at it, healthy remote nodes show as unreachable in the console. Monitor each node through its own public gateway listener instead. Auto mode does not have this limitation.
+2. Copy the node's certificate, key and `ca.pem` to it (`chmod 600` on the key). Add the `[cluster.mtls]` section (or the variables).
+3. List each node in `NANOBPMN_NODES` with an `https://` URL of its **public** address. Peers dial the derived internal port on the same host (port + 1000), so the certificate's SAN must match that host name, and the internal port must be open between the nodes. Do not put a TLS-terminating proxy in front of the internal port: it would break end-to-end mTLS. The console's health and metrics probes dial the internal listener too, over the same mTLS.
 4. Restart the nodes. Nodes in different modes cannot talk to each other, so changing mode in a live cluster means a short window where they are split.
 
 ### Signature algorithm: ML-DSA-65
@@ -199,14 +213,11 @@ To replace a P-256 CA: create a new one with `cluster-tls init`, issue new node 
 
 ### Off
 
-`mode = "off"` (or `NANOBPMN_CLUSTER_TLS=off`) keeps the plaintext transport, with a warning at startup. The secret travels in the clear on `ws://` and can be replayed by anyone who can watch the link. Use it only on a network you fully trust, or during a rolling upgrade ([below](#upgrading-to-auto-mode)).
+`mode = "off"` (or `NANOBPMN_CLUSTER_TLS=off`) keeps the plaintext transport, with a warning at startup. The secret travels in the clear on `ws://` and can be replayed by anyone who can watch the link. Use it only on a network you fully trust.
 
 ### Upgrading to auto mode
 
-Auto mode is a **breaking default for multi-node clusters**: a node on the new release refuses plaintext from a node on an older release. Either:
-
-- **Upgrade all nodes at once** (stop all, upgrade, start all), or
-- **Roll twice:** set `NANOBPMN_CLUSTER_TLS=off` on every node (older releases ignore it) and roll the upgrade; then remove it and roll again. During the second roll nodes in different modes cannot connect, so do it at a quiet time, one node at a time, or all together.
+Auto mode is a **breaking default for multi-node clusters**: a node on the new release refuses plaintext from a node on an older release. **Upgrade all nodes at once** (stop all, upgrade, start all). A rolling upgrade is not possible across v0.19.0 in any mode: that release also moved `/cluster` to the dedicated internal port (https://github.com/nanobpm/nano-bpm/issues/2674, [ADR 0070](../adr/0070-dedicated-internal-cluster-listener.md)), so older and newer nodes dial different ports.
 
 Clusters already on files mode, and single nodes, need nothing. A files-mode cluster with a P-256 CA must replace it first ([No P-256](#no-p-256)).
 
