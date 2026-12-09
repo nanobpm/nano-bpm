@@ -9806,6 +9806,9 @@ fn cold_source(
         Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
             "the history archive is held by nano-exporter ({target}); this node cannot read it"
         )),
+        Some(target @ ArchiveTarget::S3(_)) => ColdSource::Unreadable(format!(
+            "the history archive is in S3 object storage ({target}); this node cannot read it"
+        )),
     }
 }
 
