@@ -17,7 +17,7 @@
 import { writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
-import { compareResults, playScenario, validateScenarios } from './lib.mjs';
+import { compareResults, isEntryPoint, playScenario, validateScenarios } from './lib.mjs';
 import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
 
 export function actorsFor(env) {
@@ -130,7 +130,7 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   return { exitCode, report };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const { exitCode } = await main({ argv: process.argv.slice(2), env: process.env });
   process.exit(exitCode);
 }

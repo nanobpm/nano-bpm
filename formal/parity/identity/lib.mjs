@@ -8,6 +8,8 @@
 // network except `playScenario`, which takes an injected `fetch`.
 
 /** Placeholder for an ISO-8601 timestamp. */
+import { realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 export const TS = '<timestamp>';
 
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})$/;
@@ -238,4 +240,45 @@ export function validateScenarios(scenarios, { coverage }) {
     if (!scenarios.some((s) => s.covers === area)) problems.push(`coverage area '${area}' has no scenario`);
   }
   return problems;
+}
+
+/**
+ * True when the module at `moduleUrl` (its `import.meta.url`) is the script
+ * node was started with. Compares real paths as file URLs, so a checkout path
+ * with a space (URL-encoded as %20) or reached through a symlink still matches;
+ * a naive `file://${argv[1]}` comparison fails open there (the script exits 0
+ * without running).
+ */
+export function isEntryPoint(moduleUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  let resolved;
+  try {
+    resolved = realpathSync(argv1);
+  } catch {
+    resolved = argv1;
+  }
+  let self;
+  try {
+    self = realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+  return pathToFileURL(resolved).href === pathToFileURL(self).href;
+}
+
+/**
+ * The `ALL` arrays of nano-server-net's authz.rs (`Action::ALL`,
+ * `ResourceType::ALL`) as their SCREAMING_SNAKE_CASE serde names: the single
+ * source of truth for start-nano.sh's "every permission" grant. Throws when an
+ * array is missing or its length differs from the declared `[Self; N]`.
+ */
+export function authzEnums(source) {
+  const read = (name) => {
+    const block = new RegExp(`(?:pub )?enum ${name}\\b[\\s\\S]*?pub const ALL: \\[Self; (\\d+)\\] = \\[([\\s\\S]*?)\\];`).exec(source);
+    if (!block) throw new Error(`authz.rs: no ${name}::ALL`);
+    const names = [...block[2].matchAll(/Self::(\w+)/g)].map((m) => m[1].replace(/(?<!^)([A-Z])/g, '_$1').toUpperCase());
+    if (names.length !== Number(block[1])) throw new Error(`authz.rs: ${name}::ALL has ${names.length} entries, declares ${block[1]}`);
+    return names;
+  };
+  return { actions: read('Action'), resourceTypes: read('ResourceType') };
 }

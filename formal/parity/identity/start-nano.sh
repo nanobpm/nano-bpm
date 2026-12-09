@@ -27,6 +27,19 @@ username = "demo"
 hash = "$hash"
 USERS
 
+here=$(cd "$(dirname "$0")" && pwd)
+authz="$here/../../../server/crates/nano-server-net/src/security/authz.rs"
+enums=$(node --input-type=module -e "
+import { readFileSync } from 'node:fs';
+import { authzEnums } from '$here/lib.mjs';
+const e = authzEnums(readFileSync(process.argv[1], 'utf8'));
+console.log(e.actions.filter((a) => a !== 'CLUSTER_PEER').map((a) => JSON.stringify(a)).join(', '));
+console.log(e.resourceTypes.join('\\n'));
+" "$authz")
+permissions=$(head -n1 <<<"$enums")
+resource_types=$(tail -n +2 <<<"$enums")
+[ -n "$permissions" ] && [ -n "$resource_types" ] || { echo "start-nano.sh: could not derive grants from $authz" >&2; exit 1; }
+
 {
   cat <<CONFIG
 [security]
@@ -38,11 +51,10 @@ file = "$dir/users.toml"
 [security.authorizations]
 enabled = true
 CONFIG
-  # Every resource type and permission of nano-server-net's authz.rs, except
-  # CLUSTER_PEER (cluster-internal traffic, never a user's permission).
-  for rt in PROCESS_DEFINITION PROCESS_INSTANCE JOB USER_TASK DECISION MESSAGE SIGNAL \
-    DEPLOYMENT RESOURCE INCIDENT VARIABLE ELEMENT_INSTANCE TENANT USER GROUP ROLE \
-    AUTHORIZATION DOCUMENT CLUSTER_VARIABLE AGENT BATCH_OPERATION AUDIT_LOG SYSTEM CONSOLE; do
+  # Every resource type and every user action, derived from nano-server-net's
+  # authz.rs ResourceType::ALL / Action::ALL (no hand-kept copy). The action
+  # CLUSTER_PEER (cluster-internal traffic, never a user's permission) is left out.
+  while IFS= read -r rt; do
     cat <<GRANT
 
 [[security.authorizations.grants]]
@@ -50,9 +62,9 @@ owner-type = "principal"
 owner-id = "basic:demo"
 resource-type = "$rt"
 resource-ids = ["*"]
-permissions = ["READ", "CREATE", "UPDATE", "DELETE", "CREATE_PROCESS_INSTANCE", "UPDATE_PROCESS_INSTANCE", "DELETE_PROCESS_INSTANCE", "CANCEL_PROCESS_INSTANCE", "WORK", "CORRELATE", "EVALUATE", "ADMIN"]
+permissions = [$permissions]
 GRANT
-  done
+  done <<<"$resource_types"
 } > "$dir/security.toml"
 
 PORT="$port" "$bin" --config "$dir/security.toml" > "$dir/nano.log" 2>&1 &

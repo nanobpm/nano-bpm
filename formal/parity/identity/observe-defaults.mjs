@@ -14,6 +14,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
+import { isEntryPoint } from './lib.mjs';
+
 const FILE = new URL('./camunda-security-defaults.json', import.meta.url);
 
 /** Flattens Spring Boot `/actuator/configprops` into `{ 'prefix.path': value }`. */
@@ -47,7 +49,7 @@ export function compareDefaults(recorded, observed) {
   return out;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const { values } = parseArgs({
     options: { management: { type: 'string', default: 'http://localhost:9600' }, update: { type: 'boolean', default: false } },
   });

@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 
-import { diff, newContext, normalise, substitute, validateScenarios } from './lib.mjs';
+import { authzEnums, diff, isEntryPoint, newContext, normalise, substitute, validateScenarios } from './lib.mjs';
 import { compareDefaults, flattenConfigprops } from './observe-defaults.mjs';
 import { main } from './run.mjs';
 import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
@@ -172,4 +172,36 @@ test('runner: --require fails on an unreachable backend; without it the backend 
   assert.equal(req.exitCode, 1);
   const skip = await main({ argv: ['--backend', 'camunda'], env, scenarios: tiny(), log: () => {} });
   assert.equal(skip.exitCode, 0);
+});
+
+test('isEntryPoint matches a spaced or symlinked script path and rejects others', async () => {
+  const { mkdtempSync, writeFileSync: w, symlinkSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const root = mkdtempSync(join(tmpdir(), 'entry point '));
+  try {
+    const file = join(root, 'with space.mjs');
+    w(file, '');
+    const link = join(root, 'link.mjs');
+    symlinkSync(file, link);
+    const url = pathToFileURL(file).href;
+    assert.equal(isEntryPoint(url, file), true);
+    assert.equal(isEntryPoint(url, link), true);
+    assert.equal(isEntryPoint(url, join(root, 'other.mjs')), false);
+    assert.equal(isEntryPoint(url, undefined), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('start-nano.sh derives its grants from authz.rs, which still parses', () => {
+  const src = readFileSync(new URL('../../../server/crates/nano-server-net/src/security/authz.rs', import.meta.url), 'utf8');
+  const { actions, resourceTypes } = authzEnums(src);
+  assert.ok(actions.includes('CLUSTER_PEER') && actions.includes('CREATE_PROCESS_INSTANCE'));
+  assert.ok(resourceTypes.includes('PROCESS_DEFINITION') && resourceTypes.includes('CONSOLE'));
+  assert.throws(() => authzEnums(src.replace('Self::Admin,', '')), /declares/);
+  const script = readFileSync(new URL('./start-nano.sh', import.meta.url), 'utf8');
+  assert.match(script, /authzEnums/);
+  assert.doesNotMatch(script, /PROCESS_DEFINITION/);
 });
