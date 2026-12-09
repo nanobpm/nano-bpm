@@ -1,0 +1,11 @@
+{
+  "$comment": "Single source of truth for the security-gate fork's upstream pin (#2673). scripts/security-gate-upstream.test.mjs pins every forked file's provenance header to `commit`; .github/workflows/security-gate-upstream-drift.yml compares `commit` with upstream `branch` weekly. Bump `commit` only after reviewing and porting (or deliberately declining) the upstream diff, and update the headers in the same change.",
+  "repo": "camunda/sdk-infra",
+  "branch": "main",
+  "commit": "1a4d2e5be00d9abddff565b73c64ce954b60e246",
+  "files": [
+    { "upstream": ".github/workflows/sdk-security-gate.yml", "local": ".github/workflows/security-gate.yml" },
+    { "upstream": ".github/scripts/security-gate.mjs", "local": "scripts/security-gate.mjs" },
+    { "upstream": "tests/security-gate.test.mjs", "local": "scripts/security-gate.test.mjs" }
+  ]
+}

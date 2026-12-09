@@ -45,8 +45,57 @@ mod stub_impls;
 // (`ServerImpl` + the falcon dispatcher/router) that lives in this binary and
 // cannot be a dependency of the raft library crate, so they live here (ADR 0064
 // Phase 2; full inline-test relocation is Phase 4).
+/// The startup warning for a loopback-bound internal cluster listener with
+/// peers on other hosts (#2674). Peer URLs come from `NANOBPMN_NODES` and may
+/// carry credentials, so each is redacted before it reaches the log.
+fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[&str]) -> String {
+    let peers: Vec<String> = unreachable
+        .iter()
+        .map(|u| nano_server_runtime::secret_env::redact_value(u))
+        .collect();
+    format!(
+        "the internal cluster listener is bound to loopback ({internal_addr}) but \
+         NANOBPMN_NODES lists peers on other hosts ({}); they cannot reach it. For a \
+         multi-host cluster set --listen <ip> (or NANOBPM_LISTEN) to an address the \
+         peers can reach, or NANOBPMN_INTERNAL_ADDR=<ip>:{}",
+        peers.join(", "),
+        internal_addr.port()
+    )
+}
+
+#[cfg(test)]
+mod loopback_peers_warning_tests {
+    use tracing_test::traced_test;
+
+    /// Configured peer credentials never reach the captured log line.
+    #[traced_test]
+    #[test]
+    fn loopback_warning_redacts_peer_credentials() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9080".parse().unwrap();
+        let peers = ["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t"];
+        let msg = super::loopback_peers_warning(addr, &peers);
+        tracing::warn!("{msg}");
+        assert!(logs_contain("10.0.0.2:8080"));
+        assert!(!logs_contain("hunter2"));
+        assert!(!logs_contain("alice"));
+        assert!(!logs_contain("s3cr3t"));
+    }
+}
+
 #[cfg(test)]
 mod peer_forward_tests;
+#[cfg(test)]
+mod test_peer_url {
+    /// The `NANOBPMN_NODES` base URL of an in-process test node whose `/cluster`
+    /// listener is bound on loopback `internal_port`: peers dial the derived
+    /// internal port (#2674), so the advertised port is its inverse.
+    pub(crate) fn peer_url(internal_port: u16) -> String {
+        let port =
+            nano_server_net::cluster_channel_kernel::advertised_port_for_internal(internal_port)
+                .expect("an ephemeral port lies above the cluster port offset");
+        format!("http://127.0.0.1:{port}")
+    }
+}
 #[cfg(test)]
 mod wasm_conformance_tests;
 
@@ -4564,6 +4613,9 @@ pub struct ServerImpl {
     /// never-reaped `Active` shells (the RF>1 leader-local-completion hot-state
     /// leak). Empty (and never populated) at RF=1 / single-node.
     pending_retirements: Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<Key>>>>,
+    /// Where this node reads archived (evicted) history for the fused history
+    /// view (#1783): the local archive directory, or why it cannot.
+    pub(crate) history_cold: nano_server_storage::history_cold::ColdSource,
     /// Replication durability tier for the partition Raft log (`NANOBPMN_REPLICATION`,
     /// ADR 0003). [`ReplicationMode::Quorum`] (default) acks after majority commit;
     /// [`ReplicationMode::LeaderDurable`] forms each led group with the leader as the
@@ -5361,6 +5413,7 @@ impl ServerImpl {
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
@@ -6932,7 +6985,20 @@ fn build_server(
             high / 1024 / 1024
         ),
     }
-    let server = ServerImpl::new(journals, store, topology);
+    let mut server = ServerImpl::new(journals, store, topology);
+    // Reading archived history does not depend on whether pruning is on now:
+    // with retention turned off, an archive written earlier must stay
+    // visible (#1783).
+    // A separate binding: `archive_target` is the retention-policy target the
+    // pruner below must keep (with `RETENTION=drop` it is `None` even when an
+    // archive is configured), so it must not be shadowed here.
+    let cold_target = archive_target_from_env();
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
+    // Tombstones are recorded whether or not cold reads are on, so they are
+    // reclaimed against a readable archive either way.
+    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
+        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+    }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
@@ -9607,6 +9673,94 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     )
 }
 
+/// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
+/// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
+fn archive_target_from_env() -> Option<ArchiveTarget> {
+    resolve_archive_target(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The single resolution of the archive target from its two settings: the
+/// directory wins; blank values are unset.
+fn resolve_archive_target(
+    archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
+) -> Option<ArchiveTarget> {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+}
+
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the history archive's retention: at boot and then hourly, drops every
+/// tombstone whose key no retained archive segment can still hold.
+fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("history-tombstone-sweep".to_string())
+        .spawn(move || {
+            loop {
+                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store,
+                    &dir,
+                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+                ) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        dropped = n,
+                        "dropped instance-history tombstones no archive segment still covers"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the instance-history tombstone sweeper");
+    }
+}
+
+/// `NANOBPMN_HISTORY_COLD_READS` (default off): serve archived history on
+/// get-by-key and `include=archive`. Experimental: deletion coverage is
+/// incomplete (#1783), so it stays off until that is closed.
+fn cold_reads_from_env() -> bool {
+    parse_cold_reads(std::env::var("NANOBPMN_HISTORY_COLD_READS").ok().as_deref())
+}
+
+/// Only an explicit `1`/`true`/`on`/`yes` enables cold reads (fail closed).
+fn parse_cold_reads(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Where this node reads archived history (#1783): derived from the archive
+/// target and the experimental cold-read flag, never from the retention mode.
+fn cold_source(
+    target: Option<&ArchiveTarget>,
+    cold_reads: bool,
+) -> nano_server_storage::history_cold::ColdSource {
+    use nano_server_storage::history_cold::ColdSource;
+    match target {
+        None => ColdSource::Off,
+        // Off: hot-only for every target, so a hot miss is a plain 404.
+        Some(_) if !cold_reads => ColdSource::Disabled,
+        Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
+        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
+            "the history archive is held by nano-exporter ({target}); this node cannot read it"
+        )),
+    }
+}
+
 /// Pure policy selection for [`retention_from_env`] (unit-testable without
 /// mutating process env). See there for the table.
 fn resolve_retention(
@@ -9616,12 +9770,7 @@ fn resolve_retention(
     archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    fn non_blank(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|d| !d.is_empty())
-    }
-    let archive = non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive = resolve_archive_target(archive_dir, archive_endpoint);
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
         target,
@@ -9647,7 +9796,65 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
+    use super::{
+        ArchiveTarget, RetentionCfg, cold_source, parse_cold_reads, resolve_archive_target,
+        resolve_retention,
+    };
+
+    #[test]
+    fn archive_reads_stay_on_when_retention_is_off() {
+        use nano_server_storage::history_cold::ColdSource;
+        // Retention off with an archive dir: nothing is pruned…
+        assert_eq!(
+            resolve_retention(Some("off"), 0, Some("/arch"), None, BUDGET),
+            RetentionCfg::Off
+        );
+        // …but what was archived before stays readable.
+        let target = resolve_archive_target(Some("/arch"), None);
+        assert_eq!(
+            cold_source(target.as_ref(), true),
+            ColdSource::Dir(PathBuf::from("/arch"))
+        );
+        assert_eq!(cold_source(None, true), ColdSource::Off);
+        assert!(matches!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                true
+            ),
+            ColdSource::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn cold_reads_are_off_by_default() {
+        use nano_server_storage::history_cold::ColdSource;
+        let target = resolve_archive_target(Some("/arch"), None);
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("bogus"),
+        ] {
+            assert!(!parse_cold_reads(v), "{v:?} must not enable cold reads");
+            assert_eq!(
+                cold_source(target.as_ref(), parse_cold_reads(v)),
+                ColdSource::Disabled
+            );
+        }
+        // An exporter-held archive is hot-only too (404, not 503) while off.
+        assert_eq!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                false
+            ),
+            ColdSource::Disabled
+        );
+        for v in ["1", "true", "ON", " yes "] {
+            assert!(parse_cold_reads(Some(v)), "{v:?} enables cold reads");
+        }
+    }
 
     const BUDGET: u64 = 4096;
 
@@ -10743,7 +10950,7 @@ impl ServerImpl {
                 let first = if self.placement_mode.balances() {
                     self.next_create_placement_weighted(&[])
                 } else {
-                    self.engine.next_create_placement()
+                    self.next_create_placement_leader_aware()
                 };
                 if let Some(resp) = self
                     .forward_create_rerouting(
@@ -10762,7 +10969,7 @@ impl ServerImpl {
                 {
                     return Ok(resp);
                 }
-            } else if let Some(node) = self.engine.next_create_placement() {
+            } else if let Some(node) = self.next_create_placement_leader_aware() {
                 return Ok(self
                     .forward_create(
                         node,
@@ -17878,6 +18085,53 @@ impl ServerImpl {
         }
     }
 
+    /// The node a create placed on partition `p` must be sent to, or `None` to
+    /// create locally. Under Raft this is the partition's CURRENT leader (falling
+    /// back to the static owner while the leader is unknown), via the pure
+    /// [`crate::placement::create_target`] kernel; without Raft it is the static
+    /// owner. Routing to a static owner that no longer leads `p` starves `p` of
+    /// creates until leadership returns (#2690).
+    fn create_target_of(&self, p: u64) -> Option<u32> {
+        let owner = self.engine.owner_of(p);
+        if !self.raft_replicated() {
+            return owner;
+        }
+        let leader = self
+            .raft
+            .get(p)
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
+    }
+
+    /// Round-robin create placement over every partition, leader-aware under
+    /// Raft ([`Self::create_target_of`]). Same cursor and same answer as
+    /// `next_create_placement` without Raft.
+    fn next_create_placement_leader_aware(&self) -> Option<u32> {
+        if !self.raft_replicated() {
+            return self.engine.next_create_placement();
+        }
+        let p = self.engine.next_create_partition()?;
+        self.create_target_of(p)
+    }
+
+    /// The reroute sibling of [`Self::next_create_placement_leader_aware`]: the
+    /// next placement whose target is not in `tried`, `None` when the sweep
+    /// reaches a local slot or exhausts every partition.
+    fn next_create_placement_leader_aware_avoiding(&self, tried: &[u32]) -> Option<u32> {
+        if !self.raft_replicated() {
+            return self.engine.next_create_placement_avoiding(tried);
+        }
+        for _ in 0..self.engine.partition_count() {
+            let p = self.engine.next_create_partition()?;
+            match self.create_target_of(p) {
+                None => return None,
+                Some(node) if !tried.contains(&node) => return Some(node),
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
     /// Load-aware weighted create placement (ADR 0014 `balanced`). Enumerates
     /// every partition's owner, weights each inversely to its gossiped composite
     /// load (a shedding, or already-`tried`, owner gets weight 0 and is never
@@ -17893,7 +18147,7 @@ impl ServerImpl {
         if n <= 1 {
             return None;
         }
-        let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.engine.owner_of(p)).collect();
+        let owners: Vec<Option<u32>> = (0..n as u64).map(|p| self.create_target_of(p)).collect();
         let local_weight = crate::placement::placement_weight(self.create_load_index());
         let weights: Vec<u128> = owners
             .iter()
@@ -18000,7 +18254,7 @@ impl ServerImpl {
                     target = if self.placement_mode.balances() {
                         self.next_create_placement_weighted(&tried)
                     } else {
-                        self.engine.next_create_placement_avoiding(&tried)
+                        self.next_create_placement_leader_aware_avoiding(&tried)
                     };
                 }
             }
@@ -18048,6 +18302,7 @@ impl ServerImpl {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             };
+            self.engine.advance_fallback_cursor();
 
             let link = match self.peer_link(node).await {
                 Ok(link) => link,
@@ -30593,15 +30848,16 @@ impl ServerImpl {
     /// falcon stream path the same spread, but leader-aware.
     fn stream_leader_placement(&self) -> Option<u32> {
         let p = self.engine.next_create_partition()?;
-        let node_id = self.engine.topology().node_id as u64;
-        match self
+        let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
-        {
-            Some(leader) if leader != node_id => Some(leader as u32),
-            _ => None,
-        }
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
+        // deliberately passes no static-owner fallback: its forward needs a node
+        // that leads, so an unknown leader (mid-election) creates locally among the
+        // partitions this node leads rather than forwarding to an owner that may
+        // not lead anything yet.
+        crate::placement::create_target(None, leader, self.engine.topology().node_id as u64)
     }
 
     async fn create_via_raft(
@@ -30753,6 +31009,7 @@ impl ServerImpl {
         }
         match self.leader_node_for_create() {
             Some(node) => {
+                self.engine.advance_fallback_cursor();
                 self.forward_create(
                     node,
                     by_id,
@@ -31078,7 +31335,20 @@ impl ServerImpl {
     /// known remote leader yet (the caller sheds a retryable 503).
     fn leader_node_for_create(&self) -> Option<u32> {
         let node_id = self.engine.topology().node_id as u64;
-        (0..self.engine.topology().num_partitions)
+        let n = self.engine.topology().num_partitions;
+        // Start the scan at the round-robin cursor rather than partition 0, so a
+        // node that leads nothing spreads its forwarded creates over every
+        // remote-led partition instead of always handing them to the leader of
+        // the lowest one (#2690).
+        // Peek, never advance: this is also called from readiness probes. The
+        // scan starts at the dedicated fallback cursor, which only actual
+        // fallback dispatches advance (`advance_fallback_cursor`), so it rotates
+        // in every placement mode: Balanced placement advances its weighted
+        // cursor, not the round-robin one, so peeking that would pin the scan to
+        // partition 0.
+        let start = self.engine.peek_fallback_partition().unwrap_or(0);
+        (0..n)
+            .map(|i| (start + i) % n.max(1))
             .find_map(|p| {
                 self.raft
                     .get(p)
@@ -35980,6 +36250,11 @@ async fn metrics_body(server: &ServerImpl) -> String {
         );
     }
 
+    // `/cluster` TLS link security (#2454): negotiated signature scheme and
+    // key-exchange group per link, leaf signature-cap rotations, and
+    // connections refused before the handshake.
+    body.push_str(&nano_server_net::cluster_link::prometheus_text());
+
     // Scrape-computed active-instance COUNT. Deliberately not an always-on gauge
     // (kept out of the hot path); computed here so a scrape reports the true
     // count rather than the created−completed backlog proxy.
@@ -37043,6 +37318,29 @@ fn body_preview(bytes: &[u8]) -> String {
         .replace('\r', "");
     let ellipsis = if bytes.len() > shown { "…" } else { "" };
     format!(" [{} bytes] {text}{ellipsis}", bytes.len())
+}
+
+/// Fails closed on the internal cluster listener for everything but `/cluster`
+/// and cluster-secret-authenticated GET peer probes (#2674); see
+/// [`nano_server_net::secret::internal_listener_admits`].
+async fn internal_listener_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let secret_accepted = req
+        .headers()
+        .get(nano_server_net::secret::CLUSTER_SECRET_HEADER)
+        .zip(nano_falcon_protocol::cluster_secrets())
+        .is_some_and(|(v, s)| s.accept(v.as_bytes()));
+    if nano_server_net::secret::internal_listener_admits(
+        req.method() == axum::http::Method::GET,
+        req.uri().path(),
+        secret_accepted,
+    ) {
+        next.run(req).await
+    } else {
+        axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+    }
 }
 
 /// axum middleware, mounted only when `DEBUG_REST` is enabled, that logs each
@@ -39407,7 +39705,14 @@ async fn main() {
     // a dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`, for true network
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = nano_falcon_protocol::cluster_secrets();
-    let internal_addr = falcon::internal_addr_from_env();
+    let internal_addr = match falcon::internal_addr_from_env() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
     // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
     // auto (secret-derived CA, the default with peers), files, off or plaintext.
     let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
@@ -39419,60 +39724,36 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let planned_transport = match (&cluster_transport, cluster_tls.is_some()) {
-        (nano_server_net::cluster_tls::ClusterTls::Auto(_), true) => falcon::ClusterTransport::Auto,
-        (_, true) => falcon::ClusterTransport::Files,
-        (_, false) => falcon::ClusterTransport::Plaintext,
-    };
-    let cluster_mount = match falcon::plan_cluster_channel(
-        server.engine.topology().is_single_node(),
-        cluster_secret.is_some(),
-        internal_addr.is_some(),
-        planned_transport,
-    ) {
+    let topology = server.engine.topology();
+    // Kept owned for the loopback-bind warning after the listener binds.
+    let cluster_peers: Vec<String> = topology.peers.clone();
+    let self_node_index = topology.node_id as usize;
+    let advertised_port = topology
+        .peer_addr(topology.node_id)
+        .and_then(nano_server_net::cluster_addr::advertised_port);
+    let cluster_mount = match falcon::plan_cluster_channel(falcon::ChannelInputs {
+        single_node: topology.is_single_node(),
+        has_secret: cluster_secret.is_some(),
+        advertised_port,
+        configured_internal_port: internal_addr.map(|a| a.port()),
+    }) {
         Ok(mount) => mount,
         Err(e) => {
+            let e = falcon::cluster_channel_error_message(e);
             tracing::error!("{e}");
             eprintln!("nanobpm: refusing to start: {e}");
             std::process::exit(2);
         }
     };
-    if cluster_mount == falcon::ClusterMount::Public {
-        tracing::warn!(
-            "intra-cluster /cluster channel is served on the PUBLIC listener (secret-gated). \
-             To isolate it, NANOBPMN_INTERNAL_ADDR alone is NOT enough: peers still dial \
-             each node's NANOBPMN_NODES address + /cluster, so you must also route that \
-             path to the internal listener (e.g. a proxy); direct internal-address \
-             dialing is deferred (ADR 0039)"
-        );
-    }
-    // The cluster router lives in at most one place: a dedicated internal
-    // listener, the public app, or nowhere (single node).
-    let cluster_router =
-        || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
-    // `PublicTls` (#2575): the cluster router is served only on TLS-sniffed
-    // connections of the public port, set up where that listener is bound.
-    let mut sniffed_cluster_router = None;
-    let (public_cluster_router, internal_cluster_router) = match cluster_mount {
-        falcon::ClusterMount::None => (None, None),
-        falcon::ClusterMount::Internal => (None, Some(cluster_router())),
-        falcon::ClusterMount::Public => (Some(cluster_router()), None),
-        falcon::ClusterMount::PublicTls => {
-            sniffed_cluster_router = Some(cluster_router());
-            (None, None)
-        }
+    // The cluster router lives on the dedicated internal listener, or nowhere
+    // (single node). Never on the public listener (#2674, ADR 0070).
+    let internal_cluster = match cluster_mount {
+        falcon::ClusterMount::None => None,
+        falcon::ClusterMount::Internal { port } => Some((
+            port,
+            falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone()),
+        )),
     };
-    // Native public TLS and auto-mode cluster mTLS on the same public port
-    // would both take over TLS with different certs/auth: refuse (#2627).
-    if nano_server_net::public_tls::listener_plan(
-        security_config.public_tls.is_some(),
-        sniffed_cluster_router.is_some(),
-    ) == nano_server_net::public_tls::ListenerPlan::Conflict
-    {
-        eprintln!("{}", nano_server_net::public_tls::CONFLICT_MESSAGE);
-        std::process::exit(2);
-    }
-
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
     // retrying until each peer (which may still be booting) acknowledges.
@@ -39861,13 +40142,6 @@ async fn main() {
             console = nano_server_console::local_operator::apply_console_access_policy(console);
             app = app.merge(console);
         }
-    }
-
-    // ADR 0039: when no dedicated internal listener is configured, the
-    // intra-cluster channel rides the public port, isolated by path + shared
-    // secret. Merge it here so `/cluster` is reachable alongside `/falcon`.
-    if let Some(cluster_router) = public_cluster_router {
-        app = app.merge(cluster_router);
     }
 
     // MCP gateway (issue #1499 slice 2). On by default (operator decision,
@@ -40688,21 +40962,49 @@ async fn main() {
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    // ADR 0039: when configured, serve the intra-cluster `/cluster` channel on a
-    // dedicated internal listener (bindable to a private interface and
-    // firewalled off from the public port). It is deliberately absent from the
-    // public `app`.
-    if let (Some(internal_addr), Some(internal_cluster_router)) =
-        (internal_addr, internal_cluster_router)
-    {
-        let internal_listener = tokio::net::TcpListener::bind(internal_addr)
-            .await
-            .unwrap_or_else(|e| {
-                panic!("failed to bind internal cluster addr {internal_addr}: {e}")
-            });
+    // ADR 0039 / ADR 0070 (#2674): a multi-node gateway serves the
+    // intra-cluster `/cluster` channel ONLY on its dedicated internal listener,
+    // bound on the port derived from this node's `NANOBPMN_NODES` entry (where
+    // peers dial), on the public listener's IP unless `NANOBPMN_INTERNAL_ADDR`
+    // overrides it. It is never mounted on the public `app`, and a listener that
+    // cannot be bound fails the boot closed.
+    // One shutdown notification drains every listener (#2575): the internal
+    // cluster listener and the loopback companion serve the app too, so their
+    // in-flight requests must drain gracefully and be awaited before `main`
+    // returns, like the primary's.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+    if let Some((internal_port, internal_cluster_router)) = internal_cluster {
+        let internal_addr =
+            internal_addr.unwrap_or_else(|| SocketAddr::new(listen_ip, internal_port));
+        let internal_listener = match tokio::net::TcpListener::bind(internal_addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                let e = format!(
+                    "cannot bind the internal cluster listener {internal_addr} ({e}); peers \
+                     dial /cluster there, and it is never served on the public port (ADR 0070)"
+                );
+                tracing::error!("{e}");
+                eprintln!("nanobpm: refusing to start: {e}");
+                std::process::exit(2);
+            }
+        };
         #[cfg(feature = "console")]
         if let Ok(a) = internal_listener.local_addr() {
             nano_server_console::local_operator::register_self_port(a.port());
+        }
+        // A cross-host cluster bound to loopback (the default, #2299) never
+        // forms: peers on other hosts cannot reach this node's internal
+        // listener. Say so at startup instead of failing silently.
+        let unreachable = nano_server_net::cluster_addr::remote_peers_unreachable_from_loopback(
+            internal_addr.ip(),
+            &cluster_peers,
+            self_node_index,
+        );
+        if !unreachable.is_empty() {
+            let msg = loopback_peers_warning(internal_addr, &unreachable);
+            tracing::warn!("{msg}");
+            eprintln!("nanobpm: warning: {msg}");
         }
         let bound = internal_listener
             .local_addr()
@@ -40721,26 +41023,46 @@ async fn main() {
             let tls_listener =
                 nano_server_net::cluster_tls::TlsListener::new(internal_listener, tls)
                     .expect("internal cluster TLS listener");
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(tls_listener, internal_cluster_router)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            // Under cluster TLS, peers' console health and metrics probes dial
+            // this listener too (never the public port), so the secret they
+            // present travels inside the cluster's TLS. This listener need not
+            // enforce the public listener's client-certificate policy (files
+            // mode may run without a client CA), so it serves only `/cluster`
+            // and secret-authenticated GET probes, never the general app.
+            let peer_app = internal_cluster_router
+                .merge(app.clone())
+                .layer(axum::middleware::from_fn(internal_listener_guard))
+                .into_make_service_with_connect_info::<PeerAddr>();
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(tls_listener, peer_app)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         } else {
             tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         }
     }
 
@@ -40805,65 +41127,25 @@ async fn main() {
                 Ok(Ok(_))
             ),
         };
-    // One shutdown notification drains every listener (#2575): the companion
-    // serves the same app as the primary, so its in-flight requests must drain
-    // gracefully and be awaited before `main` returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut companion_task = None;
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
                 let companion_app = app.clone();
-                // Auto mode without an internal listener (#2575): peers
-                // advertised on 127.0.0.1 dial this companion over TLS, so it
-                // gets the same TLS/plaintext split and peer router as the
-                // primary listener.
-                let sniffed = sniffed_cluster_router.clone().zip(cluster_tls.clone());
                 let companion_rx = shutdown_rx.clone();
-                companion_task = Some(tokio::spawn(async move {
-                    let served = match sniffed {
-                        Some((cluster_router, tls)) => {
-                            match nano_server_net::cluster_tls::split_public_listener(
-                                companion, tls,
-                            ) {
-                                Ok((plain, tls_listener)) => {
-                                    let tls_side = tokio::spawn(serve_cluster_tls_side(
-                                        tls_listener,
-                                        cluster_router,
-                                        companion_app.clone(),
-                                        loopback,
-                                        shutdown_wait(companion_rx.clone()),
-                                    ));
-                                    let served = axum::serve(
-                                        plain,
-                                        companion_app
-                                            .into_make_service_with_connect_info::<PeerAddr>(),
-                                    )
-                                    .with_graceful_shutdown(shutdown_wait(companion_rx))
-                                    .await;
-                                    if let Err(e) = tls_side.await {
-                                        tracing::error!(
-                                            "loopback companion TLS task on {loopback} failed: {e}"
-                                        );
-                                    }
-                                    served
-                                }
-                                Err(e) => Err(e),
-                            }
+                drain_tasks.push((
+                    "loopback companion listener",
+                    tokio::spawn(async move {
+                        let served = axum::serve(
+                            NoDelayListener(companion),
+                            companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .await;
+                        if let Err(e) = served {
+                            tracing::error!("loopback companion listener {loopback} failed: {e}");
                         }
-                        None => {
-                            axum::serve(
-                                NoDelayListener(companion),
-                                companion_app.into_make_service_with_connect_info::<PeerAddr>(),
-                            )
-                            .with_graceful_shutdown(shutdown_wait(companion_rx))
-                            .await
-                        }
-                    };
-                    if let Err(e) = served {
-                        tracing::error!("loopback companion listener {loopback} failed: {e}");
-                    }
-                }));
+                    }),
+                ));
                 tracing::info!("internal clients reach the gateway on {loopback}");
             }
             Err(e) => tracing::warn!(
@@ -40873,55 +41155,11 @@ async fn main() {
         }
     }
 
-    if let (Some(cluster_router), Some(tls)) = (sniffed_cluster_router, cluster_tls) {
-        // Auto-mode cluster mTLS without an internal listener (#2575): peers
-        // dial this same port over TLS; plaintext connections reach the app.
-        // The TLS side also serves the public app, so peers' console health
-        // and metrics probes travel over the same mutual TLS (never the secret
-        // in the clear); its auth gate applies as on the plain side.
-        #[allow(
-            clippy::expect_used,
-            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
-        )]
-        let (plain, tls_listener) =
-            nano_server_net::cluster_tls::split_public_listener(listener, tls)
-                .expect("public listener TLS split");
-        tracing::info!(
-            "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
-        );
-        // One shutdown notification drives both halves (#2575): the TLS side
-        // also serves public routes (e.g. activate-jobs long polls), so it must
-        // drain gracefully and be awaited before `main` returns, or runtime
-        // shutdown would abort its in-flight requests.
-        let tls_side = tokio::spawn(serve_cluster_tls_side(
-            tls_listener,
-            cluster_router,
-            app.clone(),
-            addr,
-            shutdown_wait(shutdown_rx),
-        ));
-        #[allow(
-            clippy::expect_used,
-            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
-        )]
-        axum::serve(plain, app.into_make_service_with_connect_info::<PeerAddr>())
-            .with_graceful_shutdown(async move {
-                shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            })
-            .await
-            .expect("server error");
-        if let Err(e) = tls_side.await {
-            tracing::error!("cluster TLS listener task on {addr} failed: {e}");
-        }
-        await_companion(companion_task).await;
-        return;
-    }
     if let Some(tls) = public_tls {
         // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
         // on this one port. Loopback clients that dial plaintext (in-process
-        // workers, trigger drivers, console proxies) are still served. The
-        // sniffed cluster-mTLS case was refused at startup.
+        // workers, trigger drivers, console proxies) are still served.
+        // `/cluster` is never on this port (#2674).
         #[allow(
             clippy::expect_used,
             reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
@@ -40946,7 +41184,7 @@ async fn main() {
         })
         .await
         .expect("server error");
-        await_companion(companion_task).await;
+        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
@@ -40963,37 +41201,18 @@ async fn main() {
     })
     .await
     .expect("server error");
-    await_companion(companion_task).await;
+    await_drain(drain_tasks).await;
 }
 
-/// Awaits the loopback companion's drain (#2575) so `main` never returns, and
-/// the runtime never aborts, while it still has in-flight requests.
-async fn await_companion(task: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(task) = task
-        && let Err(e) = task.await
-    {
-        tracing::error!("loopback companion listener task failed: {e}");
-    }
-}
-
-/// Serves the TLS side of a sniffed public listener (#2575): the `/cluster`
-/// router plus the public app, so peers' console probes travel over the same
-/// mutual TLS. Shared by the primary listener and the loopback companion.
-async fn serve_cluster_tls_side(
-    tls_listener: nano_server_net::cluster_tls::TlsListener,
-    cluster_router: axum::Router,
-    app: axum::Router,
-    addr: SocketAddr,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    let peer_app = cluster_router
-        .merge(app)
-        .into_make_service_with_connect_info::<PeerAddr>();
-    if let Err(e) = axum::serve(tls_listener, peer_app)
-        .with_graceful_shutdown(shutdown)
-        .await
-    {
-        tracing::error!("cluster TLS listener on {addr} failed: {e}");
+/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
+/// internal cluster listener and the loopback companion — so `main` never
+/// returns, and the runtime never aborts, while one still has in-flight
+/// requests.
+async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
+    for (name, task) in tasks {
+        if let Err(e) = task.await {
+            tracing::error!("{name} task failed: {e}");
+        }
     }
 }
 
@@ -44624,7 +44843,7 @@ mod clustered_startup_tests {
         });
         let topology = cluster::Topology {
             node_id: 0,
-            peers: vec!["http://unused".into(), format!("http://127.0.0.1:{port}")],
+            peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -44937,7 +45156,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        let node1_url = format!("http://127.0.0.1:{port}");
+        let node1_url = crate::test_peer_url::peer_url(port);
 
         // Build the deployment-partition owner (node 0) pointing at the served
         // peer. It seeds `demo` on partition 0 and broadcasts it to node 1.
@@ -45014,7 +45233,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        let node1_url = format!("http://127.0.0.1:{port}");
+        let node1_url = crate::test_peer_url::peer_url(port);
         let topology = cluster::Topology {
             node_id: 0,
             peers: vec!["http://unused".into(), node1_url],
@@ -45101,7 +45320,7 @@ mod clustered_startup_tests {
         });
         let topology = cluster::Topology {
             node_id: 0,
-            peers: vec!["http://unused".into(), format!("http://127.0.0.1:{port}")],
+            peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -45499,7 +45718,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        format!("http://127.0.0.1:{port}")
+        crate::test_peer_url::peer_url(port)
     }
 
     /// Serves a router on an ephemeral port; returns `(base_url, port)`.
@@ -45511,7 +45730,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        (format!("http://127.0.0.1:{port}"), port)
+        (crate::test_peer_url::peer_url(port), port)
     }
 
     /// Reads text frames from a peer socket until a `commandResult` arrives,
@@ -46160,7 +46379,7 @@ mod clustered_startup_tests {
         let leader_url = serve_node(&leader).await;
         // The static owner (node 0) is dead: nothing listens on its address.
         let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let dead_url = format!("http://{}", dead.local_addr().expect("addr"));
+        let dead_url = crate::test_peer_url::peer_url(dead.local_addr().expect("addr").port());
         drop(dead);
         let topology = cluster::Topology {
             node_id: 2,
@@ -46737,8 +46956,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -54114,8 +54333,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -54451,7 +54670,7 @@ mod clustered_startup_tests {
         let topology = cluster::Topology {
             node_id: 1,
             peers: vec![
-                format!("http://{addr}"),
+                crate::test_peer_url::peer_url(addr.port()),
                 "http://unused".into(),
                 "http://127.0.0.1:1".into(),
             ],
@@ -54513,7 +54732,10 @@ mod clustered_startup_tests {
         let addr = spawn_scripted_owner(Some(504)).await;
         let topology = cluster::Topology {
             node_id: 1,
-            peers: vec![format!("http://{addr}"), "http://unused".into()],
+            peers: vec![
+                crate::test_peer_url::peer_url(addr.port()),
+                "http://unused".into(),
+            ],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -54595,7 +54817,7 @@ mod clustered_startup_tests {
         let topology = cluster::Topology {
             node_id: 1,
             peers: vec![
-                format!("http://{addr}"),
+                crate::test_peer_url::peer_url(addr.port()),
                 "http://unused".into(),
                 "http://127.0.0.1:1".into(),
             ],
@@ -54645,7 +54867,10 @@ mod clustered_startup_tests {
 
         let topology = cluster::Topology {
             node_id: 1,
-            peers: vec![format!("http://{addr}"), "http://unused".into()],
+            peers: vec![
+                crate::test_peer_url::peer_url(addr.port()),
+                "http://unused".into(),
+            ],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -55430,6 +55655,47 @@ mod clustered_startup_tests {
     }
 
     #[test]
+    fn leader_node_for_create_does_not_consume_a_placement_slot() {
+        // #2690: `leader_node_for_create` is called from fallback and readiness
+        // paths; it must read the round-robin cursor, never advance it, or every
+        // probe skews or skips a create placement slot.
+        let node0 = clustered_node(0);
+        let before = node0.engine.peek_create_partition();
+        for _ in 0..5 {
+            let _ = node0.leader_node_for_create();
+        }
+        assert_eq!(node0.engine.peek_create_partition(), before);
+        assert_eq!(node0.engine.next_create_partition(), before);
+        let fb = node0.engine.peek_fallback_partition();
+        for _ in 0..5 {
+            let _ = node0.leader_node_for_create();
+        }
+        assert_eq!(node0.engine.peek_fallback_partition(), fb);
+    }
+
+    #[test]
+    fn fallback_cursor_rotates_independently_of_placement_cursor() {
+        // #2690 (balanced mode): placement must not be the only thing moving the
+        // fallback scan start, and dispatches must rotate it over every partition.
+        let node0 = clustered_node(0);
+        let n = node0.engine.partition_count() as u64;
+        assert!(n > 1);
+        let start = node0.engine.peek_fallback_partition().unwrap();
+        let _ = node0.engine.next_create_partition();
+        assert_eq!(node0.engine.peek_fallback_partition(), Some(start));
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..n {
+            seen.insert(node0.engine.peek_fallback_partition().unwrap());
+            node0.engine.advance_fallback_cursor();
+        }
+        assert_eq!(
+            seen.len() as u64,
+            n,
+            "fallback scan start visits every partition"
+        );
+    }
+
+    #[test]
     fn single_node_next_create_partition_is_local() {
         // A single-node cluster owns every partition, so the leader-aware stream
         // placement is always local (None) — no forwarding, byte-identical fast
@@ -55712,8 +55978,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -55942,8 +56208,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -56831,8 +57097,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -56927,8 +57193,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -57129,8 +57395,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -57540,7 +57806,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
         let build_node = |node_id: u32| {
             let topology = cluster::Topology {
@@ -57772,7 +58038,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
 
         let build_node = |node_id: u32| {
@@ -58084,7 +58350,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
 
         let build_node = |node_id: u32| {
@@ -58519,7 +58785,9 @@ mod clustered_startup_tests {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
         let url = format!(
             "{}/cluster",
-            n0.engine.topology().peers[0].replacen("http://", "ws://", 1)
+            nano_server_net::cluster_addr::internal_base_url(&n0.engine.topology().peers[0])
+                .expect("derivable internal port")
+                .replacen("http://", "ws://", 1)
         );
         let err =
             match tokio_tungstenite::connect_async(url.into_client_request().expect("req")).await {
@@ -60039,6 +60307,55 @@ mod clustered_startup_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("node must observe a peer partition leader before it leads nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_placement_routes_to_the_current_leader_after_failover() {
+        // #2690 red/green at the server level: node 1 loses leadership of the one
+        // partition it owns (its group shuts down, a survivor takes over). Create
+        // placement from node 2 must then route partition 1's slot to the NEW
+        // leader; routing to the static owner (node 1, which leads nothing) can
+        // never commit on partition 1.
+        let (node0, node1, node2) = boot_rf3_intake_cluster().await;
+        let part1 = node1
+            .raft_registry()
+            .get(1)
+            .expect("node1 hosts partition 1");
+        part1.raft.shutdown().await.ok();
+        let new_leader = wait_new_leader(&node0, &node2, 1).await;
+        let new_id = new_leader.engine.topology().node_id;
+        assert_ne!(new_id, 1);
+        let expected = if new_id == 2 { None } else { Some(new_id) };
+        let mut observed = false;
+        for _ in 0..LEADER_SHIP_POLL_ITERS {
+            if node2.create_target_of(1) == expected {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed,
+            "partition 1 creates must target its new leader node {new_id}"
+        );
+        // A full round-robin sweep through every placement entry point never
+        // targets the deposed owner.
+        let n = node2.engine.partition_count();
+        for _ in 0..n {
+            assert_ne!(node2.next_create_placement_leader_aware(), Some(1));
+            assert_ne!(
+                node2.next_create_placement_leader_aware_avoiding(&[]),
+                Some(1)
+            );
+            assert_ne!(node2.next_create_placement_weighted(&[]), Some(1));
+        }
+        for node in [&node0, &node1, &node2] {
+            for p in 0..3u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -71713,7 +72030,7 @@ mod subscription_placement_tests {
             .expect("bind node 1");
         let urls: Vec<String> = [&l0, &l1]
             .iter()
-            .map(|l| format!("http://127.0.0.1:{}", l.local_addr().expect("addr").port()))
+            .map(|l| crate::test_peer_url::peer_url(l.local_addr().expect("addr").port()))
             .collect();
         let node = |node_id: u32| {
             let topology = cluster::Topology {
@@ -81172,8 +81489,8 @@ mod install_commit_outcome_tests {
 mod shared_shutdown_tests {
     use super::shutdown_wait;
 
-    /// #2575: the TLS half of a sniffed public listener must drain on the same
-    /// shutdown notification as the plaintext half, so `main` can await both.
+    /// One shutdown notification must release every listener waiting on it
+    /// (the gateway and its loopback companion), so `main` can await both.
     #[tokio::test]
     async fn one_shutdown_notification_releases_every_waiter() {
         let (tx, rx) = tokio::sync::watch::channel(false);

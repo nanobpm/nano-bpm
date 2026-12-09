@@ -107,21 +107,36 @@ On every node:
 1. Set the same `NANOBPMN_CLUSTER_SECRET`.
 2. Peer links now use **mutual TLS by default** (`auto` mode,
    https://github.com/nanobpm/nano-bpm/issues/2575): every node derives the same
-   ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, with no files and no
+   ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, as the previous release
+   does, so a rolling upgrade of the signature algorithm needs no configuration.
+   Post-quantum ML-DSA-65 is opt-in
+   (https://github.com/nanobpm/nano-bpm/issues/2454): once every node runs this
+   release, set `NANOBPMN_CLUSTER_TLS_SIG=mldsa65` with
+   `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` node by node, then remove the flag, as
+   described in [docs/security/cluster.md](security/cluster.md#rolling-to-ml-dsa).
+   **A later release will switch the default to `mldsa65`** once a release that
+   understands it has shipped; opt in before then, or follow that release's
+   upgrade notes. Auto mode needs no files and no
    change to your `http://` `NANOBPMN_NODES` URLs. **This is an upgrade
    boundary:** a node on the new release refuses plaintext from an older node.
-   Upgrade all nodes at once, or set `NANOBPMN_CLUSTER_TLS=off` on every node
-   for the rolling upgrade (older releases ignore it) and remove it in a second
-   roll. To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
+   To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
    `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA` (`files` mode; make
-   them with `nanobpm-gateway-rest-server cluster-tls init/issue`, P-384 only;
-   a P-256 CA refuses to start). Files mode serves `/cluster` only on the
-   `NANOBPMN_INTERNAL_ADDR` listener and needs `https://` peer URLs; see
-   [docs/security/cluster.md](security/cluster.md) for the routing this needs.
-3. Nodes on separate hosts listen on a non-loopback address, so they also need
+   them with `nanobpm-gateway-rest-server cluster-tls init/issue`, ECDSA P-384 by default or `--alg mldsa65`;
+   a P-256 CA refuses to start). Files mode needs `https://` peer URLs; see
+   [docs/security/cluster.md](security/cluster.md).
+3. **Stop every node before upgrading; there is no rolling upgrade to this
+   release.** Older nodes dial `/cluster` on the client port and newer nodes
+   dial the internal port below, so mixed versions cannot talk, even with
+   `NANOBPMN_CLUSTER_TLS=off`. Stop all nodes, upgrade them, then start them all.
+4. **Open the internal cluster port between the nodes** (https://github.com/nanobpm/nano-bpm/issues/2674):
+   `/cluster` is now served only on a dedicated internal listener at each node's
+   `NANOBPMN_NODES` port + 1000 (8080 → 9080), never on the client port. Peers
+   dial it there, so it must be reachable node-to-node (keep it closed to
+   clients). `NANOBPMN_INTERNAL_ADDR`, if set, must use that port.
+5. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.
-4. Stop all nodes, upgrade all of them, start them.
+6. Stop all nodes, upgrade all of them, start them.
 
 **Rolling out mutual TLS (`[cluster.mtls]`).** A node with mTLS on accepts
 only peers that present a certificate from the cluster CA, so enable it on

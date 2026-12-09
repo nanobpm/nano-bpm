@@ -1426,7 +1426,9 @@ impl Engine {
             // #901 (Zeebe `BpmnCompensationSubscriptionBehaviour.
             // triggerCompensation`): a throw with no `activityRef` compensates
             // the WHOLE scope it runs in. The direct subscriptions of the throw
-            // scope are triggered newest-first; a *scope subscription* among
+            // scope are triggered in subscription-creation order (oldest first:
+            // Zeebe iterates its subscription column family by record key,
+            // #2711); a *scope subscription* among
             // them (a completed sub-process that holds nested compensable
             // activities) runs no handler of its own — it fans the trigger out
             // top-to-bottom into the subscriptions recorded inside ITS scope
@@ -1487,7 +1489,10 @@ impl Engine {
                         element_id,
                     });
                 } else {
-                    // Compensate newest-first (reverse completion order). Each
+                    // Compensate in subscription-creation order (oldest first,
+                    // depth-first into scope subscriptions — Zeebe parity,
+                    // #2711); every handler activates in this one batch and
+                    // they run concurrently. Each
                     // handler's element-instance key was minted NOW and is
                     // journaled with the trigger (#897): the wait binds the
                     // throw to the exact handler instances it activated, so a

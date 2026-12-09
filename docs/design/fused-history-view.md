@@ -1,0 +1,91 @@
+# Fused history view (https://github.com/nanobpm/nano-bpm/issues/1783)
+
+One view over the hot read model and the history archive that
+archive-then-prune (https://github.com/nanobpm/nano-bpm/pull/2272) moves
+evicted instances into.
+
+## Decision: bounded engine reads over NDJSON.gz (replaces ATTACH + UNION ALL)
+
+The original idea was to `ATTACH` sealed cold databases next to the hot read
+model and `UNION ALL` the two. **That design is replaced.** The archive stays
+what archive-then-prune shipped:
+
+- segments `history-p<partition>-<YYYYMMDD>-<seq>.ndjson.gz`, one JSON line per
+  instance holding every read-model table row for it (`format` versioned);
+- a per-partition manifest `manifest-p<partition>.ndjson` with one line per
+  segment: `file`, `instances`, `minKey`, `maxKey`, `bytes`, `archivedAtMs`.
+
+Nothing in that format can be attached or unioned, so the **engine reads cold
+data itself through a bounded read path**
+(`server/crates/nano-server-storage/src/history_cold.rs`). There is no sidecar:
+we ship one binary, and a sidecar would add a deployment and an auth surface
+for no gain at this size.
+
+### Bounded reads
+
+Every cold read runs under a `ColdBudget` (segments, decompressed bytes,
+records and wall time per request; defaults 64 segments, 256 MiB, 10 000
+records, 5 s) on a blocking thread with an outer timeout, so a history query
+cannot stall a request handler or the engine. A read the budget stops is
+reported as truncated, together with the budget that stopped it.
+
+### Schema drift
+
+An archived record is decoded through the read model's own row mappers
+(`ArchivedInstance::{process_instance_row, variable_rows, incident_rows}` in
+`read-model/src/store.rs`), the code the live read model uses, so a hot row and
+its archived copy decode identically (pinned by
+`archived_rows_decode_identically_to_the_live_rows`). Records of an unknown
+`format` are counted as corrupt, never guessed at.
+
+## Surfaces (console API)
+
+> **Experimental: deletion coverage incomplete.** Cold reads (both surfaces
+> below) are off unless `NANOBPMN_HISTORY_COLD_READS=1` is set. With the flag
+> off, reads are hot-only (get-by-key misses answer 404, `include=archive`
+> returns hot rows with an `available: false` notice), so deleted history can
+> never come back from the archive. Turning it on by default is gated on
+> https://github.com/nanobpm/nano-bpm/issues/2715,
+> https://github.com/nanobpm/nano-bpm/issues/2716,
+> https://github.com/nanobpm/nano-bpm/issues/2717 and
+> https://github.com/nanobpm/nano-bpm/issues/2734.
+
+- **Get by key**, `GET /console/api/instances/{key}`: when the hot read model
+  misses, the manifests' key ranges pick the candidate segments, which are read
+  newest first. A hit is returned with `instance.archived: {segment,
+  archivedAt}`, with variables and incidents from the archive and no live jobs or
+  tokens (an archived instance is terminal).
+- **List**, `GET /console/api/instances?include=archive`: hot and archived rows
+  merged newest first (by key) and de-duplicated with the hot row winning (the
+  two overlap until pruning commits), under the same state and incident
+  filters. The page carries an `archive` **completeness notice**: `complete`,
+  `available`/`reason`, `truncated`/`truncatedBy`, per-partition
+  `segmentsTotal`/`segmentsScanned` with the archive-time range `from`–`to`
+  scanned, unreadable segments, and corrupt records. A truncated or degraded
+  read is never presented as complete. Without `include=archive` the archive is
+  never touched.
+
+## Deleted history stays deleted
+
+The NDJSON archive is append-only, so explicitly deleted history (#1948) is
+still in its segments. Every deletion also writes an instance-deletion
+tombstone (the root and each resolved call-activity descendant) to the read
+model's `deleted_process_instances` table, in the same transaction that
+removes the live rows. Both cold paths consult it: get-by-key answers 404 for
+a tombstoned key, and `include=archive` skips tombstoned rows (items and
+total). Tombstones survive restarts and every schema rebuild. A sweeper (at
+boot, then hourly) drops a tombstone only once no retained segment's manifest
+key range can hold its key, and never within an hour of the deletion (an
+archive append in flight); when the archive cannot be fully read it drops
+nothing. The archive format is unchanged.
+
+## Follow-ups
+
+- Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
+- ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
+- Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677
+- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
+- Backfill deletion tombstones on the v31->v32 upgrade: https://github.com/nanobpm/nano-bpm/issues/2715
+- Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
+- Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717
+- Hot/cold merge-order tests and a cold-read concurrency limit: https://github.com/nanobpm/nano-bpm/issues/2734
