@@ -239,6 +239,13 @@ pub struct MigratedCompensationSubscription {
     /// migrations and throws keep the boundary identity.
     #[cfg_attr(feature = "serde", serde(default))]
     pub target_boundary_id: ElementId,
+    /// Whether the migrated subscription is a multi-instance BODY's, resolved
+    /// against the SOURCE definition at migration time for a legacy
+    /// subscription that did not record it (#2720 review), so a targeted
+    /// throw never re-derives the shape from the target model. Additive;
+    /// `None` keeps the subscription's own flag.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub multi_instance_body: Option<bool>,
 }
 
 /// The message that triggered a **message start event** (#1300), carried on a

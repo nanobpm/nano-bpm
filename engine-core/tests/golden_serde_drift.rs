@@ -1628,6 +1628,7 @@ fn build_event_witnesses() -> Vec<Event> {
                 target_element_id: "c".to_string(),
                 target_handler: "undoC".to_string(),
                 target_boundary_id: "bC".to_string(),
+                multi_instance_body: Some(false),
             }],
             compensation_migrated: true,
         },

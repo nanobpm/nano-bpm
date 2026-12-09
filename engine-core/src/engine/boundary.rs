@@ -321,6 +321,20 @@ impl Engine {
             &matches,
             &has_instances,
         );
+        // Inner-instance subscriptions indexed by their scope ONCE per throw,
+        // so expanding k bodies costs O(subscriptions), not O(k * subscriptions)
+        // (#2720 review).
+        let mut by_scope: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        if selections
+            .iter()
+            .any(|s| matches!(s, super::compensation_target::Selection::ExpandInstances))
+        {
+            for (j, inner) in subs.iter().enumerate() {
+                if !inner.scope_subscription {
+                    by_scope.entry(inner.scope).or_default().push(j);
+                }
+            }
+        }
         for (&i, selection) in direct.iter().zip(selections) {
             match selection {
                 super::compensation_target::Selection::Trigger => {}
@@ -333,12 +347,18 @@ impl Engine {
                     parent[i] = usize::MAX;
                     let body = &subs[i];
                     consumed.push(body.element_instance_key);
-                    for (j, inner) in subs.iter().enumerate() {
-                        if inner.scope == body.element_instance_key
-                            && !inner.scope_subscription
-                            && inner.element_id == body.element_id
+                    for &j in by_scope
+                        .get(&body.element_instance_key)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if subs
+                            .get(j)
+                            .is_some_and(|inner| inner.element_id == body.element_id)
                         {
-                            parent[j] = n;
+                            if let Some(p) = parent.get_mut(j) {
+                                *p = n;
+                            }
                         }
                     }
                 }

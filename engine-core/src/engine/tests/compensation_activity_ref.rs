@@ -646,3 +646,64 @@ fn completed_plain_activity_migrated_to_multi_instance_still_compensates_once() 
     );
     assert!(engine.is_completed(inst));
 }
+
+/// #2720 review: a LEGACY subscription (recorded before
+/// `multi_instance_body` existed, decoding `None`) of a completed plain
+/// activity migrated onto a multi-instance activity resolves its shape
+/// against the SOURCE model at migration time, so the targeted throw still
+/// runs its handler exactly once.
+#[test]
+fn legacy_plain_subscription_migrated_to_multi_instance_still_compensates_once() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(migration_shape("src", false)))
+        .unwrap();
+    let target_key = engine
+        .apply_command(Command::DeployProcess(migration_shape("dst", true)))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance("src"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    assert_eq!(complete_all(&mut engine, "book"), 1);
+    // Simulate a pre-flag record.
+    let instance = engine.state.instances.get_mut(&inst).unwrap();
+    let legacy: Vec<_> = instance
+        .compensable
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.multi_instance_body = None;
+            c
+        })
+        .collect();
+    instance.compensable = legacy.into();
+    engine
+        .apply_command(Command::migrate_instance(
+            inst,
+            target_key,
+            ["task", "comp", "cancel", "next", "throw"]
+                .iter()
+                .map(|id| (id.to_string(), id.to_string()))
+                .collect(),
+        ))
+        .unwrap();
+    assert_eq!(complete_all(&mut engine, "next"), 1);
+    assert_eq!(
+        complete_all(&mut engine, "cancel"),
+        1,
+        "the migrated legacy plain subscription's handler runs exactly once"
+    );
+    assert!(engine.is_completed(inst));
+}
