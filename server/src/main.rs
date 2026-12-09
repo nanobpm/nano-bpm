@@ -6788,14 +6788,21 @@ impl ReadExporterCfg {
     }
 
     /// Wraps the concrete shard into the configured projection sink.
-    fn build_sink(&self, pid: u64, shard: Arc<ReadStore>) -> Arc<dyn ProjectionSink> {
+    ///
+    /// `active_seed` is the remote in-flight index seed (#2634, see
+    /// [`remote_sink::active_at_watermark`]); ignored by the local modes.
+    fn build_sink(
+        &self,
+        pid: u64,
+        shard: Arc<ReadStore>,
+        active_seed: std::collections::BTreeSet<Key>,
+    ) -> Arc<dyn ProjectionSink> {
         match self {
             ReadExporterCfg::Sqlite => shard,
-            ReadExporterCfg::Remote { endpoint } => Arc::new(remote_sink::RemoteSink::new(
-                pid,
-                shard,
-                Self::transport(endpoint),
-            )),
+            ReadExporterCfg::Remote { endpoint } => Arc::new(
+                remote_sink::RemoteSink::new(pid, shard, Self::transport(endpoint))
+                    .with_active_seed(active_seed),
+            ),
             ReadExporterCfg::Tee { endpoint } => Arc::new(remote_sink::TeeSink::new(
                 pid,
                 shard,
@@ -6830,6 +6837,13 @@ fn build_server(
         senders.insert(pid, (tx, queued.clone()));
         boot_tails.insert(pid, store.take_boot_redelivery(pid));
         pending.push((pid, shard, rx, queued));
+    }
+    // #2634: each partition's engine live set after replay, used to seed a
+    // remote sink's in-flight index at the ack watermark.
+    let mut live_by_pid: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+        std::collections::HashMap::with_capacity(journals.len());
+    for journal in journals.iter() {
+        journal.collect_live_instance_keys(live_by_pid.entry(journal.partition_id()).or_default());
     }
     for journal in journals.iter_mut() {
         let pid = journal.partition_id();
@@ -6972,6 +6986,24 @@ fn build_server(
             ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
     }
+    // #2634: in remote mode seed each sink's in-flight index with the Active set
+    // at the ack watermark, and base the gauge on those seeds (the local shard
+    // holds no projection) BEFORE any exporter thread starts, so each boot
+    // redelivery's delta lands it exactly on the live count.
+    let mut active_seeds: std::collections::HashMap<u64, std::collections::BTreeSet<Key>> =
+        std::collections::HashMap::new();
+    if matches!(exporter_mode, ReadExporterCfg::Remote { .. }) {
+        let mut total = 0usize;
+        for (pid, tail) in boot_tails.iter() {
+            let seed = remote_sink::active_at_watermark(
+                &live_by_pid.remove(pid).unwrap_or_default(),
+                tail,
+            );
+            total = total.saturating_add(seed.len());
+            active_seeds.insert(*pid, seed);
+        }
+        server.inflight.store(total, Ordering::Relaxed);
+    }
     for (pid, shard, rx, queued) in pending {
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
@@ -6979,14 +7011,16 @@ fn build_server(
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
         }
-        let sink = exporter_mode.build_sink(pid, shard);
+        let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
+        let active_seed = active_seeds.remove(&pid).unwrap_or_default();
+        let sink = exporter_mode.build_sink(pid, shard, active_seed);
         // The boot-staged tail (#2634) is shipped by the exporter thread itself,
         // before its first live batch: log order is preserved, and a saturated
         // or unreachable remote transport stalls only projection (with the usual
         // retry backpressure), never startup.
         spawn_exporter(
             pid,
-            boot_tails.remove(&pid).unwrap_or_default(),
+            boot_tail,
             rx,
             sink,
             queued,

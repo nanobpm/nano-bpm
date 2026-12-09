@@ -219,6 +219,17 @@ impl InflightIndex {
         }
     }
 
+    /// An index whose Active set starts at `seed` (#2634): boot recovery seeds
+    /// it with the instances that were Active as of the acknowledged prefix
+    /// (see [`active_at_watermark`]) so the redelivered tail's terminals are
+    /// recognised as genuine transitions (retired, gauge-exact) even when their
+    /// creation was acknowledged before the crash.
+    pub fn seeded(seed: BTreeSet<Key>) -> Self {
+        Self {
+            active: Mutex::new(seed),
+        }
+    }
+
     /// Number of instances currently tracked as Active.
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -608,6 +619,49 @@ impl BatchTransport for HttpBatchTransport {
     }
 }
 
+/// The instances Active as of the remote ack watermark on boot (#2634) —
+/// the seed for a recovering [`RemoteSink`]'s [`InflightIndex`].
+///
+/// `live` is the engine's authoritative live set for this shard after full
+/// journal replay (so it already reflects every event in `tail`), and `tail`
+/// is the log-ordered unacknowledged journal suffix about to be redelivered.
+/// Undoing the tail's effect on `live` yields the Active set at the watermark:
+///
+/// * a key created in the tail was not yet Active at the watermark (its
+///   creation is redelivered and counted then);
+/// * a key with a terminal in the tail but no creation in it was Active at the
+///   watermark (its creation was acknowledged before the crash), so its
+///   redelivered terminal is a genuine transition that retires it.
+///
+/// Applying `tail` to the result therefore ends exactly at `live`, and reports
+/// every instance the tail drives terminal. The function is pure and depends
+/// only on its inputs, so re-running boot recovery over the same
+/// unacknowledged tail (a second crash before the ack) is idempotent.
+pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key> {
+    let mut created_in_tail: BTreeSet<Key> = BTreeSet::new();
+    let mut seed: BTreeSet<Key> = BTreeSet::new();
+    for event in tail {
+        match event {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                created_in_tail.insert(*instance_key);
+            }
+            Event::ProcessInstanceCompleted { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key }
+                if !created_in_tail.contains(instance_key) =>
+            {
+                seed.insert(*instance_key);
+            }
+            _ => {}
+        }
+    }
+    seed.extend(
+        live.iter()
+            .filter(|k| !created_in_tail.contains(k))
+            .copied(),
+    );
+    seed
+}
+
 /// Remote-only projection sink: derive the engine-facing outcome locally from
 /// the in-flight index, hand the batch to the transport, and advance the local
 /// shard's compaction watermark once the remote target acknowledges it
@@ -640,6 +694,14 @@ impl RemoteSink {
             acks,
             transport,
         }
+    }
+
+    /// Seeds the in-flight index with the instances Active at the ack
+    /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
+    /// the first export.
+    pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
+        self.index = InflightIndex::seeded(seed);
+        self
     }
 
     /// Currently in-flight instance count on this shard (from the index).
@@ -816,6 +878,213 @@ mod tests {
 
     fn terminated(key: Key) -> Event {
         Event::ProcessInstanceTerminated { instance_key: key }
+    }
+
+    /// The engine's authoritative live set after replaying `journal`.
+    fn engine_live(journal: &[Event]) -> BTreeSet<Key> {
+        let mut live = BTreeSet::new();
+        for e in journal {
+            match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => {
+                    live.insert(*instance_key);
+                }
+                Event::ProcessInstanceCompleted { instance_key }
+                | Event::ProcessInstanceTerminated { instance_key } => {
+                    live.remove(instance_key);
+                }
+                _ => {}
+            }
+        }
+        live
+    }
+
+    /// One boot of a remote-mode node over `journal` (#2634): seed the index
+    /// from the engine's live set and the unacknowledged tail above the
+    /// persisted watermark, then redeliver that tail in `window`-sized
+    /// exports, exactly as `build_server` does. Returns the sink, the boot
+    /// gauge (seed + redelivery delta) and the merged outcome.
+    fn boot(
+        store: &Arc<ReadStore>,
+        base: usize,
+        journal: &[Event],
+        transport: Arc<HoldingTransport>,
+        window: usize,
+    ) -> (RemoteSink, usize, ExportOutcome) {
+        let live = engine_live(journal);
+        let tail = &journal[store.exported_position() - base..];
+        let seed = active_at_watermark(&live, tail);
+        let gauge_base = seed.len();
+        let sink = RemoteSink::new(0, store.clone(), transport).with_active_seed(seed);
+        let mut total = ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        };
+        for chunk in tail.chunks(window) {
+            let o = sink.export(&chunk.iter().collect::<Vec<_>>()).unwrap();
+            total.inflight_delta += o.inflight_delta;
+            total.terminal_keys.extend(o.terminal_keys);
+        }
+        let gauge = (gauge_base as i64 + total.inflight_delta) as usize;
+        assert_eq!(
+            gauge,
+            live.len(),
+            "boot gauge lands on the engine live count"
+        );
+        (sink, gauge, total)
+    }
+
+    /// Runs the pre-crash node: exports `journal`, acknowledging only the
+    /// first `acked` batches (one event each), then "crashes".
+    fn pre_crash(store: &Arc<ReadStore>, journal: &[Event], acked: usize) {
+        let transport = Arc::new(HoldingTransport::default());
+        let sink = RemoteSink::new(0, store.clone(), transport.clone());
+        for e in journal {
+            sink.export(&[e]).unwrap();
+        }
+        let held = std::mem::take(&mut *transport.held.lock().unwrap());
+        for (i, ack) in held.into_iter().enumerate() {
+            if i < acked {
+                ack.ack();
+            }
+        }
+    }
+
+    /// c1 c2 c3 | done1 c4 term2 — the first three were acknowledged before
+    /// the crash; 1 and 2 complete in the unacknowledged tail although their
+    /// creations were acknowledged; 4 is created in the tail.
+    fn crash_journal() -> Vec<Event> {
+        vec![
+            created(1),
+            created(2),
+            created(3),
+            completed(1),
+            created(4),
+            terminated(2),
+        ]
+    }
+
+    /// #2634 (1): crash after some acks, restart, exports stall. The boot
+    /// in-flight count is the engine's true count, the recovered index agrees
+    /// with it, the watermark holds while stalled and catches up exactly once
+    /// exports resume.
+    #[test]
+    fn boot_after_partial_ack_with_stalled_exports_keeps_inflight_exact() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        assert_eq!(store.exported_position(), base + 3);
+
+        let transport = Arc::new(HoldingTransport::default());
+        let (sink, gauge, boot) = boot(&store, base, &journal, transport.clone(), 2);
+        // Stalled: nothing acknowledged, the watermark holds.
+        assert_eq!(store.exported_position(), base + 3);
+        assert_eq!(gauge, 2, "in-flight = {{3, 4}}, the engine's live set");
+        assert_eq!(sink.active_count(), gauge, "index agrees with the gauge");
+        // Exact accounting: seed {{1,2,3}} + tail delta = live set.
+        assert_eq!(3 + boot.inflight_delta, gauge as i64);
+        // Exports resume: the watermark reaches the journal end, no further.
+        for ack in std::mem::take(&mut *transport.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+        // Post-boot traffic stays exact: a pre-crash instance completing now
+        // is a genuine terminal, and a new create counts.
+        let o = outcome_of(&sink.index, &[created(5), completed(3)]);
+        assert_eq!((o.inflight_delta, o.terminal_keys), (0, vec![3]));
+        assert_eq!(sink.active_count(), 2);
+    }
+
+    /// #2634 (2): an instance completed before the crash whose creation was
+    /// already acknowledged is retired by the boot redelivery.
+    #[test]
+    fn boot_retires_instance_whose_creation_was_acked_before_crash() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        let (_, _, boot) = boot(
+            &store,
+            base,
+            &journal,
+            Arc::new(HoldingTransport::default()),
+            1,
+        );
+        assert_eq!(boot.terminal_keys, vec![1, 2]);
+    }
+
+    /// #2634 (3): restarting twice in a row before any ack lands is
+    /// idempotent: the same tail, the same accounting, the same retirements,
+    /// and the watermark advances exactly once to the journal end.
+    #[test]
+    fn boot_redelivery_restart_twice_is_idempotent() {
+        let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
+        let base = store.exported_position();
+        let journal = crash_journal();
+        pre_crash(&store, &journal, 3);
+        // First restart stalls and crashes again: its acks never land.
+        let first_t = Arc::new(HoldingTransport::default());
+        let (first, g1, o1) = boot(&store, base, &journal, first_t.clone(), 2);
+        let first_count = first.active_count();
+        drop(std::mem::take(&mut *first_t.held.lock().unwrap()));
+        drop(first);
+        assert_eq!(store.exported_position(), base + 3);
+        // Second restart over the same watermark.
+        let second_t = Arc::new(HoldingTransport::default());
+        let (second, g2, o2) = boot(&store, base, &journal, second_t.clone(), 2);
+        assert_eq!((g1, first_count), (g2, second.active_count()));
+        assert_eq!(o1.inflight_delta, o2.inflight_delta);
+        assert_eq!(o1.terminal_keys, o2.terminal_keys);
+        for ack in std::mem::take(&mut *second_t.held.lock().unwrap()) {
+            ack.ack();
+        }
+        assert_eq!(store.exported_position(), base + journal.len());
+    }
+
+    /// The seed kernel over every small create/terminal interleaving: the tail
+    /// applied to the seed always lands on the live set, and reports exactly
+    /// the keys the tail drives terminal that were not already terminal.
+    #[test]
+    fn active_at_watermark_replays_to_the_live_set() {
+        // Three keys, each: never created / created only / created+terminal;
+        // every split point of the resulting journal is a possible watermark.
+        let shapes = [0u8, 1, 2];
+        for a in shapes {
+            for b in shapes {
+                for c in shapes {
+                    let mut journal = Vec::new();
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s >= 1 {
+                            journal.push(created(k));
+                        }
+                    }
+                    for (k, s) in [(1, a), (2, b), (3, c)] {
+                        if s == 2 {
+                            journal.push(completed(k));
+                        }
+                    }
+                    let live = engine_live(&journal);
+                    for w in 0..=journal.len() {
+                        let tail = &journal[w..];
+                        let idx = InflightIndex::seeded(active_at_watermark(&live, tail));
+                        let o = outcome_of(&idx, tail);
+                        let before = engine_live(&journal[..w]);
+                        assert_eq!(idx.active.lock().unwrap().clone(), live);
+                        assert_eq!(before.len() as i64 + o.inflight_delta, live.len() as i64);
+                        let want: Vec<Key> = tail
+                            .iter()
+                            .filter_map(|e| match e {
+                                Event::ProcessInstanceCompleted { instance_key } => {
+                                    Some(*instance_key)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(o.terminal_keys, want);
+                    }
+                }
+            }
+        }
     }
 
     fn outcome_of(idx: &InflightIndex, evs: &[Event]) -> ExportOutcome {
