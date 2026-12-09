@@ -2597,6 +2597,17 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// Every instance key this journal still holds, in ANY state (hot, incl.
+    /// resident terminal shells awaiting exporter eviction, plus cold). The
+    /// remote in-flight reconcile (#2634) keeps a retired key's terminal
+    /// report pending exactly while its instance is still in this set.
+    pub fn collect_resident_instance_keys(&self, out: &mut std::collections::BTreeSet<Key>) {
+        out.extend(self.state().instances.values().map(|inst| inst.key));
+        if let Some(cold) = self.cold.as_ref() {
+            out.extend(cold.index.keys());
+        }
+    }
+
     /// Collects every live (non-terminal) instance key the engine holds for this
     /// partition — hot resident instances plus cold-spilled ones — into `out`.
     /// This is the authoritative set reconciliation compares the read model's
@@ -2623,17 +2634,6 @@ impl Journal {
     /// active instances" symptom). The cold side needs no filter — a terminal
     /// instance is `forget`-ten from the store on eviction, never spilled, so
     /// `cold.index` only ever holds dormant (non-terminal) instances.
-    /// Every instance key this journal still holds, in ANY state (hot, incl.
-    /// resident terminal shells awaiting exporter eviction, plus cold). The
-    /// remote in-flight reconcile (#2634) keeps a retired key's terminal
-    /// report pending exactly while its instance is still in this set.
-    pub fn collect_resident_instance_keys(&self, out: &mut std::collections::BTreeSet<Key>) {
-        out.extend(self.state().instances.values().map(|inst| inst.key));
-        if let Some(cold) = self.cold.as_ref() {
-            out.extend(cold.index.keys());
-        }
-    }
-
     pub fn collect_live_instance_keys(&self, out: &mut std::collections::BTreeSet<Key>) {
         out.extend(
             self.state()
