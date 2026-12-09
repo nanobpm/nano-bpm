@@ -298,6 +298,32 @@ impl AuditFacts {
                 f.deployment_key = nz(*deployment_key);
                 f.resource_key = nz(*process_definition_key);
             }
+            Event::DecisionRequirementsDeployed {
+                deployment_key,
+                decision_requirements_key: resource_key,
+                ..
+            }
+            | Event::FormDeployed {
+                deployment_key,
+                form_key: resource_key,
+                ..
+            }
+            | Event::GenericResourceDeployed {
+                deployment_key,
+                resource_key,
+                ..
+            } => {
+                f.deployment_key = nz(*deployment_key);
+                f.resource_key = nz(*resource_key);
+            }
+            Event::DecisionDeployed {
+                deployment_key,
+                decision_key,
+                ..
+            } => {
+                f.deployment_key = nz(*deployment_key);
+                f.resource_key = nz(*decision_key);
+            }
             Event::ResourceDeleted { resource_key, .. } => {
                 f.resource_key = nz(*resource_key);
             }

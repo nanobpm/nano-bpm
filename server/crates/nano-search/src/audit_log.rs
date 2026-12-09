@@ -94,10 +94,10 @@ pub fn match_audit_log_filter(r: &readstore::AuditLogRow, f: &models::AuditLogFi
         && query::match_deployment_key_opt(&f.deployment_key, s(x.deployment_key).as_deref())
         && query::match_form_key_opt(&f.form_key, None)
         && query::match_resource_key_opt(&f.resource_key, s(x.resource_key).as_deref())
-        && match_absent_batch_operation_type(&f.batch_operation_type)
+        && query::match_batch_operation_type_opt(&f.batch_operation_type, None)
         && query::match_string_opt(&f.process_definition_id, x.process_definition_id.as_deref())
         && query::match_job_key_opt(&f.job_key, s(x.job_key).as_deref())
-        && match_basic_string_opt(&f.user_task_key, s(x.user_task_key).as_deref())
+        && query::match_basic_string_opt(&f.user_task_key, s(x.user_task_key).as_deref())
         && query::match_string_opt(
             &f.decision_requirements_id,
             x.decision_requirements_id.as_deref(),
@@ -122,36 +122,6 @@ pub fn match_audit_log_filter(r: &readstore::AuditLogRow, f: &models::AuditLogFi
         && query::match_string_opt(&f.entity_description, x.entity_description.as_deref())
         && query::match_string_opt(&f.inbound_channel_type, None)
         && query::match_string_opt(&f.inbound_channel_tool_name, None)
-}
-
-/// A `BasicStringFilterProperty` over a possibly-absent value: absent fails
-/// every value operator.
-fn match_basic_string_opt(
-    filter: &Option<models::BasicStringFilterProperty>,
-    value: Option<&str>,
-) -> bool {
-    match (filter, value) {
-        (None, _) => true,
-        (Some(_), Some(v)) => query::match_basic_string(filter, v),
-        (Some(models::BasicStringFilterProperty::BasicStringFilter(a)), None) => {
-            a.dollar_exists == Some(false)
-        }
-        (Some(_), None) => false,
-    }
-}
-
-/// A `batchOperationType` filter against an entry that has none (Nano runs
-/// no batch operations through the audit log): only `$exists: false` holds.
-fn match_absent_batch_operation_type(
-    filter: &Option<models::BatchOperationTypeFilterProperty>,
-) -> bool {
-    match filter {
-        None => true,
-        Some(models::BatchOperationTypeFilterProperty::AdvancedBatchOperationTypeFilter(a)) => {
-            a.dollar_exists == Some(false)
-        }
-        Some(_) => false,
-    }
 }
 
 /// The `UserTaskAuditLogFilter` predicate (a subset of the full filter).

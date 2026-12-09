@@ -4528,7 +4528,8 @@ impl Journal {
             (Some(caller), Some(store))
                 if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
             {
-                Some((command.clone(), caller, store))
+                let owner = self.engine.command_target_instance(&command);
+                Some((command.clone(), caller, store, owner))
             }
             _ => None,
         };
@@ -4541,8 +4542,8 @@ impl Journal {
         ) {
             Ok(records) => records,
             Err(e) => {
-                if let Some((command, caller, store)) = audited {
-                    store.record_audit_rejection(&command, caller, now);
+                if let Some((command, caller, store, owner)) = audited {
+                    store.record_audit_rejection(&command, caller, owner, now);
                 }
                 return Err(e);
             }

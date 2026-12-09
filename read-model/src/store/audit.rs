@@ -236,12 +236,25 @@ pub(super) fn project_audit(
         return Ok(());
     };
     let f = AuditFacts::of_event(event);
+    // Instance-scoped metadata (definition, element instance) is taken only
+    // from records of the audited instance: a command on a parent can create
+    // a child (a call activity), whose records name the child's definition.
+    let owning = match f.process_instance_key {
+        None => true,
+        Some(pik) => tx
+            .prepare_cached("SELECT process_instance_key FROM audit_logs WHERE key = ?1")?
+            .query_row(params![key], |r| r.get::<_, Option<i64>>(0))?
+            .is_none_or(|own| own == pik as i64),
+    };
     tx.cexecute(
         "UPDATE audit_logs SET remaining = remaining - 1, \
          process_instance_key = COALESCE(process_instance_key, ?2), \
-         element_instance_key = COALESCE(element_instance_key, ?3), \
-         process_definition_key = COALESCE(process_definition_key, ?4), \
-         process_definition_id = COALESCE(process_definition_id, ?5), \
+         element_instance_key = CASE WHEN ?17 THEN COALESCE(element_instance_key, ?3) \
+         ELSE element_instance_key END, \
+         process_definition_key = CASE WHEN ?17 THEN COALESCE(process_definition_key, ?4) \
+         ELSE process_definition_key END, \
+         process_definition_id = CASE WHEN ?17 THEN COALESCE(process_definition_id, ?5) \
+         ELSE process_definition_id END, \
          job_key = COALESCE(job_key, ?6), \
          user_task_key = COALESCE(user_task_key, ?7), \
          incident_key = COALESCE(incident_key, ?8), \
@@ -271,6 +284,7 @@ pub(super) fn project_audit(
             k(f.deployment_key),
             k(f.resource_key),
             f.entity_description,
+            owning,
         ],
     )?;
     Ok(())
@@ -280,18 +294,29 @@ impl ReadStore {
     /// Records the `FAIL` entry of a command the engine rejected (#2705):
     /// a rejection journals no record, so the entry is built from the
     /// command. Returns `false` (and writes nothing) for a command that is not
-    /// audited. Best-effort: a write failure is logged, never surfaced to the
+    /// audited. `owning_instance` is the instance owning the command's keyed
+    /// target ([`nanobpmn_engine_core::Engine::command_target_instance`]).
+    /// Best-effort: a write failure is logged, never surfaced to the
     /// rejected command's caller.
     pub fn record_audit_rejection(
         &self,
         command: &Command,
         caller: &CallerClaims,
+        owning_instance: Option<Key>,
         now_ms: u64,
     ) -> bool {
         let Some(d) = audit_descriptor(command.kind()) else {
             return false;
         };
-        let facts = AuditFacts::of_command(command);
+        let mut facts = AuditFacts::of_command(command);
+        // The instance owning a keyed target (resolved by the caller from
+        // engine state), so the entry is retained and deleted with it.
+        if facts.process_instance_key.is_none() {
+            facts.process_instance_key = owning_instance.filter(|k| *k != 0);
+        }
+        // Same lock order as `export`: the shard write lock serialises this
+        // write against the pruner's separate connection.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = (|| -> rusqlite::Result<()> {
             // A persisted counter that only goes up: a FAIL key is never
@@ -409,11 +434,12 @@ mod tests {
     fn a_rejected_command_is_a_fail_entry() {
         let store = ReadStore::open(None).unwrap();
         let cmd = Command::cancel_instance(42);
-        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("bob"), 7));
-        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("bob"), 8));
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("bob"), None, 7));
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("bob"), None, 8));
         assert!(!store.record_audit_rejection(
             &Command::ContinueFanout { key: 1 },
             &CallerClaims::user("bob"),
+            None,
             9
         ));
         let rows = store.audit_logs();
@@ -460,7 +486,12 @@ mod tests {
     fn the_cap_drops_the_oldest_entries() {
         let store = ReadStore::open(None).unwrap();
         for t in 0..5 {
-            store.record_audit_rejection(&Command::cancel_instance(1), &CallerClaims::user("u"), t);
+            store.record_audit_rejection(
+                &Command::cancel_instance(1),
+                &CallerClaims::user("u"),
+                None,
+                t,
+            );
         }
         let conn = store.conn.lock().unwrap();
         super::enforce_cap(&conn, 2).unwrap();
@@ -474,7 +505,7 @@ mod tests {
     fn fail_keys_are_never_reused_after_their_rows_are_dropped() {
         let store = ReadStore::open(None).unwrap();
         let cmd = Command::cancel_instance(1);
-        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), 1));
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 1));
         let first = store.audit_logs()[0].key;
         store
             .conn
@@ -482,7 +513,7 @@ mod tests {
             .unwrap()
             .execute("DELETE FROM audit_logs", [])
             .unwrap();
-        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), 2));
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 2));
         assert!(store.audit_logs()[0].key > first);
     }
 
@@ -491,7 +522,12 @@ mod tests {
         let store = ReadStore::open(None).unwrap();
         // Five entries; their keys are not multiples of CAP_EVERY.
         for t in 0..5 {
-            store.record_audit_rejection(&Command::cancel_instance(1), &CallerClaims::user("u"), t);
+            store.record_audit_rejection(
+                &Command::cancel_instance(1),
+                &CallerClaims::user("u"),
+                None,
+                t,
+            );
         }
         assert_eq!(store.audit_logs().len(), 5);
         let conn = store.conn.lock().unwrap();
@@ -500,5 +536,130 @@ mod tests {
         }
         drop(conn);
         assert_eq!(store.audit_logs().len(), 2);
+    }
+
+    #[test]
+    fn a_generic_resource_deployment_records_its_resource_key() {
+        let mut engine = Engine::new();
+        let log = engine
+            .apply_command_attributed(
+                Command::DeployGenericResources(vec![nanobpmn_engine_core::GenericResource {
+                    resource_id: "a.md".into(),
+                    resource_name: "a.md".into(),
+                    content: "hi".into(),
+                    version_tag: None,
+                }]),
+                Some(&CallerClaims::user("u")),
+            )
+            .unwrap();
+        let rk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::GenericResourceDeployed { resource_key, .. } => Some(*resource_key),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.resource_key, Some(rk));
+        assert_eq!(rows[0].entity_key, Some(rk));
+    }
+
+    #[test]
+    fn a_child_instance_does_not_leak_its_definition_into_the_parent_entry() {
+        let child = ProcessBuilder::new("child")
+            .start_event("cs")
+            .service_task("ct", "w")
+            .end_event("ce")
+            .connect("cs", "ct")
+            .connect("ct", "ce")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("parent")
+            .start_event("s")
+            .user_task("ut")
+            .call_activity("ca", "child")
+            .end_event("e")
+            .connect("s", "ut")
+            .connect("ut", "ca")
+            .connect("ca", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = engine.apply_command(Command::DeployProcess(child)).unwrap();
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        let created = engine
+            .apply_command(Command::create_instance("parent"))
+            .unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let utk = created
+            .iter()
+            .find_map(|e| match e {
+                Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        let completed = engine
+            .apply_command_attributed(
+                Command::complete_user_task(utk),
+                Some(&CallerClaims::user("u")),
+            )
+            .unwrap();
+        assert!(
+            completed
+                .iter()
+                .any(|e| matches!(e, Event::ProcessInstanceCreated { process_id, .. } if process_id == "child")),
+            "the completion must activate the call activity: {completed:#?}"
+        );
+        log.extend(completed);
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_instance_key, Some(pik));
+        assert_ne!(
+            rows[0].facts.process_definition_id.as_deref(),
+            Some("child")
+        );
+    }
+
+    #[test]
+    fn a_rejected_user_task_command_names_its_owning_instance() {
+        let def = ProcessBuilder::new("ut")
+            .start_event("s")
+            .user_task("t")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let created = engine
+            .apply_command(Command::create_instance("ut"))
+            .unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let utk = created
+            .iter()
+            .find_map(|e| match e {
+                Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .unwrap();
+        let cmd = Command::complete_user_task(utk);
+        let owner = engine.command_target_instance(&cmd);
+        assert_eq!(owner, Some(pik));
+        let store = ReadStore::open(None).unwrap();
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), owner, 1));
+        let rows = store.audit_logs();
+        assert_eq!(rows[0].facts.process_instance_key, Some(pik));
+        assert_eq!(rows[0].facts.user_task_key, Some(utk));
     }
 }

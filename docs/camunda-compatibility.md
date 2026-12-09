@@ -457,9 +457,16 @@ command and the records it produced. A command the engine **rejects** is
 recorded as a `FAIL` entry. Where Nano differs:
 
 - **Only caller-carrying commands are audited.** Commands without a caller
-  (engine- and cluster-generated work, and every command while authorizations
-  are disabled, the default) produce no entry, so behaviour with authorizations
-  off is unchanged and the log is empty.
+  (engine- and cluster-generated work, and requests that reach no security
+  gate) produce no entry. Auditing follows the caller, not the authorization
+  setting: with authorizations disabled, a request the security gate still
+  admits as a principal (for example the default loopback identity) is
+  attributed to it and audited.
+- **Timestamps are projection time.** The journal carries no per-command
+  timestamp, so a `SUCCESS` entry is dated when the read model projects it,
+  like the read model's other dates; a delayed export or a rebuild from the
+  journal dates historical entries at that time. `FAIL` entries are dated
+  when the engine rejects the command.
 - **Audited operations.** Process-instance create, cancel, modify, migrate,
   suspend, resume and history delete; variable updates; incident resolve; job
   updates; user-task assign, unassign, update and complete; decision evaluate

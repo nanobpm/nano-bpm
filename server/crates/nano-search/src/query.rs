@@ -542,11 +542,21 @@ pub fn match_cluster_variable_metadata(
 /// Matches a `BasicStringFilterProperty` (bare string or basic filter — no
 /// `$like`) against a value.
 pub fn match_basic_string(filter: &Option<models::BasicStringFilterProperty>, value: &str) -> bool {
+    match_basic_string_opt(filter, Some(value))
+}
+
+/// Matches a `BasicStringFilterProperty` against a possibly-absent value,
+/// applying every operator conjunctively with [`Ops::matches`]' absence
+/// semantics (`{}` matches, `$exists: false` with a value operator does not).
+pub fn match_basic_string_opt(
+    filter: &Option<models::BasicStringFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
-        Some(models::BasicStringFilterProperty::String(s)) => s == value,
+        Some(models::BasicStringFilterProperty::String(s)) => value == Some(s.as_str()),
         Some(models::BasicStringFilterProperty::BasicStringFilter(a)) => {
-            ops!(a, |s: &String| s.clone()).matches(Some(value))
+            ops!(a, |s: &String| s.clone()).matches(value)
         }
     }
 }
@@ -1024,10 +1034,19 @@ pub fn match_batch_operation_type(
     filter: &Option<models::BatchOperationTypeFilterProperty>,
     value: &str,
 ) -> bool {
+    match_batch_operation_type_opt(filter, Some(value))
+}
+
+/// [`match_batch_operation_type`] over a possibly-absent value, with
+/// [`Ops::matches`]' conjunctive absence semantics.
+pub fn match_batch_operation_type_opt(
+    filter: &Option<models::BatchOperationTypeFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
         Some(models::BatchOperationTypeFilterProperty::BatchOperationTypeEnum(e)) => {
-            e.to_string() == value
+            value == Some(e.to_string().as_str())
         }
         Some(models::BatchOperationTypeFilterProperty::AdvancedBatchOperationTypeFilter(a)) => {
             ops!(
@@ -1035,7 +1054,7 @@ pub fn match_batch_operation_type(
                 |e: &models::BatchOperationTypeEnum| e.to_string(),
                 like_no_notin
             )
-            .matches(Some(value))
+            .matches(value)
         }
     }
 }
@@ -1645,6 +1664,42 @@ pub fn match_audit_entity_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2705 defect-class guard: an absent value is matched by every
+    /// operator conjunctively, exactly as [`Ops::matches`] does.
+    #[test]
+    fn absent_value_applies_every_operator_conjunctively() {
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (serde_json::json!({"$exists": true}), false),
+            (serde_json::json!({"$exists": false, "$eq": "42"}), false),
+            (serde_json::json!({"$eq": "42"}), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BasicStringFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(match_basic_string_opt(&f, None), want, "basic {json}");
+        }
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (
+                serde_json::json!({"$exists": false, "$eq": "RESOLVE_INCIDENT"}),
+                false,
+            ),
+            (serde_json::json!("RESOLVE_INCIDENT"), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BatchOperationTypeFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(
+                match_batch_operation_type_opt(&f, None),
+                want,
+                "batch {json}"
+            );
+        }
+    }
 
     /// #1886 defect-class guard: the equality pushdown must never narrow a
     /// search below its true result. For every filter shape, any value the
