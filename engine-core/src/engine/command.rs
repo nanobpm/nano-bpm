@@ -90,6 +90,20 @@ impl Engine {
         )
     }
 
+    /// [`Engine::apply_command`] for a command carrying its authenticated
+    /// caller (#2700): the caller is recorded once, as the lead
+    /// [`Event::CallerAttributed`] record, exactly as
+    /// [`Engine::apply_command_records_attributed_at`] records it.
+    pub fn apply_command_attributed(
+        &mut self,
+        command: Command,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<Vec<Event>, EngineError> {
+        let kind = command.kind();
+        let events = self.apply_command_at(command, self.now)?;
+        Ok(attribute_caller(events, kind, caller))
+    }
+
     /// [`apply_command_records_stamped_at`](Self::apply_command_records_stamped_at)
     /// for a command carrying its authenticated caller (#2700). The caller is
     /// recorded ONCE, as the command's lead record

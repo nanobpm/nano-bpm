@@ -188,3 +188,18 @@ fn claims_wire_form_is_compact_and_old_records_decode() {
     let legacy = decode_record_json(r#"{"RemoteBufferedDeliveryActivated":{"partition":1}}"#).unwrap();
     assert_eq!(legacy.event, Event::RemoteBufferedDeliveryActivated { partition: 1 });
 }
+
+#[test]
+fn the_plain_apply_entry_point_attributes_like_the_record_path() {
+    let (mut engine, key) = engine_with_waiting_instance();
+    let caller = alice();
+    let events = engine
+        .apply_command_attributed(Command::cancel_instance(key), Some(&caller))
+        .unwrap();
+    assert!(matches!(events.first(), Some(Event::CallerAttributed { caller: c, .. }) if *c == caller));
+    let attributed = events
+        .iter()
+        .filter(|e| matches!(e, Event::CallerAttributed { .. }))
+        .count();
+    assert_eq!(attributed, 1, "recorded once, never on follow-up records");
+}

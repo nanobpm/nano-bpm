@@ -186,7 +186,9 @@ def render_trait_impl(module: str, source: str) -> str | None:
         return None
 
     body = "\n".join(methods)
-    claims = "    type Claims = ();\n\n" if has_claims else ""
+    # #2700: the generated handlers' claims are the request's authenticated
+    # caller (`crate::RestCaller`), never a hardcoded `()`.
+    claims = "    type Claims = crate::RestCaller;\n\n" if has_claims else ""
     return (
         f"#[async_trait]\n"
         f"impl apis::{module}::{trait}<()> for ServerImpl {{\n"

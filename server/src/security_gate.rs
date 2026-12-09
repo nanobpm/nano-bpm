@@ -259,6 +259,34 @@ pub fn install(gate: Arc<SecurityGate>) -> bool {
     INSTALLED.set(gate).is_ok()
 }
 
+static TOKEN_CLAIMS: OnceLock<nano_server_raft::caller::TokenClaimAllowList> = OnceLock::new();
+
+/// Installs the `[security.caller-claims] token-claims` allow-list (once, at
+/// startup) that [`caller_of`] filters token claims through (#2700).
+pub fn install_token_claims(names: Vec<String>) -> bool {
+    TOKEN_CLAIMS
+        .set(nano_server_raft::caller::TokenClaimAllowList::new(names))
+        .is_ok()
+}
+
+/// The engine caller claims of an admitted principal (#2700, ADR 0071).
+pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerClaims> {
+    let empty = nano_server_raft::caller::TokenClaimAllowList::default();
+    nano_server_raft::caller::claims_of(principal, TOKEN_CLAIMS.get().unwrap_or(&empty))
+}
+
+/// REST middleware, inside the security gate: runs the rest of the request as
+/// the principal the gate admitted, so every command it reaches records that
+/// caller (#2700). A request without an admitted principal (no gate
+/// installed) runs with no caller, exactly as before.
+pub async fn scope_rest_caller(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let caller = req.extensions().get::<Principal>().and_then(caller_of);
+    nano_server_raft::caller::scope(caller, next.run(req)).await
+}
+
 /// Authorizes one Falcon frame for the session's principal. With no installed
 /// gate (unit tests, embedded routers) every frame of an admitted session is
 /// allowed, as before.

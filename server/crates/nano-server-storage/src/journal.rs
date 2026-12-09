@@ -4763,7 +4763,9 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
-        let events = Arc::new(self.engine.apply_command(command)?);
+        // #2700: the ambient caller, as for every other apply.
+        let caller = crate::caller_scope::engine_caller();
+        let events = Arc::new(self.engine.apply_command_attributed(command, caller.as_ref())?);
         let commit = self.persist(&events)?;
         self.maybe_spill();
         Ok((events, commit))
@@ -7142,6 +7144,48 @@ mod tests {
         let (a, b) = Commit::failed().tee();
         assert!(!a.wait_durable().await);
         assert!(!b.wait_durable().await);
+    }
+
+    /// #2700: a command applied as a caller (the engine job's ambient caller,
+    /// as the engine mailbox establishes it) journals the caller as its lead
+    /// record; the journal reads back with it and replays (a no-op record);
+    /// a command applied with no caller journals none.
+    #[test]
+    fn caller_round_trips_through_the_journal_and_replay() {
+        use nanobpmn_engine_core::CallerClaims;
+        let dir = std::env::temp_dir().join(format!("nanobpmn-caller-{}", std::process::id()));
+        let path = dir.join("test.journal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bob = CallerClaims::client("static:bob");
+        {
+            let mut journal = Journal::open(&path).unwrap();
+            let (events, commit) = crate::caller_scope::run_as(Some(Arc::new(bob.clone())), || {
+                journal
+                    .apply_command(Command::DeployProcess(demo()))
+                    .unwrap()
+            });
+            commit.blocking_wait();
+            assert!(matches!(events.first(), Some(Event::CallerAttributed { .. })));
+            let (events, commit) = journal
+                .apply_command(Command::create_instance("demo"))
+                .unwrap();
+            commit.blocking_wait();
+            assert!(!events.iter().any(|e| matches!(e, Event::CallerAttributed { .. })));
+        }
+        let persisted = Journal::read_events(&path).unwrap();
+        let callers: Vec<_> = persisted
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallerAttributed { caller, command } => Some((command.clone(), caller.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(callers, vec![("deploy_process".to_string(), bob)]);
+        // `replay_verified` rebuilds the engine from the records and verifies
+        // it: the caller record is a replay no-op.
+        Journal::replay_verified(0, persisted).expect("replays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1582: a journal whose writer thread is gone reports non-durable on

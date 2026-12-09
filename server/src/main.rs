@@ -36611,11 +36611,19 @@ impl apis::ErrorHandler<()> for ServerImpl {
     }
 }
 
-/// Accepts any credentials. Authentication is not enforced in the stub server;
-/// real claim extraction will be added when authentication is wired.
+/// The claims every generated REST handler receives (#2700): the request's
+/// authenticated caller, in the engine's Camunda-equivalent claims form, or
+/// `None` for no caller (no security gate installed).
+pub type RestCaller = Option<nanobpmn_engine_core::CallerClaims>;
+
+/// Hands every generated handler the caller the security gate admitted.
+/// Authentication itself happens in the gate, before routing; a request that
+/// reaches a handler is admitted, so extraction never refuses. The caller is
+/// read from the request scope [`security_gate::scope_rest_caller`]
+/// establishes, the same scope every command funnel records it from.
 #[async_trait::async_trait]
 impl apis::ApiAuthBasic for ServerImpl {
-    type Claims = ();
+    type Claims = RestCaller;
 
     async fn extract_claims_from_auth_header(
         &self,
@@ -36623,7 +36631,7 @@ impl apis::ApiAuthBasic for ServerImpl {
         _headers: &http::header::HeaderMap,
         _key: &str,
     ) -> Option<Self::Claims> {
-        Some(())
+        Some(nano_server_raft::caller::current())
     }
 }
 
@@ -40753,7 +40761,7 @@ async fn main() {
     #[cfg(feature = "console")]
     let mcp_catalog_server = server.clone();
 
-    let mut app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(server)
+    let mut app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
         .merge(cs_router)
         .route(
             "/debug/raft",
@@ -40990,6 +40998,13 @@ async fn main() {
     {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
+        crate::security_gate::install_token_claims(
+            security_config.file.security.caller_claims.token_claims.clone(),
+        );
+        // Inside the gate, so it sees the admitted principal (#2700).
+        app = app.layer(axum::middleware::from_fn(
+            crate::security_gate::scope_rest_caller,
+        ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
     }
 

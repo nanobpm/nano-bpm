@@ -37,7 +37,7 @@ async fn post(server: ServerImpl, path: &str) -> axum::response::Response {
         ServerImpl,
         ServerImpl,
         (),
-        (),
+        crate::RestCaller,
     >(server));
     app.oneshot(
         Request::post(path)

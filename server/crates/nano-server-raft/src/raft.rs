@@ -13491,6 +13491,105 @@ mod tests {
         }
     }
 
+    /// #2700: a command proposed inside a caller scope records that caller
+    /// once, as its lead `CallerAttributed` record, on the leader AND every
+    /// follower (the caller rides the replicated envelope, so replicas never
+    /// substitute their own identity), and the record reaches each replica's
+    /// exporter. A command proposed outside any scope (engine work) records
+    /// no caller.
+    #[tokio::test]
+    async fn rf3_leader_and_followers_record_the_same_caller() {
+        use crate::raft_net::LocalCluster;
+        use nanobpmn_engine_core::CallerClaims;
+
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let mut parts = Vec::new();
+        let mut exports = Vec::new();
+        for id in 0u64..3 {
+            let mut journal = Journal::in_memory_partition(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            journal.set_exporter(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            exports.push(rx);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                DeepthiHandle::spawn(journal, 0, None),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "node 0 should win the initial election"
+        );
+
+        let mut alice = CallerClaims::user("oidc:corp:alice");
+        alice.user_groups_claims = vec!["ops".into()];
+        let scoped = crate::caller::scope(
+            Some(alice.clone()),
+            parts[0].propose(deploy_command(), 1_000),
+        )
+        .await
+        .expect("deploy");
+        assert!(
+            matches!(scoped.first(), Some(Event::CallerAttributed { caller, command })
+                if *caller == alice && command == "deploy_process"),
+            "the caller is the command's lead record (got {scoped:?})"
+        );
+        let unscoped = parts[0]
+            .propose(Command::create_instance("p"), 1_001)
+            .await
+            .expect("create");
+        assert!(
+            !unscoped
+                .iter()
+                .any(|e| matches!(e, Event::CallerAttributed { .. })),
+            "engine work outside a scope records no caller"
+        );
+
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies both");
+        }
+        for (node, rx) in exports.iter().enumerate() {
+            let mut exported = Vec::new();
+            while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                exported.extend(batch.events.iter().cloned());
+                if exported
+                    .iter()
+                    .any(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+                {
+                    break;
+                }
+            }
+            let callers: Vec<_> = exported
+                .iter()
+                .filter_map(|e| match e {
+                    Event::CallerAttributed { caller, .. } => Some(caller.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                callers,
+                vec![alice.clone()],
+                "node {node} exports exactly the leader's caller once"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn three_voters_replicate_and_commit() {
         use crate::raft_net::LocalCluster;
