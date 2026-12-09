@@ -126,8 +126,6 @@ const PAGE = ['items', 'page.totalItems', 'page.hasMoreTotalItems'];
 
 const pending = (issues, reason) => ({ issues, reason });
 
-const ERROR = ['status', 'title', 'type'];
-
 // Built-in roles carry grants that a role read (metadata only) never shows:
 // assign each role to the caller and compare representative operations, so a
 // missing or overly broad grant is a status mismatch.
