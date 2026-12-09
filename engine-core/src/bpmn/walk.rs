@@ -704,12 +704,21 @@ pub(crate) fn parse_with_captures(
                                     } else if matches!(
                                         acc.nodes[idx].kind,
                                         NodeKind::IntermediateCatch
-                                    ) {
-                                        // An error intermediate catch is not valid
-                                        // BPMN (errors are caught by boundary and
-                                        // start events only) and Zeebe rejects it.
-                                        // Never let it fall through to the
-                                        // zero-duration timer default: record it
+                                    ) || (matches!(
+                                        acc.nodes[idx].kind,
+                                        NodeKind::IntermediateThrow
+                                    ) && error_ref.is_empty())
+                                    {
+                                        // (A throw WITH `errorRef` is already
+                                        // rejected by the attribute validator as
+                                        // `UnsupportedAttribute`; keep that more
+                                        // precise diagnostic.)
+                                        // An error intermediate catch/throw is not
+                                        // valid BPMN (errors are caught by boundary
+                                        // and start events, thrown by end events)
+                                        // and Zeebe rejects both. Never let it fall
+                                        // through to the zero-duration timer / none
+                                        // pass-through default: record it
                                         // as unmodelled so deploy rejects it
                                         // naming the element (#2710).
                                         acc.unmodelled.push((

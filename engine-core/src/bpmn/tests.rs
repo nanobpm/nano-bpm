@@ -7641,3 +7641,34 @@ fn should_reject_every_unsupported_event_definition_on_an_intermediate_catch() {
         );
     }
 }
+
+#[test]
+fn should_reject_an_error_intermediate_throw_event() {
+    // Regression (#2710): an `intermediateThrowEvent` with an
+    // `errorEventDefinition` (with or without `errorRef`) must be rejected at
+    // deploy naming the element, never built as a none pass-through that
+    // silently drops the error throw.
+    for def in [
+        r#"<bpmn:errorEventDefinition errorRef="Err" />"#,
+        "<bpmn:errorEventDefinition />",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:error id="Err" errorCode="E" />
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateThrowEvent id="Bad">{def}</bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Bad" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Bad" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        let err = parse_bpmn(&xml).expect_err(&format!("{def}: throw must be rejected"));
+        assert!(
+            err.to_string().contains("Bad"),
+            "{def}: rejection must name the element, got {err:?}"
+        );
+    }
+}
