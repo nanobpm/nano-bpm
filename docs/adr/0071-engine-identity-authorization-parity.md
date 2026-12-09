@@ -256,11 +256,15 @@ A ─> K. Audit-log projection + /v2/audit-logs (8.9)                    └─>
 
 A, B and C are independent and can run in parallel. D needs all three. E is the switch that moves
 enforcement into the engine and is gated on D plus F (so existing TOML deployments keep their grants).
+K needs A for the caller on each record and consumes the rejection records E produces, so its
+rejection-audit test (test 3 below) lands with K, after E.
 
 ### Required tests (acceptance gates)
 
 The design is backed by tests that each slice must land with. Slice E (switching enforcement into
-the engine) is blocked until all of them pass:
+the engine) is blocked until tests 1 and 2 pass, and must itself land the rejection records that
+test 3 reads. Test 3 gates slice K, which builds the audit log on those records, so no gate waits on
+a slice that comes after it:
 
 1. **In-place upgrade keeps identities and permissions** (slice F). A fixture of the previous
    release's on-disk state (journal, snapshot and TOML grants plus users file), checked in next to the
@@ -276,7 +280,7 @@ the engine) is blocked until all of them pass:
    the cluster secret's or a service identity, and that a grant to that principal allows the command
    while a grant only to the node identity does not. A request that tries to supply a caller field
    itself is rejected or stripped.
-3. **Rejected commands are durably audited** (slices E and K). A command denied for a missing
+3. **Rejected commands are durably audited** (lands with slice K, on top of E). A command denied for a missing
    permission and one denied by the tenant check each produce a command-rejection record with the
    principal, command, rejection type and reason. The test restarts the node (and, in a cluster test,
    fails over the leader) and asserts that both rejections are still in `/v2/audit-logs` and rebuild
