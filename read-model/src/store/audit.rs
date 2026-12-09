@@ -170,7 +170,28 @@ fn enforce_cap(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
 }
 
 /// How often (in opened entries) the cap is enforced: amortises its cost.
-const CAP_EVERY: u64 = 256;
+const CAP_EVERY: i64 = 256;
+
+/// Increments the persisted, monotonic `meta` counter `name` and returns its
+/// new value (1 on first use).
+fn bump_counter(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "INSERT INTO meta (k, v) VALUES (?1, 1) \
+         ON CONFLICT(k) DO UPDATE SET v = v + 1 RETURNING v",
+        params![name],
+        |r| r.get(0),
+    )
+}
+
+/// Records one inserted entry and enforces `cap` every [`CAP_EVERY`]
+/// insertions. Driven by an insertion count, not the journal position, so
+/// the cap fires whatever positions the audited commands land on.
+fn note_insert(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
+    if bump_counter(conn, "audit_inserts")? % CAP_EVERY == 0 {
+        enforce_cap(conn, cap)?;
+    }
+    Ok(())
+}
 
 /// The audit-log projection of one journal record at `position`.
 pub(super) fn project_audit(
@@ -203,9 +224,7 @@ pub(super) fn project_audit(
                 &AuditFacts::default(),
                 *records,
             )?;
-            if position.is_multiple_of(CAP_EVERY) {
-                enforce_cap(tx, AUDIT_LOG_MAX_ROWS)?;
-            }
+            note_insert(tx, AUDIT_LOG_MAX_ROWS)?;
         }
         return Ok(());
     }
@@ -275,15 +294,13 @@ impl ReadStore {
         let facts = AuditFacts::of_command(command);
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = (|| -> rusqlite::Result<()> {
-            let next: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(key) + 1, ?1) FROM audit_logs WHERE key >= ?1",
-                params![AUDIT_FAIL_KEY_BASE as i64],
-                |r| r.get(0),
-            )?;
-            insert_entry(&conn, next as u64, d, "FAIL", caller, now_ms, &facts, 0)?;
-            if (next as u64).is_multiple_of(CAP_EVERY) {
-                enforce_cap(&conn, AUDIT_LOG_MAX_ROWS)?;
-            }
+            // A persisted counter that only goes up: a FAIL key is never
+            // reused, even after the cap or a history deletion drops every
+            // FAIL row.
+            let seq = bump_counter(&conn, "audit_fail_seq")?;
+            let next = AUDIT_FAIL_KEY_BASE.saturating_add((seq - 1) as u64);
+            insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
+            note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
         if let Err(e) = res {
@@ -451,5 +468,37 @@ mod tests {
         let mut times: Vec<u64> = store.audit_logs().iter().map(|r| r.timestamp_ms).collect();
         times.sort_unstable();
         assert_eq!(times, vec![3, 4]);
+    }
+
+    #[test]
+    fn fail_keys_are_never_reused_after_their_rows_are_dropped() {
+        let store = ReadStore::open(None).unwrap();
+        let cmd = Command::cancel_instance(1);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), 1));
+        let first = store.audit_logs()[0].key;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM audit_logs", [])
+            .unwrap();
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), 2));
+        assert!(store.audit_logs()[0].key > first);
+    }
+
+    #[test]
+    fn the_cap_fires_by_insert_count_not_position() {
+        let store = ReadStore::open(None).unwrap();
+        // Five entries; their keys are not multiples of CAP_EVERY.
+        for t in 0..5 {
+            store.record_audit_rejection(&Command::cancel_instance(1), &CallerClaims::user("u"), t);
+        }
+        assert_eq!(store.audit_logs().len(), 5);
+        let conn = store.conn.lock().unwrap();
+        for _ in 5..super::CAP_EVERY {
+            super::note_insert(&conn, 2).unwrap();
+        }
+        drop(conn);
+        assert_eq!(store.audit_logs().len(), 2);
     }
 }
