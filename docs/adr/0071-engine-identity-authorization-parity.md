@@ -145,8 +145,13 @@ checks that are not commands (section 4).
 equivalent of Camunda's `camunda.security.initialization`: on first start of an empty cluster,
 partition 0 turns `[[security.authorizations.grants]]` and the basic users file into identity commands
 (users, groups, authorizations). After that, the engine state is authoritative and edits go through
-the API. Owner-type `principal` maps to `USER` (basic, OIDC username) or `CLIENT` (static token, OIDC
-client id); the 13 actions map to their Camunda permissions with a published table, and an action with
+the API. Owner-type `principal` maps to `USER` (basic) or `CLIENT` (static token). A legacy OIDC
+principal grant (`oidc:<issuer>:<id>`) matches the qualified id only, not the token kind, so today it
+authorizes both a user token and a client token carrying that id: it migrates to **both** a `USER`
+and a `CLIENT` authorization, so neither kind loses access. An id-restricted grant (`resource-ids`
+other than `*`) is inert today, because the gateway's REST/Falcon mappings never carry a resource id;
+it migrates **disabled** (reported in the startup warning), never as an effective authorization,
+because activating it would widen access. The 13 actions map to their Camunda permissions with a published table, and an action with
 no Camunda equivalent (`CLUSTER_PEER`, `ADMIN` on the clock or backups) stays a gateway check. Credentials
 move with the users: `POST /v2/users` requires a password and `PATCH` updates it (`spec/users.yaml`),
 so a user's password hash is part of the replicated user record, and every gateway authenticates
@@ -298,10 +303,14 @@ a slice that comes after it:
    **The permission-preservation contract is already pinned** by
    `server/crates/nano-server-net/tests/authz_migration_baseline.rs`: it loads a previous-release
    authorization state (`tests/fixtures/authz-migration/previous-release.toml`: basic, OIDC and
-   static-token principals; principal, group and tenant grants; id-restricted grants; tenant checks;
-   ungranted principals and a principal whose bare id collides with a granted one under another
-   provider) and checks the allow/deny decision of today's authorizer for every
-   principal x resource x operation against the checked-in table `decisions.golden`. Slice F's test
+   static-token principals, with one OIDC id as both a user and a client token; principal, group and
+   tenant grants; an id-restricted grant; ungranted principals and a principal whose bare id collides
+   with a granted one under another provider), builds it through the production constructor (so it
+   is a configuration the previous release can boot: tenant checks are refused at startup and are
+   not part of the contract), and checks the allow/deny decision of today's authorizer for every
+   principal x resource type x operation against the checked-in table `decisions.golden`. Resources
+   carry no id and no tenant, the shape today's REST/Falcon mappings produce, so the table records the
+   decisions requests really get: the id-restricted grant shows as inert (`DENY`). Slice F's test
    migrates the same fixture into engine identity state, evaluates the same table through the
    engine's check (with the gateway check kept for untranslatable actions) and must produce a
    byte-identical table: any lost grant shows as an `ALLOW` turned `DENY`, any widened grant as a

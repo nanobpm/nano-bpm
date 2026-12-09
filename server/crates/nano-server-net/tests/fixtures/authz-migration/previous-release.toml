@@ -3,10 +3,16 @@
 # ADR 0071 slice F migrates this into engine identity state; the decision
 # table in `decisions.golden` is the contract that migration must reproduce
 # exactly (no grant lost, no denied operation newly allowed).
+#
+# It must be a configuration the previous release can boot: the test builds it
+# through the production `authorizer::from_config`, which refuses
+# `multi-tenancy-checks-enabled = true`, so tenant checks stay off.
 enabled = true
-multi-tenancy-checks-enabled = true
 
-# basic user: full process-instance control on one process only.
+# basic user: process-instance control on one process only. The previous
+# release's REST/Falcon mappings never carry a resource id, so this
+# id-restricted grant is INERT (it allows nothing); the migration must keep it
+# inert rather than activate it.
 [[grants]]
 owner-type = "principal"
 owner-id = "basic:alice"
@@ -14,7 +20,10 @@ resource-type = "PROCESS_INSTANCE"
 resource-ids = ["invoice"]
 permissions = ["READ", "CREATE_PROCESS_INSTANCE", "CANCEL_PROCESS_INSTANCE"]
 
-# OIDC user (issuer namespace `oidc:corp`): read everything on definitions.
+# OIDC principal (issuer namespace `oidc:corp`): read everything on
+# definitions. Legacy grants match the qualified id only, not the principal
+# kind, so this one grant serves both a user token and a client token whose
+# id is `bob`; the migration must preserve both.
 [[grants]]
 owner-type = "principal"
 owner-id = "oidc:corp:bob"
