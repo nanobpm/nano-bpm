@@ -491,7 +491,21 @@ function currentRepo() {
 export function readReleaseWorkflows(root, files = null) {
   const dir = join(root, ".github/workflows");
   const names = files ?? readdirSync(dir).filter((f) => RELEASE_WORKFLOW_RE.test(f));
-  return Object.fromEntries(names.map((f) => [f, readFileSync(join(dir, f), "utf8")]));
+  // Follow local reusable-workflow calls (`uses: ./.github/workflows/x.yml`)
+  // transitively: a called workflow's vars/secrets are requirements of the
+  // caller too, or a client-only pre-flight would miss them (#2683).
+  const out = {};
+  const queue = [...names];
+  while (queue.length) {
+    const f = queue.shift();
+    if (f in out) continue;
+    const yml = readFileSync(join(dir, f), "utf8");
+    out[f] = yml;
+    for (const m of yml.matchAll(/^\s*uses:\s*["']?\.\/\.github\/workflows\/([^"'\s@]+)["']?\s*(?:#.*)?$/gm)) {
+      queue.push(m[1]);
+    }
+  }
+  return out;
 }
 
 /**

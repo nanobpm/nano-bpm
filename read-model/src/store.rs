@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 31;
+const SCHEMA_VERSION: i64 = 32;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,7 +131,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3091560925879207309;
+const SCHEMA_FINGERPRINT: i64 = 4759161338689319909;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -406,6 +406,17 @@ CREATE TABLE decision_requirements_versions (
 -- the engine's `state.deleted_resources`. Survives every schema rebuild.
 CREATE TABLE deleted_resources (
     resource_key INTEGER PRIMARY KEY
+);
+-- Instance-history deletion tombstones (#1783): every instance key a
+-- ProcessInstanceHistoryDeleted removed (the root and each resolved
+-- descendant), written in the deletion's own transaction. The NDJSON history
+-- archive is append-only, so its cold read paths consult this table to keep
+-- deleted history deleted. Survives every schema rebuild; a tombstone is
+-- dropped only once no archive segment can still hold its key, and never
+-- before a grace period after `deleted_at_ms` (an archive append in flight).
+CREATE TABLE deleted_process_instances (
+    key           INTEGER PRIMARY KEY,
+    deleted_at_ms INTEGER NOT NULL DEFAULT 0
 );
 -- Marker-published staged install records (#2423): a
 -- DeploymentInstallStaged{marked} unit's records are invisible until its
@@ -1488,9 +1499,27 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
+        // #1783: instance-history tombstones are ALWAYS kept. Instance keys
+        // are never reissued, and the NDJSON archive they guard is not part of
+        // any rebuild, so no replay can make a kept tombstone wrong — while
+        // dropping one would resurrect deleted history from the archive.
+        // A pre-v32 database has no tombstone table (nothing to carry); any
+        // other read failure propagates rather than silently dropping them.
+        let instance_tombstones = if table_exists(conn, "deleted_process_instances")? {
+            instance_history_tombstones(conn)?
+        } else {
+            Vec::new()
+        };
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
+        for (key, at) in &instance_tombstones {
+            conn.execute(
+                "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
+                 VALUES (?1, ?2)",
+                params![key, at],
+            )?;
+        }
         for key in &tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
@@ -1511,6 +1540,29 @@ fn rebuild_schema_preserving_retractions(
 fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT resource_key FROM deleted_resources")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Whether `table` exists on `conn`.
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
+}
+
+/// Tombstones deleted per lock acquisition by
+/// [`ReadStore::prune_instance_history_tombstones`] (#1783).
+const TOMBSTONE_PRUNE_BATCH: usize = 512;
+
+/// Every instance-history deletion tombstone on `conn` (#1783), read so a
+/// schema rebuild can carry them over.
+fn instance_history_tombstones(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT key, deleted_at_ms FROM deleted_process_instances")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
 }
 
@@ -1623,6 +1675,11 @@ fn retract_history_tree(
         }
     }
     for &k in &tree {
+        conn.execute(
+            "INSERT OR IGNORE INTO main.deleted_process_instances (key, deleted_at_ms) \
+             VALUES (?1, ?2)",
+            params![k as i64, now_ms() as i64],
+        )?;
         for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
             conn.execute(
                 &format!("DELETE FROM main.{table} WHERE {column} = ?1"),
@@ -3015,6 +3072,170 @@ fn decode_archive_record_v1(
         instance_key,
         tables,
     })
+}
+
+/// Column list for `variables` selects, in the order `map_variable` reads.
+const VARIABLE_COLS: &str = "key, instance_key, scope_key, name, value, \
+     process_definition_id, process_definition_key";
+
+#[cfg(feature = "native")]
+impl ArchivedInstance {
+    /// The archived `process_instances` row (#1783), decoded through the same
+    /// `map_instance` the live store uses, so a cold row can never drift from
+    /// a hot one. `None` when the record carries no such row or it does not
+    /// decode (a column missing from an older record).
+    pub fn process_instance_row(&self) -> Option<ProcessInstanceRow> {
+        // A row whose key is not the envelope's is corruption, not this
+        // instance: `None` routes it to the incomplete/503 handling instead of
+        // serving a different instance.
+        self.decode_rows("process_instances", PROCESS_INSTANCE_COLS, map_instance)
+            .0
+            .into_iter()
+            .next()
+            .filter(|row| row.key == self.instance_key)
+    }
+
+    /// Counts rows that belong to another instance as undecodable: an archive
+    /// record holds one instance's rows, so a foreign row is corruption.
+    fn owned<T>(&self, (rows, skipped): (Vec<T>, usize), key: fn(&T) -> Key) -> (Vec<T>, usize) {
+        let before = rows.len();
+        let rows: Vec<T> = rows
+            .into_iter()
+            .filter(|r| key(r) == self.instance_key)
+            .collect();
+        let foreign = before - rows.len();
+        (rows, skipped + foreign)
+    }
+
+    /// The archived `variables` rows, ordered by name (as
+    /// `ReadStore::instance_variables` returns them). `Err` when any archived
+    /// row does not decode: a detail missing a child row must not pass as
+    /// complete.
+    pub fn variable_rows(&self) -> Result<Vec<VariableRow>, UndecodableRows> {
+        let mut rows = Self::strict(
+            "variables",
+            self.owned(
+                self.decode_rows("variables", VARIABLE_COLS, map_variable),
+                |v| v.instance_key,
+            ),
+        )?;
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
+    }
+
+    /// The archived `incidents` rows; `Err` when any of them does not decode.
+    pub fn incident_rows(&self) -> Result<Vec<IncidentRow>, UndecodableRows> {
+        Self::strict(
+            "incidents",
+            self.owned(
+                self.decode_rows("incidents", INCIDENT_COLS, map_incident),
+                |i| i.instance_key,
+            ),
+        )
+    }
+
+    fn strict<T>(
+        table: &'static str,
+        (rows, skipped): (Vec<T>, usize),
+    ) -> Result<Vec<T>, UndecodableRows> {
+        if skipped == 0 {
+            Ok(rows)
+        } else {
+            Err(UndecodableRows { table, skipped })
+        }
+    }
+
+    /// Decodes the archived rows of `table` with the live store's row mapper:
+    /// each row's `cols` are bound as `SELECT ?1, ?2, …` on an in-memory
+    /// connection and handed to `map`, which reads by position exactly as it
+    /// does from the live table. Returns the decoded rows and how many rows
+    /// did not decode (a non-array table counts as one).
+    fn decode_rows<T>(
+        &self,
+        table: &str,
+        cols: &str,
+        map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> (Vec<T>, usize) {
+        let rows = match self.tables.get(table) {
+            None => return (Vec::new(), 0),
+            Some(serde_json::Value::Array(rows)) => rows,
+            Some(_) => return (Vec::new(), 1),
+        };
+        let Ok(conn) = Connection::open_in_memory() else {
+            return (Vec::new(), rows.len());
+        };
+        let names: Vec<&str> = cols
+            .split(',')
+            .map(|c| {
+                let c = c.trim();
+                // `CAST(col AS TEXT)` and similar expressions: the column name
+                // is the first identifier inside.
+                c.trim_start_matches("CAST(")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(c)
+            })
+            .collect();
+        let sql = format!(
+            "SELECT {}",
+            (1..=names.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return (Vec::new(), rows.len());
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        let mut skipped = 0usize;
+        for row in rows {
+            let Some(obj) = row.as_object() else {
+                skipped += 1;
+                continue;
+            };
+            let mut values = Vec::with_capacity(names.len());
+            for name in &names {
+                let v = match obj.get(*name) {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(rusqlite::types::Value::Null),
+                    Some(serde_json::Value::Bool(b)) => {
+                        Some(rusqlite::types::Value::Integer(i64::from(*b)))
+                    }
+                    Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                        Some(i) => Some(rusqlite::types::Value::Integer(i)),
+                        None => n.as_f64().map(rusqlite::types::Value::Real),
+                    },
+                    Some(serde_json::Value::String(t)) => {
+                        Some(rusqlite::types::Value::Text(t.clone()))
+                    }
+                    Some(_) => None,
+                };
+                match v {
+                    Some(v) => values.push(v),
+                    None => break,
+                }
+            }
+            if values.len() != names.len() {
+                skipped += 1;
+                continue;
+            }
+            match stmt.query_row(rusqlite::params_from_iter(values), map) {
+                Ok(r) => out.push(r),
+                Err(_) => skipped += 1,
+            }
+        }
+        (out, skipped)
+    }
+}
+
+/// Archived child rows of one table that did not decode (#1783).
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecodableRows {
+    /// The archived table.
+    pub table: &'static str,
+    /// How many of its rows did not decode.
+    pub skipped: usize,
 }
 
 /// Best-effort re-capture of eviction candidates into the durable terminal
@@ -5001,6 +5222,64 @@ impl ReadStore {
             .collect()
     }
 
+    /// Whether `key`'s history was explicitly deleted (#1783): a
+    /// `ProcessInstanceHistoryDeleted` removed it (as the root or a resolved
+    /// descendant). Read paths over the append-only NDJSON history archive
+    /// must treat such a key as absent.
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT 1 FROM deleted_process_instances WHERE key = ?1",
+            params![key as i64],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|r| r.is_some())
+    }
+
+    /// Drops every instance-history tombstone at least `min_age_ms` old whose
+    /// key `retained` says no archive segment can still hold (#1783),
+    /// bounding the table by the archive's own retention. The age floor
+    /// covers an archive append that read the rows before the deletion and
+    /// acknowledges after it. Returns how many were dropped.
+    pub fn prune_instance_history_tombstones(
+        &self,
+        min_age_ms: u64,
+        retained: impl Fn(Key) -> bool,
+    ) -> rusqlite::Result<usize> {
+        let cutoff = now_ms().saturating_sub(min_age_ms);
+        // Snapshot the tombstones, then decide retention with the shard's
+        // connection released: `retained` may be arbitrarily costly and must
+        // not block projection or instance reads (#1783).
+        let keys = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            instance_history_tombstones(&conn)?
+        };
+        let mut doomed = Vec::new();
+        for (key, at) in keys {
+            if u64::try_from(at).is_ok_and(|at| at <= cutoff) && !retained(key as Key) {
+                doomed.push(key);
+            }
+        }
+        // Delete in bounded batches, re-taking the lock per batch. The age
+        // guard is re-checked in SQL so a tombstone re-written meanwhile
+        // survives.
+        let cutoff_sql = i64::try_from(cutoff).unwrap_or(i64::MAX);
+        let mut dropped = 0usize;
+        for chunk in doomed.chunks(TOMBSTONE_PRUNE_BATCH) {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            for key in chunk {
+                dropped += tx.execute(
+                    "DELETE FROM deleted_process_instances WHERE key = ?1 AND deleted_at_ms <= ?2",
+                    params![key, cutoff_sql],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(dropped)
+    }
+
     /// Look up a process instance, distinguishing absence from a failed read.
     ///
     /// Static SQL and an ensured schema make a *prepare*/decode failure a
@@ -5539,11 +5818,9 @@ impl ReadStore {
     pub fn instance_variables(&self, instance_key: Key) -> Vec<VariableRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                "SELECT key, instance_key, scope_key, name, value, \
-                 process_definition_id, process_definition_key FROM variables \
-                 WHERE instance_key = ?1 ORDER BY name",
-            )
+            .prepare(&format!(
+                "SELECT {VARIABLE_COLS} FROM variables WHERE instance_key = ?1 ORDER BY name"
+            ))
             .or_corrupt("prepare instance variables");
         let rows = stmt
             .query_map(params![instance_key as i64], map_variable)
@@ -10562,6 +10839,10 @@ fn project_event(
         | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }
         | Event::StartInstanceDispatched { .. }
+        // Engine-internal chunked fan-out bookkeeping (#2578); each chunk's
+        // effects project through their own records.
+        | Event::FanoutContinuationRecorded { .. }
+        | Event::FanoutContinuationCleared { .. }
         // Engine-internal message-start lock bookkeeping (#2137); the
         // correlation itself projects via `MessageStartEventCorrelated`.
         | Event::MessageStartLockAcquired { .. }
@@ -15265,6 +15546,179 @@ mod definition_xml_tests {
         assert_eq!(rec.format, super::ARCHIVE_RECORD_FORMAT);
         assert_eq!(rec.instance_key, 3);
         assert_eq!(rec.tables["process_instances"][0]["key"], 3);
+    }
+
+    /// #1783: an archived record decodes to exactly the rows the live store
+    /// served before eviction (same mappers, so cold and hot cannot drift).
+    #[test]
+    fn archived_rows_decode_identically_to_the_live_rows() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, (1u64 << 63) | 7);
+        let key = (1u64 << 63) | 7;
+        let live = store.process_instance(key).unwrap();
+        let live_vars = store.instance_variables(key);
+        assert!(!live_vars.is_empty());
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        assert!(store.process_instance(key).is_none());
+        let rec = super::decode_archive_record(&archived[0]).unwrap();
+        let cold = rec.process_instance_row().unwrap();
+        assert_eq!(cold.key, live.key);
+        assert_eq!(cold.process_id, live.process_id);
+        assert_eq!(cold.process_definition_key, live.process_definition_key);
+        assert_eq!(cold.version, live.version);
+        assert_eq!(cold.state, live.state);
+        assert_eq!(cold.start_date_ms, live.start_date_ms);
+        assert_eq!(cold.has_incident, live.has_incident);
+        assert_eq!(cold.tags, live.tags);
+        assert_eq!(cold.business_id, live.business_id);
+        let cold_vars = rec.variable_rows().unwrap();
+        assert_eq!(cold_vars.len(), live_vars.len());
+        for (c, l) in cold_vars.iter().zip(&live_vars) {
+            assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
+        }
+        assert!(rec.incident_rows().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_record_without_an_instance_row_decodes_to_none() {
+        let rec = super::decode_archive_record(FROZEN_FORMAT_1_RECORD).unwrap();
+        // The frozen sample's row lacks most columns: skipped, never panics.
+        assert!(rec.process_instance_row().is_none());
+        // Its variable row lacks columns too: reported, never silently dropped.
+        assert_eq!(
+            rec.variable_rows().map(|_| ()),
+            Err(super::UndecodableRows {
+                table: "variables",
+                skipped: 1
+            })
+        );
+    }
+
+    /// #1783: an archive record whose rows belong to a different instance than
+    /// its envelope is corruption — never served as the envelope's instance.
+    #[test]
+    fn archived_rows_of_another_instance_are_rejected() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 7;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let good: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        // The key as the archive stores it (a SQLite integer), and another.
+        let own_key = good["tables"]["variables"][0]["instance_key"].clone();
+        let other = serde_json::json!(own_key.as_i64().unwrap() - 1);
+        let with = |table: &str, col: &str| {
+            let mut v = good.clone();
+            v["tables"][table][0][col] = other.clone();
+            super::decode_archive_record(&v.to_string()).unwrap()
+        };
+        let ok = super::decode_archive_record(&good.to_string()).unwrap();
+        assert!(ok.process_instance_row().is_some());
+        assert!(!ok.variable_rows().unwrap().is_empty());
+        assert!(
+            with("process_instances", "key")
+                .process_instance_row()
+                .is_none()
+        );
+        assert!(with("variables", "instance_key").variable_rows().is_err());
+        let incident = |instance_key: serde_json::Value| {
+            let mut v = good.clone();
+            v["tables"]["incidents"] = serde_json::json!([{
+                "key": 9, "instance_key": instance_key, "element_instance_key": 1,
+                "element_id": "e", "kind": 1, "state": 0, "reason": "r",
+                "job_key": null, "created_at_ms": 1,
+                "process_definition_id": "p",
+                "process_definition_key": good["tables"]["variables"][0]["process_definition_key"].clone()
+            }]);
+            super::decode_archive_record(&v.to_string()).unwrap()
+        };
+        assert_eq!(incident(own_key.clone()).incident_rows().unwrap().len(), 1);
+        assert!(incident(other.clone()).incident_rows().is_err());
+    }
+
+    /// #1783: every way a child row can fail to decode — a missing column, a
+    /// column of the wrong JSON type, a NULL the mapper rejects, a non-object
+    /// row, a non-array table — is counted, for variables and incidents alike.
+    #[test]
+    fn every_undecodable_child_row_is_reported() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 11;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let good = super::decode_archive_record(&archived[0]).unwrap();
+        let var = good.tables["variables"][0].clone();
+        let mut null_scope = var.clone();
+        null_scope["scope_key"] = serde_json::Value::Null;
+        let mut missing = var.clone();
+        missing.as_object_mut().unwrap().remove("name");
+        let mut wrong_type = var.clone();
+        wrong_type["name"] = serde_json::json!([1]);
+        for bad in [null_scope, missing, wrong_type, serde_json::json!(5)] {
+            for table in ["variables", "incidents"] {
+                let mut rec = good.clone();
+                rec.tables.insert(
+                    table.to_string(),
+                    serde_json::json!([var.clone(), bad.clone()]),
+                );
+                let err = if table == "variables" {
+                    rec.variable_rows().err().unwrap()
+                } else {
+                    rec.incident_rows().err().unwrap()
+                };
+                assert_eq!(err.table, table);
+                assert!(err.skipped >= 1, "{table}: {bad}");
+            }
+        }
+        let mut rec = good.clone();
+        rec.tables.insert(
+            "incidents".to_string(),
+            serde_json::json!({"not": "an array"}),
+        );
+        assert!(rec.incident_rows().is_err());
     }
 
     #[test]
@@ -23691,9 +24145,69 @@ mod history_deletion_tests {
         assert!(store.process_instance(doomed).is_none());
         assert!(store.process_instance(child).is_none());
         assert_eq!(total_rows(&store, kept), kept_before);
+        // #1783: the root and its resolved descendant are tombstoned, so the
+        // append-only NDJSON archive's read paths keep them deleted.
+        assert!(store.try_is_instance_history_deleted(doomed).unwrap());
+        assert!(store.try_is_instance_history_deleted(child).unwrap());
+        assert!(!store.try_is_instance_history_deleted(kept).unwrap());
         // Idempotent replay.
         store.export(&del.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(total_rows(&store, kept), kept_before);
+    }
+
+    /// #1783: an instance-history tombstone is durable — it survives a
+    /// restart, a replay-from-journal `reset` and a below-floor reseed — and
+    /// is dropped only for keys no archive segment can still hold.
+    #[test]
+    fn instance_history_tombstones_persist_and_are_bounded_by_archive_retention() {
+        let path = super::writability_tests::scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&created(41, None), &created(42, Some(41))])
+                .unwrap();
+            store.export(&[&created(77, None)]).unwrap();
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 41 }])
+                .unwrap();
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 77 }])
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in [41, 42, 77] {
+            assert!(
+                store.try_is_instance_history_deleted(k).unwrap(),
+                "{k} after restart"
+            );
+        }
+        store.reset().unwrap();
+        assert!(
+            store.try_is_instance_history_deleted(42).unwrap(),
+            "after reset"
+        );
+        store.reset_for_reseed().unwrap();
+        assert!(
+            store.try_is_instance_history_deleted(42).unwrap(),
+            "after reseed"
+        );
+        // Only 41..=42 is still covered by a retained archive segment.
+        let dropped = store
+            .prune_instance_history_tombstones(0, |k| (41..=42).contains(&k))
+            .unwrap();
+        assert_eq!(dropped, 1);
+        // Too recent: an in-flight archive append may still land it.
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(3_600_000, |_| false)
+                .unwrap(),
+            0
+        );
+        assert!(store.try_is_instance_history_deleted(41).unwrap());
+        assert!(store.try_is_instance_history_deleted(42).unwrap());
+        assert!(!store.try_is_instance_history_deleted(77).unwrap());
+        drop(store);
+        std::fs::remove_file(&path).ok();
     }
 
     fn created(key: u64, parent: Option<u64>) -> Event {

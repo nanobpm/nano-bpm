@@ -16,47 +16,19 @@
 // Run: node --test scripts/release-ref-gate.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  NON_RELEASE_PUBLISHERS as EXEMPT,
+  ROOT as root,
+  jobsOf,
+  publishes,
+  readWorkflow,
+  workflowFiles,
+} from './lib-publish-jobs.mjs';
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const WORKFLOWS = join(root, '.github', 'workflows');
-
-/** Jobs that publish but are not versioned releases. Each needs a reason. */
-const EXEMPT = {
-  'pages.yml:deploy':
-    'deploys the website from main (push to main / schedule); the github-pages environment, not a release tag, gates it',
-};
-
-const PUBLISH_SIGNALS = [
-  /\bnpm publish\b/,
-  /\bgh release (upload|create|edit)\b/,
-  /\baws s3 (cp|sync|mv)\b/,
-  /\bmvn\b.*\bdeploy\b/,
-  /\bcargo publish\b/,
-  /x-access-token:/, // credentialed clone of another repo, to push to it
-  /^\s*id-token:\s*write\b/, // OIDC trusted publishing (npm, Maven, Pages)
-  /\bscripts\/[\w-]*release[\w-]*\.(mjs|js|sh|py)\b/,
-];
 const TAG_IF = /github\.ref_type\s*==\s*'tag'|startsWith\(\s*github\.ref\s*,\s*'refs\/tags\//;
 const ASSERT_STEP = /^\s*(-\s+)?uses:\s*\.\/\.github\/actions\/assert-release-ref\s*$/;
-
-/** Split a workflow into its jobs: { id, lines } with comments stripped. */
-export function jobsOf(text) {
-  const lines = text.split('\n');
-  const start = lines.findIndex((l) => /^jobs:\s*$/.test(l));
-  if (start < 0) return [];
-  const jobs = [];
-  for (const raw of lines.slice(start + 1)) {
-    if (/^\S/.test(raw)) break; // next top-level key
-    const line = raw.replace(/(^|\s)#.*$/, '');
-    const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (head) jobs.push({ id: head[1], lines: [] });
-    else if (jobs.length) jobs[jobs.length - 1].lines.push(line);
-  }
-  return jobs;
-}
 
 /** The job-level `if:` expression, including folded continuation lines. */
 export function jobIf(job) {
@@ -72,7 +44,7 @@ export function jobIf(job) {
 
 /** Why `job` violates the rule (empty when it publishes safely or not at all). */
 export function violations(job) {
-  if (!job.lines.some((l) => PUBLISH_SIGNALS.some((re) => re.test(l)))) return [];
+  if (!publishes(job)) return [];
   const why = [];
   if (!TAG_IF.test(jobIf(job))) why.push('publishes without a job-level tag-only `if:`');
   if (!job.lines.some((l) => ASSERT_STEP.test(l)))
@@ -116,8 +88,8 @@ test('jobsOf / violations: an ungated publishing job is flagged, a gated one is 
 test('every publishing job in every workflow is gated on a main-reachable release tag', () => {
   const offenders = [];
   const seen = new Set();
-  for (const file of readdirSync(WORKFLOWS).filter((f) => /\.ya?ml$/.test(f))) {
-    for (const job of jobsOf(readFileSync(join(WORKFLOWS, file), 'utf8'))) {
+  for (const file of workflowFiles()) {
+    for (const job of jobsOf(readWorkflow(file))) {
       const key = `${file}:${job.id}`;
       seen.add(key);
       if (key in EXEMPT) continue;

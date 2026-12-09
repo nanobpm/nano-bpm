@@ -525,7 +525,7 @@ pub fn replay_instance_with_mocks(
         }
     }
 
-    let mut engine = Engine::new();
+    let mut engine = Engine::new_unbounded_fanout();
     let mut clock: u64 = rec.started_at;
 
     if let Err(e) = engine.apply_command_at(Command::DeployResources(defs.to_vec()), clock) {

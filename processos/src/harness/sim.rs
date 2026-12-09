@@ -49,7 +49,7 @@ pub fn run_instance(
     scenario: &Scenario,
     seed: u64,
 ) -> InstanceRun {
-    let mut engine = Engine::new();
+    let mut engine = Engine::new_unbounded_fanout();
     let mut clock: u64 = 0;
     let mut cost = 0.0_f64;
 

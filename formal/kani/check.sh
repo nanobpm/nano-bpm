@@ -68,9 +68,11 @@ ALL_HARNESSES=(
   token_flow_complete_task_preserves_invariants
   step_guard_total_and_exact
   step_budget_bounds_activations
+  fanout_chunk_is_bounded_and_progresses
   message_start_instances_share_one_root
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
+  compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
   message_start_publish_decision_total_and_sound

@@ -1,0 +1,852 @@
+//! #2578: per-command fan-out is bounded by the engine's fan-out cap.
+//! Truncating fan-outs drain over successive ticks; a signal broadcast and an
+//! instance cancel continue through journaled `ContinueFanout` chunks.
+use super::*;
+
+const CAP: usize = 3;
+
+fn count(events: &[Event], pred: impl Fn(&Event) -> bool) -> usize {
+    events.iter().filter(|e| pred(e)).count()
+}
+
+fn recorded(events: &[Event]) -> usize {
+    count(events, |e| {
+        matches!(e, Event::FanoutContinuationRecorded { .. })
+    })
+}
+
+fn cleared(events: &[Event]) -> usize {
+    count(events, |e| {
+        matches!(e, Event::FanoutContinuationCleared { .. })
+    })
+}
+
+/// Replaying the journal reaches the writer's continuation and instance state.
+fn assert_replays(engine: &Engine, log: &[Event]) {
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(
+        replayed.state().pending_fanouts,
+        engine.state().pending_fanouts
+    );
+    assert_eq!(replayed.state().instances, engine.state().instances);
+    assert_eq!(replayed.pending_fanout_keys(), engine.pending_fanout_keys());
+}
+
+#[test]
+fn timer_backlog_drains_cap_per_tick_oldest_first() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    for _ in 0..10 {
+        engine
+            .apply_command(Command::create_instance("ship"))
+            .unwrap();
+    }
+    let now = engine.now + 60_000;
+    let mut fired = BTreeSet::new();
+    let mut ticks = 0;
+    loop {
+        let events = engine
+            .apply_command(Command::TriggerTimers { now })
+            .unwrap();
+        let keys: Vec<Key> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TimerTriggered { timer_key, .. } => Some(*timer_key),
+                _ => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            break;
+        }
+        assert!(keys.len() <= CAP, "a tick fires at most the cap");
+        for key in keys {
+            assert!(fired.insert(key), "a timer fires exactly once");
+        }
+        ticks += 1;
+    }
+    assert_eq!(fired.len(), 10, "every due timer eventually fires");
+    assert_eq!(ticks, 4);
+}
+
+#[test]
+fn job_activation_and_expiry_are_bounded_and_drain() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    for _ in 0..8 {
+        engine
+            .apply_command(Command::create_instance("order"))
+            .unwrap();
+    }
+    let now = engine.now;
+    let mut activated = 0;
+    loop {
+        let events = engine
+            .apply_command(Command::activate_jobs("payment", "w", 100, 1_000, now))
+            .unwrap();
+        let n = count(&events, |e| matches!(e, Event::JobActivated { .. }));
+        assert!(n <= CAP);
+        if n == 0 {
+            break;
+        }
+        activated += n;
+    }
+    assert_eq!(activated, 8);
+    let mut expired = 0;
+    loop {
+        let events = engine
+            .apply_command(Command::ExpireJobs { now: now + 10_000 })
+            .unwrap();
+        let n = count(&events, |e| matches!(e, Event::JobLockExpired { .. }));
+        assert!(n <= CAP);
+        if n == 0 {
+            break;
+        }
+        expired += n;
+    }
+    assert_eq!(expired, 8, "every expired lock is eventually released");
+}
+
+#[test]
+fn below_the_cap_the_event_stream_is_unchanged() {
+    let run = |cap: usize| {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(cap);
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        let mut log = Vec::new();
+        for _ in 0..4 {
+            log.extend(
+                engine
+                    .apply_command(Command::create_instance("await-signal"))
+                    .unwrap(),
+            );
+        }
+        log.extend(
+            engine
+                .apply_command(Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                })
+                .unwrap(),
+        );
+        log
+    };
+    assert_eq!(run(4), run(usize::MAX));
+    assert_eq!(recorded(&run(4)), 0);
+}
+
+#[test]
+fn signal_broadcast_chunks_to_a_key_watermark_snapshot() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    let mut log = Vec::new();
+    for _ in 0..7 {
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("await-signal"))
+                .unwrap(),
+        );
+    }
+    let first = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    log.extend(first.iter().cloned());
+    let correlated =
+        |events: &[Event]| count(events, |e| matches!(e, Event::SignalCorrelated { .. }));
+    assert_eq!(correlated(&first), CAP);
+    assert_eq!(recorded(&first), 1);
+    let keys = engine.pending_fanout_keys();
+    assert_eq!(keys.len(), 1);
+    assert_replays(&engine, &log);
+
+    // A subscription opened after the broadcast is above the watermark.
+    let late = engine
+        .apply_command(Command::create_instance("await-signal"))
+        .unwrap();
+    let late_instance = late.iter().find_map(|e| e.instance_key()).unwrap();
+    log.extend(late);
+
+    let mut total = correlated(&first);
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert!(correlated(&events) <= CAP);
+        total += correlated(&events);
+        log.extend(events);
+    }
+    assert_eq!(total, 7, "every subscription at broadcast time got it once");
+    assert!(!engine.is_completed(late_instance), "snapshot semantics");
+    assert_eq!(cleared(&log), 1);
+    // A duplicate proposal of a finished chain is a no-op.
+    let dup = engine
+        .apply_command(Command::ContinueFanout { key: keys[0] })
+        .unwrap();
+    assert!(dup.is_empty());
+    assert_replays(&engine, &log);
+}
+
+fn mi_instance(engine: &mut Engine, n: usize) -> (Key, Vec<Event>) {
+    engine
+        .apply_command(Command::DeployProcess(multi_instance_service_process(
+            false,
+        )))
+        .unwrap();
+    let items = Value::List((0..n as i64).map(Value::Int).collect());
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "mi",
+            vars(&[("items", items)]),
+        ))
+        .unwrap();
+    (
+        events.iter().find_map(|e| e.instance_key()).unwrap(),
+        events,
+    )
+}
+
+#[test]
+fn cancel_chunks_terminating_from_chunk_one_with_rejections_and_idempotent_recancel() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, mut log) = mi_instance(&mut engine, 8);
+    let job_keys: Vec<Key> = engine
+        .state()
+        .jobs
+        .values()
+        .filter(|j| j.instance_key == inst)
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(job_keys.len(), 8);
+
+    let first = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert!(matches!(first[0], Event::ProcessInstanceTerminating { .. }));
+    assert_eq!(
+        count(&first, |e| matches!(e, Event::JobCanceled { .. })),
+        CAP
+    );
+    assert_eq!(recorded(&first), 1);
+    log.extend(first);
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminating
+    );
+    assert_replays(&engine, &log);
+
+    // Zeebe-style rejections against the terminating instance.
+    let live = *job_keys.last().unwrap();
+    assert!(matches!(
+        engine.apply_command(Command::complete_job(live)),
+        Err(EngineError::JobNotFound { .. })
+    ));
+    assert!(matches!(
+        engine.apply_command(Command::set_variables(inst, BTreeMap::new())),
+        Err(EngineError::ScopeNotFound { .. })
+    ));
+    let now = engine.now;
+    let activated = engine
+        .apply_command(Command::activate_jobs("handle", "w", 100, 1_000, now))
+        .unwrap();
+    assert!(
+        activated.is_empty(),
+        "a terminating instance's jobs never activate"
+    );
+    // Re-cancel is idempotent: accepted, no events, no second chain.
+    assert!(engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap()
+        .is_empty());
+    assert_eq!(engine.pending_fanout_keys(), vec![inst]);
+
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert!(count(&events, |e| matches!(e, Event::JobCanceled { .. })) <= CAP);
+        log.extend(events);
+    }
+    assert_eq!(count(&log, |e| matches!(e, Event::JobCanceled { .. })), 8);
+    assert_eq!(
+        count(&log, |e| matches!(
+            e,
+            Event::ProcessInstanceTerminated { .. }
+        )),
+        1
+    );
+    assert!(matches!(
+        engine.apply_command(Command::cancel_instance(inst)),
+        Err(EngineError::InstanceNotFound { .. })
+    ));
+    assert_replays(&engine, &log);
+}
+
+#[test]
+fn cancel_below_the_cap_is_one_command() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 2);
+    let events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceTerminating { .. })));
+    assert_eq!(recorded(&events), 0);
+    assert!(matches!(
+        events.last(),
+        Some(Event::ProcessInstanceTerminated { .. })
+    ));
+}
+
+#[test]
+fn cancel_continuation_is_cleared_not_rerun_once_the_instance_left_terminating() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert_eq!(engine.pending_fanout_keys(), vec![inst]);
+    // Simulate a teardown finished outside the chain (a parent cascade).
+    engine.state.instances.get_mut(&inst).unwrap().state = ProcessInstanceState::Terminated;
+    let events = engine
+        .apply_command(Command::ContinueFanout { key: inst })
+        .unwrap();
+    assert_eq!(cleared(&events), 1);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
+    assert!(engine.pending_fanout_keys().is_empty());
+}
+
+#[test]
+fn repeated_cancel_restates_the_earlier_write() {
+    assert!(Command::cancel_instance(1).eventless_success_restates_earlier_write());
+}
+
+/// Marks `inst` as under a chunked cancel, as the first chunk leaves it.
+fn mark_cancel_pending(engine: &mut Engine, inst: Key) {
+    engine.state.instances.get_mut(&inst).unwrap().state = ProcessInstanceState::Terminating;
+    engine.state.pending_fanouts.insert(
+        inst,
+        crate::state::FanoutContinuation::CancelInstance {
+            instance_key: inst,
+            operation_reference: None,
+        },
+    );
+}
+
+/// Between cancel chunks, an external ad-hoc activation against a container
+/// of the terminating instance is NOT_FOUND and mints no new work.
+#[test]
+fn adhoc_activation_is_rejected_while_cancel_is_pending() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(adhoc_agent_process()))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let container = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap()
+        .element_instance_key;
+    mark_cancel_pending(&mut engine, inst);
+    let jobs_before = engine.state().jobs.len();
+    for cancel_remaining in [false, true] {
+        let err = engine
+            .apply_command(Command::ActivateAdHocActivities {
+                ad_hoc_instance_key: container,
+                activate_elements: vec![activate_element("toolA")],
+                cancel_remaining,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::AdHocSubProcessNotFound { .. }),
+            "got {err:?}"
+        );
+    }
+    assert_eq!(engine.state().jobs.len(), jobs_before);
+    assert!(engine.state().instances[&inst]
+        .adhoc_instances
+        .contains_key(&container));
+}
+
+/// Between cancel chunks, a call-activity child that completes does not
+/// release the terminating parent's call token: the parent takes no outgoing
+/// flow and creates no new work.
+#[test]
+fn child_completion_does_not_release_a_pending_cancel_parent() {
+    let leaf = ProcessBuilder::new("leaf")
+        .start_event("ls")
+        .service_task("leaf_work", "leaf-job")
+        .end_event("le")
+        .connect("ls", "leaf_work")
+        .connect("leaf_work", "le")
+        .build()
+        .unwrap();
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .call_activity("c1", "leaf")
+        .service_task("after", "after-job")
+        .end_event("done")
+        .connect("start", "c1")
+        .connect("c1", "after")
+        .connect("after", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(leaf)).unwrap();
+    engine.apply_command(Command::DeployProcess(orch)).unwrap();
+    let parent = create_instance_key(&mut engine, "orch");
+    mark_cancel_pending(&mut engine, parent);
+    let events = complete_one(&mut engine, "leaf-job");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.instance_key() == Some(parent) && !matches!(e, Event::JobCanceled { .. })),
+        "the parent must not advance: {events:?}"
+    );
+    assert!(engine
+        .pending_jobs()
+        .iter()
+        .all(|j| j.job_type != "after-job"));
+    assert!(engine.state().instances[&parent]
+        .active
+        .values()
+        .any(|id| id == "c1"));
+}
+
+/// #2578 review: a zero cap is normalised to one, so a multi-recipient
+/// broadcast chunks one recipient at a time and loses no delivery.
+#[test]
+fn zero_cap_is_normalised_and_a_broadcast_delivers_to_every_recipient() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(0);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..3 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    let correlated =
+        |events: &[Event]| count(events, |e| matches!(e, Event::SignalCorrelated { .. }));
+    let first = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    assert_eq!(correlated(&first), 1);
+    assert_eq!(recorded(&first), 1, "the rest is continued, not dropped");
+    let mut total = correlated(&first);
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        assert_eq!(correlated(&events), 1);
+        total += correlated(&events);
+    }
+    assert_eq!(total, 3);
+}
+
+/// #2578 review: a zero test ceiling is normalised too.
+#[test]
+fn zero_cap_ceiling_is_normalised_to_one() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap_ceiling_for_test(0);
+    engine.set_fanout_cap(5);
+    assert_eq!(engine.fanout_cap, 1);
+}
+
+/// #2578 mixed-version: the test ceiling never bounds an unmarked entry's
+/// unbounded cap, so legacy (pre-capability) semantics stay observable.
+#[test]
+fn cap_ceiling_leaves_an_unbounded_cap_unbounded() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap_ceiling_for_test(3);
+    engine.set_fanout_cap(usize::MAX);
+    assert_eq!(engine.fanout_cap, usize::MAX);
+    engine.set_fanout_cap(10);
+    assert_eq!(engine.fanout_cap, 3);
+}
+
+/// #2578 review: a continuation reports the saved recipient window.
+#[test]
+fn signal_continuation_exposes_its_recipient_window() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..3 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    let subs: Vec<Key> = engine
+        .state()
+        .signal_subscriptions
+        .keys()
+        .copied()
+        .collect();
+    let (cursor, watermark) = engine.fanout_signal_window(key).unwrap();
+    assert_eq!(watermark, *subs.last().unwrap());
+    assert!(subs.iter().filter(|k| **k > cursor).count() == 2);
+}
+
+/// Between cancel chunks, agent registration (CREATE) and UPDATE against an
+/// element of the terminating instance are rejected — including jobless,
+/// history-free requests that the job guard cannot see.
+#[test]
+fn agent_create_and_update_are_rejected_while_cancel_is_pending() {
+    // UPDATE: register first, then mark the cancel pending.
+    let (mut engine, pi, eik) = external_agent_instance();
+    let created = engine
+        .apply_command(Command::CreateAgentInstance {
+            element_instance_key: eik,
+            job_key: 0,
+            job_lease: String::new(),
+            definition: crate::agent::AgentDefinition::default(),
+            limits: None,
+            history: vec![],
+        })
+        .unwrap();
+    let aik = created
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentInstanceCreated { agent_instance, .. } => {
+                Some(agent_instance.agent_instance_key)
+            }
+            _ => None,
+        })
+        .unwrap();
+    mark_cancel_pending(&mut engine, pi);
+    let err = engine
+        .apply_command(update_agent(
+            &engine,
+            aik,
+            eik,
+            pi,
+            crate::agent::AgentInstanceStatus::Thinking,
+            crate::agent::AgentInstanceMetricsDelta::default(),
+            vec![],
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::AgentInstanceElementInstanceInactive { .. }
+        ),
+        "got {err:?}"
+    );
+
+    // CREATE: a fresh instance whose agent is not yet registered.
+    let (mut engine, pi, eik) = external_agent_instance();
+    mark_cancel_pending(&mut engine, pi);
+    let err = engine
+        .apply_command(Command::CreateAgentInstance {
+            element_instance_key: eik,
+            job_key: 0,
+            job_lease: String::new(),
+            definition: crate::agent::AgentDefinition::default(),
+            limits: None,
+            history: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::AgentInstanceElementInstanceInactive { .. }
+        ),
+        "got {err:?}"
+    );
+    assert!(engine.state().instances[&pi].agent_instances.is_empty());
+}
+
+/// #2578 review: every chunk of a chunked cancel or signal broadcast carries
+/// the originating command's `operationReference`, not only the first.
+#[test]
+fn continuation_chunks_inherit_the_operation_reference() {
+    const OP: i64 = 4242;
+    // Cancel chain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    let first = engine
+        .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+        .unwrap();
+    assert!(first.iter().all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the cancel must actually chunk");
+
+    // Signal chain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..7 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command_records_at(
+            Command::BroadcastSignal {
+                signal_name: "all-clear".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            },
+            0,
+            Some(OP),
+        )
+        .unwrap();
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the broadcast must actually chunk");
+}
+
+/// #2578 review: a snapshot taken MID-chain round-trips the pending
+/// continuation (cursor, watermark, operation reference) through serde, and
+/// the restored engine finishes the chain exactly as the original does.
+#[cfg(feature = "serde")]
+#[test]
+fn mid_chain_snapshot_round_trips_and_resumes() {
+    const OP: i64 = 99;
+    let signal = |engine: &mut Engine| {
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        for _ in 0..7 {
+            engine
+                .apply_command(Command::create_instance("await-signal"))
+                .unwrap();
+        }
+        engine
+            .apply_command_records_at(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                0,
+                Some(OP),
+            )
+            .unwrap();
+    };
+    let cancel = |engine: &mut Engine| {
+        let (inst, _) = mi_instance(engine, 8);
+        engine
+            .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+            .unwrap();
+    };
+    for start in [signal as fn(&mut Engine), cancel] {
+        let mut original = Engine::new();
+        original.set_fanout_cap(CAP);
+        start(&mut original);
+        // Advance one continuation chunk so the cursor has moved.
+        let key = original.pending_fanout_keys()[0];
+        original
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(!original.state().pending_fanouts.is_empty(), "mid-chain");
+        let json = serde_json::to_string(&original.snapshot()).unwrap();
+        let mut restored = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        restored.set_fanout_cap(CAP);
+        assert_eq!(
+            restored.state().pending_fanouts,
+            original.state().pending_fanouts
+        );
+        while let Some(key) = original.pending_fanout_keys().first().copied() {
+            assert_eq!(restored.pending_fanout_keys().first().copied(), Some(key));
+            let a = original
+                .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+                .unwrap();
+            let b = restored
+                .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+                .unwrap();
+            assert_eq!(a, b);
+            assert!(b.iter().all(|r| r.operation_reference == Some(OP)));
+        }
+        assert!(restored.pending_fanout_keys().is_empty());
+        assert_eq!(restored.state().instances, original.state().instances);
+    }
+}
+
+/// Replica parity (#2578): the first-chunk watermark of an above-cap
+/// broadcast derives from the MATCHING open subscriptions only. A cold
+/// replica hydrates matching signal names only, so a newer non-matching
+/// subscription resident on a hot replica must not change the recorded
+/// `FanoutContinuationRecorded` watermark.
+#[test]
+fn signal_broadcast_watermark_ignores_non_matching_subscriptions() {
+    let other = ProcessBuilder::new("await-other")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "other")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "end")
+        .build()
+        .unwrap();
+    let run = |with_other: bool| {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(CAP);
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        engine
+            .apply_command(Command::DeployProcess(other.clone()))
+            .unwrap();
+        for _ in 0..5 {
+            engine
+                .apply_command(Command::create_instance("await-signal"))
+                .unwrap();
+        }
+        if with_other {
+            engine
+                .apply_command(Command::create_instance("await-other"))
+                .unwrap();
+        }
+        let events = engine
+            .apply_command(Command::BroadcastSignal {
+                signal_name: "all-clear".into(),
+                variables: BTreeMap::new(),
+                signal_key: Some(9_999_999),
+            })
+            .unwrap();
+        events
+            .into_iter()
+            .filter(|e| matches!(e, Event::FanoutContinuationRecorded { .. }))
+            .collect::<Vec<_>>()
+    };
+    let hot = run(true);
+    assert_eq!(hot.len(), 1);
+    assert_eq!(hot, run(false), "watermark must not depend on residency");
+}
+
+/// In-process drivers with no tick loop (wasm `TestEngine`, processos
+/// simulators/replay) must never chunk a fan-out (#2578 review).
+#[test]
+fn unbounded_fanout_engine_never_chunks() {
+    let engine = Engine::new_unbounded_fanout();
+    assert_eq!(engine.fanout_cap, usize::MAX);
+    assert_ne!(Engine::new().fanout_cap, usize::MAX);
+}
+
+/// #2578 review: resuming a tagged fan-out through the debugger keeps the
+/// originating `operationReference` — both for a chunk the debugger drives
+/// (`ContinueFanout` paused and resumed) and for a tagged command debugged
+/// from the start — so every chunk after the resume stays attributed.
+#[test]
+fn debugger_resume_keeps_the_fanout_operation_reference() {
+    use crate::engine::BreakCondition;
+    const OP: i64 = 7_777;
+
+    // A tick-style chunk driven through the debugger, paused mid-drain.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    engine
+        .apply_command_records_at(Command::cancel_instance(inst), 0, Some(OP))
+        .unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    let mut session = engine
+        .debug_command_at(
+            Command::ContinueFanout { key },
+            0,
+            vec![BreakCondition::EveryStep],
+        )
+        .unwrap();
+    assert_eq!(session.operation_reference(), Some(OP));
+    engine.debug_step(&mut session);
+    session.set_breakpoints(Vec::new());
+    engine.debug_resume(&mut session);
+    assert!(!session.is_paused());
+    assert!(session
+        .records()
+        .iter()
+        .all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        assert_eq!(engine.fanout_operation_reference(key), Some(OP));
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "chunks must remain after the debugged one");
+
+    // A tagged command debugged from its first step, paused and resumed.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let (inst, _) = mi_instance(&mut engine, 8);
+    let mut session = engine
+        .debug_command_records_at(
+            Command::cancel_instance(inst),
+            0,
+            Some(OP),
+            vec![BreakCondition::EveryStep],
+        )
+        .unwrap();
+    engine.debug_step(&mut session);
+    session.set_breakpoints(Vec::new());
+    engine.debug_resume(&mut session);
+    assert!(!session.is_paused());
+    assert!(session
+        .records()
+        .iter()
+        .all(|r| r.operation_reference == Some(OP)));
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let records = engine
+            .apply_command_records_at(Command::ContinueFanout { key }, 0, None)
+            .unwrap();
+        assert!(records.iter().all(|r| r.operation_reference == Some(OP)));
+        chunks += 1;
+    }
+    assert!(chunks > 0, "the debugged cancel must chunk");
+}

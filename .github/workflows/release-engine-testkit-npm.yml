@@ -24,8 +24,30 @@ permissions:
   contents: read
 
 jobs:
+  # Release security gate (#2673): open Dependabot (runtime, high+), secret
+  # scanning and code scanning alerts. Report mode until the M21 switch to
+  # enforce; see RELEASE.md "Security gate". Code scanning does not analyse
+  # tags, so the gate checks main at the tagged commit (assert-release-ref
+  # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
+  # if a publishing job stops needing it.
+  security-gate:
+    if: startsWith(github.ref, 'refs/tags/engine-testkit-npm-v')
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: report
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
   publish:
     if: startsWith(github.ref, 'refs/tags/engine-testkit-npm-v')
+    needs: security-gate
     name: Publish @nanobpm/engine-testkit
     runs-on: ubuntu-24.04
     permissions:

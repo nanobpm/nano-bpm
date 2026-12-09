@@ -213,8 +213,12 @@ identity state into dense indices, and a pure, total kernel decides (as
 **What stays in the gateway:** checks on things that are not engine commands. These are the console,
 `/cluster` peer traffic (the cluster secret and mTLS, ADR 0068), the Falcon upgrade itself, `/metrics`
 and operator endpoints such as the clock and backups. Reads served by the read model apply the same
-permission table through the same kernel. **Search** endpoints filter results rather than returning
-403, as Camunda's do. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
+permission table through the same kernel. **Search** endpoints keep today's contract: a principal
+without the read permission for the searched resource type gets `403 FORBIDDEN`, as it does before
+migration, so the migration gate's status-code equality holds. Within an authorized search, results
+are filtered to the caller's tenants and resource-id grants. Turning that 403 into a `200` with an
+empty result would be an API contract change, so it is out of scope here and is tracked separately
+if Camunda's reference behaviour calls for it. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
 `get_process_instance_impl`) keep the permission and tenant errors their contract defines
 (`spec/process-instances.yaml`): 403 for a missing permission, 404 for a tenant the caller cannot see.
 
@@ -331,7 +335,8 @@ a slice that comes after it:
    are rejected by the engine, not by a gateway check that could not override an engine rejection.
    The restriction is removed only when an operator grants the unrestricted permission explicitly. Slice F's test also replays every
    REST and Falcon operation in the fixture's operation catalogue for every principal before and
-   after migration and asserts identical status codes, so a widening hidden by the action mapping
+   after migration and asserts identical status codes (searches included: a search that was 403
+   stays 403), not only identical allow/deny decisions, so a widening hidden by the action mapping
    fails the gate.
 2. **The authenticated OIDC principal is used for authorization** (slices A and E). An OIDC caller
    sends a command through a node that is not the partition leader (forwarded) and through Falcon. The

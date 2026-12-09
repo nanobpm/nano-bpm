@@ -161,6 +161,15 @@ pub const FEATURE_STORED_VALUE_BOUNDS: &str = "stored-value-bounds-v1";
 /// advertise it.
 pub const FEATURE_STORED_VALUE_BOUNDS_V2: &str = "stored-value-bounds-v2";
 
+/// Per-command fan-out bounds (#2578): this binary caps every per-command
+/// fan-out (timer catch-up, job activation and expiry, message expiry) and
+/// chunks a signal broadcast or an instance cancel through journaled
+/// continuations. A previous release runs them unbounded, so replicas would
+/// reach different results for the same command. The Raft leader marks an
+/// entry `fanout_bounds` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry unbounded),
+/// and a marked entry never ships to a peer that does not advertise it.
+pub const FEATURE_FANOUT_BOUNDS: &str = "fanout-bounds-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -298,6 +307,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,
     FEATURE_FAIL_JOB_VARIABLES,
+    FEATURE_FANOUT_BOUNDS,
     FEATURE_START_ADMISSION_SHED,
 ];
 

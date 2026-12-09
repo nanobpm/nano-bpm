@@ -27,6 +27,7 @@ mod boundary;
 mod call_activity;
 mod command;
 mod compensation_escalation;
+mod compensation_order;
 pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
@@ -34,6 +35,8 @@ mod deploy;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
+mod fanout;
+mod fanout_budget;
 mod flow_scope;
 pub(crate) mod gateway_route;
 mod incidents;
@@ -82,6 +85,7 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
+pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;
 use lifecycle::{gate_activated, opens_start_chain, RoutingFailure};
@@ -388,6 +392,15 @@ pub struct Engine {
     /// written before every member supported them says otherwise. Host-set
     /// per command from the Raft entry, never persisted.
     input_bounds: crate::model::InputBounds,
+    /// The per-command fan-out bound the next command is applied under
+    /// (#2578; see [`fanout_budget`]): [`fanout_budget::MAX_FANOUT_PER_COMMAND`]
+    /// unless a replicated entry written by a pre-#2578 leader says otherwise
+    /// (`usize::MAX`, unbounded). Host-set per command from the Raft entry,
+    /// never persisted.
+    fanout_cap: usize,
+    /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
+    /// in production. Host-local, never persisted.
+    fanout_cap_ceiling: usize,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

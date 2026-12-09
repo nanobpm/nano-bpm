@@ -7,10 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
-    install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
-    publication_decision, resource_deletion, start_admission, start_dispatch, start_message_guard,
-    step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step, StepDriver,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout_budget,
+    gate_activated, install_stage, limit_error_message, message_start_lock, migration,
+    opens_start_chain, publication_decision, resource_deletion, start_admission, start_dispatch,
+    start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
+    StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -60,6 +61,7 @@ impl Engine {
         now: u64,
         operation_reference: Option<i64>,
     ) -> Result<Vec<crate::Record>, EngineError> {
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, None)?;
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
@@ -84,6 +86,7 @@ impl Engine {
         } else {
             Some(terminal_deadlines)
         };
+        let operation_reference = self.effective_operation_reference(&command, operation_reference);
         let events = self.apply_command_events(command, now, operation_reference, stamps)?;
         Ok(crate::Record::stamp_all(events, operation_reference))
     }
@@ -99,7 +102,8 @@ impl Engine {
         // `IncidentResolved` of a `ResolveIncident` or `JobCanceled` of a
         // `CancelInstance`). Cleared on every exit so neither a reference nor
         // a deadline stamp can ever leak into a later command.
-        self.operation_reference = operation_reference;
+        self.operation_reference =
+            self.effective_operation_reference(&command, operation_reference);
         let result =
             self.plan_command_at(command, now, terminal_deadlines)
                 .map(|(mut log, queue)| {
@@ -290,6 +294,11 @@ impl Engine {
                 }
             },
             _ => {}
+        }
+        // #2578: an instance under a chunked cancel is terminating; commands
+        // against its jobs, user tasks and scopes are rejected.
+        if let Some(rejection) = self.pending_cancel_rejection(&command) {
+            return Err(rejection);
         }
         let mut log: Vec<Event> = Vec::new();
         let mut queue: VecDeque<Step> = VecDeque::new();
@@ -1214,6 +1223,8 @@ impl Engine {
                 fetch_variables,
                 with_lease,
             } => {
+                // #2578: one activation batch is bounded by the fan-out cap.
+                let max_jobs = fanout_budget::truncate(max_jobs, self.fanout_cap);
                 let keys = self.select_activatable_job_keys(&job_type, max_jobs, now, with_lease);
                 self.apply_activation_plan(
                     &mut log,
@@ -1231,13 +1242,15 @@ impl Engine {
                 );
             }
             Command::ActivateJobsByKey {
-                job_keys,
+                mut job_keys,
                 worker,
                 timeout,
                 now,
                 fetch_variables,
                 with_lease,
             } => {
+                // #2578: a planned batch is bounded by the fan-out cap too.
+                job_keys.truncate(self.activation_keys_within_cap(&job_keys).len());
                 self.apply_activation_plan(
                     &mut log,
                     ActivationPlan {
@@ -1274,7 +1287,7 @@ impl Engine {
                 // `pending_timer_fires`). A boundary timer whose activity an
                 // earlier fire interrupted is disarmed by then and skipped
                 // (Zeebe rejects that second TRIGGER).
-                let mut due: Vec<Key> = self
+                let due: Vec<(u64, Key)> = self
                     .state
                     .timers
                     .values()
@@ -1283,50 +1296,46 @@ impl Engine {
                             && t.due_at <= now
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
-                            && !self.instance_is_suspended(t.instance_key)
+                            && !self.instance_is_halted(t.instance_key)
                             // Held by the host (#2104): stays armed, retried
                             // on a later tick.
                             && !holds.contains(&t.instance_key)
                     })
-                    .map(|t| t.key)
+                    .map(|t| (t.due_at, t.key))
                     .collect();
-                due.sort_unstable();
+                // #2578: at most the fan-out cap fire per tick, oldest due
+                // first (ties by key); the rest stays due for the next tick.
+                let due = self.earliest_first_within_cap(due);
                 // Process-level start timers fire after the in-instance timers
                 // (deterministic by key), each creating a new instance.
                 // Under disk-pressure start shedding (#2277) a due start
                 // timer is held: it stays armed and fires on the first tick
-                // after pressure clears.
+                // after pressure clears. Admitted starts are capped per tick
+                // too (#2578), oldest due first; the rest stays due.
                 let start_decision = start_admission::decide(
                     self.start_admission_shed,
                     start_admission::StartTrigger::Timer,
                 );
-                let mut due_starts: Vec<Key> =
-                    if start_decision == start_admission::StartDecision::Start {
-                        self.state.due_start_timers(now)
-                    } else {
-                        Vec::new()
-                    };
-                due_starts.sort_unstable();
+                let due_starts: Vec<(u64, Key)> = if start_decision
+                    == start_admission::StartDecision::Start
+                {
+                    self.state
+                        .start_timers
+                        .values()
+                        .filter_map(|t| t.due_at.filter(|d| *d <= now).map(|d| (d, t.timer_key)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let due_starts = self.earliest_first_within_cap(due_starts);
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
                 // deterministic by message key.
                 // Read from the deadline index (#2204): O(expired × log n),
                 // not a scan of the whole buffer per sweep.
-                let mut expired: Vec<Key> = self.state.expired_buffered_messages(now);
-                // A message reserved by an in-flight remote delivery (#1949)
-                // outlives its deadline until the ack settles it: the instance
-                // may already have consumed it, and the re-drive of a lost
-                // delivery needs its variables. It expires on the first sweep
-                // after the settlement.
-                if !expired.is_empty() {
-                    let reserved: BTreeSet<Key> = self
-                        .state
-                        .message_subscriptions
-                        .values()
-                        .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
-                        .collect();
-                    expired.retain(|k| !reserved.contains(k));
-                }
+                let expired: Vec<Key> = self.state.expired_buffered_messages(now, self.fanout_cap);
+                // Messages reserved by an in-flight remote delivery (#1949)
+                // are skipped by the collector itself (#2578).
                 for message_key in expired {
                     self.emit(
                         &mut log,
@@ -1341,7 +1350,9 @@ impl Engine {
                 // TTL publish against a long-lived holder would stay queued
                 // (heap and snapshot growth) until the lock is released.
                 // Read from the deadline index (#2204).
-                let expired_starts = self.state.expired_deferred_starts(now);
+                // #2578: both sweeps take at most the fan-out cap, oldest
+                // deadline first; the rest expires on a later tick.
+                let expired_starts = self.state.expired_deferred_starts(now, self.fanout_cap);
                 for (process_id, correlation_key, message_key) in expired_starts {
                     self.emit(
                         &mut log,
@@ -2748,7 +2759,7 @@ impl Engine {
                         // subscription stays `Open` for a future message but this
                         // one does not re-correlate on resume. Drop-on-suspend is
                         // the documented suspension semantics for messages.
-                        if self.instance_is_suspended(instance_key) {
+                        if self.instance_is_halted(instance_key) {
                             continue;
                         }
                         // The instance lives on this partition: correlate and
@@ -2973,60 +2984,18 @@ impl Engine {
 
                 // Correlate to every matching open subscription, deterministic by
                 // subscription key. Signals are not buffered: with no match the
-                // signal is simply dropped.
-                let mut matched: Vec<Key> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.state == state::MessageSubscriptionState::Open
-                            && s.signal_name == signal_name
-                    })
-                    .map(|s| s.key)
-                    .collect();
-                matched.sort_unstable();
-                // Gateway-owned subscriptions (#2004): one broadcast may match
-                // several catches of ONE waiting event-based gateway. The first
-                // (lowest subscription key) wins; the others stay open and are
-                // deleted by the gateway's trigger, never recorded as correlated.
-                let mut claimed_gateways: BTreeSet<(Key, Key)> = BTreeSet::new();
-
-                for subscription_key in matched {
-                    // An earlier boundary correlation in this batch may have
-                    // interrupted an activity that cancelled this subscription;
-                    // re-check it is still open.
-                    let subscription = match self.state.signal_subscriptions.get(&subscription_key)
-                    {
-                        Some(s) if s.state == state::MessageSubscriptionState::Open => s,
-                        _ => continue,
-                    };
-                    let instance_key = subscription.instance_key;
-                    let element_instance_key = subscription.element_instance_key;
-                    let element_id = subscription.element_id.clone();
-                    let kind = subscription.kind.clone();
-                    if self
-                        .event_gateway_trigger_target(
-                            instance_key,
-                            element_instance_key,
-                            &element_id,
-                        )
-                        .is_some()
-                        && !claimed_gateways.insert((instance_key, element_instance_key))
-                    {
-                        continue;
-                    }
-                    self.advance_signal_correlated_token(
-                        &mut log,
-                        &mut queue,
-                        subscription_key,
-                        signal_key,
-                        instance_key,
-                        element_instance_key,
-                        element_id,
-                        kind,
-                        &variables,
-                    );
-                }
+                // signal is simply dropped. #2578: at most the fan-out cap per
+                // command; the rest is delivered by `ContinueFanout` chunks to
+                // the subscriptions that exist now (snapshot semantics).
+                self.broadcast_signal_chunk(
+                    &mut log,
+                    &mut queue,
+                    signal_key,
+                    &signal_name,
+                    &variables,
+                    None,
+                    None,
+                );
             }
 
             Command::EvaluateConditionalStartEvents {
@@ -3249,7 +3218,7 @@ impl Engine {
                                 // ack, then needs the resume handshake the
                                 // earlier resume could not complete (it found
                                 // the delivery still awaiting this ack).
-                                if deferred && !self.instance_is_suspended(instance_key) {
+                                if deferred && !self.instance_is_halted(instance_key) {
                                     self.emit_subscription_resuming(&mut log, subscription_key);
                                 }
                             }
@@ -3287,7 +3256,7 @@ impl Engine {
                         s.state == state::MessageSubscriptionState::Opening
                             && !s.correlated_message_keys.contains(&message_key)
                     })
-                    && !self.instance_is_suspended(instance_key);
+                    && !self.instance_is_halted(instance_key);
                 if advance {
                     // The continuation metadata the canonical (message-partition)
                     // record forwards can be stale: a migration re-points the
@@ -3618,251 +3587,12 @@ impl Engine {
                 instance_key,
                 terminate_suspended,
             } => {
-                // An ACTIVE instance can be cancelled; a SUSPENDED one only when
-                // the command opts in (Camunda parity: "only ACTIVE and
-                // SUSPENDED root instances can be cancelled", #1863 — gated on
-                // a cluster capability so pre-upgrade replicas, which reject it,
-                // never diverge). An unknown key, or one that has already
-                // completed/terminated/is terminating, is rejected so the caller
-                // gets a clean 404.
-                match self.state.instances.get(&instance_key) {
-                    Some(instance)
-                        if instance.state == ProcessInstanceState::Active
-                            || (terminate_suspended
-                                && instance.state == ProcessInstanceState::Suspended) => {}
-                    _ => return Err(EngineError::InstanceNotFound { instance_key }),
-                }
+                // #2578: chunked past the fan-out cap (see `fanout.rs`).
+                self.cancel_instance(&mut log, instance_key, terminate_suspended)?;
+            }
 
-                // Discard every token: cancel the instance's in-play jobs, armed
-                // timers and open message subscriptions. Collected and ordered by
-                // key first so the event sequence is deterministic.
-                let mut jobs: Vec<&state::Job> = self
-                    .state
-                    .jobs
-                    .values()
-                    .filter(|j| {
-                        j.instance_key == instance_key
-                            && matches!(
-                                j.state,
-                                state::JobState::Created
-                                    | state::JobState::Activated
-                                    | state::JobState::Failed
-                            )
-                    })
-                    .collect();
-                jobs.sort_unstable_by_key(|j| j.key);
-                let job_cancels: Vec<Event> = jobs
-                    .iter()
-                    .map(|j| Event::JobCanceled {
-                        job_key: j.key,
-                        instance_key,
-                        canceled_at: self.now,
-                        deadline: None, // stamped centrally in `emit` (#1440)
-                    })
-                    .collect();
-
-                let mut timers: Vec<&state::Timer> = self
-                    .state
-                    .timers
-                    .values()
-                    .filter(|t| {
-                        t.instance_key == instance_key && t.state == state::TimerState::Created
-                    })
-                    .collect();
-                timers.sort_unstable_by_key(|t| t.key);
-                let timer_cancels: Vec<Event> = timers
-                    .iter()
-                    .map(|t| Event::TimerCanceled {
-                        timer_key: t.key,
-                        instance_key,
-                        element_instance_key: t.element_instance_key,
-                        element_id: t.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut subs: Vec<&state::MessageSubscription> = self
-                    .state
-                    .message_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && matches!(
-                                s.state,
-                                state::MessageSubscriptionState::Open
-                                    | state::MessageSubscriptionState::Opening
-                            )
-                    })
-                    .collect();
-                subs.sort_unstable_by_key(|s| s.key);
-                let sub_cancels: Vec<Event> = subs
-                    .iter()
-                    .map(|s| Self::disarm_subscription_event(s))
-                    .collect();
-
-                let mut sig_subs: Vec<&state::SignalSubscription> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                sig_subs.sort_unstable_by_key(|s| s.key);
-                let sig_sub_cancels: Vec<Event> = sig_subs
-                    .iter()
-                    .map(|s| Event::SignalSubscriptionCanceled {
-                        subscription_key: s.key,
-                        instance_key,
-                        element_instance_key: s.element_instance_key,
-                        element_id: s.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut cond_subs: Vec<&state::ConditionalSubscription> = self
-                    .state
-                    .conditional_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                cond_subs.sort_unstable_by_key(|s| s.key);
-                let cond_sub_cancels: Vec<Event> = cond_subs
-                    .iter()
-                    .map(|s| Event::ConditionalSubscriptionCanceled {
-                        subscription_key: s.key,
-                        instance_key,
-                        element_instance_key: s.element_instance_key,
-                        element_id: s.element_id.clone(),
-                    })
-                    .collect();
-
-                let mut user_tasks: Vec<&state::UserTask> = self
-                    .state
-                    .user_tasks
-                    .values()
-                    .filter(|t| {
-                        t.instance_key == instance_key && t.state == state::UserTaskState::Created
-                    })
-                    .collect();
-                user_tasks.sort_unstable_by_key(|t| t.key);
-                // Split user tasks into those that must run a `canceling` listener
-                // chain before cancellation (deferred) and those cancelled at once
-                // (ADR 0037 §6). A task already deferring another transition is
-                // cancelled immediately (its in-flight listener job is cancelled
-                // with the other jobs above). Owned tuples so we can call
-                // `task_listeners_of` (which borrows `self`) after this.
-                let user_task_infos: Vec<(Key, Key, ElementId, bool)> = user_tasks
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.key,
-                            t.element_instance_key,
-                            t.element_id.clone(),
-                            t.pending.is_none(),
-                        )
-                    })
-                    .collect();
-                let mut immediate_user_task_cancels: Vec<Event> = Vec::new();
-                let mut canceling_starts: Vec<(Key, Key, ElementId, crate::model::TaskListener)> =
-                    Vec::new();
-                for (key, element_instance_key, element_id, no_pending) in user_task_infos {
-                    let canceling = if no_pending {
-                        self.task_listeners_of(
-                            instance_key,
-                            &element_id,
-                            crate::model::TaskListenerEventType::Canceling,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(first) = canceling.first().cloned() {
-                        canceling_starts.push((key, element_instance_key, element_id, first));
-                    } else {
-                        immediate_user_task_cancels.push(Event::UserTaskCanceled {
-                            user_task_key: key,
-                            instance_key,
-                        });
-                    }
-                }
-
-                for event in job_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in timer_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in sig_sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in cond_sub_cancels {
-                    self.emit(&mut log, event);
-                }
-                for event in immediate_user_task_cancels {
-                    self.emit(&mut log, event);
-                }
-                // Terminating the instance terminates every element carrying an
-                // open incident, and Zeebe resolves those incidents with their
-                // element (`JobWorkerElementIncidentTest#
-                // shouldResolveIncidentIfTaskIsTerminated`) — none may linger on
-                // a terminated instance.
-                let mut open_incidents: Vec<&state::Incident> = self
-                    .state
-                    .incidents
-                    .values()
-                    .filter(|i| {
-                        i.instance_key == instance_key && i.state == state::IncidentState::Active
-                    })
-                    .collect();
-                open_incidents.sort_unstable_by_key(|i| i.key);
-                let incident_resolutions: Vec<Event> = open_incidents
-                    .into_iter()
-                    .map(|i| Event::IncidentResolved {
-                        incident_key: i.key,
-                        instance_key,
-                        job_key: i.job_key,
-                        resolved_at: self.now,
-                        operation_reference: None,
-                    })
-                    .collect();
-                for event in incident_resolutions {
-                    self.emit(&mut log, event);
-                }
-                if canceling_starts.is_empty() {
-                    // No canceling listeners: terminate synchronously, exactly as
-                    // the pre-task-listener engine did (byte-identical).
-                    self.emit(&mut log, Event::ProcessInstanceTerminated { instance_key });
-                } else {
-                    // Defer termination: run each user task's canceling chain; the
-                    // last one to drain emits `ProcessInstanceTerminated`.
-                    self.emit(&mut log, Event::ProcessInstanceTerminating { instance_key });
-                    for (key, element_instance_key, element_id, first) in canceling_starts {
-                        let pending = state::PendingUserTaskTransition {
-                            event_type: crate::model::TaskListenerEventType::Canceling,
-                            assignee: None,
-                            update: None,
-                            variables: std::collections::BTreeMap::new(),
-                            corrections: crate::model::UserTaskCorrections::default(),
-                        };
-                        for event in self.start_task_listener_chain(
-                            key,
-                            instance_key,
-                            element_instance_key,
-                            &element_id,
-                            crate::model::TaskListenerEventType::Canceling,
-                            pending,
-                            &first,
-                            None,
-                        ) {
-                            self.emit(&mut log, event);
-                        }
-                    }
-                }
+            Command::ContinueFanout { key } => {
+                self.continue_fanout(&mut log, &mut queue, key);
             }
 
             Command::DeleteResource {
@@ -7457,7 +7187,7 @@ impl Engine {
             let instance_key = job.instance_key;
             // A suspended instance makes no progress: none of its jobs activate
             // until it is resumed (Camunda parity).
-            if self.instance_is_suspended(instance_key) {
+            if self.instance_is_halted(instance_key) {
                 continue;
             }
             // Consuming replicated keys makes issuance deterministic. Replay

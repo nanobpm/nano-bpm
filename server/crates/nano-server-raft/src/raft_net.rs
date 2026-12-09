@@ -903,13 +903,14 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_MESSAGE_BUFFERING,
-        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
-        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_REPLICATED_LENIENT_COMPLETION,
-        FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
-        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
-        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
-        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
+        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
+        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1000,6 +1001,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // would start the instances every other replica withholds.
             if item.start_admission_shed && !required.contains(&FEATURE_START_ADMISSION_SHED) {
                 required.push(FEATURE_START_ADMISSION_SHED);
+            }
+            // #2578: an entry marked for the fan-out bounds would run
+            // unbounded on a peer without them.
+            if item.fanout_bounds && !required.contains(&FEATURE_FANOUT_BOUNDS) {
+                required.push(FEATURE_FANOUT_BOUNDS);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1233,6 +1239,45 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #2578: an entry marked for the fan-out bounds never ships to a peer
+    /// that would apply it unbounded; an unmarked entry requires nothing.
+    #[test]
+    fn a_fanout_marked_entry_requires_fanout_bounds() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_bounds = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+        // The same latch that requires the capability stamps the fan-out
+        // cluster version: advertisement and version share one mark.
+        let mut marked = crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+        marked.fanout_bounds = true;
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(
+            json.contains(&format!(
+                r#""cluster_version":{}"#,
+                crate::raft::CLUSTER_VERSION_FANOUT_BOUNDS
+            )),
+            "{json}"
+        );
+    }
+
     /// #2608: an entry marked for the shared DMN evaluation budget never
     /// ships to a peer without `stored-value-bounds-v2` (a v0.18.0 peer would
     /// apply it with v1 limits and diverge); a v1-only entry requires only v1.
@@ -1317,6 +1362,7 @@ mod codec_tests {
                     stored_value_bounds: false,
                     stored_value_bounds_v2: false,
                     start_admission_shed: false,
+                    fanout_bounds: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1862,6 +1908,7 @@ mod codec_tests {
                         stored_value_bounds: false,
                         stored_value_bounds_v2: false,
                         start_admission_shed: false,
+                        fanout_bounds: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

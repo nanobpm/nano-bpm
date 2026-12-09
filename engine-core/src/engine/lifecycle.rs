@@ -1426,7 +1426,9 @@ impl Engine {
             // #901 (Zeebe `BpmnCompensationSubscriptionBehaviour.
             // triggerCompensation`): a throw with no `activityRef` compensates
             // the WHOLE scope it runs in. The direct subscriptions of the throw
-            // scope are triggered newest-first; a *scope subscription* among
+            // scope are triggered in subscription-creation order (oldest first:
+            // Zeebe iterates its subscription column family by record key,
+            // #2711); a *scope subscription* among
             // them (a completed sub-process that holds nested compensable
             // activities) runs no handler of its own — it fans the trigger out
             // top-to-bottom into the subscriptions recorded inside ITS scope
@@ -1464,7 +1466,10 @@ impl Engine {
                         element_id,
                     });
                 } else {
-                    // Compensate newest-first (reverse completion order). Each
+                    // Compensate in subscription-creation order (oldest first,
+                    // depth-first into scope subscriptions — Zeebe parity,
+                    // #2711); every handler activates in this one batch and
+                    // they run concurrently. Each
                     // handler's element-instance key was minted NOW and is
                     // journaled with the trigger (#897): the wait binds the
                     // throw to the exact handler instances it activated, so a
@@ -3836,13 +3841,19 @@ impl Engine {
     }
 
     /// Whether the process instance owning `instance_key` is currently
-    /// suspended. A suspended instance makes no progress: its jobs are not
+    /// suspended, or terminating under a chunked cancel (#2578). Such an
+    /// instance makes no progress: its jobs are not
     /// activatable and its timers/other triggers do not fire (Camunda parity).
-    pub(super) fn instance_is_suspended(&self, instance_key: Key) -> bool {
+    pub(super) fn instance_is_halted(&self, instance_key: Key) -> bool {
         self.state
             .instances
             .get(&instance_key)
             .is_some_and(|i| i.state == ProcessInstanceState::Suspended)
+            // #2578: an instance mid-way through a chunked cancel is
+            // terminating; it makes no progress either (no timer fires, no job
+            // activates, no message or signal correlates) while the
+            // remaining chunks cancel what is left.
+            || self.cancel_is_pending(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against

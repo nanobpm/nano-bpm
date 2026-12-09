@@ -4613,6 +4613,9 @@ pub struct ServerImpl {
     /// never-reaped `Active` shells (the RF>1 leader-local-completion hot-state
     /// leak). Empty (and never populated) at RF=1 / single-node.
     pending_retirements: Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<Key>>>>,
+    /// Where this node reads archived (evicted) history for the fused history
+    /// view (#1783): the local archive directory, or why it cannot.
+    pub(crate) history_cold: nano_server_storage::history_cold::ColdSource,
     /// Replication durability tier for the partition Raft log (`NANOBPMN_REPLICATION`,
     /// ADR 0003). [`ReplicationMode::Quorum`] (default) acks after majority commit;
     /// [`ReplicationMode::LeaderDurable`] forms each led group with the leader as the
@@ -5410,6 +5413,7 @@ impl ServerImpl {
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
@@ -6981,7 +6985,20 @@ fn build_server(
             high / 1024 / 1024
         ),
     }
-    let server = ServerImpl::new(journals, store, topology);
+    let mut server = ServerImpl::new(journals, store, topology);
+    // Reading archived history does not depend on whether pruning is on now:
+    // with retention turned off, an archive written earlier must stay
+    // visible (#1783).
+    // A separate binding: `archive_target` is the retention-policy target the
+    // pruner below must keep (with `RETENTION=drop` it is `None` even when an
+    // archive is configured), so it must not be shadowed here.
+    let cold_target = archive_target_from_env();
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
+    // Tombstones are recorded whether or not cold reads are on, so they are
+    // reclaimed against a readable archive either way.
+    if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
+        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+    }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
     // `Partitions::local_handles`, which `for_create` steers over by index.
@@ -9656,6 +9673,94 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     )
 }
 
+/// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
+/// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
+fn archive_target_from_env() -> Option<ArchiveTarget> {
+    resolve_archive_target(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_ENDPOINT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The single resolution of the archive target from its two settings: the
+/// directory wins; blank values are unset.
+fn resolve_archive_target(
+    archive_dir: Option<&str>,
+    archive_endpoint: Option<&str>,
+) -> Option<ArchiveTarget> {
+    fn non_blank(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|d| !d.is_empty())
+    }
+    non_blank(archive_dir)
+        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
+        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+}
+
+/// Bounds the read model's instance-history deletion tombstones (#1783) by
+/// the history archive's retention: at boot and then hourly, drops every
+/// tombstone whose key no retained archive segment can still hold.
+fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("history-tombstone-sweep".to_string())
+        .spawn(move || {
+            loop {
+                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store,
+                    &dir,
+                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+                ) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        dropped = n,
+                        "dropped instance-history tombstones no archive segment still covers"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the instance-history tombstone sweeper");
+    }
+}
+
+/// `NANOBPMN_HISTORY_COLD_READS` (default off): serve archived history on
+/// get-by-key and `include=archive`. Experimental: deletion coverage is
+/// incomplete (#1783), so it stays off until that is closed.
+fn cold_reads_from_env() -> bool {
+    parse_cold_reads(std::env::var("NANOBPMN_HISTORY_COLD_READS").ok().as_deref())
+}
+
+/// Only an explicit `1`/`true`/`on`/`yes` enables cold reads (fail closed).
+fn parse_cold_reads(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Where this node reads archived history (#1783): derived from the archive
+/// target and the experimental cold-read flag, never from the retention mode.
+fn cold_source(
+    target: Option<&ArchiveTarget>,
+    cold_reads: bool,
+) -> nano_server_storage::history_cold::ColdSource {
+    use nano_server_storage::history_cold::ColdSource;
+    match target {
+        None => ColdSource::Off,
+        // Off: hot-only for every target, so a hot miss is a plain 404.
+        Some(_) if !cold_reads => ColdSource::Disabled,
+        Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
+        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
+            "the history archive is held by nano-exporter ({target}); this node cannot read it"
+        )),
+    }
+}
+
 /// Pure policy selection for [`retention_from_env`] (unit-testable without
 /// mutating process env). See there for the table.
 fn resolve_retention(
@@ -9665,12 +9770,7 @@ fn resolve_retention(
     archive_endpoint: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    fn non_blank(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|d| !d.is_empty())
-    }
-    let archive = non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())));
+    let archive = resolve_archive_target(archive_dir, archive_endpoint);
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
         total_high_bytes: high_bytes,
         target,
@@ -9696,7 +9796,65 @@ fn resolve_retention(
 mod retention_policy_tests {
     use std::path::PathBuf;
 
-    use super::{ArchiveTarget, RetentionCfg, resolve_retention};
+    use super::{
+        ArchiveTarget, RetentionCfg, cold_source, parse_cold_reads, resolve_archive_target,
+        resolve_retention,
+    };
+
+    #[test]
+    fn archive_reads_stay_on_when_retention_is_off() {
+        use nano_server_storage::history_cold::ColdSource;
+        // Retention off with an archive dir: nothing is pruned…
+        assert_eq!(
+            resolve_retention(Some("off"), 0, Some("/arch"), None, BUDGET),
+            RetentionCfg::Off
+        );
+        // …but what was archived before stays readable.
+        let target = resolve_archive_target(Some("/arch"), None);
+        assert_eq!(
+            cold_source(target.as_ref(), true),
+            ColdSource::Dir(PathBuf::from("/arch"))
+        );
+        assert_eq!(cold_source(None, true), ColdSource::Off);
+        assert!(matches!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                true
+            ),
+            ColdSource::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn cold_reads_are_off_by_default() {
+        use nano_server_storage::history_cold::ColdSource;
+        let target = resolve_archive_target(Some("/arch"), None);
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("bogus"),
+        ] {
+            assert!(!parse_cold_reads(v), "{v:?} must not enable cold reads");
+            assert_eq!(
+                cold_source(target.as_ref(), parse_cold_reads(v)),
+                ColdSource::Disabled
+            );
+        }
+        // An exporter-held archive is hot-only too (404, not 503) while off.
+        assert_eq!(
+            cold_source(
+                resolve_archive_target(None, Some("http://x")).as_ref(),
+                false
+            ),
+            ColdSource::Disabled
+        );
+        for v in ["1", "true", "ON", " yes "] {
+            assert!(parse_cold_reads(Some(v)), "{v:?} enables cold reads");
+        }
+    }
 
     const BUDGET: u64 = 4096;
 
@@ -30058,7 +30216,7 @@ impl ServerImpl {
         path: TickPath,
         now: u64,
         multi_partition: bool,
-    ) -> Vec<(bool, Vec<Event>)> {
+    ) -> Vec<(bool, Vec<RoutableBatch>)> {
         if path == TickPath::Raft {
             let led = self.led_partitions();
             // Reclaim hot RAM on the partitions this node FOLLOWS (hosts a
@@ -30119,8 +30277,8 @@ impl ServerImpl {
             .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
-            futures_util::future::join_all(self.engine.all().iter().map(|handle| {
-                handle.with(move |journal| {
+            futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
+                let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
                     // until rebuilt from disk — the tick skips it whole.
                     if journal.is_fenced() {
@@ -30211,6 +30369,40 @@ impl ServerImpl {
                         routable,
                     )
                 })
+                .await;
+                let mut batches = Vec::new();
+                push_routable_batch(&mut batches, &routable, None);
+                // #2578: the next chunk of every pending fan-out, each in its
+                // OWN actor turn so queued client reads/writes interleave
+                // between chunks (one turn is bounded by the per-command
+                // cap, not by the number of overlapping fan-outs). Each
+                // chunk's follow-ups route under its originating command's
+                // `operationReference`.
+                let keys = handle
+                    .with(|journal| {
+                        if journal.is_fenced() {
+                            Vec::new()
+                        } else {
+                            journal.pending_fanout_keys()
+                        }
+                    })
+                    .await;
+                for key in keys {
+                    let (events, operation_reference) = handle
+                        .with(move |journal| {
+                            if journal.is_fenced() {
+                                (Vec::new(), None)
+                            } else {
+                                journal.continue_fanout(key, now)
+                            }
+                        })
+                        .await;
+                    produced |= !events.is_empty();
+                    if multi_partition {
+                        push_routable_batch(&mut batches, &events, operation_reference);
+                    }
+                }
+                (produced, batches)
             }))
             .await
         }
@@ -30229,7 +30421,7 @@ impl ServerImpl {
         p: u64,
         now: u64,
         multi_partition: bool,
-    ) -> (bool, Vec<Event>) {
+    ) -> (bool, Vec<RoutableBatch>) {
         let Some(part) = self.raft.get(p) else {
             return (false, Vec::new());
         };
@@ -30255,7 +30447,7 @@ impl ServerImpl {
         // #2277: while the start-admission shed is active, held start timers
         // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
         let start_timers_held = part.start_admission_shed_active().await;
-        let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches, fanouts) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -30292,6 +30484,17 @@ impl ServerImpl {
                 };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
+                // #2578: every chunked fan-out still pending (a signal
+                // broadcast or instance cancel past the per-command cap).
+                // Each with the originating command's `operationReference`,
+                // read before the chunk (the final one clears it), so the
+                // chunk's follow-ups route under the same reference.
+                let fanouts: Vec<(nanobpmn_engine_core::Key, Option<i64>)> = journal
+                    .engine()
+                    .pending_fanout_keys()
+                    .into_iter()
+                    .map(|key| (key, journal.engine().fanout_operation_reference(key)))
+                    .collect();
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -30299,6 +30502,7 @@ impl ServerImpl {
                     journal.engine().replicated_lenient_completion(),
                     stranded,
                     latches,
+                    fanouts,
                 )
             })
             .await;
@@ -30339,7 +30543,11 @@ impl ServerImpl {
         };
 
         let mut produced = false;
-        let mut routable: Vec<Event> = Vec::new();
+        // Cross-partition follow-ups in PROPOSAL order (#2578 review): the
+        // routing pump delivers a buffered message to the first catch that
+        // asks for it, so routing a later command's catch ahead of an earlier
+        // one would hand it the message out of emission order.
+        let mut batches: Vec<RoutableBatch> = Vec::new();
         // No capability gate: the repair ships inside the v0.16.0 upgrade
         // boundary (quiesced all-nodes upgrade), so every member decodes it.
         // Apply never consults capabilities or replica-local residency
@@ -30351,7 +30559,26 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
+            }
+        }
+        // #2578: the next chunk of every pending fan-out, proposed through
+        // the log so every replica applies the same chunk. The continuation
+        // lives in replicated engine state, so a new leader picks the chain
+        // up where the old one left it; a duplicate proposal of a chunk the
+        // log already applied finds the key cleared or advanced (no-op or
+        // the next chunk — never a repeat).
+        for (key, operation_reference) in fanouts {
+            if let Ok(resp) = part
+                .propose_result(Command::ContinueFanout { key }, now)
+                .await
+                && resp.error.is_none()
+                && !resp.events.is_empty()
+            {
+                produced = true;
+                if multi_partition {
+                    push_routable_batch(&mut batches, &resp.events, operation_reference);
+                }
             }
         }
         if (timers_due || activation_due)
@@ -30363,7 +30590,7 @@ impl ServerImpl {
         {
             produced = true;
             if multi_partition {
-                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+                push_routable_batch(&mut batches, &resp.events, None);
             }
         }
         if jobs_due {
@@ -30398,7 +30625,95 @@ impl ServerImpl {
                 }
             }
         }
-        (produced, routable)
+        (produced, batches)
+    }
+}
+
+/// Cross-partition follow-ups of one tick, grouped by the `operationReference`
+/// they route under (#2578 review): a fan-out continuation chunk inherits its
+/// originating command's reference; every other tick follow-up has none.
+type RoutableBatch = (Vec<Event>, Option<i64>);
+
+/// Appends the routable subset of `events` as one batch under
+/// `operation_reference`, skipping an empty batch.
+fn push_routable_batch(
+    batches: &mut Vec<RoutableBatch>,
+    events: &[Event],
+    operation_reference: Option<i64>,
+) {
+    let routable: Vec<Event> = events.iter().filter(|e| e.is_routable()).cloned().collect();
+    if !routable.is_empty() {
+        batches.push((routable, operation_reference));
+    }
+}
+
+/// Merges ADJACENT batches routed under the same `operationReference` into
+/// one pump call, keeping every event in its original order (#2578 review):
+/// grouping non-adjacent batches by reference would reorder them.
+fn coalesce_routable_batches(batches: Vec<RoutableBatch>) -> Vec<RoutableBatch> {
+    let mut out: Vec<RoutableBatch> = Vec::new();
+    for (mut events, operation_reference) in batches {
+        if events.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some((last, last_reference)) if *last_reference == operation_reference => {
+                last.append(&mut events);
+            }
+            _ => out.push((events, operation_reference)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod coalesce_routable_batches_tests {
+    use super::*;
+
+    fn ev(signal_key: u64) -> Event {
+        Event::SignalBroadcast {
+            signal_key,
+            signal_name: "s".into(),
+        }
+    }
+
+    fn keys(batches: &[RoutableBatch]) -> Vec<(Vec<u64>, Option<i64>)> {
+        batches
+            .iter()
+            .map(|(events, r)| {
+                let ks = events
+                    .iter()
+                    .map(|e| match e {
+                        Event::SignalBroadcast { signal_key, .. } => *signal_key,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                (ks, *r)
+            })
+            .collect()
+    }
+
+    /// #2578 review: an earlier tagged chunk must stay ahead of a later
+    /// untagged one (grouping by reference used to route untagged first).
+    #[test]
+    fn preserves_order_across_references() {
+        let out = coalesce_routable_batches(vec![
+            (vec![ev(1)], Some(7)),
+            (vec![ev(2)], None),
+            (vec![ev(3)], None),
+            (vec![], Some(7)),
+            (vec![ev(4)], Some(7)),
+            (vec![ev(5)], Some(8)),
+        ]);
+        assert_eq!(
+            keys(&out),
+            vec![
+                (vec![1], Some(7)),
+                (vec![2, 3], None),
+                (vec![4], Some(7)),
+                (vec![5], Some(8)),
+            ]
+        );
     }
 }
 
@@ -40103,15 +40418,21 @@ async fn main() {
                 let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
                 crate::raft::mark_first_tick();
                 let mut produced = false;
-                let mut routable: Vec<Event> = Vec::new();
-                for (p, mut r) in outcomes {
+                let mut ordered: Vec<RoutableBatch> = Vec::new();
+                for (p, batches) in outcomes {
                     produced |= p;
-                    routable.append(&mut r);
+                    ordered.extend(batches);
                 }
-                if !routable.is_empty() {
-                    // Clock-tick follow-ups originate from no caller request, so
-                    // there is no `operationReference` to carry (#1600) — `None`.
-                    tick_server.drive_subscription_routing(routable, None).await;
+                // Clock-tick follow-ups originate from no caller request, so
+                // they carry no `operationReference` (#1600) — `None`; a
+                // fan-out continuation chunk's inherit the originating
+                // command's (#2578 review). Routed in emission order, never
+                // grouped by reference, so a reference cannot change which
+                // competing catch receives a buffered message.
+                for (events, operation_reference) in coalesce_routable_batches(ordered) {
+                    tick_server
+                        .drive_subscription_routing(events, operation_reference)
+                        .await;
                 }
                 if produced {
                     jobs_available.notify_waiters();
