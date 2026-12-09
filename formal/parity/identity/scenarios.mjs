@@ -273,12 +273,15 @@ export const SCENARIOS = [
     steps: [
       createAlice,
       deploy,
-      startInstance,
+      setup('POST', '/v2/process-instances', { processDefinitionId: PROCESS_ID }, {
+        expect: 200,
+        save: { instanceKey: 'processInstanceKey', definitionKey: 'processDefinitionKey' },
+      }),
       setup('POST', '/v2/process-instances/search', { filter: { processInstanceKey: '${instanceKey}' } }, { expect: 200, until: { status: 200, minItems: 1 } }),
       { name: 'search without a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
       { name: 'search with a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
-      { name: 'get without a grant on another process', method: 'GET', path: '/v2/process-definitions/search-${run}-missing', as: 'alice', fields: ['status', 'title'] },
+      { name: 'get the definition without READ_PROCESS_DEFINITION', method: 'GET', path: '/v2/process-definitions/${definitionKey}', as: 'alice', fields: ['status', 'title'] },
     ],
   },
   {

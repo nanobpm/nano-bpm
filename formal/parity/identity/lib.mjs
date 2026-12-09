@@ -149,6 +149,7 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     }
     let status;
     let body;
+    let untilMet = !step.until;
     for (let attempt = 0; ; attempt++) {
       const res = await backend.fetch(url, init);
       status = res.status;
@@ -158,8 +159,14 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
       } catch {
         body = { nonJsonBody: text.slice(0, 200) };
       }
-      if (!step.until || untilHolds(step.until, status, body) || attempt + 1 >= pollLimit) break;
+      untilMet = !step.until || untilHolds(step.until, status, body);
+      if (untilMet || attempt + 1 >= pollLimit) break;
       await new Promise((r) => setTimeout(r, pollMs));
+    }
+    // An unmet poll condition is a setup failure, never a silent pass on
+    // whatever the last response happened to be.
+    if (!untilMet) {
+      setupFailures.push({ step: label, problem: `until ${JSON.stringify(step.until)} not met after ${pollLimit} polls`, status, body });
     }
     for (const [name, path] of Object.entries(step.save ?? {})) {
       const v = pick(body, path);

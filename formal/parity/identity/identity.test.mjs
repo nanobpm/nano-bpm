@@ -205,3 +205,22 @@ test('start-nano.sh derives its grants from authz.rs, which still parses', () =>
   assert.match(script, /authzEnums/);
   assert.doesNotMatch(script, /PROCESS_DEFINITION/);
 });
+
+test('an unknown --scenario name is rejected, even mixed with valid ones', async () => {
+  const lines = [];
+  const r = await main({ argv: ['--scenario', 'no-such', '--scenario', SCENARIOS[0].name], env: {}, log: (l) => lines.push(l), runId: 't' });
+  assert.equal(r.exitCode, 2);
+  assert.ok(lines.some((l) => l.includes('unknown --scenario no-such')));
+});
+
+test('a poll that exhausts its limit with the condition unmet is a setup failure', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const backend = {
+    baseUrl: 'http://x',
+    fetch: async () => new Response(JSON.stringify({ items: [] }), { status: 200 }),
+  };
+  const scenario = { name: 's', steps: [{ method: 'POST', path: '/s', body: {}, compare: false, expect: 200, until: { status: 200, minItems: 1 } }] };
+  const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 3 });
+  assert.equal(out.setupFailures.length, 1);
+  assert.match(out.setupFailures[0].problem, /not met after 3 polls/);
+});

@@ -78,6 +78,11 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   }
   if (exitCode) return { exitCode, report: {} };
 
+  const unknown = (values.scenario ?? []).filter((n) => !scenarios.some((s) => s.name === n));
+  if (unknown.length) {
+    for (const n of unknown) log(`INVALID unknown --scenario ${n}`);
+    return { exitCode: 2, report: { problems: unknown.map((n) => `unknown scenario ${n}`) } };
+  }
   const selected = values.scenario?.length ? scenarios.filter((s) => values.scenario.includes(s.name)) : scenarios;
   const base = runId ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const report = { run: base, scenarios: [] };
