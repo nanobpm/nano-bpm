@@ -1040,13 +1040,35 @@ test("nextest JUnit and a cargo log line for the same test path are one identity
   assert.equal(out[0].c.intermittent, false);
 });
 
-test("aliases naming different files are ambiguous and fail closed", () => {
-  const a = { name: "leaf", framework: "node", file: "a/one.test.mjs" };
-  const b = { name: "s > leaf", framework: "junit", file: "b/two.test.mjs" };
-  const out = classifyFailures([a, b], () => ({ intermittent: true, reason: "x" }));
-  assert.equal(out.length, 1);
-  assert.equal(out[0].c.intermittent, false);
-  assert.match(out[0].c.reason, /ambiguous/);
+test("two tests sharing a leaf name in different files stay separate identities", () => {
+  const a = { name: "fails closed", framework: "node", file: "a/one.test.mjs" };
+  const b = { name: "s > fails closed", framework: "junit", file: "b/two.test.mjs" };
+  const out = classifyFailures([a, b], (t) => (t.name === a.name && t.file === a.file && t.binary === a.binary ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2);
+  assert.equal(out.find((o) => o.t.file === "a/one.test.mjs").c.intermittent, false);
+  assert.equal(out.find((o) => o.t.file === "b/two.test.mjs").c.intermittent, true, "classified independently");
+});
+
+test("two Rust tests sharing a path in different binaries stay separate identities", () => {
+  const a = { name: "crate_a::it tests::works", framework: "nextest", binary: "crate_a::it", test: "tests::works", file: null };
+  const b = { name: "crate_b::it tests::works", framework: "nextest", binary: "crate_b::it", test: "tests::works", file: null };
+  const out = classifyFailures([a, b], (t) => (t.name === a.name && t.file === a.file && t.binary === a.binary ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "x" }));
+  assert.equal(out.length, 2);
+  assert.equal(out.find((o) => o.t.binary === "crate_b::it").c.intermittent, true, "the other crate's intermittent is kept");
+});
+
+test("an alias without a binary or file that matches several tests is ambiguous and fails closed", () => {
+  const a = { name: "crate_a::it t", framework: "nextest", binary: "crate_a::it", test: "t", file: null };
+  const b = { name: "crate_b::it t", framework: "nextest", binary: "crate_b::it", test: "t", file: null };
+  const c = { name: "t", framework: "cargo", binary: null, test: "t", file: null };
+  const out = classifyFailures([a, b, c], () => ({ intermittent: true, reason: "x" }));
+  assert.equal(out.length, 3);
+  const bare = out.find((o) => o.t.framework === "cargo");
+  assert.equal(bare.c.intermittent, false);
+  assert.match(bare.c.reason, /ambiguous/);
+  const n = { name: "leaf", framework: "junit", file: null };
+  const out2 = classifyFailures([{ name: "leaf", framework: "node", file: "a.test.mjs" }, { name: "leaf", framework: "node", file: "b.test.mjs" }, n], () => ({ intermittent: true, reason: "x" }));
+  assert.equal(out2.find((o) => !o.t.file).c.intermittent, false);
 });
 
 test("absolute-path test names map to the repo-relative identity on every runner layout", () => {

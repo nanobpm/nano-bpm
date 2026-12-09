@@ -920,34 +920,55 @@ export function updateCommands(repo, plan) {
 }
 
 /**
- * Keys under which two parsed failures are the same test, reported by two
- * sources (JUnit report and log, or two log formats): a Rust test path
- * (nextest `binary test` and cargo `test` share it), else the leaf name.
+ * Identity keys of a parsed failure (#2680). `exact` names the test fully, so
+ * two failures sharing it are the same test: a Rust `binary test`, or a node
+ * test's `file :: leaf`. `loose` (Rust test path, or leaf name) only bridges
+ * an alias that lacks the binary or file to the ONE fully named test it can
+ * be; `bare` marks such an alias.
  */
 export function identityKeys(t) {
   const c = canonicalTest(t);
-  if (c.framework === "nextest" || c.framework === "cargo") return [`rust:${c.test}`];
-  return [`leaf:${String(c.name).split(" > ").pop()}`];
+  if (c.framework === "nextest" || c.framework === "cargo") {
+    const loose = `rust:${c.test}`;
+    return c.binary ? { exact: `rust:${c.binary} ${c.test}`, loose, bare: false } : { exact: `${loose}#bare`, loose, bare: true };
+  }
+  const leaf = String(c.name).split(" > ").pop();
+  const loose = `leaf:${leaf}`;
+  return c.file ? { exact: `leaf:${c.file}::${leaf}`, loose, bare: false } : { exact: `${loose}#bare`, loose, bare: true };
 }
 
 /**
  * Merge the failures of one run into one identity per test (#2680) and
  * classify each identity once. `classifyOne(t)` returns { intermittent,
- * reason }. A group is a suspect only when EVERY alias is: one alias tied to
- * the change makes the whole test the change's own failure (fail closed).
- * Aliases that name different files are ambiguous, and so not suspects.
+ * reason }. Failures sharing an exact key are one test; an alias without a
+ * binary/file joins the one fully named test sharing its loose key, and when
+ * several could be it, it is ambiguous and never a suspect (fail closed).
+ * A group is a suspect only when EVERY alias is: one alias tied to the change
+ * makes the whole test the change's own failure.
  * Returns [{ t, c }], one per identity; `t` is the first alias (JUnit first).
  */
 export function classifyFailures(failures, classifyOne) {
   const list = [...failures].map(canonicalTest);
+  const keys = list.map(identityKeys);
   const parent = list.map((_, i) => i);
   const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  const byKey = new Map();
-  list.forEach((t, i) => {
-    for (const k of identityKeys(t)) {
-      if (byKey.has(k)) parent[find(i)] = find(byKey.get(k));
-      else byKey.set(k, i);
-    }
+  const union = (a, b) => {
+    parent[find(a)] = find(b);
+  };
+  const byExact = new Map();
+  keys.forEach((k, i) => {
+    if (byExact.has(k.exact)) union(i, byExact.get(k.exact));
+    else byExact.set(k.exact, i);
+  });
+  const ambiguous = new Set();
+  keys.forEach((k, i) => {
+    if (!k.bare) return;
+    const cands = new Set();
+    keys.forEach((o, j) => {
+      if (!o.bare && o.loose === k.loose) cands.add(o.exact);
+    });
+    if (cands.size === 1) union(i, byExact.get([...cands][0]));
+    else if (cands.size > 1) ambiguous.add(find(i));
   });
   const groups = new Map();
   list.forEach((t, i) => {
@@ -955,12 +976,12 @@ export function classifyFailures(failures, classifyOne) {
     if (!groups.has(r)) groups.set(r, []);
     groups.get(r).push(t);
   });
+  const ambiguousRoots = new Set([...ambiguous].map(find));
   const out = [];
-  for (const members of groups.values()) {
+  for (const [r, members] of groups) {
     const t = members[0];
-    const files = new Set(members.map((m) => m.file).filter(Boolean));
-    if (files.size > 1) {
-      out.push({ t, c: { intermittent: false, reason: `ambiguous identity: aliases name different files (${[...files].join(", ")})` } });
+    if (ambiguousRoots.has(r)) {
+      out.push({ t, c: { intermittent: false, reason: "ambiguous identity: an alias without a binary or file matches several tests" } });
       continue;
     }
     let c = null;
