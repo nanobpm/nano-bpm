@@ -18,6 +18,7 @@
 //! per backend.
 
 mod backend;
+pub mod audit_log;
 mod store;
 
 pub use store::*;
