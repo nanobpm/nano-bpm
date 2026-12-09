@@ -7949,6 +7949,33 @@ fn should_still_reject_an_error_ref_intermediate_catch_event() {
     assert!(parse_bpmn(&default_ns).is_err());
 }
 
+/// #2710: a foreign event definition's whole subtree is metadata. Its nested
+/// timer children (after or before the real definition, inside
+/// `<extensionElements>` or as a direct foreign child) must never alter the
+/// real timer's duration.
+#[test]
+fn should_ignore_the_subtree_of_a_foreign_event_definition() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    for meta in [
+        r#"<custom:timerEventDefinition><custom:timeDuration>PT99S</custom:timeDuration></custom:timerEventDefinition>"#,
+        r#"<custom:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></custom:timerEventDefinition>"#,
+        r#"<bpmn:extensionElements><zeebe:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></zeebe:timerEventDefinition></bpmn:extensionElements>"#,
+        r#"<bpmn:extensionElements><bpmn:timerEventDefinition><bpmn:timeDuration>PT99S</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:extensionElements>"#,
+    ] {
+        for body in [format!("{timer}{meta}"), format!("{meta}{timer}")] {
+            let defs = parse_bpmn(&timer_catch_xml(&body))
+                .unwrap_or_else(|e| panic!("{body}: must deploy, got {e:?}"));
+            assert_eq!(
+                defs[0].element("Wait").unwrap().kind,
+                ElementKind::TimerIntermediateCatchEvent {
+                    duration_millis: 1_000
+                },
+                "{body}"
+            );
+        }
+    }
+}
+
 /// #2710: a foreign-namespace element whose local name is a judged BPMN tag
 /// is metadata: its attributes are never validated, while the same attribute
 /// on the BPMN-namespace element is still rejected.

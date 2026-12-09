@@ -210,7 +210,9 @@ pub(crate) fn parse_with_captures(
     for token in &tokens {
         match token {
             Token::Start {
-                name, self_closing, ..
+                name,
+                attrs,
+                self_closing,
             } => {
                 let expr_open = condition_text.is_some()
                     || event_condition_text.is_some()
@@ -219,7 +221,18 @@ pub(crate) fn parse_with_captures(
                     || date_text.is_some()
                     || completion_condition_text.is_some()
                     || flow_ref_text.is_some();
+                // A foreign event definition — vendor metadata under
+                // `<extensionElements>`, or a non-BPMN-namespace element whose
+                // local name ends in `EventDefinition` — is not an event
+                // definition (#2710). Its whole subtree (opening tag, children,
+                // text, end tag) is ignored, so a nested `<custom:timeDuration>`
+                // can never alter the real definition's fields.
+                let foreign_def = !expr_open
+                    && local_name(name).ends_with("EventDefinition")
+                    && (extension_depth > 0
+                        || !is_bpmn_element(name, &xmlns_bindings(attrs), &ns_stack));
                 if ignored_depth > 0
+                    || foreign_def
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
                 {
                     if !*self_closing {
@@ -337,17 +350,10 @@ pub(crate) fn parse_with_captures(
                         // repeated definition of the same type (which would
                         // otherwise overwrite its field) is still detected as
                         // an ambiguous trigger at build (#1555).
-                        // Vendor metadata under `<extensionElements>` (e.g. a
-                        // `<vendor:customEventDefinition/>`) is not a BPMN event
-                        // definition, so it is excluded from every counter.
-                        // Likewise a foreign-namespace element (`zeebe:`,
-                        // `camunda:`, custom) whose local name happens to end
-                        // in `EventDefinition`: only BPMN-namespace children
-                        // are event definitions. A foreign one is skipped
-                        // entirely (no counter, no dispatch, not unmodelled).
-                        let foreign_def =
-                            tag.ends_with("EventDefinition") && (extension_depth > 0 || !bpmn_ns);
-                        let is_event_def = !foreign_def && tag.ends_with("EventDefinition");
+                        // Foreign event definitions (extension metadata or a
+                        // non-BPMN namespace) never reach here: their whole
+                        // subtree is ignored before dispatch (#2710).
+                        let is_event_def = tag.ends_with("EventDefinition");
                         if let (Some(idx), true) = (cur_start, is_event_def) {
                             acc.nodes[idx].start_def_count += 1;
                             if tag == "conditionalEventDefinition" {
@@ -364,8 +370,7 @@ pub(crate) fn parse_with_captures(
                                 b.def_count += 1;
                             }
                         }
-                        match if foreign_def { "" } else { tag } {
-                            "" => {}
+                        match tag {
                             "startEvent" => {
                                 let idx = acc.add_node(attrs, NodeKind::Start);
                                 // `isInterrupting="false"` on an event
@@ -2354,13 +2359,18 @@ fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, 
         Some((p, _)) => p,
         None => "",
     };
-    let lookup = |bindings: &[(String, String)]| {
+    // Borrow the bound URI: resolution only compares it, so no element ever
+    // copies a (possibly long) namespace URI.
+    fn lookup<'a>(bindings: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
         bindings
             .iter()
             .find(|(p, _)| p == prefix)
-            .map(|(_, uri)| uri.clone())
+            .map(|(_, uri)| uri.as_str())
+    }
+    let uri: Option<&str> = match lookup(own, prefix) {
+        Some(u) => Some(u),
+        None => scopes.iter().rev().find_map(|b| lookup(b, prefix)),
     };
-    let uri = lookup(own).or_else(|| scopes.iter().rev().find_map(|b| lookup(b)));
     match uri {
         Some(uri) => uri == BPMN_MODEL_NS,
         None => true,
