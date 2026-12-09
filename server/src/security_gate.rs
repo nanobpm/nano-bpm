@@ -316,6 +316,46 @@ impl SecurityGate {
 mod tests {
     use super::*;
 
+    /// #2700: the REST middleware runs the request as the principal the gate
+    /// admitted (inserted as a request extension), so the handler — and every
+    /// command funnel it reaches — sees that caller; a request with no
+    /// admitted principal runs with none.
+    #[tokio::test]
+    async fn rest_requests_run_as_the_admitted_caller() {
+        use tower::ServiceExt;
+        let app = || {
+            axum::Router::new()
+                .route(
+                    "/who",
+                    axum::routing::get(|| async {
+                        format!("{:?}", nano_server_raft::caller::current())
+                    }),
+                )
+                .layer(axum::middleware::from_fn(scope_rest_caller))
+        };
+        let body = |resp: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        let mut req = axum::extract::Request::get("/who")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(
+            Principal::new("alice", nano_server_net::security::PrincipalKind::User, "basic")
+                .with_namespace("basic"),
+        );
+        let seen = body(app().oneshot(req).await.unwrap()).await;
+        let expected = format!(
+            "{:?}",
+            Some(nanobpmn_engine_core::CallerClaims::user("basic:alice"))
+        );
+        assert_eq!(seen, expected);
+        let req = axum::extract::Request::get("/who")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(body(app().oneshot(req).await.unwrap()).await, "None");
+    }
+
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn inputs(token: Option<&str>) -> GateInputs {
