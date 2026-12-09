@@ -569,7 +569,7 @@ fn run_path(
     seed: u64,
     inst_index: u64,
 ) -> InstancePath {
-    let mut engine = Engine::new();
+    let mut engine = Engine::new_unbounded_fanout();
     let clock = 0u64;
     let _ = engine.apply_command_at(Command::DeployResources(vec![def.clone()]), clock);
     let vars: BTreeMap<String, Value> = input_vars

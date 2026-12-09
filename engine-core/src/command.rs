@@ -661,6 +661,12 @@ pub enum Command {
         )]
         signal_key: Option<Key>,
     },
+    /// Process the next chunk of a pending chunked fan-out (#2578; see
+    /// [`crate::state::FanoutContinuation`]). Internal: the leader's tick
+    /// proposes it for every entry of `State::pending_fanouts`. Unknown or
+    /// already-finished `key`s apply as a no-op, so a duplicate proposal
+    /// (e.g. across a leader change) never runs a chunk twice.
+    ContinueFanout { key: Key },
     /// Evaluate root-level **conditional start events** (#932, Zeebe
     /// `ConditionalEvaluation:EVALUATE`, `POST /v2/conditionals/evaluation`).
     ///
@@ -1580,6 +1586,7 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::CancelInstance { .. }
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
@@ -1648,6 +1655,7 @@ impl Command {
         h.str(self.kind());
         match self {
             Command::DeployProcess(d) => h.str(&d.id),
+            Command::ContinueFanout { key } => h.key(*key),
             Command::DeployResources(ds) => {
                 for d in ds {
                     h.str(&d.id);
@@ -2086,6 +2094,7 @@ impl Command {
             Command::SetVariables { .. } => "set_variables",
             Command::CorrelateMessage { .. } => "correlate_message",
             Command::BroadcastSignal { .. } => "broadcast_signal",
+            Command::ContinueFanout { .. } => "continue_fanout",
             Command::EvaluateConditionalStartEvents { .. } => "evaluate_conditional_start_events",
             Command::OpenMessageSubscription { .. } => "open_message_subscription",
             Command::CorrelateMessageSubscription { .. } => "correlate_message_subscription",
@@ -2238,7 +2247,8 @@ impl Command {
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
-            | Command::RecoverStrandedCompletions { .. } => {}
+            | Command::RecoverStrandedCompletions { .. }
+            | Command::ContinueFanout { .. } => {}
         }
     }
 
