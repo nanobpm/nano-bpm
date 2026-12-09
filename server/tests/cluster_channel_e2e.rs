@@ -320,7 +320,11 @@ fn internal_addr_override_binds_the_derived_port() {
 fn internal_addr_on_a_non_derived_port_refuses_to_start() {
     let scratch = ScratchDir::new();
     let (port, nodes) = two_node_env();
-    let internal_addr = format!("127.0.0.1:{}", reserve_port());
+    // The public port is by construction never the derived internal port
+    // (internal = public + 1000), so the override is guaranteed non-derived —
+    // an independent random allocation could collide with the derived port.
+    let internal_addr = format!("127.0.0.1:{port}");
+    assert_ne!(port, ports::internal_port(port));
     let child = base_command(
         &scratch,
         port,

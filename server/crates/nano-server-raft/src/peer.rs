@@ -367,11 +367,13 @@ impl PeerLink {
         // Present the shared cluster secret (ADR 0039) on the intra-cluster
         // handshake so the peer's authenticated `/cluster` channel admits us.
         let secret = nano_falcon_protocol::cluster_secret_from_env();
+        // The internal listener is TLS exactly when cluster TLS is enabled.
+        let tls = nano_server_net::cluster_tls::ClusterTls::effective().is_enabled();
         // App-forwarding traffic and Raft RPCs ride separate sockets so a backlog
         // of forwarded creates/jobs can never delay an AppendEntries/Vote past its
         // election deadline (head-of-line isolation for the replication transport).
         let (out_app, app_tasks, remote_features) = Self::dial(
-            &ws_url(base_url)?,
+            &ws_url(base_url, tls)?,
             pending_app.clone(),
             app_connected.clone(),
             secret.as_deref(),
@@ -387,7 +389,7 @@ impl PeerLink {
         // Raft-lane abort handles are deliberately dropped (not tracked): the
         // lane is never torn down by an app-lane retirement (#1582).
         let (out_raft, _raft_tasks, _) = Self::dial(
-            &raft_ws_url(base_url)?,
+            &raft_ws_url(base_url, tls)?,
             pending_raft.clone(),
             raft_connected.clone(),
             secret.as_deref(),
@@ -437,13 +439,6 @@ impl PeerLink {
     > {
         use nano_falcon_protocol::cluster_join;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        // Auto-mode cluster TLS (#2575) dials TLS whatever the peer URL's
-        // scheme, so existing `http://` peer configs keep working, encrypted.
-        let ws_url = upgrade_ws_url(
-            ws_url,
-            nano_server_net::cluster_tls::ClusterTls::effective().upgrades_plaintext_urls(),
-        );
-        let ws_url = ws_url.as_str();
         let mut request = ws_url
             .into_client_request()
             .map_err(|e| PeerError::Connect(e.to_string()))?;
@@ -2137,15 +2132,6 @@ impl PeerSet {
     }
 }
 
-/// `ws://` → `wss://` when `upgrade` (auto-mode cluster TLS, #2575), keeping
-/// the effective port; any other URL is returned unchanged.
-fn upgrade_ws_url(ws_url: &str, upgrade: bool) -> String {
-    match nano_server_net::cluster_tls::upgrade_plaintext_url(ws_url) {
-        Some(u) if upgrade && ws_url.starts_with("ws://") => u,
-        _ => ws_url.to_string(),
-    }
-}
-
 /// The uplink's TLS client configuration, loaded once from the installed
 /// cluster transport (issues #2302, #2575). `Ok(None)` for plaintext.
 fn cluster_tls_client()
@@ -2226,27 +2212,32 @@ pub async fn connect_cluster_ws(
 /// Maps a peer's public base URL (its `NANOBPMN_NODES` entry) to the WebSocket
 /// URL of its dedicated internal cluster listener (#2674): the same host, on the
 /// derived internal port, path `/cluster`. `http://h:8080` →
-/// `ws://h:9080/cluster`, `https://…` → `wss://…`.
+/// `ws://h:9080/cluster`.
+///
+/// The scheme follows the **cluster transport** (`tls`), never the public
+/// URL's scheme: the internal listener is TLS exactly when cluster TLS is
+/// enabled, whatever the public listener serves. So `https://h:8443` with
+/// cluster TLS off dials `ws://h:9443/cluster`, and `http://h:8080` with
+/// cluster TLS on dials `wss://h:9080/cluster`.
 ///
 /// Targets the authenticated `/cluster` channel (ADR 0039), never the public
 /// client port: a peer whose internal port cannot be derived is refused rather
 /// than dialled on its public port.
-fn ws_url(base_url: &str) -> Result<String, PeerError> {
+fn ws_url(base_url: &str, tls: bool) -> Result<String, PeerError> {
     let internal = nano_server_net::cluster_addr::internal_base_url(base_url).ok_or_else(|| {
         PeerError::Connect(format!(
             "peer {base_url}: cannot derive its internal cluster port (#2674)"
         ))
     })?;
     let trimmed = internal.trim_end_matches('/');
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        // Assume a bare host:port is plaintext.
-        format!("ws://{trimmed}")
+    // Drop whatever scheme the public URL carried (any case); a bare
+    // `host:port` has none.
+    let rest = match trimmed.find("://") {
+        Some(i) => &trimmed[i + 3..],
+        None => trimmed,
     };
-    Ok(format!("{ws_base}/cluster"))
+    let scheme = if tls { "wss" } else { "ws" };
+    Ok(format!("{scheme}://{rest}/cluster"))
 }
 
 /// The dedicated Raft-lane socket URL: the falcon WS tagged `?raft=1`.
@@ -2254,8 +2245,8 @@ fn ws_url(base_url: &str) -> Result<String, PeerError> {
 /// socket apart from app-forwarding sockets; functionally the server serves both
 /// identically, but isolating Raft RPCs on their own connection keeps them clear
 /// of any app-command backlog.
-fn raft_ws_url(base_url: &str) -> Result<String, PeerError> {
-    Ok(format!("{}?raft=1", ws_url(base_url)?))
+fn raft_ws_url(base_url: &str, tls: bool) -> Result<String, PeerError> {
+    Ok(format!("{}?raft=1", ws_url(base_url, tls)?))
 }
 
 fn request_timeout() -> Duration {
@@ -2706,27 +2697,43 @@ mod tests {
 
     #[test]
     fn ws_url_maps_scheme_and_appends_path() {
-        let url = |u: &str| ws_url(u).unwrap();
+        let url = |u: &str| ws_url(u, false).unwrap();
         // #2674: peers dial the derived internal cluster port, never the public one.
         assert_eq!(url("http://10.0.0.2:8080"), "ws://10.0.0.2:9080/cluster");
         assert_eq!(url("http://10.0.0.2:8080/"), "ws://10.0.0.2:9080/cluster");
-        assert_eq!(url("https://node:443"), "wss://node:1443/cluster");
         assert_eq!(url("host:9000"), "ws://host:10000/cluster");
-        assert!(ws_url("http://host:65000").is_err());
-        assert_eq!(
-            upgrade_ws_url("ws://10.0.0.2:8080/cluster", true),
-            "wss://10.0.0.2:8080/cluster"
-        );
-        assert_eq!(
-            upgrade_ws_url("ws://10.0.0.2:8080/cluster", false),
-            "ws://10.0.0.2:8080/cluster"
-        );
-        assert_eq!(upgrade_ws_url("wss://n/cluster", true), "wss://n/cluster");
+        assert!(ws_url("http://host:65000", false).is_err());
+        assert!(ws_url("http://host:65000", true).is_err());
         // Implicit port 80 is kept, not silently switched to 443.
         assert_eq!(
-            upgrade_ws_url("ws://node-a/cluster", true),
-            "wss://node-a:80/cluster"
+            ws_url("http://node-a", true).unwrap(),
+            "wss://node-a:1080/cluster"
         );
+    }
+
+    /// The internal WS scheme follows the cluster transport, never the public
+    /// URL's scheme: native public HTTPS with cluster TLS off dials plaintext
+    /// (the internal listener is plaintext then), and cluster TLS on dials TLS
+    /// for a plaintext public URL.
+    #[test]
+    fn ws_url_scheme_follows_the_cluster_transport_not_the_public_scheme() {
+        for (base, tls, want) in [
+            ("https://node:8443", false, "ws://node:9443/cluster"),
+            ("HTTPS://node:8443", false, "ws://node:9443/cluster"),
+            ("https://node", false, "ws://node:1443/cluster"),
+            ("https://node:8443", true, "wss://node:9443/cluster"),
+            ("http://node:8080", true, "wss://node:9080/cluster"),
+            ("HTTP://node:8080", true, "wss://node:9080/cluster"),
+            ("node:8080", true, "wss://node:9080/cluster"),
+            ("http://node:8080", false, "ws://node:9080/cluster"),
+        ] {
+            assert_eq!(ws_url(base, tls).unwrap(), want, "{base} tls={tls}");
+            assert_eq!(
+                raft_ws_url(base, tls).unwrap(),
+                format!("{want}?raft=1"),
+                "{base} tls={tls}"
+            );
+        }
     }
 
     /// A forwarded request to an unreachable peer fails cleanly (connect error),

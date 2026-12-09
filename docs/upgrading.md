@@ -110,22 +110,24 @@ On every node:
    ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, with no files and no
    change to your `http://` `NANOBPMN_NODES` URLs. **This is an upgrade
    boundary:** a node on the new release refuses plaintext from an older node.
-   Upgrade all nodes at once, or set `NANOBPMN_CLUSTER_TLS=off` on every node
-   for the rolling upgrade (older releases ignore it) and remove it in a second
-   roll. To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
+   To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
    `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA` (`files` mode; make
    them with `nanobpm-gateway-rest-server cluster-tls init/issue`, P-384 only;
    a P-256 CA refuses to start). Files mode needs `https://` peer URLs; see
    [docs/security/cluster.md](security/cluster.md).
-3. **Open the internal cluster port between the nodes** (https://github.com/nanobpm/nano-bpm/issues/2674):
+3. **Stop every node before upgrading; there is no rolling upgrade to this
+   release.** Older nodes dial `/cluster` on the client port and newer nodes
+   dial the internal port below, so mixed versions cannot talk, even with
+   `NANOBPMN_CLUSTER_TLS=off`. Stop all nodes, upgrade them, then start them all.
+4. **Open the internal cluster port between the nodes** (https://github.com/nanobpm/nano-bpm/issues/2674):
    `/cluster` is now served only on a dedicated internal listener at each node's
    `NANOBPMN_NODES` port + 1000 (8080 → 9080), never on the client port. Peers
    dial it there, so it must be reachable node-to-node (keep it closed to
    clients). `NANOBPMN_INTERNAL_ADDR`, if set, must use that port.
-4. Nodes on separate hosts listen on a non-loopback address, so they also need
+5. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.
-5. Stop all nodes, upgrade all of them, start them.
+6. Stop all nodes, upgrade all of them, start them.
 
 **Rolling out mutual TLS (`[cluster.mtls]`).** A node with mTLS on accepts
 only peers that present a certificate from the cluster CA, so enable it on

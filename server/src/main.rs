@@ -40672,6 +40672,12 @@ async fn main() {
     // peers dial), on the public listener's IP unless `NANOBPMN_INTERNAL_ADDR`
     // overrides it. It is never mounted on the public `app`, and a listener that
     // cannot be bound fails the boot closed.
+    // One shutdown notification drains every listener (#2575): the internal
+    // cluster listener and the loopback companion serve the app too, so their
+    // in-flight requests must drain gracefully and be awaited before `main`
+    // returns, like the primary's.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
     if let Some((internal_port, internal_cluster_router)) = internal_cluster {
         let internal_addr =
             internal_addr.unwrap_or_else(|| SocketAddr::new(listen_ip, internal_port));
@@ -40715,26 +40721,36 @@ async fn main() {
             let peer_app = internal_cluster_router
                 .merge(app.clone())
                 .into_make_service_with_connect_info::<PeerAddr>();
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(tls_listener, peer_app)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(tls_listener, peer_app)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         } else {
             tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         }
     }
 
@@ -40799,27 +40815,25 @@ async fn main() {
                 Ok(Ok(_))
             ),
         };
-    // One shutdown notification drains every listener (#2575): the companion
-    // serves the same app as the primary, so its in-flight requests must drain
-    // gracefully and be awaited before `main` returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut companion_task = None;
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
                 let companion_app = app.clone();
                 let companion_rx = shutdown_rx.clone();
-                companion_task = Some(tokio::spawn(async move {
-                    let served = axum::serve(
-                        NoDelayListener(companion),
-                        companion_app.into_make_service_with_connect_info::<PeerAddr>(),
-                    )
-                    .with_graceful_shutdown(shutdown_wait(companion_rx))
-                    .await;
-                    if let Err(e) = served {
-                        tracing::error!("loopback companion listener {loopback} failed: {e}");
-                    }
-                }));
+                drain_tasks.push((
+                    "loopback companion listener",
+                    tokio::spawn(async move {
+                        let served = axum::serve(
+                            NoDelayListener(companion),
+                            companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .await;
+                        if let Err(e) = served {
+                            tracing::error!("loopback companion listener {loopback} failed: {e}");
+                        }
+                    }),
+                ));
                 tracing::info!("internal clients reach the gateway on {loopback}");
             }
             Err(e) => tracing::warn!(
@@ -40858,7 +40872,7 @@ async fn main() {
         })
         .await
         .expect("server error");
-        await_companion(companion_task).await;
+        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
@@ -40875,16 +40889,18 @@ async fn main() {
     })
     .await
     .expect("server error");
-    await_companion(companion_task).await;
+    await_drain(drain_tasks).await;
 }
 
-/// Awaits the loopback companion's drain (#2575) so `main` never returns, and
-/// the runtime never aborts, while it still has in-flight requests.
-async fn await_companion(task: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(task) = task
-        && let Err(e) = task.await
-    {
-        tracing::error!("loopback companion listener task failed: {e}");
+/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
+/// internal cluster listener and the loopback companion — so `main` never
+/// returns, and the runtime never aborts, while one still has in-flight
+/// requests.
+async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
+    for (name, task) in tasks {
+        if let Err(e) = task.await {
+            tracing::error!("{name} task failed: {e}");
+        }
     }
 }
 

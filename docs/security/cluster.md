@@ -176,14 +176,11 @@ To replace a P-256 CA: create a new one with `cluster-tls init`, issue new node 
 
 ### Off
 
-`mode = "off"` (or `NANOBPMN_CLUSTER_TLS=off`) keeps the plaintext transport, with a warning at startup. The secret travels in the clear on `ws://` and can be replayed by anyone who can watch the link. Use it only on a network you fully trust, or during a rolling upgrade ([below](#upgrading-to-auto-mode)).
+`mode = "off"` (or `NANOBPMN_CLUSTER_TLS=off`) keeps the plaintext transport, with a warning at startup. The secret travels in the clear on `ws://` and can be replayed by anyone who can watch the link. Use it only on a network you fully trust.
 
 ### Upgrading to auto mode
 
-Auto mode is a **breaking default for multi-node clusters**: a node on the new release refuses plaintext from a node on an older release. Either:
-
-- **Upgrade all nodes at once** (stop all, upgrade, start all), or
-- **Roll twice:** set `NANOBPMN_CLUSTER_TLS=off` on every node (older releases ignore it) and roll the upgrade; then remove it and roll again. During the second roll nodes in different modes cannot connect, so do it at a quiet time, one node at a time, or all together.
+Auto mode is a **breaking default for multi-node clusters**: a node on the new release refuses plaintext from a node on an older release. **Upgrade all nodes at once** (stop all, upgrade, start all). A rolling upgrade is not possible across v0.19.0 in any mode: that release also moved `/cluster` to the dedicated internal port (https://github.com/nanobpm/nano-bpm/issues/2674, [ADR 0070](../adr/0070-dedicated-internal-cluster-listener.md)), so older and newer nodes dial different ports.
 
 Clusters already on files mode, and single nodes, need nothing. A files-mode cluster with a P-256 CA must replace it first ([No P-256](#no-p-256)).
 
