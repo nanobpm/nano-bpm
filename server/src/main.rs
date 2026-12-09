@@ -45,8 +45,57 @@ mod stub_impls;
 // (`ServerImpl` + the falcon dispatcher/router) that lives in this binary and
 // cannot be a dependency of the raft library crate, so they live here (ADR 0064
 // Phase 2; full inline-test relocation is Phase 4).
+/// The startup warning for a loopback-bound internal cluster listener with
+/// peers on other hosts (#2674). Peer URLs come from `NANOBPMN_NODES` and may
+/// carry credentials, so each is redacted before it reaches the log.
+fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[&str]) -> String {
+    let peers: Vec<String> = unreachable
+        .iter()
+        .map(|u| nano_server_runtime::secret_env::redact_value(u))
+        .collect();
+    format!(
+        "the internal cluster listener is bound to loopback ({internal_addr}) but \
+         NANOBPMN_NODES lists peers on other hosts ({}); they cannot reach it. For a \
+         multi-host cluster set --listen <ip> (or NANOBPM_LISTEN) to an address the \
+         peers can reach, or NANOBPMN_INTERNAL_ADDR=<ip>:{}",
+        peers.join(", "),
+        internal_addr.port()
+    )
+}
+
+#[cfg(test)]
+mod loopback_peers_warning_tests {
+    use tracing_test::traced_test;
+
+    /// Configured peer credentials never reach the captured log line.
+    #[traced_test]
+    #[test]
+    fn loopback_warning_redacts_peer_credentials() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9080".parse().unwrap();
+        let peers = ["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t"];
+        let msg = super::loopback_peers_warning(addr, &peers);
+        tracing::warn!("{msg}");
+        assert!(logs_contain("10.0.0.2:8080"));
+        assert!(!logs_contain("hunter2"));
+        assert!(!logs_contain("alice"));
+        assert!(!logs_contain("s3cr3t"));
+    }
+}
+
 #[cfg(test)]
 mod peer_forward_tests;
+#[cfg(test)]
+mod test_peer_url {
+    /// The `NANOBPMN_NODES` base URL of an in-process test node whose `/cluster`
+    /// listener is bound on loopback `internal_port`: peers dial the derived
+    /// internal port (#2674), so the advertised port is its inverse.
+    pub(crate) fn peer_url(internal_port: u16) -> String {
+        let port =
+            nano_server_net::cluster_channel_kernel::advertised_port_for_internal(internal_port)
+                .expect("an ephemeral port lies above the cluster port offset");
+        format!("http://127.0.0.1:{port}")
+    }
+}
 #[cfg(test)]
 mod wasm_conformance_tests;
 
@@ -37113,6 +37162,29 @@ fn body_preview(bytes: &[u8]) -> String {
     format!(" [{} bytes] {text}{ellipsis}", bytes.len())
 }
 
+/// Fails closed on the internal cluster listener for everything but `/cluster`
+/// and cluster-secret-authenticated GET peer probes (#2674); see
+/// [`nano_server_net::secret::internal_listener_admits`].
+async fn internal_listener_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let secret_accepted = req
+        .headers()
+        .get(nano_server_net::secret::CLUSTER_SECRET_HEADER)
+        .zip(nano_falcon_protocol::cluster_secrets())
+        .is_some_and(|(v, s)| s.accept(v.as_bytes()));
+    if nano_server_net::secret::internal_listener_admits(
+        req.method() == axum::http::Method::GET,
+        req.uri().path(),
+        secret_accepted,
+    ) {
+        next.run(req).await
+    } else {
+        axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+    }
+}
+
 /// axum middleware, mounted only when `DEBUG_REST` is enabled, that logs each
 /// REST request and its response (method, URI, status, latency, and a preview
 /// of both bodies). Bodies are buffered so they can be logged and then handed
@@ -39475,7 +39547,14 @@ async fn main() {
     // a dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`, for true network
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = nano_falcon_protocol::cluster_secrets();
-    let internal_addr = falcon::internal_addr_from_env();
+    let internal_addr = match falcon::internal_addr_from_env() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
     // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
     // auto (secret-derived CA, the default with peers), files, off or plaintext.
     let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
@@ -39487,60 +39566,36 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let planned_transport = match (&cluster_transport, cluster_tls.is_some()) {
-        (nano_server_net::cluster_tls::ClusterTls::Auto(_), true) => falcon::ClusterTransport::Auto,
-        (_, true) => falcon::ClusterTransport::Files,
-        (_, false) => falcon::ClusterTransport::Plaintext,
-    };
-    let cluster_mount = match falcon::plan_cluster_channel(
-        server.engine.topology().is_single_node(),
-        cluster_secret.is_some(),
-        internal_addr.is_some(),
-        planned_transport,
-    ) {
+    let topology = server.engine.topology();
+    // Kept owned for the loopback-bind warning after the listener binds.
+    let cluster_peers: Vec<String> = topology.peers.clone();
+    let self_node_index = topology.node_id as usize;
+    let advertised_port = topology
+        .peer_addr(topology.node_id)
+        .and_then(nano_server_net::cluster_addr::advertised_port);
+    let cluster_mount = match falcon::plan_cluster_channel(falcon::ChannelInputs {
+        single_node: topology.is_single_node(),
+        has_secret: cluster_secret.is_some(),
+        advertised_port,
+        configured_internal_port: internal_addr.map(|a| a.port()),
+    }) {
         Ok(mount) => mount,
         Err(e) => {
+            let e = falcon::cluster_channel_error_message(e);
             tracing::error!("{e}");
             eprintln!("nanobpm: refusing to start: {e}");
             std::process::exit(2);
         }
     };
-    if cluster_mount == falcon::ClusterMount::Public {
-        tracing::warn!(
-            "intra-cluster /cluster channel is served on the PUBLIC listener (secret-gated). \
-             To isolate it, NANOBPMN_INTERNAL_ADDR alone is NOT enough: peers still dial \
-             each node's NANOBPMN_NODES address + /cluster, so you must also route that \
-             path to the internal listener (e.g. a proxy); direct internal-address \
-             dialing is deferred (ADR 0039)"
-        );
-    }
-    // The cluster router lives in at most one place: a dedicated internal
-    // listener, the public app, or nowhere (single node).
-    let cluster_router =
-        || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
-    // `PublicTls` (#2575): the cluster router is served only on TLS-sniffed
-    // connections of the public port, set up where that listener is bound.
-    let mut sniffed_cluster_router = None;
-    let (public_cluster_router, internal_cluster_router) = match cluster_mount {
-        falcon::ClusterMount::None => (None, None),
-        falcon::ClusterMount::Internal => (None, Some(cluster_router())),
-        falcon::ClusterMount::Public => (Some(cluster_router()), None),
-        falcon::ClusterMount::PublicTls => {
-            sniffed_cluster_router = Some(cluster_router());
-            (None, None)
-        }
+    // The cluster router lives on the dedicated internal listener, or nowhere
+    // (single node). Never on the public listener (#2674, ADR 0070).
+    let internal_cluster = match cluster_mount {
+        falcon::ClusterMount::None => None,
+        falcon::ClusterMount::Internal { port } => Some((
+            port,
+            falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone()),
+        )),
     };
-    // Native public TLS and auto-mode cluster mTLS on the same public port
-    // would both take over TLS with different certs/auth: refuse (#2627).
-    if nano_server_net::public_tls::listener_plan(
-        security_config.public_tls.is_some(),
-        sniffed_cluster_router.is_some(),
-    ) == nano_server_net::public_tls::ListenerPlan::Conflict
-    {
-        eprintln!("{}", nano_server_net::public_tls::CONFLICT_MESSAGE);
-        std::process::exit(2);
-    }
-
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
     // retrying until each peer (which may still be booting) acknowledges.
@@ -39929,13 +39984,6 @@ async fn main() {
             console = nano_server_console::local_operator::apply_console_access_policy(console);
             app = app.merge(console);
         }
-    }
-
-    // ADR 0039: when no dedicated internal listener is configured, the
-    // intra-cluster channel rides the public port, isolated by path + shared
-    // secret. Merge it here so `/cluster` is reachable alongside `/falcon`.
-    if let Some(cluster_router) = public_cluster_router {
-        app = app.merge(cluster_router);
     }
 
     // MCP gateway (issue #1499 slice 2). On by default (operator decision,
@@ -40756,21 +40804,49 @@ async fn main() {
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    // ADR 0039: when configured, serve the intra-cluster `/cluster` channel on a
-    // dedicated internal listener (bindable to a private interface and
-    // firewalled off from the public port). It is deliberately absent from the
-    // public `app`.
-    if let (Some(internal_addr), Some(internal_cluster_router)) =
-        (internal_addr, internal_cluster_router)
-    {
-        let internal_listener = tokio::net::TcpListener::bind(internal_addr)
-            .await
-            .unwrap_or_else(|e| {
-                panic!("failed to bind internal cluster addr {internal_addr}: {e}")
-            });
+    // ADR 0039 / ADR 0070 (#2674): a multi-node gateway serves the
+    // intra-cluster `/cluster` channel ONLY on its dedicated internal listener,
+    // bound on the port derived from this node's `NANOBPMN_NODES` entry (where
+    // peers dial), on the public listener's IP unless `NANOBPMN_INTERNAL_ADDR`
+    // overrides it. It is never mounted on the public `app`, and a listener that
+    // cannot be bound fails the boot closed.
+    // One shutdown notification drains every listener (#2575): the internal
+    // cluster listener and the loopback companion serve the app too, so their
+    // in-flight requests must drain gracefully and be awaited before `main`
+    // returns, like the primary's.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+    if let Some((internal_port, internal_cluster_router)) = internal_cluster {
+        let internal_addr =
+            internal_addr.unwrap_or_else(|| SocketAddr::new(listen_ip, internal_port));
+        let internal_listener = match tokio::net::TcpListener::bind(internal_addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                let e = format!(
+                    "cannot bind the internal cluster listener {internal_addr} ({e}); peers \
+                     dial /cluster there, and it is never served on the public port (ADR 0070)"
+                );
+                tracing::error!("{e}");
+                eprintln!("nanobpm: refusing to start: {e}");
+                std::process::exit(2);
+            }
+        };
         #[cfg(feature = "console")]
         if let Ok(a) = internal_listener.local_addr() {
             nano_server_console::local_operator::register_self_port(a.port());
+        }
+        // A cross-host cluster bound to loopback (the default, #2299) never
+        // forms: peers on other hosts cannot reach this node's internal
+        // listener. Say so at startup instead of failing silently.
+        let unreachable = nano_server_net::cluster_addr::remote_peers_unreachable_from_loopback(
+            internal_addr.ip(),
+            &cluster_peers,
+            self_node_index,
+        );
+        if !unreachable.is_empty() {
+            let msg = loopback_peers_warning(internal_addr, &unreachable);
+            tracing::warn!("{msg}");
+            eprintln!("nanobpm: warning: {msg}");
         }
         let bound = internal_listener
             .local_addr()
@@ -40789,26 +40865,46 @@ async fn main() {
             let tls_listener =
                 nano_server_net::cluster_tls::TlsListener::new(internal_listener, tls)
                     .expect("internal cluster TLS listener");
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(tls_listener, internal_cluster_router)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            // Under cluster TLS, peers' console health and metrics probes dial
+            // this listener too (never the public port), so the secret they
+            // present travels inside the cluster's TLS. This listener need not
+            // enforce the public listener's client-certificate policy (files
+            // mode may run without a client CA), so it serves only `/cluster`
+            // and secret-authenticated GET probes, never the general app.
+            let peer_app = internal_cluster_router
+                .merge(app.clone())
+                .layer(axum::middleware::from_fn(internal_listener_guard))
+                .into_make_service_with_connect_info::<PeerAddr>();
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(tls_listener, peer_app)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         } else {
             tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
-            tokio::spawn(async move {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
-                )]
-                axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                    .await
-                    .expect("internal cluster server error");
-            });
+            let rx = shutdown_rx.clone();
+            drain_tasks.push((
+                "internal cluster listener",
+                tokio::spawn(async move {
+                    #[allow(
+                        clippy::expect_used,
+                        reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                    )]
+                    axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
+                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .await
+                        .expect("internal cluster server error");
+                }),
+            ));
         }
     }
 
@@ -40873,65 +40969,25 @@ async fn main() {
                 Ok(Ok(_))
             ),
         };
-    // One shutdown notification drains every listener (#2575): the companion
-    // serves the same app as the primary, so its in-flight requests must drain
-    // gracefully and be awaited before `main` returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut companion_task = None;
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
                 let companion_app = app.clone();
-                // Auto mode without an internal listener (#2575): peers
-                // advertised on 127.0.0.1 dial this companion over TLS, so it
-                // gets the same TLS/plaintext split and peer router as the
-                // primary listener.
-                let sniffed = sniffed_cluster_router.clone().zip(cluster_tls.clone());
                 let companion_rx = shutdown_rx.clone();
-                companion_task = Some(tokio::spawn(async move {
-                    let served = match sniffed {
-                        Some((cluster_router, tls)) => {
-                            match nano_server_net::cluster_tls::split_public_listener(
-                                companion, tls,
-                            ) {
-                                Ok((plain, tls_listener)) => {
-                                    let tls_side = tokio::spawn(serve_cluster_tls_side(
-                                        tls_listener,
-                                        cluster_router,
-                                        companion_app.clone(),
-                                        loopback,
-                                        shutdown_wait(companion_rx.clone()),
-                                    ));
-                                    let served = axum::serve(
-                                        plain,
-                                        companion_app
-                                            .into_make_service_with_connect_info::<PeerAddr>(),
-                                    )
-                                    .with_graceful_shutdown(shutdown_wait(companion_rx))
-                                    .await;
-                                    if let Err(e) = tls_side.await {
-                                        tracing::error!(
-                                            "loopback companion TLS task on {loopback} failed: {e}"
-                                        );
-                                    }
-                                    served
-                                }
-                                Err(e) => Err(e),
-                            }
+                drain_tasks.push((
+                    "loopback companion listener",
+                    tokio::spawn(async move {
+                        let served = axum::serve(
+                            NoDelayListener(companion),
+                            companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .await;
+                        if let Err(e) = served {
+                            tracing::error!("loopback companion listener {loopback} failed: {e}");
                         }
-                        None => {
-                            axum::serve(
-                                NoDelayListener(companion),
-                                companion_app.into_make_service_with_connect_info::<PeerAddr>(),
-                            )
-                            .with_graceful_shutdown(shutdown_wait(companion_rx))
-                            .await
-                        }
-                    };
-                    if let Err(e) = served {
-                        tracing::error!("loopback companion listener {loopback} failed: {e}");
-                    }
-                }));
+                    }),
+                ));
                 tracing::info!("internal clients reach the gateway on {loopback}");
             }
             Err(e) => tracing::warn!(
@@ -40941,55 +40997,11 @@ async fn main() {
         }
     }
 
-    if let (Some(cluster_router), Some(tls)) = (sniffed_cluster_router, cluster_tls) {
-        // Auto-mode cluster mTLS without an internal listener (#2575): peers
-        // dial this same port over TLS; plaintext connections reach the app.
-        // The TLS side also serves the public app, so peers' console health
-        // and metrics probes travel over the same mutual TLS (never the secret
-        // in the clear); its auth gate applies as on the plain side.
-        #[allow(
-            clippy::expect_used,
-            reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
-        )]
-        let (plain, tls_listener) =
-            nano_server_net::cluster_tls::split_public_listener(listener, tls)
-                .expect("public listener TLS split");
-        tracing::info!(
-            "intra-cluster /cluster channel: mutual TLS (auto mode) on the public port {addr}"
-        );
-        // One shutdown notification drives both halves (#2575): the TLS side
-        // also serves public routes (e.g. activate-jobs long polls), so it must
-        // drain gracefully and be awaited before `main` returns, or runtime
-        // shutdown would abort its in-flight requests.
-        let tls_side = tokio::spawn(serve_cluster_tls_side(
-            tls_listener,
-            cluster_router,
-            app.clone(),
-            addr,
-            shutdown_wait(shutdown_rx),
-        ));
-        #[allow(
-            clippy::expect_used,
-            reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
-        )]
-        axum::serve(plain, app.into_make_service_with_connect_info::<PeerAddr>())
-            .with_graceful_shutdown(async move {
-                shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            })
-            .await
-            .expect("server error");
-        if let Err(e) = tls_side.await {
-            tracing::error!("cluster TLS listener task on {addr} failed: {e}");
-        }
-        await_companion(companion_task).await;
-        return;
-    }
     if let Some(tls) = public_tls {
         // Native TLS (issue #2627): REST, Falcon `wss://`, MCP and the console
         // on this one port. Loopback clients that dial plaintext (in-process
-        // workers, trigger drivers, console proxies) are still served. The
-        // sniffed cluster-mTLS case was refused at startup.
+        // workers, trigger drivers, console proxies) are still served.
+        // `/cluster` is never on this port (#2674).
         #[allow(
             clippy::expect_used,
             reason = "startup-only: wrapping the freshly bound public listener; failure is an unrecoverable boot error"
@@ -41014,7 +41026,7 @@ async fn main() {
         })
         .await
         .expect("server error");
-        await_companion(companion_task).await;
+        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
@@ -41031,37 +41043,18 @@ async fn main() {
     })
     .await
     .expect("server error");
-    await_companion(companion_task).await;
+    await_drain(drain_tasks).await;
 }
 
-/// Awaits the loopback companion's drain (#2575) so `main` never returns, and
-/// the runtime never aborts, while it still has in-flight requests.
-async fn await_companion(task: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(task) = task
-        && let Err(e) = task.await
-    {
-        tracing::error!("loopback companion listener task failed: {e}");
-    }
-}
-
-/// Serves the TLS side of a sniffed public listener (#2575): the `/cluster`
-/// router plus the public app, so peers' console probes travel over the same
-/// mutual TLS. Shared by the primary listener and the loopback companion.
-async fn serve_cluster_tls_side(
-    tls_listener: nano_server_net::cluster_tls::TlsListener,
-    cluster_router: axum::Router,
-    app: axum::Router,
-    addr: SocketAddr,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    let peer_app = cluster_router
-        .merge(app)
-        .into_make_service_with_connect_info::<PeerAddr>();
-    if let Err(e) = axum::serve(tls_listener, peer_app)
-        .with_graceful_shutdown(shutdown)
-        .await
-    {
-        tracing::error!("cluster TLS listener on {addr} failed: {e}");
+/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
+/// internal cluster listener and the loopback companion — so `main` never
+/// returns, and the runtime never aborts, while one still has in-flight
+/// requests.
+async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
+    for (name, task) in tasks {
+        if let Err(e) = task.await {
+            tracing::error!("{name} task failed: {e}");
+        }
     }
 }
 
@@ -44692,7 +44685,7 @@ mod clustered_startup_tests {
         });
         let topology = cluster::Topology {
             node_id: 0,
-            peers: vec!["http://unused".into(), format!("http://127.0.0.1:{port}")],
+            peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -45005,7 +44998,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        let node1_url = format!("http://127.0.0.1:{port}");
+        let node1_url = crate::test_peer_url::peer_url(port);
 
         // Build the deployment-partition owner (node 0) pointing at the served
         // peer. It seeds `demo` on partition 0 and broadcasts it to node 1.
@@ -45082,7 +45075,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        let node1_url = format!("http://127.0.0.1:{port}");
+        let node1_url = crate::test_peer_url::peer_url(port);
         let topology = cluster::Topology {
             node_id: 0,
             peers: vec!["http://unused".into(), node1_url],
@@ -45169,7 +45162,7 @@ mod clustered_startup_tests {
         });
         let topology = cluster::Topology {
             node_id: 0,
-            peers: vec!["http://unused".into(), format!("http://127.0.0.1:{port}")],
+            peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -45567,7 +45560,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        format!("http://127.0.0.1:{port}")
+        crate::test_peer_url::peer_url(port)
     }
 
     /// Serves a router on an ephemeral port; returns `(base_url, port)`.
@@ -45579,7 +45572,7 @@ mod clustered_startup_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        (format!("http://127.0.0.1:{port}"), port)
+        (crate::test_peer_url::peer_url(port), port)
     }
 
     /// Reads text frames from a peer socket until a `commandResult` arrives,
@@ -46228,7 +46221,7 @@ mod clustered_startup_tests {
         let leader_url = serve_node(&leader).await;
         // The static owner (node 0) is dead: nothing listens on its address.
         let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let dead_url = format!("http://{}", dead.local_addr().expect("addr"));
+        let dead_url = crate::test_peer_url::peer_url(dead.local_addr().expect("addr").port());
         drop(dead);
         let topology = cluster::Topology {
             node_id: 2,
@@ -46805,8 +46798,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -54182,8 +54175,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -54519,7 +54512,7 @@ mod clustered_startup_tests {
         let topology = cluster::Topology {
             node_id: 1,
             peers: vec![
-                format!("http://{addr}"),
+                crate::test_peer_url::peer_url(addr.port()),
                 "http://unused".into(),
                 "http://127.0.0.1:1".into(),
             ],
@@ -54581,7 +54574,10 @@ mod clustered_startup_tests {
         let addr = spawn_scripted_owner(Some(504)).await;
         let topology = cluster::Topology {
             node_id: 1,
-            peers: vec![format!("http://{addr}"), "http://unused".into()],
+            peers: vec![
+                crate::test_peer_url::peer_url(addr.port()),
+                "http://unused".into(),
+            ],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -54663,7 +54659,7 @@ mod clustered_startup_tests {
         let topology = cluster::Topology {
             node_id: 1,
             peers: vec![
-                format!("http://{addr}"),
+                crate::test_peer_url::peer_url(addr.port()),
                 "http://unused".into(),
                 "http://127.0.0.1:1".into(),
             ],
@@ -54713,7 +54709,10 @@ mod clustered_startup_tests {
 
         let topology = cluster::Topology {
             node_id: 1,
-            peers: vec![format!("http://{addr}"), "http://unused".into()],
+            peers: vec![
+                crate::test_peer_url::peer_url(addr.port()),
+                "http://unused".into(),
+            ],
             num_partitions: 4,
             replication_factor: 1,
         };
@@ -55821,8 +55820,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -56051,8 +56050,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -56940,8 +56939,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -57036,8 +57035,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -57238,8 +57237,8 @@ mod clustered_startup_tests {
             .expect("bind node 1");
         let p1 = l1.local_addr().expect("addr1").port();
         let peers = vec![
-            format!("http://127.0.0.1:{p0}"),
-            format!("http://127.0.0.1:{p1}"),
+            crate::test_peer_url::peer_url(p0),
+            crate::test_peer_url::peer_url(p1),
         ];
 
         let build_node = |node_id: u32| {
@@ -57649,7 +57648,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
         let build_node = |node_id: u32| {
             let topology = cluster::Topology {
@@ -57881,7 +57880,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
 
         let build_node = |node_id: u32| {
@@ -58193,7 +58192,7 @@ mod clustered_startup_tests {
         }
         let peers: Vec<String> = ports
             .iter()
-            .map(|p| format!("http://127.0.0.1:{p}"))
+            .map(|p| crate::test_peer_url::peer_url(*p))
             .collect();
 
         let build_node = |node_id: u32| {
@@ -58628,7 +58627,9 @@ mod clustered_startup_tests {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
         let url = format!(
             "{}/cluster",
-            n0.engine.topology().peers[0].replacen("http://", "ws://", 1)
+            nano_server_net::cluster_addr::internal_base_url(&n0.engine.topology().peers[0])
+                .expect("derivable internal port")
+                .replacen("http://", "ws://", 1)
         );
         let err =
             match tokio_tungstenite::connect_async(url.into_client_request().expect("req")).await {
@@ -71871,7 +71872,7 @@ mod subscription_placement_tests {
             .expect("bind node 1");
         let urls: Vec<String> = [&l0, &l1]
             .iter()
-            .map(|l| format!("http://127.0.0.1:{}", l.local_addr().expect("addr").port()))
+            .map(|l| crate::test_peer_url::peer_url(l.local_addr().expect("addr").port()))
             .collect();
         let node = |node_id: u32| {
             let topology = cluster::Topology {
@@ -81330,8 +81331,8 @@ mod install_commit_outcome_tests {
 mod shared_shutdown_tests {
     use super::shutdown_wait;
 
-    /// #2575: the TLS half of a sniffed public listener must drain on the same
-    /// shutdown notification as the plaintext half, so `main` can await both.
+    /// One shutdown notification must release every listener waiting on it
+    /// (the gateway and its loopback companion), so `main` can await both.
     #[tokio::test]
     async fn one_shutdown_notification_releases_every_waiter() {
         let (tx, rx) = tokio::sync::watch::channel(false);

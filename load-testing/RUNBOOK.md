@@ -159,10 +159,10 @@ routes and this changes how a cluster is deployed:**
   it stops or wipes any node and exits 2 if it is unset, and the launcher rejects
   an empty `$6`. Set the **same** `NANO_CLUSTER_SECRET=<shared>` for every node
   (deploy.sh forwards it to all three).
-- **`NANOBPMN_INTERNAL_ADDR` is not used here.** The launcher leaves it unset, so
-  `/cluster` is merged into the main app on port 8080 (same socket as before 0039).
-  Binding `/cluster` on a dedicated internal socket is a separate, unused-in-soak
-  option.
+- **Internal cluster port 9080 (ADR 0070).** `/cluster` is never served on the
+  client port 8080; each node serves it on the derived internal port 9080
+  (`NANOBPMN_NODES` port + 1000) and peers dial it there. Open 9080 between the
+  nodes (VPC firewall rule). `NANOBPMN_INTERNAL_ADDR` stays unset.
 
 ### Editing the launcher (decode → edit → re-encode)
 

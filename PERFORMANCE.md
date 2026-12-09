@@ -809,7 +809,8 @@ Build: `0.0.3-stress` (commit `21d954a`), release profile.
 - Config per node: `NANOBPMN_NODES=<3 internal IPs>:8080`, `NANOBPMN_NODE_ID`,
   `NANOBPMN_RF=3`, `NANOBPMN_PARTITIONS=3`, `NANOBPMN_CLUSTER_SECRET` (the same
   shared secret on every node; multi-node boot fails closed without it), `NANOBPMN_DATA_DIR` on the SSD,
-  `PORT=8080`. Segmented multi-partition journal, snapshot/compaction every 60s.
+  `PORT=8080` (since v0.19.0 `/cluster` runs on the derived internal port 9080,
+  which must be open between the nodes; ADR 0070). Segmented multi-partition journal, snapshot/compaction every 60s.
 - **Load placement:** `loadgen` **co-located on each node**, hitting
   `localhost:8080`. This is the design-intended topology — every node is a
   gateway, so clients spread across gateways and each node activates jobs on its
