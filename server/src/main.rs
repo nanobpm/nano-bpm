@@ -18095,6 +18095,7 @@ impl ServerImpl {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             };
+            self.engine.advance_fallback_cursor();
 
             let link = match self.peer_link(node).await {
                 Ok(link) => link,
@@ -30801,6 +30802,7 @@ impl ServerImpl {
         }
         match self.leader_node_for_create() {
             Some(node) => {
+                self.engine.advance_fallback_cursor();
                 self.forward_create(
                     node,
                     by_id,
@@ -31131,9 +31133,13 @@ impl ServerImpl {
         // node that leads nothing spreads its forwarded creates over every
         // remote-led partition instead of always handing them to the leader of
         // the lowest one (#2690).
-        // Peek, never advance: this is also called from fallback and readiness
-        // paths, which must not consume create placement slots.
-        let start = self.engine.peek_create_partition().unwrap_or(0);
+        // Peek, never advance: this is also called from readiness probes. The
+        // scan starts at the dedicated fallback cursor, which only actual
+        // fallback dispatches advance (`advance_fallback_cursor`), so it rotates
+        // in every placement mode: Balanced placement advances its weighted
+        // cursor, not the round-robin one, so peeking that would pin the scan to
+        // partition 0.
+        let start = self.engine.peek_fallback_partition().unwrap_or(0);
         (0..n)
             .map(|i| (start + i) % n.max(1))
             .find_map(|p| {
@@ -55498,6 +55504,33 @@ mod clustered_startup_tests {
         }
         assert_eq!(node0.engine.peek_create_partition(), before);
         assert_eq!(node0.engine.next_create_partition(), before);
+        let fb = node0.engine.peek_fallback_partition();
+        for _ in 0..5 {
+            let _ = node0.leader_node_for_create();
+        }
+        assert_eq!(node0.engine.peek_fallback_partition(), fb);
+    }
+
+    #[test]
+    fn fallback_cursor_rotates_independently_of_placement_cursor() {
+        // #2690 (balanced mode): placement must not be the only thing moving the
+        // fallback scan start, and dispatches must rotate it over every partition.
+        let node0 = clustered_node(0);
+        let n = node0.engine.partition_count() as u64;
+        assert!(n > 1);
+        let start = node0.engine.peek_fallback_partition().unwrap();
+        let _ = node0.engine.next_create_partition();
+        assert_eq!(node0.engine.peek_fallback_partition(), Some(start));
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..n {
+            seen.insert(node0.engine.peek_fallback_partition().unwrap());
+            node0.engine.advance_fallback_cursor();
+        }
+        assert_eq!(
+            seen.len() as u64,
+            n,
+            "fallback scan start visits every partition"
+        );
     }
 
     #[test]

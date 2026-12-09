@@ -220,6 +220,13 @@ pub struct Partitions {
     /// Distinct from `next_create` (which balances among local handles once a
     /// create lands locally). Relaxed: spread, not exact.
     next_place: Arc<AtomicUsize>,
+    /// Scan-start cursor for forwarding a create to a remote leader when this
+    /// node cannot place it locally (#2690). Advanced only by actual fallback
+    /// dispatches ([`advance_fallback_cursor`](Self::advance_fallback_cursor)),
+    /// never by placement (which in Balanced mode advances a weighted cursor,
+    /// not `next_place`) nor by probes, so successive fallbacks rotate over every
+    /// remote leader instead of always choosing the lowest one.
+    next_fallback: Arc<AtomicUsize>,
     /// Read-model exporter-queue backpressure, wired once at startup (after the
     /// engine exists) via [`set_exporter_backpressure`](Self::set_exporter_backpressure).
     /// `None`-until-set (and stays unset when the feature is off), so the create
@@ -236,6 +243,7 @@ impl Partitions {
             next_create: Arc::new(AtomicUsize::new(0)),
             next_activate: Arc::new(AtomicUsize::new(0)),
             next_place: Arc::new(AtomicUsize::new(0)),
+            next_fallback: Arc::new(AtomicUsize::new(0)),
             exporter_bp: Arc::new(OnceLock::new()),
         }
     }
@@ -250,6 +258,7 @@ impl Partitions {
             next_create: Arc::new(AtomicUsize::new(0)),
             next_activate: Arc::new(AtomicUsize::new(0)),
             next_place: Arc::new(AtomicUsize::new(0)),
+            next_fallback: Arc::new(AtomicUsize::new(0)),
             exporter_bp: Arc::new(OnceLock::new()),
         }
     }
@@ -505,6 +514,23 @@ impl Partitions {
             return None;
         }
         Some((self.next_place.load(Ordering::Relaxed) % n) as u64)
+    }
+
+    /// The partition the fallback-forward scan starts at, WITHOUT advancing it.
+    /// `None` for a single-partition cluster. Probes use this (#2690).
+    pub fn peek_fallback_partition(&self) -> Option<u64> {
+        let n = self.router.partition_count();
+        if n <= 1 {
+            return None;
+        }
+        Some((self.next_fallback.load(Ordering::Relaxed) % n) as u64)
+    }
+
+    /// Advance the fallback-forward scan cursor by one. Call once per actual
+    /// fallback dispatch so the next fallback starts its scan one partition
+    /// later and spreads forwarded creates over every remote leader (#2690).
+    pub fn advance_fallback_cursor(&self) {
+        self.next_fallback.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Number of partitions in the whole cluster (local + remote). Used by the
