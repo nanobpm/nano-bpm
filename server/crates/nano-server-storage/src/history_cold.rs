@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ArchivedInstance;
 
-use crate::history_archive::{MAX_RECORD_BYTES, read_segment_until};
+use crate::history_archive::{MAX_RECORD_BYTES, Tick, read_segment_until};
 
 /// Whether this node can read the history archive itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -421,13 +421,15 @@ fn load_segments(
                 coverage.truncated = Some(Truncation::Timeout);
                 break 'manifests;
             }
-            if entries_read >= budget.max_manifest_entries {
-                coverage.truncated = Some(Truncation::Manifest);
-                break 'manifests;
-            }
             let expired = || started.elapsed() >= budget.timeout;
             match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf, expired) {
                 Ok(BoundedLine::Eof) => break,
+                // Checked once a further line is known to exist, so manifests
+                // holding exactly the budget are indexed in full.
+                Ok(BoundedLine::Line) if entries_read >= budget.max_manifest_entries => {
+                    coverage.truncated = Some(Truncation::Manifest);
+                    break 'manifests;
+                }
                 Ok(BoundedLine::Line) => {}
                 Ok(BoundedLine::Deadline) => {
                     coverage.truncated = Some(Truncation::Timeout);
@@ -585,12 +587,18 @@ fn read_segments(
         let report = read_segment_until(
             &path,
             budget.max_record_bytes.min(MAX_RECORD_BYTES),
-            |lines| {
+            |tick| {
+                let (lines, line_start) = match tick {
+                    Tick::BeforeRead { lines } => (lines, false),
+                    Tick::LineStart { lines } => (lines, true),
+                };
                 scanned = base.saturating_add(lines);
                 if started.elapsed() >= budget.timeout {
                     stop = Some(Truncation::Timeout);
                     ControlFlow::Break(())
-                } else if scanned >= max_lines {
+                } else if line_start && scanned >= max_lines {
+                    // Only a line that exists past the budget truncates: a
+                    // segment ending exactly at the budget was read in full.
                     stop = Some(Truncation::Records);
                     ControlFlow::Break(())
                 } else {
@@ -1248,6 +1256,62 @@ mod tests {
         );
         assert_eq!(keys, vec![5], "the oversized record must not decode");
         assert_eq!(cov.corrupt_records, 1, "{cov:?}");
+    }
+
+    #[test]
+    fn a_budget_met_exactly_is_not_truncation() {
+        // Red before: the record and manifest limits fired before EOF was
+        // probed, so an archive holding exactly the budget reported a cut.
+        let d = tmp();
+        seeded(d.path());
+        let entries: usize = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("manifest-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count())
+            .sum();
+        let run = |budget: ColdBudget| {
+            let mut n = 0usize;
+            let cov = scan(d.path(), &budget, |_, _| {
+                n += 1;
+                ControlFlow::Continue(())
+            });
+            (n, cov)
+        };
+        let (n, cov) = run(ColdBudget {
+            max_records: 5,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (5, None), "{cov:?}");
+        assert!(cov.complete(), "{cov:?}");
+        let (n, cov) = run(ColdBudget {
+            max_records: 4,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (4, Some(Truncation::Records)));
+
+        let (n, cov) = run(ColdBudget {
+            max_manifest_entries: entries,
+            ..ColdBudget::default()
+        });
+        assert_eq!((n, cov.truncated), (5, None), "{cov:?}");
+        let (_, cov) = run(ColdBudget {
+            max_manifest_entries: entries - 1,
+            ..ColdBudget::default()
+        });
+        assert_eq!(cov.truncated, Some(Truncation::Manifest));
+
+        let (found, cov) = find_instance(
+            d.path(),
+            30,
+            &ColdBudget {
+                max_records: 1,
+                max_manifest_entries: entries,
+                ..ColdBudget::default()
+            },
+        );
+        assert_eq!(found.map(|(r, _)| r.instance_key), Some(30));
+        assert!(cov.complete(), "{cov:?}");
     }
 
     #[test]
