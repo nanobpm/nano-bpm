@@ -48,19 +48,28 @@ attached to every engine command:
 
 | Camunda claim | Nano source |
 |---|---|
-| `authorized_username` | basic user, or the OIDC `username-claim` when `prefer-username-claim` |
-| `authorized_client_id` | OIDC `client-id-claim`, or the static token name |
+| `authorized_username` | a basic user, or an OIDC token admitted as a `User` (by `username-claim`, whether it was preferred or the only claim present, `security/oidc.rs`) |
+| `authorized_client_id` | an OIDC token admitted as a `Client` (by `client-id-claim`), or the static token name |
 | `authorized_anonymous_user` | the `none` provider, and the built-in `anonymous` principal |
 | `authorized_tenants` | the principal's tenants |
 | `user_groups_claims` | the OIDC `groups-claim` only. Basic users get no group claims: after initialization their memberships come only from engine state, so removing a basic user from a group through the API revokes access even though the users file still lists the group (today `security/basic.rs` copies file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
 
+Exactly one identity claim is set, the one matching the admitted principal's kind: a `User` gets
+`authorized_username` and no `authorized_client_id` (even if the token also carries a client-id
+claim), a `Client` gets `authorized_client_id` only. The value is the provider-qualified id, so the
+claim always matches the principal the gateway admitted.
+
 Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
 key, so the no-cross-issuer-leak property of today's grants survives. `metrics` maps to an internal caller
-kind, not to a Camunda claim. **The authenticated principal is preserved end to end.** When a command
-is forwarded (a follower forwarding to the leader, a gateway routing to another node's partition, a
-Falcon request, or partition 0 distributing an identity or deployment copy), the original caller's
-claims travel unchanged on the command. The forwarding node never substitutes its own node identity,
+kind, not to a Camunda claim. **The authenticated principal is preserved end to end.** When a request
+is forwarded (a follower forwarding to the leader, a gateway routing to another node's partition, or a
+Falcon request), the original caller's claims travel unchanged and the receiving engine checks them.
+Committed distribution copies (partition 0 distributing an identity or deployment copy) are
+different: the change was already authorized and committed on partition 0, so each copy executes as
+an internal command (section 4, rule 1) and is never re-checked. The copy still carries the original
+caller as audit attribution only, so propagation cannot be blocked by the caller losing a permission
+after the commit. The forwarding node never substitutes its own node identity,
 the cluster secret's identity or a service identity for the caller, and the engine check always
 evaluates the claims of the principal the gateway authenticated. Only commands the engine or cluster
 generates itself (section 4, rule 1) carry the internal caller, and the internal caller cannot be set
@@ -173,7 +182,16 @@ Each command processor asks a single check before it changes state:
    them disabled it passes, which keeps today's behaviour.
 3. **Permission before tenant.** The permission check runs first, then the tenant check
    (`CslTenantCheck`), so the status code tells the caller what Camunda would tell it.
-4. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`; a resource the caller's
+4. **Policy is replicated, not node-local.** Whether authorizations and tenant checks are enabled
+   is cluster state, not a per-node flag: today these come from node-local config
+   (`security/authorizer.rs`), and replicas with different flags would decide the same logged
+   command differently, breaking ADR 0066's deterministic apply. The enforcement mode is written on
+   partition 0 by a journaled policy command and distributed like other identity state; the config
+   flags only seed that command at initialization. The enforcement cutover (section 3) is the commit
+   of that policy command, and every partition applies it at the same log position, so all replicas
+   switch at once. Re-applying a command evaluates it against the policy in force at its log
+   position, never against node config.
+5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`; a resource the caller's
    tenants cannot see is `404 NOT_FOUND` (so its existence does not leak). Error bodies use Camunda's
    problem-detail shape and messages.
 
