@@ -17,5 +17,15 @@
     "@typescript/old": "npm:typescript@^7.0.2",
     "@typescript/typescript6": "^6.0.2",
     "typescript": "^7.0.2"
+  },
+  "//overrides": [
+    "Transitive security pins (#2686), used only because upstream has no fixed release:",
+    "@hey-api/openapi-ts 0.99.0 -> @hey-api/shared 0.5.0 pins cross-spawn 7.0.6 exactly (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f; fixed in 7.1.1).",
+    "@hey-api/json-schema-ref-parser 1.4.4 (latest) pins js-yaml 4.2.0 exactly (GHSA-52cp-r559-cp3m, GHSA-2883-xcg3-v3hh; fixed in 4.3.2).",
+    "Drop these once @hey-api ships releases that depend on the fixed versions."
+  ],
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "js-yaml": "^4.3.2"
   }
 }

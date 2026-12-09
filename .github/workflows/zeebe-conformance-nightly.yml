@@ -63,7 +63,7 @@ jobs:
     env:
       BOUND: ${{ github.event_name == 'pull_request' && 'ci' || github.event.inputs.bound || 'nightly' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
