@@ -475,7 +475,7 @@ export function failureExcerpt(log, t, others = []) {
   // (an excerpt only adds ties; a misattributed one hides a real suspect).
   if (t.framework !== "nextest" && t.framework !== "cargo") {
     const lf = String(t.name).split(" > ").pop();
-    if (others.some((o) => o !== t && o.name !== t.name && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
+    if (others.some((o) => o !== t && (o.name !== t.name || (o.file ?? null) !== (t.file ?? null)) && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
   }
   const raw = log.split("\n");
   const lines = raw.map((l) => stripAnsi(stripLogPrefix(l)));
@@ -770,6 +770,12 @@ export function trackedName(issue) {
   return m ? m[1] : null;
 }
 
+/** The test file an issue tracks, from its `Test file:` line (or null). */
+export function trackedFile(issue) {
+  const m = String(issue.body ?? "").match(/^Test file: `([^`\n]+)`$/m);
+  return m ? m[1] : null;
+}
+
 /**
  * Pure upsert decision for one failure. `issues` are the existing
  * `intermittent-test` issues (any state) as { number, state, body }.
@@ -781,7 +787,10 @@ export function trackedName(issue) {
  * the fix did not hold.
  */
 export function planUpsert(issues, t, run) {
-  const existing = issues.find((i) => trackedName(i) === t.name);
+  // Identity is name + file: two same-named tests in different files are
+  // distinct failures and get distinct issues (#2680). Existing issues carry
+  // the file in their `Test file:` line, so no marker migration is needed.
+  const existing = issues.find((i) => trackedName(i) === t.name && trackedFile(i) === (t.file ?? null));
   if (!existing) return { action: "create", title: issueTitle(t), body: issueBody(t, [run]) };
   const body = String(existing.body ?? "");
   if (body.includes(run.url)) return { action: "noop", number: existing.number, reason: "run already listed" };

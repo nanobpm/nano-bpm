@@ -526,6 +526,24 @@ test("failureExcerpt: a leaf shared by two failing node tests yields no excerpt"
   const b = { name: "B > leaf", framework: "node", file: "b.test.mjs" };
   assert.equal(failureExcerpt(log, b, [a, b]), "");
   assert.match(failureExcerpt(log, b, [b]), /changed/);
+  // Same full name, different files: still two tests, still ambiguous.
+  const a2 = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const b2 = { name: "leaf", framework: "junit", file: "b/two.test.mjs" };
+  assert.equal(failureExcerpt(log, a2, [a2, b2]), "");
+  assert.equal(failureExcerpt(log, b2, [a2, b2]), "");
+});
+
+test("upsert: same-named failures in different files get distinct issues (#2680)", () => {
+  const a = { name: "leaf", framework: "junit", file: "a/one.test.mjs" };
+  const b = { name: "leaf", framework: "junit", file: "b/two.test.mjs" };
+  const issues = [];
+  const pa = planUpsert(issues, a, run(1));
+  assert.equal(pa.action, "create");
+  issues.push({ number: 1, state: "OPEN", body: pa.body });
+  assert.equal(planUpsert(issues, b, run(1)).action, "create");
+  assert.equal(planUpsert(issues, a, run(1)).action, "noop");
+  // A file-less test never matches a file-bearing issue, and vice versa.
+  assert.equal(planUpsert(issues, { name: "leaf", framework: "cargo" }, run(1)).action, "create");
 });
 
 test("classify: a change to the run's own workflow or a composite action is the change's own red", () => {
