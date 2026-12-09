@@ -54,7 +54,7 @@ export const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
       <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:userTask id="review" name="Review">
-      <bpmn:extensionElements><zeebe:userTask /><zeebe:assignmentDefinition assignee="alice-\${run}" /></bpmn:extensionElements>
+      <bpmn:extensionElements><zeebe:userTask /><zeebe:assignmentDefinition assignee="alice-\${run}" candidateUsers="alice-\${run}" candidateGroups="g-\${run}" /></bpmn:extensionElements>
       <bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
     </bpmn:userTask>
     <bpmn:endEvent id="end"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
@@ -120,7 +120,71 @@ const visible = (path) => setup('GET', path, undefined, { expect: 200, until: { 
 // a "not indexed" setup failure, never a parity mismatch.
 const indexed = (path, body = {}) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems: 1 }, indexed: true });
 
+// A compared search page: its items and paging totals (a leaked count shows
+// in totalItems even when items match), not the backend-specific cursors.
+const PAGE = ['items', 'page.totalItems', 'page.hasMoreTotalItems'];
+
 const pending = (issues, reason) => ({ issues, reason });
+
+const ERROR = ['status', 'title', 'type'];
+
+// Built-in roles carry grants that a role read (metadata only) never shows:
+// assign each role to the caller and compare representative operations, so a
+// missing or overly broad grant is a status mismatch.
+const BUILT_IN_ROLE_PROBES = ['connectors', 'rpa', 'app-integrations', 'task-worker'].map((role) => ({
+  name: `built-in-role-${role}-grants`,
+  covers: 'built-in-roles',
+  pending: pending([ENTITIES, ENDPOINTS, ENFORCED], `the ${role} role's default grants`),
+  steps: [
+    createAlice,
+    deploy,
+    startInstance,
+    setup('PUT', `/v2/roles/${role}/users/alice-\${run}`, undefined, { expect: 204 }),
+    indexed('/v2/process-definitions/search', { filter: { processDefinitionId: PROCESS_ID } }),
+    { name: `${role}: activate jobs`, method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, fields: [] },
+    { name: `${role}: start an instance`, method: 'POST', path: '/v2/process-instances', as: 'alice', body: { processDefinitionId: PROCESS_ID }, fields: [] },
+    { name: `${role}: read a process definition`, method: 'POST', path: '/v2/process-definitions/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: PAGE },
+    { name: `${role}: create a user`, method: 'POST', path: '/v2/users', as: 'alice', body: { username: 'bob-${run}', password: 'pw-${run}', name: 'Bob', email: 'bob-${run}@example.com' }, fields: [] },
+    { name: `${role}: create an authorization`, method: 'POST', path: '/v2/authorizations', as: 'alice', body: { ownerType: 'USER', ownerId: 'alice-${run}', resourceType: 'USER', permissionTypes: ['READ'], resourceId: '*' }, fields: [] },
+  ],
+}));
+
+// Every supported USER_TASK authorization path, each on its own task fixture
+// (a successful completion consumes the task): denied before the grant,
+// then read, assign, update, unassign and complete after it.
+const taskOps = (label) => [
+  { name: `${label}: read`, method: 'GET', path: '/v2/user-tasks/${userTaskKey}', as: 'alice', fields: ['elementId', 'state'] },
+  { name: `${label}: assign`, method: 'POST', path: '/v2/user-tasks/${userTaskKey}/assignment', as: 'alice', body: { assignee: 'alice-${run}', allowOverride: true }, fields: [] },
+  { name: `${label}: update`, method: 'PATCH', path: '/v2/user-tasks/${userTaskKey}', as: 'alice', body: { changeset: { priority: 60 } }, fields: [] },
+  { name: `${label}: unassign`, method: 'DELETE', path: '/v2/user-tasks/${userTaskKey}/assignee', as: 'alice', fields: [] },
+  { name: `${label}: complete`, method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: [] },
+];
+const USER_TASK_PATHS = [
+  ['process-definition-update', [grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK', 'UPDATE_USER_TASK'], { resourceId: PROCESS_ID })]],
+  ['process-definition-complete', [grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK', 'COMPLETE_USER_TASK'], { resourceId: PROCESS_ID })]],
+  ['direct-task-update', [grant('USER', 'alice-${run}', 'USER_TASK', ['READ', 'UPDATE'])]],
+  ['direct-task-complete', [grant('USER', 'alice-${run}', 'USER_TASK', ['READ', 'COMPLETE'])]],
+  ['candidate-user-property', [grant('USER', 'alice-${run}', 'USER_TASK', ['READ', 'UPDATE', 'COMPLETE'], { resourcePropertyName: 'candidateUsers' })]],
+  ['candidate-group-property', [
+    setup('POST', '/v2/groups', { groupId: 'g-${run}', name: 'G' }),
+    setup('PUT', '/v2/groups/g-${run}/users/alice-${run}', undefined, { expect: 204 }),
+    grant('GROUP', 'g-${run}', 'USER_TASK', ['READ', 'UPDATE', 'COMPLETE'], { resourcePropertyName: 'candidateGroups' }),
+  ]],
+].map(([label, grants]) => ({
+  name: `user-task-grant-${label}`,
+  covers: 'user-task-grant-by-property',
+  pending: pending([ENTITIES, ENDPOINTS, ENFORCED], `USER_TASK authorization via ${label}`),
+  steps: [
+    createAlice,
+    deploy,
+    startInstance,
+    ...completeServiceTask,
+    waitForUserTask,
+    ...taskOps(`${label}, no grant`).filter((st) => !st.path.endsWith('/completion')),
+    ...grants,
+    ...taskOps(label),
+  ],
+}));
 
 export const SCENARIOS = [
   {
@@ -133,6 +197,12 @@ export const SCENARIOS = [
     covers: 'built-in-roles',
     pending: pending([ENTITIES, ENDPOINTS], 'Nano has no default roles or /v2/roles yet'),
     steps: [
+      visible('/v2/roles/admin'),
+      visible('/v2/roles/readonly-admin'),
+      visible('/v2/roles/connectors'),
+      visible('/v2/roles/rpa'),
+      visible('/v2/roles/app-integrations'),
+      visible('/v2/roles/task-worker'),
       { method: 'GET', path: '/v2/roles/admin' },
       { method: 'GET', path: '/v2/roles/readonly-admin' },
       { method: 'GET', path: '/v2/roles/connectors' },
@@ -149,7 +219,7 @@ export const SCENARIOS = [
       createAlice,
       setup('PUT', '/v2/roles/readonly-admin/users/alice-${run}', undefined, { expect: 204 }),
       indexed('/v2/users/search', { filter: { username: 'alice-${run}' } }),
-      { name: 'read users as readonly-admin', method: 'POST', path: '/v2/users/search', as: 'alice', body: { filter: { username: 'alice-${run}' } }, fields: ['items'] },
+      { name: 'read users as readonly-admin', method: 'POST', path: '/v2/users/search', as: 'alice', body: { filter: { username: 'alice-${run}' } }, fields: PAGE },
       { name: 'create a user as readonly-admin', method: 'POST', path: '/v2/users', as: 'alice', body: { username: 'bob-${run}', password: 'pw-${run}', name: 'Bob', email: 'bob-${run}@example.com' } },
     ],
   },
@@ -216,8 +286,8 @@ export const SCENARIOS = [
       indexed('/v2/roles/r-${run}/mapping-rules/search'),
       indexed('/v2/authorizations/search', { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }),
       { name: 'read the mapping rule', method: 'GET', path: '/v2/mapping-rules/m-${run}' },
-      { name: 'role lists its mapping rule', method: 'POST', path: '/v2/roles/r-${run}/mapping-rules/search', body: {}, fields: ['items'] },
-      { name: 'grant is listed for the mapping rule', method: 'POST', path: '/v2/authorizations/search', body: { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }, fields: ['items'] },
+      { name: 'role lists its mapping rule', method: 'POST', path: '/v2/roles/r-${run}/mapping-rules/search', body: {}, fields: PAGE },
+      { name: 'grant is listed for the mapping rule', method: 'POST', path: '/v2/authorizations/search', body: { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }, fields: PAGE },
     ],
   },
   {
@@ -295,9 +365,9 @@ export const SCENARIOS = [
         save: { instanceKey: 'processInstanceKey', definitionKey: 'processDefinitionKey' },
       }),
       indexed('/v2/process-instances/search', { filter: { processDefinitionId: PROCESS_ID } }),
-      { name: 'search without a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
+      { name: 'search without a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: PAGE },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
-      { name: 'search with a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
+      { name: 'search with a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: PAGE },
       { name: 'get the definition without READ_PROCESS_DEFINITION', method: 'GET', path: '/v2/process-definitions/${definitionKey}', as: 'alice', fields: ['status', 'title'] },
     ],
   },
@@ -341,8 +411,10 @@ export const SCENARIOS = [
         method: 'POST',
         path: '/v2/audit-logs/search',
         body: { filter: { entityType: 'USER', entityKey: 'alice-${run}' } },
-        fields: ['items'],
+        fields: PAGE,
       },
     ],
   },
+  ...BUILT_IN_ROLE_PROBES,
+  ...USER_TASK_PATHS,
 ];

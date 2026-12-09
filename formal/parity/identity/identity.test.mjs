@@ -276,3 +276,53 @@ test('an indexed poll that misses its deadline reports "not indexed", not a mism
   const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 2 });
   assert.match(out.setupFailures[0].problem, /^not indexed: /);
 });
+
+test('a poll fails at once on an unexpected status; a later success never hides it', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  for (const first of [500, 403, 401]) {
+    const seq = [new Response('{"title":"boom"}', { status: first }), new Response(JSON.stringify({ items: [{}] }), { status: 200 })];
+    let calls = 0;
+    const backend = { baseUrl: 'http://x', fetch: async () => seq[calls++] };
+    const scenario = { name: 's', steps: [{ method: 'POST', path: '/s', body: {}, compare: false, expect: 200, until: { status: 200, minItems: 1 } }] };
+    const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 5 });
+    assert.equal(calls, 1, `${first}: no further polls`);
+    assert.match(out.setupFailures[0].problem, new RegExp(`unexpected status ${first}`));
+  }
+});
+
+test('a poll waits through 404 and an unmet awaited status', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const seq = [new Response('', { status: 404 }), new Response('{"items":[]}', { status: 200 }), new Response('{"items":[{}]}', { status: 200 })];
+  let calls = 0;
+  const backend = { baseUrl: 'http://x', fetch: async () => seq[calls++] };
+  const scenario = { name: 's', steps: [{ method: 'POST', path: '/s', body: {}, compare: false, expect: 200, until: { status: 200, minItems: 1 } }] };
+  const out = await playScenario(scenario, backend, { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '', pollMs: 0, pollLimit: 5 });
+  assert.equal(calls, 3);
+  assert.deepEqual(out.setupFailures, []);
+});
+
+test('a dotted field compares paging totals: a leaked count mismatches, cursors do not', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const mk = (page) => ({ baseUrl: 'http://x', fetch: async () => new Response(JSON.stringify({ items: [], page }), { status: 200 }) });
+  const scenario = { name: 's', steps: [{ method: 'POST', path: '/s', body: {}, fields: ['items', 'page.totalItems', 'page.hasMoreTotalItems'] }] };
+  const opts = { run: 'r', actors: { admin: { username: 'a', password: 'b' } }, bpmn: '' };
+  const zero = await playScenario(scenario, mk({ totalItems: 0, hasMoreTotalItems: false, endCursor: 'a' }), opts);
+  const leak = await playScenario(scenario, mk({ totalItems: 1, hasMoreTotalItems: false, endCursor: 'b' }), opts);
+  const otherCursor = await playScenario(scenario, mk({ totalItems: 0, hasMoreTotalItems: false, endCursor: 'zz' }), opts);
+  assert.equal(compareResults(zero, leak).ok, false);
+  assert.equal(compareResults(zero, otherCursor).ok, true);
+});
+
+test('every compared search compares its paging totals', () => {
+  for (const s of SCENARIOS) for (const st of s.steps) {
+    if (st.compare === false || !/\/search$/.test(st.path) || (st.fields && st.fields.length === 0)) continue;
+    assert.ok(st.fields?.includes('page.totalItems'), `${s.name}: "${st.name}" ignores page.totalItems`);
+  }
+});
+
+test('built-in role reads are preceded by an admin visibility poll of that role', () => {
+  const s = SCENARIOS.find((x) => x.name === 'built-in-roles-exist');
+  for (const st of s.steps.filter((x) => x.compare !== false)) {
+    assert.ok(s.steps.some((p) => p.until && p.method === 'GET' && p.path === st.path), `${st.path} has no visibility poll`);
+  }
+});

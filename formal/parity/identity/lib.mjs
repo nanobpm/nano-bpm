@@ -150,6 +150,7 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     let status;
     let body;
     let untilMet = !step.until;
+    let unexpected = false;
     for (let attempt = 0; ; attempt++) {
       const res = await backend.fetch(url, init);
       status = res.status;
@@ -160,12 +161,21 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
         body = { nonJsonBody: text.slice(0, 200) };
       }
       untilMet = !step.until || untilHolds(step.until, status, body);
+      // Poll only through a transitional response: the awaited status with
+      // the condition not yet met, or 404 (not yet visible). Any other status
+      // is a real backend error; a later success must not hide it.
+      if (!untilMet && !pollableStatus(step.until, status)) {
+        unexpected = true;
+        break;
+      }
       if (untilMet || attempt + 1 >= pollLimit) break;
       await new Promise((r) => setTimeout(r, pollMs));
     }
     // An unmet poll condition is a setup failure, never a silent pass on
     // whatever the last response happened to be.
-    if (!untilMet) {
+    if (unexpected) {
+      setupFailures.push({ step: label, problem: `unexpected status ${status} while polling until ${JSON.stringify(step.until)}`, status, body });
+    } else if (!untilMet) {
       const prefix = step.indexed ? 'not indexed: ' : '';
       setupFailures.push({ step: label, problem: `${prefix}until ${JSON.stringify(step.until)} not met after ${pollLimit} polls`, status, body });
     }
@@ -195,15 +205,20 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
   return { backend: backend.name, records, setupFailures };
 }
 
+/** Statuses a bounded poll may wait through (see `playScenario`). */
+export function pollableStatus(until, status) {
+  return status === 404 || status === (until.status ?? 200);
+}
+
 function untilHolds(until, status, body) {
   if (until.status !== undefined && status !== until.status) return false;
   if (until.minItems !== undefined && !(Array.isArray(body?.items) && body.items.length >= until.minItems)) return false;
   return true;
 }
 
-// `fields` narrows a compared body to the named top-level fields (for example
-// only `items` of a search page, whose `page.endCursor` is an opaque,
-// backend-specific cursor).
+// `fields` narrows a compared body to the named fields; a dotted name selects
+// a nested field (for example `items` and `page.totalItems` of a search page,
+// leaving out `page.endCursor`, an opaque backend-specific cursor).
 // With `fields` set, the view is always an object, so an empty body and a JSON
 // body without the selected fields compare equal (`fields: []` compares the
 // status alone).
@@ -211,7 +226,22 @@ function bodyView(body, step) {
   if (!step.fields) return body;
   if (body == null || typeof body !== 'object' || Array.isArray(body)) return {};
   const out = {};
-  for (const f of step.fields) if (f in body) out[f] = body[f];
+  for (const f of step.fields) {
+    const parts = f.split('.');
+    let src = body;
+    let ok = true;
+    for (const p of parts) {
+      if (src == null || typeof src !== 'object' || !(p in src)) {
+        ok = false;
+        break;
+      }
+      src = src[p];
+    }
+    if (!ok) continue;
+    let dst = out;
+    for (const p of parts.slice(0, -1)) dst = dst[p] ??= {};
+    dst[parts[parts.length - 1]] = src;
+  }
   return out;
 }
 
