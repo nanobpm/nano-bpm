@@ -90,6 +90,11 @@ pub(super) struct NodeAcc {
     /// Number of `*EventDefinition` child elements read on a start event
     /// (occurrences, so two same-type definitions count as two).
     pub(super) start_def_count: u32,
+    /// Number of `*EventDefinition` child elements read on an
+    /// `intermediateCatchEvent` (occurrences). The build dispatch picks ONE
+    /// trigger (link → conditional → message → signal → timer), so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) catch_def_count: u32,
     /// Whether a `conditionalEventDefinition` element was read on this start
     /// event — tracked separately from [`Self::esp_condition`] (which is only
     /// set for a non-blank `<condition>`), so a conditional start with a
@@ -352,6 +357,10 @@ pub(super) struct PendingBoundary {
     /// diagnostic. Rejected at build as an unsupported multi-definition boundary
     /// (#1173).
     pub(super) escalation_dup: bool,
+    /// Number of `*EventDefinition` child elements read on this boundary
+    /// (occurrences). The flavour cascade builds ONE trigger, so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) def_count: u32,
     /// Execution listeners (`zeebe:executionListener`) declared on this boundary
     /// event, split into `start` (fire on activation) and `end` (fire on
     /// completion) lists (ADR 0037). A boundary event is buffered here rather
@@ -475,6 +484,7 @@ impl ProcessAcc {
             esp_condition: None,
             esp_interrupting: None,
             start_def_count: 0,
+            catch_def_count: 0,
             has_conditional_def: false,
             timer_literal: None,
             timer_def_kind: None,
@@ -1882,6 +1892,20 @@ impl ProcessAcc {
                 }
                 NodeKind::User => builder.user_task_with(node.id, node.user_task),
                 NodeKind::IntermediateCatch => {
+                    // A multi-definition catch (#2710): the dispatch below
+                    // builds ONE trigger and would silently drop the rest (e.g.
+                    // a `parallelMultiple` signal + timer catch).
+                    if node.catch_def_count > 1 {
+                        return Err(ParseError::InvalidProcess {
+                            process_id: self.id.clone(),
+                            reason: format!(
+                                "intermediate catch event {} declares more than one event \
+                                 definition; a multi-definition catch event is not supported \
+                                 (declare exactly one)",
+                                node.id
+                            ),
+                        });
+                    }
                     // Ordering: a link catch (linkEventDefinition) is a
                     // pass-through activated by its throw and carries no
                     // message/signal/timer/condition ref; a conditional catch
@@ -2067,6 +2091,19 @@ impl ProcessAcc {
             .map(|b| (b.id.clone(), b.properties.clone()))
             .collect();
         for boundary in self.boundaries {
+            // Any multi-definition boundary (#2710): the cascade below builds a
+            // single trigger and would silently drop the rest (e.g. a
+            // `parallelMultiple` timer + message boundary).
+            if boundary.def_count > 1 {
+                return Err(ParseError::InvalidBoundaryEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {} declares more than one event definition; \
+                         a multi-definition boundary event is not supported (declare exactly one)",
+                        boundary.id
+                    ),
+                });
+            }
             let attached_to =
                 boundary
                     .attached_to

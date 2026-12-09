@@ -331,6 +331,16 @@ pub(crate) fn parse_with_captures(
                                 acc.nodes[idx].has_conditional_def = true;
                             }
                         }
+                        // Likewise on an intermediate catch / boundary event
+                        // (#2710): build rejects a multi-definition trigger
+                        // rather than silently keep only one.
+                        if tag.ends_with("EventDefinition") {
+                            if let Some(idx) = cur_intermediate {
+                                acc.nodes[idx].catch_def_count += 1;
+                            } else if let Some(b) = cur_boundary.as_mut() {
+                                b.def_count += 1;
+                            }
+                        }
                         match tag {
                             "startEvent" => {
                                 let idx = acc.add_node(attrs, NodeKind::Start);
@@ -634,6 +644,7 @@ pub(crate) fn parse_with_captures(
                                             escalation: false,
                                             escalation_ref: None,
                                             escalation_dup: false,
+                                            def_count: 0,
                                             start_listeners: Vec::new(),
                                             end_listeners: Vec::new(),
                                             properties: std::collections::BTreeMap::new(),

@@ -54,7 +54,10 @@ const COMMON: &[(&str, Rule)] = &[("id", Rule::Modelled), ("name", Rule::NoEffec
 /// `Activity` attributes (BPMN 2.0 §10.3.1). `startQuantity` /
 /// `completionQuantity` are ignored by Zeebe as well.
 const ACTIVITY: &[(&str, Rule)] = &[
-    ("isForCompensation", Rule::Modelled),
+    (
+        "isForCompensation",
+        Rule::Placement(is_for_compensation_placement),
+    ),
     ("startQuantity", Rule::NoEffect),
     ("completionQuantity", Rule::NoEffect),
 ];
@@ -67,7 +70,8 @@ const IMPLEMENTED_TASK: &[(&str, Rule)] = &[
 ];
 
 /// `parallelMultiple` only matters with several event definitions, which Zeebe
-/// and Nano both refuse, so the flag itself has no effect.
+/// and Nano both refuse (Nano rejects a multi-definition start, intermediate
+/// catch and boundary event at build), so the flag itself has no effect.
 const EVENT: &[(&str, Rule)] = &[("parallelMultiple", Rule::NoEffect)];
 
 const GATEWAY: &[(&str, Rule)] = &[("gatewayDirection", Rule::NoEffect)];
@@ -253,6 +257,15 @@ fn signal_ref_placement(site: &AttributeSite) -> bool {
 /// Nano throws errors from end events and catches them on boundary and
 /// (event-subprocess) start events; an error intermediate throw event is built
 /// as a plain pass-through, so its `errorRef` would be silently dropped.
+/// `isForCompensation="true"` makes an activity a compensation handler, but a
+/// `receiveTask` is parsed as an inert pass-through that the handler
+/// resolution does not recognise, so the flag would be silently dropped and the
+/// task would run in ordinary token flow. Reject it there until receive tasks
+/// are modelled; `"false"` (the default) is harmless everywhere.
+fn is_for_compensation_placement(site: &AttributeSite) -> bool {
+    &*site.tag != "receiveTask" || site.value != "true"
+}
+
 fn error_ref_placement(site: &AttributeSite) -> bool {
     &*site.parent_tag != "intermediateThrowEvent"
 }
@@ -475,6 +488,95 @@ mod tests {
             ),
             "{:?}",
             parse_bpmn(xml)
+        );
+    }
+
+    #[test]
+    fn receive_task_for_compensation_is_rejected_false_is_accepted() {
+        let xml = |v: &str| {
+            format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:receiveTask id="r" isForCompensation="{v}"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:receiveTask>
+               <bpmn:endEvent id="e"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="r" />
+               <bpmn:sequenceFlow id="f2" sourceRef="r" targetRef="e" />
+             </bpmn:process>
+           </bpmn:definitions>"#
+            )
+        };
+        assert!(
+            matches!(
+                parse_bpmn(&xml("true")),
+                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
+                    if attribute == "isForCompensation" && element_id == "r"
+            ),
+            "{:?}",
+            parse_bpmn(&xml("true"))
+        );
+        assert!(
+            parse_bpmn(&xml("false")).is_ok(),
+            "{:?}",
+            parse_bpmn(&xml("false")).err()
+        );
+    }
+
+    /// Every event placement that accepts `parallelMultiple` (catch, boundary,
+    /// start) rejects a multi-definition event instead of silently building one
+    /// trigger (#2710).
+    #[test]
+    fn multi_definition_catch_events_are_rejected() {
+        let defs = r#"<bpmn:signalEventDefinition signalRef="S" /><bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+        let catch = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:signal id="S" name="sig" />
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:intermediateCatchEvent id="c" parallelMultiple="true"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>{defs}</bpmn:intermediateCatchEvent>
+               <bpmn:endEvent id="e"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="c" />
+               <bpmn:sequenceFlow id="f2" sourceRef="c" targetRef="e" />
+             </bpmn:process>
+           </bpmn:definitions>"#
+        );
+        assert!(
+            matches!(parse_bpmn(&catch), Err(ParseError::InvalidProcess { ref reason, .. }) if reason.contains("more than one event definition")),
+            "{:?}",
+            parse_bpmn(&catch)
+        );
+        let single = catch.replace(r#"<bpmn:signalEventDefinition signalRef="S" />"#, "");
+        assert!(
+            parse_bpmn(&single).is_ok(),
+            "{:?}",
+            parse_bpmn(&single).err()
+        );
+
+        let boundary = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+             <bpmn:signal id="S" name="sig" />
+             <bpmn:process id="p" isExecutable="true">
+               <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+               <bpmn:task id="t"><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:task>
+               <bpmn:boundaryEvent id="b" attachedToRef="t" parallelMultiple="true"><bpmn:outgoing>f3</bpmn:outgoing>{defs}</bpmn:boundaryEvent>
+               <bpmn:endEvent id="e"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+               <bpmn:endEvent id="e2"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+               <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t" />
+               <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e" />
+               <bpmn:sequenceFlow id="f3" sourceRef="b" targetRef="e2" />
+             </bpmn:process>
+           </bpmn:definitions>"#
+        );
+        assert!(
+            matches!(parse_bpmn(&boundary), Err(ParseError::InvalidBoundaryEvent { ref reason, .. }) if reason.contains("more than one event definition")),
+            "{:?}",
+            parse_bpmn(&boundary)
+        );
+        let single = boundary.replace(r#"<bpmn:signalEventDefinition signalRef="S" />"#, "");
+        assert!(
+            parse_bpmn(&single).is_ok(),
+            "{:?}",
+            parse_bpmn(&single).err()
         );
     }
 
