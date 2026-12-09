@@ -1870,8 +1870,10 @@ pub(crate) fn parse_with_captures(
                 // silently dropping them. Extension-element subtrees are vendor
                 // metadata, and prefixed attributes (`zeebe:*`, `xsi:type`,
                 // `xmlns:*`) are foreign-namespace metadata, so neither is
-                // recorded. Which tags are judged lives in the validator's
-                // table, not here.
+                // recorded. A foreign-namespace element (a
+                // `custom:compensateEventDefinition`) is not BPMN either, so its
+                // attributes are not recorded. Which tags are judged lives in
+                // the validator's table, not here.
                 let tag = local_name(name);
                 // Names are shared (`Arc<str>`) between the owner stack and
                 // every recorded site, so an id inherited by many anonymous
@@ -1888,7 +1890,7 @@ pub(crate) fn parse_with_captures(
                 // attributes would be skipped anyway, so capturing them only
                 // costs memory.
                 let judged = crate::validate::attributes::rule_for(tag, "id").is_some();
-                if extension_depth == 0 && judged {
+                if extension_depth == 0 && bpmn_ns && judged {
                     if let Some(acc) = current.as_mut() {
                         let parent_tag = attr_owner_stack
                             .last()

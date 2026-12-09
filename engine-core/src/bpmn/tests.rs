@@ -7949,6 +7949,40 @@ fn should_still_reject_an_error_ref_intermediate_catch_event() {
     assert!(parse_bpmn(&default_ns).is_err());
 }
 
+/// #2710: a foreign-namespace element whose local name is a judged BPMN tag
+/// is metadata: its attributes are never validated, while the same attribute
+/// on the BPMN-namespace element is still rejected.
+#[test]
+fn should_not_validate_attributes_of_a_foreign_event_definition() {
+    let throw_xml = |def: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:custom="http://example.com/custom" id="d" targetNamespace="t">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateThrowEvent id="T">{def}</bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="T" />
+    <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        )
+    };
+    for def in [
+        r#"<custom:compensateEventDefinition waitForCompletion="false" />"#,
+        r#"<custom:compensateEventDefinition waitForCompletion="false"></custom:compensateEventDefinition>"#,
+    ] {
+        parse_bpmn(&throw_xml(def)).unwrap_or_else(|e| panic!("{def}: must deploy, got {e:?}"));
+    }
+    assert!(
+        parse_bpmn(&throw_xml(
+            r#"<bpmn:compensateEventDefinition waitForCompletion="false" />"#
+        ))
+        .is_err(),
+        "the BPMN-namespace waitForCompletion=false is still rejected"
+    );
+}
+
 /// #2709: a targeted compensation throw (`activityRef`). `body` is the XML
 /// between the process tags.
 fn activity_ref_xml(body: &str) -> String {
