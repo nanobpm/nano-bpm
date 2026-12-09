@@ -234,6 +234,40 @@ impl InflightIndex {
     pub fn active_count(&self) -> usize {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// The keys currently tracked as Active (#2634 reconcile, step 1). Take
+    /// this BEFORE collecting the engine's live set, then pass it to
+    /// [`retire_absent`](Self::retire_absent).
+    pub fn candidates(&self) -> Vec<Key> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Retires every `candidate` absent from the engine's `live` set and still
+    /// tracked, returning how many were removed (the gauge decrement). Corrects
+    /// keys the engine dropped without exporting a terminal (e.g. a newer Raft
+    /// snapshot adopted at startup that no longer holds them, #2634).
+    ///
+    /// Race-safe when `candidates` was taken before `live` was collected: an
+    /// instance tracked before the live snapshot and absent from it has
+    /// terminated (instance keys never become live again), and an instance
+    /// created after the candidate snapshot is never a candidate. A later
+    /// exported terminal for a retired key finds it gone and contributes zero,
+    /// so nothing is counted twice.
+    pub fn retire_absent(&self, candidates: &[Key], live: &BTreeSet<Key>) -> usize {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        for key in candidates {
+            if !live.contains(key) && active.remove(key) {
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
+    }
 }
 
 /// Ack-gated advancement of a shard's compaction watermark (#2271).
@@ -668,7 +702,7 @@ pub fn active_at_watermark(live: &BTreeSet<Key>, tail: &[Event]) -> BTreeSet<Key
 /// (ack-gated, #2271). See the module docs.
 pub struct RemoteSink {
     partition: u64,
-    index: InflightIndex,
+    index: Arc<InflightIndex>,
     /// Local shard retained ONLY to persist `exported_position` (the journal
     /// compaction watermark). Never receives the projected payload — that is
     /// offloaded to the remote target — so its per-batch disk cost is a single
@@ -689,7 +723,7 @@ impl RemoteSink {
         let acks = AckTracker::new(move |n| Ok(store.advance_exported(n)?));
         Self {
             partition,
-            index: InflightIndex::new(),
+            index: Arc::new(InflightIndex::new()),
             watermark,
             acks,
             transport,
@@ -700,7 +734,7 @@ impl RemoteSink {
     /// watermark (#2634, see [`active_at_watermark`]). Boot only: call before
     /// the first export.
     pub fn with_active_seed(mut self, seed: BTreeSet<Key>) -> Self {
-        self.index = InflightIndex::seeded(seed);
+        self.index = Arc::new(InflightIndex::seeded(seed));
         self
     }
 
@@ -709,6 +743,12 @@ impl RemoteSink {
     #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.index.active_count()
+    }
+
+    /// Shared handle to the in-flight index, for the runtime reconcile sweep
+    /// (#2634) that retires keys the engine dropped without a terminal event.
+    pub fn index_handle(&self) -> Arc<InflightIndex> {
+        self.index.clone()
     }
 
     /// Batches shipped but not yet acknowledged into the watermark.
@@ -961,6 +1001,38 @@ mod tests {
             created(4),
             terminated(2),
         ]
+    }
+
+    /// #2634 review: a newer Raft snapshot adopted at startup drops a live key
+    /// without exporting its terminal. The reconcile sweep must retire it from
+    /// the seeded index exactly once, never retire a still-live key, and a later
+    /// exported terminal for the retired key must not decrement again.
+    #[test]
+    fn retire_absent_drops_snapshot_removed_keys_once() {
+        let index = InflightIndex::seeded([1, 2, 3].into_iter().collect());
+        let candidates = index.candidates();
+        // Snapshot adoption removed key 2; key 4 was created after the
+        // candidate snapshot (live, but not a candidate).
+        let live: BTreeSet<Key> = [1, 3, 4].into_iter().collect();
+        assert_eq!(index.retire_absent(&candidates, &live), 1);
+        assert_eq!(index.active_count(), 2);
+        // Idempotent: a second sweep retires nothing more.
+        assert_eq!(index.retire_absent(&candidates, &live), 0);
+        // A late terminal for the retired key contributes zero.
+        let late = completed(2);
+        assert_eq!(index.apply(&[&late]).inflight_delta, 0);
+    }
+
+    /// A key created after the candidate snapshot is never retired, even if it
+    /// is absent from a live set collected before its creation.
+    #[test]
+    fn retire_absent_ignores_keys_created_after_candidates() {
+        let index = InflightIndex::new();
+        let candidates = index.candidates();
+        let created_late = created(7);
+        assert_eq!(index.apply(&[&created_late]).inflight_delta, 1);
+        assert_eq!(index.retire_absent(&candidates, &BTreeSet::new()), 0);
+        assert_eq!(index.active_count(), 1);
     }
 
     /// #2634 (1): crash after some acks, restart, exports stall. The boot

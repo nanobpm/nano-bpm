@@ -4323,6 +4323,11 @@ pub struct ServerImpl {
     /// (which retires stale local `Active` rows the remote sink never updates)
     /// must not adjust it again. Set once at boot, see [`BootGaugePlan`].
     inflight_remote_owned: Arc<std::sync::atomic::AtomicBool>,
+    /// The remote sinks' in-flight indexes (#2634), registered at boot in
+    /// remote mode. The runtime reconcile sweep retires keys the engine no
+    /// longer holds but whose terminal was never exported (e.g. dropped by a
+    /// newer Raft snapshot adopted at startup), decrementing `inflight` once.
+    remote_inflight_indexes: Arc<std::sync::Mutex<Vec<Arc<remote_sink::InflightIndex>>>>,
     /// Lock-free gauge of create requests currently being *processed* by the
     /// engine (incremented when a create is submitted to the command thread,
     /// decremented the instant it is applied — typically tens of µs later). This
@@ -5379,6 +5384,7 @@ impl ServerImpl {
             // reports zero. The exporter maintains it from here on.
             inflight,
             inflight_remote_owned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            remote_inflight_indexes: Arc::new(std::sync::Mutex::new(Vec::new())),
             processing,
             activity: Arc::new(AtomicU64::new(0)),
             backlog_cap,
@@ -6852,18 +6858,26 @@ impl ReadExporterCfg {
         pid: u64,
         shard: Arc<ReadStore>,
         active_seed: std::collections::BTreeSet<Key>,
-    ) -> Arc<dyn ProjectionSink> {
+    ) -> (
+        Arc<dyn ProjectionSink>,
+        Option<Arc<remote_sink::InflightIndex>>,
+    ) {
         match self {
-            ReadExporterCfg::Sqlite => shard,
-            ReadExporterCfg::Remote { endpoint } => Arc::new(
-                remote_sink::RemoteSink::new(pid, shard, Self::transport(endpoint))
-                    .with_active_seed(active_seed),
+            ReadExporterCfg::Sqlite => (shard, None),
+            ReadExporterCfg::Remote { endpoint } => {
+                let sink = remote_sink::RemoteSink::new(pid, shard, Self::transport(endpoint))
+                    .with_active_seed(active_seed);
+                let index = sink.index_handle();
+                (Arc::new(sink), Some(index))
+            }
+            ReadExporterCfg::Tee { endpoint } => (
+                Arc::new(remote_sink::TeeSink::new(
+                    pid,
+                    shard,
+                    Self::transport(endpoint),
+                )),
+                None,
             ),
-            ReadExporterCfg::Tee { endpoint } => Arc::new(remote_sink::TeeSink::new(
-                pid,
-                shard,
-                Self::transport(endpoint),
-            )),
         }
     }
 }
@@ -7079,7 +7093,14 @@ fn build_server(
         }
         let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
-        let sink = exporter_mode.build_sink(pid, shard, active_seed);
+        let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
+        if let Some(index) = remote_index {
+            server
+                .remote_inflight_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(index);
+        }
         // The boot-staged tail (#2634) is shipped by the exporter thread itself,
         // before its first live batch: log order is preserved, and a saturated
         // or unreachable remote transport stalls only projection (with the usual
@@ -29040,6 +29061,15 @@ impl ServerImpl {
         if self.processing.load(Ordering::Relaxed) != 0 {
             return 0;
         }
+        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
+        // live set, so a key created after this point is never retired.
+        let remote_indexes: Vec<Arc<remote_sink::InflightIndex>> = self
+            .remote_inflight_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let remote_candidates: Vec<Vec<Key>> =
+            remote_indexes.iter().map(|i| i.candidates()).collect();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for p in 0..num {
@@ -29054,6 +29084,24 @@ impl ServerImpl {
                 })
                 .await;
             live.extend(keys);
+        }
+        let remote_retired = remote_indexes
+            .iter()
+            .zip(remote_candidates.iter())
+            .fold(0usize, |acc, (index, candidates)| {
+                acc.saturating_add(index.retire_absent(candidates, &live))
+            });
+        if remote_retired > 0 {
+            inflight_saturating_add_signed(
+                &self.inflight,
+                -(i64::try_from(remote_retired).unwrap_or(i64::MAX)),
+            );
+            tracing::info!(
+                remote_retired,
+                live = live.len(),
+                "remote in-flight reconcile: retired keys the engine no longer holds \
+                 (terminal never exported, e.g. dropped by an adopted snapshot)"
+            );
         }
         let reconciled = self.store.reconcile_orphaned_active(&live);
         if reconciled > 0 {
