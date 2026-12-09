@@ -1,0 +1,175 @@
+// node --test formal/parity/identity/identity.test.mjs
+// Unit tests for the identity differential harness (no Docker, no network
+// beyond in-process loopback HTTP servers).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+
+import { diff, newContext, normalise, substitute, validateScenarios } from './lib.mjs';
+import { compareDefaults, flattenConfigprops } from './observe-defaults.mjs';
+import { main } from './run.mjs';
+import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
+
+test('normalise replaces keys by first appearance, timestamps and the run suffix', () => {
+  const ctx = newContext('r1');
+  const a = normalise({ userKey: '2251799813685249', creationTime: '2026-01-02T03:04:05.123Z', username: 'alice-r1' }, ctx);
+  const b = normalise({ owner: '2251799813685249', other: '2251799813685250', n: 3, roleKey: 7 }, ctx);
+  assert.deepEqual(a, { creationTime: '<timestamp>', userKey: '<key:1>', username: 'alice-<run>' });
+  assert.deepEqual(b, { n: 3, other: '<key:2>', owner: '<key:1>', roleKey: '<key:3>' });
+});
+
+test('normalised bodies with different keys but the same shape compare equal', () => {
+  const n = normalise({ items: [{ processInstanceKey: '1111111111111' }] }, newContext('x'));
+  const c = normalise({ items: [{ processInstanceKey: '2251799813685249' }] }, newContext('y'));
+  assert.deepEqual(diff(n, c), []);
+});
+
+test('diff reports the differing paths', () => {
+  assert.deepEqual(diff({ status: 403, body: { title: 'a' } }, { status: 403, body: { title: 'b', x: 1 } }), [
+    { path: '$.body.title', nano: 'a', camunda: 'b' },
+    { path: '$.body.x', nano: undefined, camunda: 1 },
+  ]);
+  assert.deepEqual(diff([1], { 0: 1 }), [{ path: '$', nano: [1], camunda: { 0: 1 } }]);
+});
+
+test('substitute fails loudly on an unbound variable', () => {
+  assert.deepEqual(substitute({ a: ['u-${run}'] }, { run: 'z' }), { a: ['u-z'] });
+  assert.throws(() => substitute('${nope}', {}), /unbound/);
+});
+
+test('the scenario registry is valid and covers every required area', () => {
+  assert.deepEqual(validateScenarios(SCENARIOS, { coverage: COVERAGE }), []);
+});
+
+test('validateScenarios rejects an uncovered area and a malformed pending marker', () => {
+  const bad = [{ name: 'a', covers: 'x', pending: { issues: [] }, steps: [{ method: 'GET', path: '/v2/topology' }] }];
+  const problems = validateScenarios(bad, { coverage: ['x', 'y'] });
+  assert.ok(problems.some((p) => p.includes("'y' has no scenario")));
+  assert.ok(problems.some((p) => p.includes('pending needs')));
+});
+
+test('the scenario BPMN has DI for every flow node and flow', () => {
+  for (const id of ['start', 'work', 'review', 'end']) assert.match(BPMN, new RegExp(`bpmnElement="${id}"`));
+  for (const id of ['f1', 'f2', 'f3']) assert.match(BPMN, new RegExp(`bpmnElement="${id}"`));
+});
+
+test('docs/camunda-compatibility.md lists every recorded Camunda security default', () => {
+  const record = JSON.parse(readFileSync(new URL('./camunda-security-defaults.json', import.meta.url), 'utf8'));
+  const docs = readFileSync(new URL('../../../docs/camunda-compatibility.md', import.meta.url), 'utf8');
+  for (const d of record.defaults) {
+    assert.ok(docs.includes(`| \`${d.key}\` | \`${JSON.stringify(d.value)}\` |`), `docs row for ${d.key}`);
+  }
+});
+
+test('flattenConfigprops + compareDefaults detect drift; unset fields read as null', () => {
+  const observed = flattenConfigprops({
+    contexts: {
+      app: {
+        beans: {
+          sec: { prefix: 'camunda.security', properties: { authentication: { oidc: { usernameClaim: 'sub', scope: ['openid'] } } } },
+          other: { prefix: 'server', properties: { port: 1 } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(observed, {
+    'camunda.security.authentication.oidc.usernameClaim': 'sub',
+    'camunda.security.authentication.oidc.scope': ['openid'],
+  });
+  const recorded = [
+    { key: 'camunda.security.authentication.oidc.usernameClaim', value: 'sub' },
+    { key: 'camunda.security.authentication.oidc.scope', value: ['openid', 'profile'] },
+    { key: 'camunda.security.authentication.oidc.groupsClaim', value: null },
+  ];
+  assert.deepEqual(compareDefaults(recorded, observed), [
+    { key: 'camunda.security.authentication.oidc.scope', recorded: ['openid', 'profile'], observed: ['openid'] },
+  ]);
+});
+
+// ---- the runner, end to end against two fake backends ----
+
+async function fakeBackend(handler) {
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const out = handler(req, body);
+    res.writeHead(out.status, { 'content-type': 'application/json' });
+    res.end(out.body === undefined ? '' : JSON.stringify(out.body));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+}
+
+const tiny = (overrides = {}) => [
+  {
+    name: 'only',
+    covers: COVERAGE[0],
+    steps: [
+      { method: 'POST', path: '/v2/users', body: { username: 'alice-${run}' }, compare: false, expect: 201, save: { k: 'userKey' } },
+      { method: 'GET', path: '/v2/users/${k}', as: 'alice' },
+    ],
+    ...overrides,
+  },
+  ...COVERAGE.slice(1).map((c) => ({ name: c, covers: c, pending: { issues: [1], reason: 'r' }, steps: [{ method: 'GET', path: '/v2/x' }] })),
+];
+
+function backend(keyBase, { forbid = false } = {}) {
+  return (req, body) => {
+    if (req.method === 'GET' && req.url === '/v2/topology') return { status: 200, body: {} };
+    if (req.url === '/v2/users') return { status: 201, body: { userKey: String(keyBase), username: JSON.parse(body).username } };
+    if (req.url.startsWith('/v2/users/')) {
+      if (forbid) return { status: 403, body: { title: 'FORBIDDEN' } };
+      assert.match(req.headers.authorization, /^Basic /);
+      return { status: 200, body: { userKey: req.url.split('/').pop(), creationTime: new Date().toISOString() } };
+    }
+    return { status: 404, body: { title: 'NOT_FOUND' } };
+  };
+}
+
+test('runner: identical behaviour passes; a differing status fails; pending is Camunda-only', async () => {
+  const camunda = await fakeBackend(backend(2251799813685249));
+  const nanoSame = await fakeBackend(backend(1111111111111));
+  const nanoDiff = await fakeBackend(backend(1111111111111, { forbid: true }));
+  try {
+    const lines = [];
+    const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nanoSame.url };
+    const ok = await main({ argv: ['--require'], env, scenarios: tiny(), log: (l) => lines.push(l), runId: 't' });
+    assert.equal(ok.exitCode, 0, lines.join('\n'));
+    assert.ok(lines.includes('PASS only'));
+    assert.ok(lines.some((l) => l.startsWith('PENDING built-in-roles') === false && l.startsWith('PENDING direct-grant: camunda only')));
+
+    const bad = await main({ argv: [], env: { ...env, NANO_REST_ADDRESS: nanoDiff.url }, scenarios: tiny(), log: () => {}, runId: 't' });
+    assert.equal(bad.exitCode, 1);
+    const only = bad.report.scenarios.find((s) => s.name === 'only');
+    assert.equal(only.verdict, 'mismatch');
+    assert.deepEqual(only.comparison.mismatches[0].diffs.find((d) => d.path === '$.status'), { path: '$.status', nano: 403, camunda: 200 });
+
+    // --include-pending reports a pending scenario that already matches.
+    const ready = await main({ argv: ['--include-pending', '--scenario', 'wildcard'], env, scenarios: tiny(), log: (l) => lines.push(l), runId: 't' });
+    assert.equal(ready.exitCode, 0);
+    assert.equal(ready.report.scenarios[0].verdict, 'pending-now-matches');
+  } finally {
+    await Promise.all([camunda.close(), nanoSame.close(), nanoDiff.close()]);
+  }
+});
+
+test('runner: a setup step failing on Camunda is a scenario defect, even when pending', async () => {
+  const camunda = await fakeBackend(() => ({ status: 400, body: {} }));
+  try {
+    const scenarios = tiny({ pending: { issues: [1], reason: 'r' } });
+    const res = await main({ argv: ['--backend', 'camunda'], env: { CAMUNDA_REST_ADDRESS: camunda.url }, scenarios, log: () => {}, runId: 't' });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.report.scenarios[0].verdict, 'scenario-invalid-on-camunda');
+  } finally {
+    await camunda.close();
+  }
+});
+
+test('runner: --require fails on an unreachable backend; without it the backend is skipped', async () => {
+  const env = { CAMUNDA_REST_ADDRESS: 'http://127.0.0.1:1' };
+  const req = await main({ argv: ['--require', '--backend', 'camunda'], env, scenarios: tiny(), log: () => {} });
+  assert.equal(req.exitCode, 1);
+  const skip = await main({ argv: ['--backend', 'camunda'], env, scenarios: tiny(), log: () => {} });
+  assert.equal(skip.exitCode, 0);
+});

@@ -1,0 +1,328 @@
+// The identity/authorization scenario registry for the differential harness
+// (https://github.com/nanobpm/nano-bpm/issues/2707). See README.md.
+//
+// A scenario is a list of v2 REST steps. Steps with `compare: false` are setup
+// (their `expect` status must hold on each backend, but their bodies are not
+// compared); every other step's status and normalised body are compared between
+// Nano and Camunda. `as` picks the actor (default `admin`); `${run}` is a
+// per-run unique suffix and `save` binds response values for later steps.
+//
+// `pending` marks a scenario whose Nano side has not landed yet. It still runs
+// against Camunda (so the scenario itself stays valid against the reference),
+// but Nano is not compared until the listed issues land; then delete `pending`.
+// `run.mjs --include-pending` reports which pending scenarios already match.
+
+/** The areas https://github.com/nanobpm/nano-bpm/issues/2707 requires covered. */
+export const COVERAGE = [
+  'built-in-roles',
+  'direct-grant',
+  'grant-via-group',
+  'grant-via-role',
+  'grant-via-mapping-rule',
+  'wildcard',
+  'create-process-instance',
+  'job-operations',
+  'user-task-grant-by-property',
+  'search-filtering',
+  'authentication-me',
+  'identity-crud-validation',
+  'audit-log',
+  'unauthenticated',
+];
+
+// Nano issues the pending scenarios wait on (the identity-parity plan, ADR 0071).
+const ENTITIES = 2701; // identity entities + default roles
+const ENDPOINTS = 2702; // identity REST endpoints + /v2/authentication/me
+const ENFORCED = 2703; // Camunda authorization model enforced per command
+const FILTERED = 2704; // search/get filtered by READ
+const AUDIT = 2705; // user-operations audit log
+
+export const PROCESS_ID = 'identity-parity-${run}';
+
+/** A service task then a user task, with DI (AGENTS.md: BPMN models need DI). */
+export const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+  xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+  xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+  id="Definitions_identity" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="${PROCESS_ID}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="work" name="Work">
+      <bpmn:extensionElements><zeebe:taskDefinition type="identity-parity-\${run}" /></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:userTask id="review" name="Review">
+      <bpmn:extensionElements><zeebe:userTask /><zeebe:assignmentDefinition assignee="alice-\${run}" /></bpmn:extensionElements>
+      <bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="review" />
+    <bpmn:sequenceFlow id="f3" sourceRef="review" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d"><bpmndi:BPMNPlane id="p" bpmnElement="${PROCESS_ID}">
+    <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="340" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="490" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="340" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="440" y="118" /><di:waypoint x="490" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>
+`;
+
+// ---- step helpers (setup steps are never compared) ----
+
+const setup = (method, path, body, extra = {}) => ({ method, path, body, compare: false, expect: 201, ...extra });
+
+/** Creates the scenario user `alice-${run}` (password `alice-pw-${run}`). */
+const createAlice = setup('POST', '/v2/users', {
+  username: 'alice-${run}',
+  password: 'alice-pw-${run}',
+  name: 'Alice',
+  email: 'alice-${run}@example.com',
+});
+
+const grant = (ownerType, ownerId, resourceType, permissionTypes, resource = { resourceId: '*' }) =>
+  setup('POST', '/v2/authorizations', { ownerType, ownerId, resourceType, permissionTypes, ...resource });
+
+const deploy = { method: 'POST', path: '/v2/deployments', deploy: true, compare: false, expect: 200 };
+
+const startInstance = setup('POST', '/v2/process-instances', { processDefinitionId: PROCESS_ID }, {
+  expect: 200,
+  save: { instanceKey: 'processInstanceKey' },
+});
+
+// The read model is eventually consistent on Camunda; wait for the condition.
+const waitForUserTask = setup('POST', '/v2/user-tasks/search', { filter: { processInstanceKey: '${instanceKey}' } }, {
+  expect: 200,
+  until: { status: 200, minItems: 1 },
+  save: { userTaskKey: 'items.0.userTaskKey' },
+});
+
+const completeServiceTask = [
+  setup('POST', '/v2/jobs/activation', { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, {
+    expect: 200,
+    save: { jobKey: 'jobs.0.jobKey' },
+  }),
+  setup('POST', '/v2/jobs/${jobKey}/completion', {}, { expect: 204 }),
+];
+
+const pending = (issues, reason) => ({ issues, reason });
+
+export const SCENARIOS = [
+  {
+    name: 'anonymous-request-is-rejected',
+    covers: 'unauthenticated',
+    steps: [{ name: 'GET /v2/topology without credentials', method: 'GET', path: '/v2/topology', as: 'anonymous', fields: [] }],
+  },
+  {
+    name: 'built-in-roles-exist',
+    covers: 'built-in-roles',
+    pending: pending([ENTITIES, ENDPOINTS], 'Nano has no default roles or /v2/roles yet'),
+    steps: [
+      { method: 'GET', path: '/v2/roles/admin' },
+      { method: 'GET', path: '/v2/roles/readonly-admin' },
+      { method: 'GET', path: '/v2/roles/connectors' },
+      { method: 'GET', path: '/v2/roles/rpa' },
+      { method: 'GET', path: '/v2/roles/app-integrations' },
+      { method: 'GET', path: '/v2/roles/task-worker' },
+    ],
+  },
+  {
+    name: 'readonly-admin-reads-but-cannot-write',
+    covers: 'built-in-roles',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'roles, membership and per-command checks'),
+    steps: [
+      createAlice,
+      setup('PUT', '/v2/roles/readonly-admin/users/alice-${run}', undefined, { expect: 204 }),
+      { name: 'read users as readonly-admin', method: 'POST', path: '/v2/users/search', as: 'alice', body: { filter: { username: 'alice-${run}' } }, fields: ['items'] },
+      { name: 'create a user as readonly-admin', method: 'POST', path: '/v2/users', as: 'alice', body: { username: 'bob-${run}', password: 'pw-${run}', name: 'Bob', email: 'bob-${run}@example.com' } },
+    ],
+  },
+  {
+    name: 'no-grant-means-forbidden',
+    covers: 'direct-grant',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'users via REST and per-command checks'),
+    steps: [
+      createAlice,
+      { name: 'create a role without a grant', method: 'POST', path: '/v2/roles', as: 'alice', body: { roleId: 'r-${run}', name: 'R' } },
+    ],
+  },
+  {
+    name: 'direct-user-grant-allows',
+    covers: 'direct-grant',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'users and authorizations via REST'),
+    steps: [
+      createAlice,
+      grant('USER', 'alice-${run}', 'ROLE', ['CREATE']),
+      { name: 'create a role with a direct grant', method: 'POST', path: '/v2/roles', as: 'alice', body: { roleId: 'r-${run}', name: 'R' } },
+      { name: 'update is still forbidden', method: 'PUT', path: '/v2/roles/r-${run}', as: 'alice', body: { name: 'R2', description: '' } },
+    ],
+  },
+  {
+    name: 'grant-through-group',
+    covers: 'grant-via-group',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'groups and authorizations via REST'),
+    steps: [
+      createAlice,
+      setup('POST', '/v2/groups', { groupId: 'g-${run}', name: 'G' }),
+      setup('PUT', '/v2/groups/g-${run}/users/alice-${run}', undefined, { expect: 204 }),
+      grant('GROUP', 'g-${run}', 'GROUP', ['READ']),
+      { name: 'read a group through group membership', method: 'GET', path: '/v2/groups/g-${run}', as: 'alice' },
+    ],
+  },
+  {
+    name: 'grant-through-role',
+    covers: 'grant-via-role',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'roles and authorizations via REST'),
+    steps: [
+      createAlice,
+      setup('POST', '/v2/roles', { roleId: 'r-${run}', name: 'R' }),
+      setup('PUT', '/v2/roles/r-${run}/users/alice-${run}', undefined, { expect: 204 }),
+      grant('ROLE', 'r-${run}', 'ROLE', ['READ']),
+      { name: 'read a role through role membership', method: 'GET', path: '/v2/roles/r-${run}', as: 'alice' },
+      { name: 'my roles', method: 'GET', path: '/v2/authentication/me', as: 'alice', fields: ['username', 'roles', 'groups', 'tenants'] },
+    ],
+  },
+  {
+    // Basic authentication carries no token claims, so a mapping rule can only
+    // be exercised here as an entity (create, assign, read back). Its effect on
+    // an OIDC caller is covered by Nano's OIDC tests; see README.md.
+    name: 'mapping-rule-grant-wiring',
+    covers: 'grant-via-mapping-rule',
+    pending: pending([ENTITIES, ENDPOINTS], 'mapping rules via REST'),
+    steps: [
+      setup('POST', '/v2/mapping-rules', { mappingRuleId: 'm-${run}', claimName: 'department', claimValue: 'ops', name: 'M' }),
+      setup('POST', '/v2/roles', { roleId: 'r-${run}', name: 'R' }),
+      setup('PUT', '/v2/roles/r-${run}/mapping-rules/m-${run}', undefined, { expect: 204 }),
+      grant('MAPPING_RULE', 'm-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_DEFINITION']),
+      { name: 'read the mapping rule', method: 'GET', path: '/v2/mapping-rules/m-${run}' },
+      { name: 'role lists its mapping rule', method: 'POST', path: '/v2/roles/r-${run}/mapping-rules/search', body: {}, fields: ['items'] },
+      { name: 'grant is listed for the mapping rule', method: 'POST', path: '/v2/authorizations/search', body: { filter: { ownerId: 'm-${run}', ownerType: 'MAPPING_RULE' } }, fields: ['items'] },
+    ],
+  },
+  {
+    name: 'wildcard-resource-id',
+    covers: 'wildcard',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'authorizations via REST'),
+    steps: [
+      createAlice,
+      setup('POST', '/v2/roles', { roleId: 'ra-${run}', name: 'A' }),
+      setup('POST', '/v2/roles', { roleId: 'rb-${run}', name: 'B' }),
+      grant('USER', 'alice-${run}', 'ROLE', ['READ'], { resourceId: 'ra-${run}' }),
+      { name: 'specific id: granted role', method: 'GET', path: '/v2/roles/ra-${run}', as: 'alice' },
+      { name: 'specific id: other role', method: 'GET', path: '/v2/roles/rb-${run}', as: 'alice' },
+      grant('USER', 'alice-${run}', 'ROLE', ['READ']),
+      { name: 'wildcard: other role', method: 'GET', path: '/v2/roles/rb-${run}', as: 'alice' },
+    ],
+  },
+  {
+    name: 'create-process-instance-needs-grant',
+    covers: 'create-process-instance',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'PROCESS_DEFINITION:CREATE_PROCESS_INSTANCE checks'),
+    steps: [
+      createAlice,
+      deploy,
+      { name: 'create without a grant', method: 'POST', path: '/v2/process-instances', as: 'alice', body: { processDefinitionId: PROCESS_ID }, fields: ['status', 'title', 'type'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['CREATE_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      { name: 'create with a grant', method: 'POST', path: '/v2/process-instances', as: 'alice', body: { processDefinitionId: PROCESS_ID }, fields: ['processDefinitionId', 'processInstanceKey'] },
+    ],
+  },
+  {
+    name: 'job-activation-is-filtered-by-grant',
+    covers: 'job-operations',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'PROCESS_DEFINITION:UPDATE_PROCESS_INSTANCE checks on jobs'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      { name: 'activate without a grant', method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' } },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['UPDATE_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      setup('POST', '/v2/jobs/activation', { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' }, {
+        as: 'alice',
+        expect: 200,
+        save: { jobKey: 'jobs.0.jobKey' },
+      }),
+      { name: 'complete with a grant', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    name: 'user-task-grant-by-assignee-property',
+    covers: 'user-task-grant-by-property',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'USER_TASK property-based grants (8.9)'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      ...completeServiceTask,
+      waitForUserTask,
+      { name: 'complete own task without a grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title', 'type'] },
+      grant('USER', 'alice-${run}', 'USER_TASK', ['READ', 'COMPLETE'], { resourcePropertyName: 'assignee' }),
+      { name: 'read own task with the assignee grant', method: 'GET', path: '/v2/user-tasks/${userTaskKey}', as: 'alice', fields: ['assignee', 'elementId', 'state'] },
+      { name: 'complete own task with the assignee grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    name: 'search-is-filtered-by-read',
+    covers: 'search-filtering',
+    pending: pending([ENTITIES, ENDPOINTS, FILTERED], 'READ filtering of search results'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      setup('POST', '/v2/process-instances/search', { filter: { processInstanceKey: '${instanceKey}' } }, { expect: 200, until: { status: 200, minItems: 1 } }),
+      { name: 'search without a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      { name: 'search with a grant', method: 'POST', path: '/v2/process-instances/search', as: 'alice', body: { filter: { processDefinitionId: PROCESS_ID } }, fields: ['items'] },
+      { name: 'get without a grant on another process', method: 'GET', path: '/v2/process-definitions/search-${run}-missing', as: 'alice', fields: ['status', 'title'] },
+    ],
+  },
+  {
+    name: 'authentication-me',
+    covers: 'authentication-me',
+    pending: pending([ENDPOINTS], 'GET /v2/authentication/me'),
+    steps: [
+      { name: 'me as the admin', method: 'GET', path: '/v2/authentication/me', fields: ['username', 'displayName', 'email', 'roles', 'tenants', 'groups', 'authorizedComponents'] },
+      createAlice,
+      { name: 'me as a fresh user', method: 'GET', path: '/v2/authentication/me', as: 'alice', fields: ['username', 'displayName', 'email', 'roles', 'tenants', 'groups'] },
+    ],
+  },
+  {
+    name: 'identity-crud-validation-errors',
+    covers: 'identity-crud-validation',
+    pending: pending([ENTITIES, ENDPOINTS], 'identity REST endpoints'),
+    steps: [
+      { name: 'user without username', method: 'POST', path: '/v2/users', body: { password: 'x', name: 'n', email: 'n@example.com' } },
+      { name: 'user with a bad email', method: 'POST', path: '/v2/users', body: { username: 'v-${run}', password: 'x', name: 'n', email: 'not-an-email' } },
+      createAlice,
+      { name: 'duplicate user', method: 'POST', path: '/v2/users', body: { username: 'alice-${run}', password: 'x', name: 'n', email: 'n@example.com' } },
+      { name: 'unknown user', method: 'GET', path: '/v2/users/nobody-${run}' },
+      { name: 'role id with illegal characters', method: 'POST', path: '/v2/roles', body: { roleId: 'bad role ${run}!', name: 'R' } },
+      { name: 'unknown role', method: 'GET', path: '/v2/roles/nobody-${run}' },
+      { name: 'unknown group', method: 'DELETE', path: '/v2/groups/nobody-${run}' },
+      { name: 'authorization with an unknown permission', method: 'POST', path: '/v2/authorizations', body: { ownerType: 'USER', ownerId: 'alice-${run}', resourceType: 'ROLE', resourceId: '*', permissionTypes: ['FLY'] } },
+      { name: 'authorization with a permission the resource lacks', method: 'POST', path: '/v2/authorizations', body: { ownerType: 'USER', ownerId: 'alice-${run}', resourceType: 'ROLE', resourceId: '*', permissionTypes: ['CREATE_PROCESS_INSTANCE'] } },
+      { name: 'mapping rule without a claim', method: 'POST', path: '/v2/mapping-rules', body: { mappingRuleId: 'm-${run}', name: 'M', claimValue: 'v' } },
+    ],
+  },
+  {
+    name: 'audit-log-records-identity-operations',
+    covers: 'audit-log',
+    pending: pending([ENTITIES, ENDPOINTS, AUDIT], 'user-operations audit log (8.9)'),
+    steps: [
+      createAlice,
+      setup('POST', '/v2/audit-logs/search', { filter: { entityType: 'USER', entityKey: 'alice-${run}' } }, { expect: 200, until: { status: 200, minItems: 1 } }),
+      {
+        name: 'audit entry for creating the user',
+        method: 'POST',
+        path: '/v2/audit-logs/search',
+        body: { filter: { entityType: 'USER', entityKey: 'alice-${run}' } },
+        fields: ['items'],
+      },
+    ],
+  },
+];

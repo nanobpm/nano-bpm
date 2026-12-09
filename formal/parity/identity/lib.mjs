@@ -1,0 +1,241 @@
+// Differential identity and authorization harness: the pure parts
+// (https://github.com/nanobpm/nano-bpm/issues/2707).
+//
+// One scenario is played against a backend (Nano or a real Camunda 8.9+) over
+// the v2 REST API. Every step's status code and response body is recorded,
+// NORMALISED (keys and timestamps replaced by stable placeholders), and the two
+// backends' records are compared step by step. Nothing here talks to the
+// network except `playScenario`, which takes an injected `fetch`.
+
+/** Placeholder for an ISO-8601 timestamp. */
+export const TS = '<timestamp>';
+
+const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})$/;
+// Zeebe keys are 64-bit integers, serialised as strings in the v2 API (and as
+// numbers by older clients). 13+ digits never collides with the small numbers
+// a scenario asserts on (status codes, counts, versions).
+const KEY_STRING = /^\d{13,20}$/;
+
+/** True when `field` names a key-valued property (`processInstanceKey`, `key`). */
+export function isKeyField(field) {
+  return field === 'key' || /Key$/.test(field);
+}
+
+/**
+ * Normalises one response body. Key values (by field name or by shape) become
+ * `<key:N>`, numbered by first appearance across the whole scenario (`keys` is
+ * shared between the steps of one run), so "the same key twice" still compares
+ * equal to "the same key twice" while distinct keys stay distinct. Timestamps
+ * become `<timestamp>`. Every occurrence of the run's unique suffix becomes
+ * `<run>`. Object keys are sorted so field order never decides a comparison.
+ */
+export function normalise(value, ctx, field = '') {
+  if (Array.isArray(value)) return value.map((v) => normalise(v, ctx, field));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value).sort()) out[k] = normalise(value[k], ctx, k);
+    return out;
+  }
+  if (typeof value === 'string') {
+    if (ISO_TS.test(value)) return TS;
+    if (KEY_STRING.test(value) || (isKeyField(field) && /^\d+$/.test(value))) return keyPlaceholder(value, ctx);
+    return ctx.run ? value.split(ctx.run).join('<run>') : value;
+  }
+  if (typeof value === 'number' && isKeyField(field) && Number.isInteger(value)) {
+    return keyPlaceholder(String(value), ctx);
+  }
+  return value;
+}
+
+function keyPlaceholder(raw, ctx) {
+  if (!ctx.keys.has(raw)) ctx.keys.set(raw, `<key:${ctx.keys.size + 1}>`);
+  return ctx.keys.get(raw);
+}
+
+/** A fresh normalisation context for one scenario run. */
+export function newContext(run) {
+  return { run, keys: new Map(), vars: { run } };
+}
+
+/** Substitutes `${name}` in every string of `template` from `vars`. */
+export function substitute(template, vars) {
+  if (typeof template === 'string') {
+    return template.replace(/\$\{(\w+)\}/g, (m, name) => {
+      if (!(name in vars)) throw new Error(`unbound scenario variable \${${name}}`);
+      return String(vars[name]);
+    });
+  }
+  if (Array.isArray(template)) return template.map((t) => substitute(t, vars));
+  if (template && typeof template === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(template)) out[k] = substitute(v, vars);
+    return out;
+  }
+  return template;
+}
+
+/** Reads a dotted path (`items.0.userKey`) out of a parsed body. */
+export function pick(body, path) {
+  let cur = body;
+  for (const part of path.split('.')) {
+    if (cur == null) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+/**
+ * Structural diff of two normalised records. Returns a list of
+ * `{ path, nano, camunda }`; empty means identical.
+ */
+export function diff(nano, camunda, path = '$') {
+  if (Object.is(nano, camunda)) return [];
+  const bothObjects = nano && camunda && typeof nano === 'object' && typeof camunda === 'object';
+  if (!bothObjects || Array.isArray(nano) !== Array.isArray(camunda)) return [{ path, nano, camunda }];
+  const out = [];
+  const keys = new Set([...Object.keys(nano), ...Object.keys(camunda)]);
+  for (const k of [...keys].sort()) {
+    out.push(...diff(nano[k], camunda[k], Array.isArray(nano) ? `${path}[${k}]` : `${path}.${k}`));
+  }
+  return out;
+}
+
+/** Basic-auth header for a scenario actor (`null` = unauthenticated). */
+export function authHeader(actor, actors) {
+  if (actor === 'anonymous') return {};
+  const cred = actors[actor];
+  if (!cred) throw new Error(`unknown scenario actor '${actor}'`);
+  const token = Buffer.from(`${cred.username}:${cred.password}`).toString('base64');
+  return { authorization: `Basic ${token}` };
+}
+
+/**
+ * Plays one scenario against one backend. `backend` is
+ * `{ name, baseUrl, fetch }`; `actors` maps actor names to credentials (with
+ * `${run}` substituted). Each step's record is
+ * `{ step, status, body }` (normalised); setup steps (`compare: false`) are
+ * played but recorded only when they fail their `expect` (or a `save` finds no
+ * value), which is a scenario defect on that backend, never a parity verdict;
+ * the scenario stops at the first such failure.
+ *
+ * No retries: a step that needs the read model to catch up says so with
+ * `until` (a bounded poll on a *condition*, not a retry of a failure).
+ */
+export async function playScenario(scenario, backend, { run, actors, bpmn, pollMs = 250, pollLimit = 40 }) {
+  const ctx = newContext(run);
+  const records = [];
+  const setupFailures = [];
+  const resolvedActors = substitute(actors, ctx.vars);
+  for (let i = 0; i < scenario.steps.length; i++) {
+    const step = scenario.steps[i];
+    const label = step.name ?? `${step.method} ${step.path}`;
+    const url = backend.baseUrl.replace(/\/$/, '') + substitute(step.path, ctx.vars);
+    const init = {
+      method: step.method,
+      headers: { accept: 'application/json', ...authHeader(step.as ?? 'admin', resolvedActors) },
+    };
+    if (step.deploy) {
+      // Multipart deployment of the scenario's BPMN (`scenario.bpmn`, or the
+      // `bpmn` option) — fetch sets the multipart content-type itself.
+      const form = new FormData();
+      const xml = substitute(scenario.bpmn ?? bpmn, ctx.vars);
+      form.append('resources', new Blob([xml], { type: 'application/xml' }), `identity-parity-${run}.bpmn`);
+      init.body = form;
+    } else if (step.body !== undefined) {
+      init.headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(substitute(step.body, ctx.vars));
+    }
+    let status;
+    let body;
+    for (let attempt = 0; ; attempt++) {
+      const res = await backend.fetch(url, init);
+      status = res.status;
+      const text = await res.text();
+      try {
+        body = text === '' ? null : JSON.parse(text);
+      } catch {
+        body = { nonJsonBody: text.slice(0, 200) };
+      }
+      if (!step.until || untilHolds(step.until, status, body) || attempt + 1 >= pollLimit) break;
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    for (const [name, path] of Object.entries(step.save ?? {})) {
+      const v = pick(body, path);
+      if (v === undefined) setupFailures.push({ step: label, problem: `save ${name}: no value at ${path}`, status, body });
+      else ctx.vars[name] = v;
+    }
+    if (step.compare === false) {
+      if (step.expect !== undefined && status !== step.expect) {
+        setupFailures.push({ step: label, problem: `expected ${step.expect}, got ${status}`, body });
+      }
+    }
+    // Later steps build on the setup; once it failed, the rest of the scenario
+    // would only report consequences of that failure.
+    if (setupFailures.length) break;
+    if (step.compare === false) continue;
+    records.push({ step: label, status, body: normalise(bodyView(body, step), ctx) });
+  }
+  return { backend: backend.name, records, setupFailures };
+}
+
+function untilHolds(until, status, body) {
+  if (until.status !== undefined && status !== until.status) return false;
+  if (until.minItems !== undefined && !(Array.isArray(body?.items) && body.items.length >= until.minItems)) return false;
+  return true;
+}
+
+// `fields` narrows a compared body to the named top-level fields (for example
+// only `items` of a search page, whose `page.endCursor` is an opaque,
+// backend-specific cursor).
+function bodyView(body, step) {
+  if (!step.fields || body == null || typeof body !== 'object') return body;
+  const out = {};
+  for (const f of step.fields) if (f in body) out[f] = body[f];
+  return out;
+}
+
+/**
+ * Compares two scenario results. Returns
+ * `{ ok, mismatches: [{ step, diffs }], setupFailures }`.
+ */
+export function compareResults(nano, camunda) {
+  const mismatches = [];
+  const n = Math.max(nano.records.length, camunda.records.length);
+  for (let i = 0; i < n; i++) {
+    const a = nano.records[i];
+    const b = camunda.records[i];
+    const diffs = diff(a && { status: a.status, body: a.body }, b && { status: b.status, body: b.body });
+    if (diffs.length) mismatches.push({ step: (a ?? b).step, diffs });
+  }
+  const setupFailures = [
+    ...nano.setupFailures.map((f) => ({ backend: 'nano', ...f })),
+    ...camunda.setupFailures.map((f) => ({ backend: 'camunda', ...f })),
+  ];
+  return { ok: mismatches.length === 0 && setupFailures.length === 0, mismatches, setupFailures };
+}
+
+/** Validates the scenario registry; returns a list of problems (empty = ok). */
+export function validateScenarios(scenarios, { coverage }) {
+  const problems = [];
+  const names = new Set();
+  for (const s of scenarios) {
+    if (!s.name || names.has(s.name)) problems.push(`duplicate or missing scenario name '${s.name}'`);
+    names.add(s.name);
+    if (!coverage.includes(s.covers)) problems.push(`${s.name}: covers '${s.covers}' is not a listed area`);
+    if (!Array.isArray(s.steps) || s.steps.length === 0) problems.push(`${s.name}: no steps`);
+    if (!s.steps?.some((st) => st.compare !== false)) problems.push(`${s.name}: no compared step`);
+    if (s.pending) {
+      if (!Array.isArray(s.pending.issues) || s.pending.issues.length === 0 || !s.pending.reason) {
+        problems.push(`${s.name}: pending needs { issues: [N...], reason }`);
+      }
+    }
+    for (const st of s.steps ?? []) {
+      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(st.method)) problems.push(`${s.name}: bad method ${st.method}`);
+      if (typeof st.path !== 'string' || !st.path.startsWith('/v2/')) problems.push(`${s.name}: path must start with /v2/`);
+    }
+  }
+  for (const area of coverage) {
+    if (!scenarios.some((s) => s.covers === area)) problems.push(`coverage area '${area}' has no scenario`);
+  }
+  return problems;
+}
