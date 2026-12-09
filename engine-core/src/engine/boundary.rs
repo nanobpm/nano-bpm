@@ -260,17 +260,23 @@ impl Engine {
         scope_sub_parents: &mut Vec<Key>,
         consumed: &mut Vec<Key>,
     ) {
-        // Index the instance's subscriptions by scope ONCE per throw (creation
-        // order preserved within each scope), so the recursive traversal is
-        // linear in the subscription count rather than re-filtering the whole
-        // `compensable` list per nested scope.
-        let mut by_scope: BTreeMap<Key, Vec<crate::state::CompensationSubscription>> =
-            BTreeMap::new();
-        if let Some(instance) = self.state.instances.get(&instance_key) {
-            for c in &instance.compensable {
-                by_scope.entry(c.scope).or_default().push(c.clone());
-            }
-        }
+        // The instance's subscriptions in creation order (Zeebe's record-key
+        // order). The trigger ORDER is decided by the pure kernel
+        // `compensation_order::trigger_order` (#2711) over dense parent
+        // indices; this collector only gathers and maps.
+        let subs: Vec<crate::state::CompensationSubscription> = self
+            .state
+            .instances
+            .get(&instance_key)
+            .map(|instance| instance.compensable.iter().cloned().collect())
+            .unwrap_or_default();
+        let parent = compensation_parents(
+            subs.iter()
+                .map(|c| (c.scope, c.element_instance_key, c.scope_subscription)),
+            scope,
+        );
+        let is_scope: Vec<bool> = subs.iter().map(|c| c.scope_subscription).collect();
+        let order = super::compensation_order::trigger_order(&parent, &is_scope);
         // Index the model's compensation boundary wiring ONCE per throw
         // (`attached_to` -> its `(boundary id, handler)` pairs in boundary-id
         // order, one entry per boundary OCCURRENCE), so resolving each
@@ -290,20 +296,18 @@ impl Engine {
         // (boundary-id order).
         let mut consumed_wiring: BTreeMap<(ElementId, Key), Vec<(ElementId, ElementId)>> =
             BTreeMap::new();
-        // Explicit stack (no recursion) so a deeply nested scope chain cannot
-        // overflow; LIFO of per-scope cursors reproduces depth-first order.
-        let mut stack: Vec<(
-            Key,
-            std::vec::IntoIter<crate::state::CompensationSubscription>,
-        )> = vec![(
-            scope,
-            by_scope.remove(&scope).unwrap_or_default().into_iter(),
-        )];
-        while let Some((current, iter)) = stack.last_mut() {
-            let current = *current;
-            let Some(target) = iter.next() else {
-                stack.pop();
+        let root = subs.len();
+        for (index, parent_index) in order {
+            let Some(target) = subs.get(index) else {
                 continue;
+            };
+            let current = if parent_index == root {
+                scope
+            } else {
+                match subs.get(parent_index) {
+                    Some(p) => p.element_instance_key,
+                    None => continue,
+                }
             };
             consumed.push(target.element_instance_key);
             if target.scope_subscription {
@@ -311,10 +315,6 @@ impl Engine {
                 // trigger out into the subscriptions nested inside it.
                 scope_subs.push(target.element_instance_key);
                 scope_sub_parents.push(current);
-                let nested = by_scope
-                    .remove(&target.element_instance_key)
-                    .unwrap_or_default();
-                stack.push((target.element_instance_key, nested.into_iter()));
             } else {
                 // Consume this subscription's boundary occurrence from its OWN
                 // activity instance's wiring (a per-instance copy of the shared
@@ -2451,4 +2451,32 @@ pub(crate) enum ThrowCatch {
         esp_id: ElementId,
         interrupting: bool,
     },
+}
+
+/// The collector half of the whole-scope compensation order (#2711): maps each
+/// subscription `(scope key, element instance key, is scope subscription)`, in
+/// creation order, to the dense parent index
+/// `compensation_order::trigger_order` takes — `n` (the subscription count)
+/// when it was recorded in the throw scope `root`, `j` when it was recorded
+/// inside the scope subscription `j` (the first one with that element instance
+/// key), and `usize::MAX` for a scope the throw does not reach.
+pub(crate) fn compensation_parents(
+    subs: impl ExactSizeIterator<Item = (Key, Key, bool)> + Clone,
+    root: Key,
+) -> Vec<usize> {
+    let n = subs.len();
+    let mut scope_index: BTreeMap<Key, usize> = BTreeMap::new();
+    for (j, (_, element_instance_key, is_scope)) in subs.clone().enumerate() {
+        if is_scope {
+            scope_index.entry(element_instance_key).or_insert(j);
+        }
+    }
+    subs.map(|(scope, _, _)| {
+        if scope == root {
+            n
+        } else {
+            scope_index.get(&scope).copied().unwrap_or(usize::MAX)
+        }
+    })
+    .collect()
 }
