@@ -90,6 +90,11 @@ pub(super) struct NodeAcc {
     /// Number of `*EventDefinition` child elements read on a start event
     /// (occurrences, so two same-type definitions count as two).
     pub(super) start_def_count: u32,
+    /// Number of `*EventDefinition` child elements read on an
+    /// `intermediateCatchEvent` (occurrences). The build dispatch picks ONE
+    /// trigger (link → conditional → message → signal → timer), so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) catch_def_count: u32,
     /// Whether a `conditionalEventDefinition` element was read on this start
     /// event — tracked separately from [`Self::esp_condition`] (which is only
     /// set for a non-blank `<condition>`), so a conditional start with a
@@ -355,6 +360,10 @@ pub(super) struct PendingBoundary {
     /// diagnostic. Rejected at build as an unsupported multi-definition boundary
     /// (#1173).
     pub(super) escalation_dup: bool,
+    /// Number of `*EventDefinition` child elements read on this boundary
+    /// (occurrences). The flavour cascade builds ONE trigger, so a second
+    /// definition would be silently dropped; `build` rejects `> 1` (#2710).
+    pub(super) def_count: u32,
     /// Execution listeners (`zeebe:executionListener`) declared on this boundary
     /// event, split into `start` (fire on activation) and `end` (fire on
     /// completion) lists (ADR 0037). A boundary event is buffered here rather
@@ -423,6 +432,9 @@ pub(super) struct ProcessAcc {
     /// flow node, so the unsupported-elements error stays actionable. Consumed
     /// by the unsupported-elements validator (#853).
     pub(super) unmodelled: Vec<(String, String)>,
+    /// Unprefixed attributes of elements inside the process (outside
+    /// `<extensionElements>`), consumed by the attribute validator (#2710).
+    pub(super) attributes: Vec<crate::validate::AttributeSite>,
     /// `<association>` `(sourceRef, targetRef)` pairs, used to wire a
     /// compensation boundary event to its `isForCompensation` handler activity.
     pub(super) associations: Vec<(String, String)>,
@@ -444,6 +456,7 @@ impl ProcessAcc {
             link_throws: Vec::new(),
             link_catches: Vec::new(),
             unmodelled: Vec::new(),
+            attributes: Vec::new(),
             associations: Vec::new(),
             scope_stack: Vec::new(),
         }
@@ -474,6 +487,7 @@ impl ProcessAcc {
             esp_condition: None,
             esp_interrupting: None,
             start_def_count: 0,
+            catch_def_count: 0,
             has_conditional_def: false,
             timer_literal: None,
             timer_def_kind: None,
@@ -511,7 +525,7 @@ impl ProcessAcc {
             error_def_dup: false,
             error_ref: None,
             is_terminate: false,
-            is_for_compensation: attr(attrs, "isForCompensation") == Some("true"),
+            is_for_compensation: crate::xml::attr_is_true(attrs, "isForCompensation"),
             agent_type: None,
         });
         let idx = self.nodes.len() - 1;
@@ -535,7 +549,7 @@ impl ProcessAcc {
     /// *before* `build` so reference sites are seen against the raw parsed flows
     /// (before ad-hoc pruning), mirroring what Zeebe validates at deploy.
     pub(super) fn capture(
-        &self,
+        &mut self,
         errors: &BTreeMap<String, String>,
         messages: &BTreeMap<String, MessageDecl>,
         signals: &BTreeMap<String, String>,
@@ -663,6 +677,9 @@ impl ProcessAcc {
             signal_names: signals.clone(),
             declared_escalations: escalations.keys().cloned().collect(),
             task_definitions,
+            // Moved, not cloned: `build` never reads the attribute sites, so
+            // the capture takes sole ownership instead of doubling them.
+            attributes: std::mem::take(&mut self.attributes),
         }
     }
 
@@ -796,6 +813,80 @@ impl ProcessAcc {
         // into `adhoc_catalog` as non-executable metadata so the Camunda agentic
         // activate-element contract can be honoured later (ADR 0023) without
         // re-parsing.
+        for node in &self.nodes {
+            // Runs before ad-hoc pruning so a tool (direct child of an ad-hoc
+            // container) is covered too (#2710).
+            // A message `intermediateThrowEvent` / `endEvent` publishes nothing
+            // natively: like Zeebe, Nano executes it only as a job worker (its
+            // `zeebe:taskDefinition`), whose `messageRef` is informational.
+            // Without a task definition it would build as a plain pass-through
+            // / end event and silently drop the message, so reject it as Zeebe
+            // does ("Must have exactly one 'zeebe:taskDefinition' extension
+            // element").
+            if node.is_message_throw && !node.is_job_worker_message_event() {
+                return Err(ParseError::InvalidMessageEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "message throw/end event '{}' must have exactly one \
+                     zeebe:taskDefinition (Nano publishes throw messages only \
+                     through a job worker)",
+                        node.id
+                    ),
+                });
+            }
+        }
+        // Multi-definition events (#2710), checked once for every placement
+        // BEFORE ad-hoc pruning, so a tool inside an ad-hoc sub-process or a
+        // boundary on a leaf tool cannot bypass it. Every builder below keeps
+        // ONE trigger and would silently drop the rest (e.g. a
+        // `parallelMultiple` message + timer start).
+        for node in &self.nodes {
+            let (count, what) = match node.kind {
+                NodeKind::Start => (node.start_def_count, "start event"),
+                NodeKind::IntermediateCatch => (node.catch_def_count, "intermediate catch event"),
+                _ => continue,
+            };
+            if count > 1 {
+                // Name the event sub-process when the start triggers one, so
+                // the rejection points at the construct, not a bare start.
+                let esp = node.parent.as_deref().filter(|p| {
+                    self.nodes
+                        .iter()
+                        .any(|n| n.is_event_subprocess && n.id == *p)
+                });
+                if let (NodeKind::Start, Some(esp)) = (&node.kind, esp) {
+                    return Err(ParseError::InvalidProcess {
+                        process_id: self.id.clone(),
+                        reason: format!(
+                            "event sub-process {esp} start event {} declares more than one \
+                             event definition; exactly one trigger (message, timer, signal, \
+                             error, escalation or conditional) is supported",
+                            node.id
+                        ),
+                    });
+                }
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "{what} {} declares more than one event definition; a \
+                         multi-definition {what} is not supported (declare exactly one)",
+                        node.id
+                    ),
+                });
+            }
+        }
+        for boundary in &self.boundaries {
+            if boundary.def_count > 1 {
+                return Err(ParseError::InvalidBoundaryEvent {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {} declares more than one event definition; \
+                         a multi-definition boundary event is not supported (declare exactly one)",
+                        boundary.id
+                    ),
+                });
+            }
+        }
         let mut adhoc_catalog: Vec<crate::model::AdHocSubProcessDef> = Vec::new();
         let adhoc_ids: std::collections::BTreeSet<String> = self
             .nodes
@@ -1530,7 +1621,7 @@ impl ProcessAcc {
                     esp.id, start.id
                 )));
             }
-            if trigger_count > 1 || start.start_def_count > 1 {
+            if trigger_count > 1 {
                 return Err(invalid(format!(
                     "event sub-process {} start event {} declares more than one event \
                      definition; exactly one trigger (message, timer, signal, error, \
@@ -1701,12 +1792,8 @@ impl ProcessAcc {
                             process_id: self.id.clone(),
                             reason: format!("conditional start event {} {reason}", node.id),
                         };
-                        if node.start_def_count > 1 {
-                            return Err(invalid(
-                                "declares more than one event definition; exactly one \
-                                 conditionalEventDefinition is supported",
-                            ));
-                        }
+                        // Multi-definition starts are rejected by the early
+                        // pre-pruning pass (#2710).
                         let Some(condition) = node.esp_condition else {
                             return Err(invalid(
                                 "has a conditionalEventDefinition without a non-blank \
@@ -1871,6 +1958,8 @@ impl ProcessAcc {
                 }
                 NodeKind::User => builder.user_task_with(node.id, node.user_task),
                 NodeKind::IntermediateCatch => {
+                    // Multi-definition catches are rejected by the early
+                    // pre-pruning pass (#2710).
                     // Ordering: a link catch (linkEventDefinition) is a
                     // pass-through activated by its throw and carries no
                     // message/signal/timer/condition ref; a conditional catch
@@ -2056,6 +2145,8 @@ impl ProcessAcc {
             .map(|b| (b.id.clone(), b.properties.clone()))
             .collect();
         for boundary in self.boundaries {
+            // Multi-definition boundaries are rejected by the early
+            // pre-pruning pass (#2710).
             let attached_to =
                 boundary
                     .attached_to

@@ -38,12 +38,36 @@ pub fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// Finds an attribute by its local name (ignoring any namespace prefix).
+/// Finds an attribute by its local name. An unprefixed attribute always wins
+/// over a prefixed one with the same local name, whatever their order, so a
+/// foreign `vendor:calledElement` can never shadow the BPMN `calledElement`.
+/// A prefixed attribute is only returned when no unprefixed one exists.
 pub fn attr<'a>(attrs: &'a [(String, String)], local: &str) -> Option<&'a str> {
     attrs
         .iter()
-        .find(|(k, _)| local_name(k) == local)
+        .find(|(k, _)| k == local)
+        .or_else(|| attrs.iter().find(|(k, _)| local_name(k) == local))
         .map(|(_, v)| v.as_str())
+}
+
+/// Interprets an XML boolean the way Zeebe does (`Boolean.parseBoolean`):
+/// `true` in any letter case is true, everything else is false.
+pub fn is_true(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
+}
+
+/// Whether the attribute is present and [`is_true`].
+pub fn attr_is_true(attrs: &[(String, String)], local: &str) -> bool {
+    attr(attrs, local).is_some_and(is_true)
+}
+
+/// `true` when the attribute is present and is NOT a case-insensitive `true`.
+/// This is the reading for BPMN booleans that default to `true`
+/// (`cancelActivity`, `isInterrupting`, ...): Zeebe parses them with
+/// `Boolean.parseBoolean`, so a present value like `FALSE` (or anything other
+/// than `true`) means `false`, while an absent attribute keeps the default.
+pub fn attr_is_false(attrs: &[(String, String)], local: &str) -> bool {
+    attr(attrs, local).is_some_and(|v| !is_true(v))
 }
 
 /// A tiny, allocation-light XML scanner. Handles elements, attributes (single or
@@ -432,6 +456,40 @@ pub fn parse_tree(xml: &str) -> Result<Element, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attr_is_false_is_case_insensitive_and_absent_is_not_false() {
+        let one = |v: &str| vec![("x".to_string(), v.to_string())];
+        for v in ["false", "FALSE", "False", "no", ""] {
+            assert!(super::attr_is_false(&one(v), "x"), "{v}");
+        }
+        for v in ["true", "TRUE", "True"] {
+            assert!(!super::attr_is_false(&one(v), "x"), "{v}");
+        }
+        assert!(!super::attr_is_false(&[], "x"));
+    }
+
+    #[test]
+    fn attr_prefers_unprefixed_and_is_true_is_case_insensitive() {
+        let a = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let both = a(&[("v:x", "wrong"), ("x", "right")]);
+        assert_eq!(super::attr(&both, "x"), Some("right"));
+        let only_prefixed = a(&[("v:x", "p")]);
+        assert_eq!(super::attr(&only_prefixed, "x"), Some("p"));
+        for t in ["true", "TRUE", "True"] {
+            assert!(super::is_true(t));
+        }
+        for f in ["false", "1", "yes", ""] {
+            assert!(!super::is_true(f));
+        }
+        assert!(super::attr_is_true(&a(&[("b", "TRUE")]), "b"));
+        assert!(!super::attr_is_true(&a(&[]), "b"));
+    }
+
     use super::unescape;
 
     #[test]

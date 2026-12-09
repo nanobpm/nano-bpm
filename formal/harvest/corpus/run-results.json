@@ -814,7 +814,7 @@
     "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceReceiveTaskTest-0-process",
     "processId": "process",
     "status": "out-of-scope",
-    "detail": "driver-capability: variables"
+    "detail": "nano-rejects-deploy: parse error: process process: attribute 'messageRef' on <receiveTask> (element 'task') is not supported: Nano does not model it, and ignoring it would change ex"
   },
   {
     "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-variables-ContainerElementVariablePropagationTest-0-processId",

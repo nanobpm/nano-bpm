@@ -137,6 +137,7 @@ correspond. All Zeebe deploy rejections surface as gRPC `INVALID_ARGUMENT`
 | `InvalidEndEvent` | `EndEventValidator`: end event has outgoing flow | #856 |
 | `DuplicateStartEvent` | `ModelUtil.verifyNoDuplicate{Message,Signal}StartEvents` | #856 |
 | `InvalidTaskDefinition` | `ZeebeElementValidator.hasNonEmptyAttribute` | #856 |
+| `InvalidAttributeValue` | `IntermediateThrowEventValidator` / `EndEventValidator`: compensation `waitForCompletion` must be true or not present | #2710 |
 
 ## Intentional Nano/Zeebe divergences (`verdict: diverge`)
 
@@ -159,6 +160,7 @@ exercised by at least one DIVERGE corpus entry
 |----------------------------|-----------------|----------------|--------|
 | `UnsupportedExecutionListener` | **accepts** `zeebe:executionListener`s on multi-incoming parallel/inclusive joins, compensation boundary events, surplus signal start events, ad-hoc sub-process tools, and sequence flows | rejects those it cannot enact (a parallel join runs neither the activation body nor the end-listener chain, so both phases are dead; an inclusive join's `start` listener never fires — but its `end` listener IS supported and accepted, since an accepted join runs the end-listener chain before routing; a compensation boundary is a passive marker never entered by token flow; a surplus signal start is demoted to an inert throw event that is never activated; an ad-hoc tool is pruned or activated/completed with direct lifecycle events that bypass the listener gate; a sequence flow is an edge with no lifecycle) rather than silently storing or dropping a dead listener | #1197 |
 | `UnsupportedTaskListener` | **accepts** a `zeebe:taskListener` only on a user task (but does not reject a misplaced one) | rejects a task listener on any non-user-task element (e.g. a `receiveTask`, which rides the `io_stack` for its execution listeners): task-listener jobs are created only on the user-task runtime path, so it could never fire — rejected loudly rather than stored dead | #1197 |
+| `UnsupportedAttribute` | **accepts** BPMN attributes Nano does not model (e.g. a receive task's `messageRef`, which Nano does not wait on yet) | rejects any unprefixed attribute on a supported element that the table in `engine-core/src/validate/attributes.rs` neither models nor lists as having no effect, rather than silently dropping it | #2710 |
 
 ### Notes on a few Nano-specific categorisations
 
