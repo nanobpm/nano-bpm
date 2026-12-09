@@ -356,13 +356,19 @@ fn targeted_throw_on_an_empty_multi_instance_runs_no_handler() {
     for sequential in [false, true] {
         let def = ProcessBuilder::new("comp-ref-mi-empty")
             .start_event("start")
+            .parallel_gateway("fork")
+            .service_task("hold", "hold")
+            .end_event("holdDone")
             .service_task("each", "book-each")
             .with_multi_instance("each", mi(sequential))
             .compensation_boundary_event("compEach", "each", "cancelEach")
             .service_task("cancelEach", "cancel-each")
             .compensation_throw_event_for("throw", "each")
             .end_event("done")
-            .connect("start", "each")
+            .connect("start", "fork")
+            .connect("fork", "each")
+            .connect("fork", "hold")
+            .connect("hold", "holdDone")
             .connect("each", "throw")
             .connect("throw", "done")
             .build()
@@ -381,9 +387,19 @@ fn targeted_throw_on_an_empty_multi_instance_runs_no_handler() {
             0,
             "sequential={sequential}: zero completed instances, zero handlers"
         );
-        assert!(engine.is_completed(instance_key), "sequential={sequential}");
+        // The `hold` branch keeps the instance alive, so instance completion
+        // cannot mask a wait leaked by the zero-handler throw.
+        assert!(
+            !engine.is_completed(instance_key),
+            "sequential={sequential}"
+        );
         let inst = engine.instance(instance_key).unwrap();
-        assert!(inst.compensation_waits.is_empty());
+        assert!(
+            inst.compensation_waits.is_empty(),
+            "sequential={sequential}: zero-handler throw leaves no wait"
+        );
         assert!(inst.compensable.is_empty(), "body subscription consumed");
+        assert_eq!(complete_all(&mut engine, "hold"), 1);
+        assert!(engine.is_completed(instance_key), "sequential={sequential}");
     }
 }
