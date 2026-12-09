@@ -45,6 +45,43 @@ mod stub_impls;
 // (`ServerImpl` + the falcon dispatcher/router) that lives in this binary and
 // cannot be a dependency of the raft library crate, so they live here (ADR 0064
 // Phase 2; full inline-test relocation is Phase 4).
+/// The startup warning for a loopback-bound internal cluster listener with
+/// peers on other hosts (#2674). Peer URLs come from `NANOBPMN_NODES` and may
+/// carry credentials, so each is redacted before it reaches the log.
+fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[String]) -> String {
+    let peers: Vec<String> = unreachable
+        .iter()
+        .map(|u| nano_server_runtime::secret_env::redact_value(u))
+        .collect();
+    format!(
+        "the internal cluster listener is bound to loopback ({internal_addr}) but \
+         NANOBPMN_NODES lists peers on other hosts ({}); they cannot reach it. For a \
+         multi-host cluster set --listen <ip> (or NANOBPM_LISTEN) to an address the \
+         peers can reach, or NANOBPMN_INTERNAL_ADDR=<ip>:{}",
+        peers.join(", "),
+        internal_addr.port()
+    )
+}
+
+#[cfg(test)]
+mod loopback_peers_warning_tests {
+    use tracing_test::traced_test;
+
+    /// Configured peer credentials never reach the captured log line.
+    #[traced_test]
+    #[test]
+    fn loopback_warning_redacts_peer_credentials() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9080".parse().unwrap();
+        let peers = vec!["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t".to_string()];
+        let msg = super::loopback_peers_warning(addr, &peers);
+        tracing::warn!("{msg}");
+        assert!(logs_contain("10.0.0.2:8080"));
+        assert!(!logs_contain("hunter2"));
+        assert!(!logs_contain("alice"));
+        assert!(!logs_contain("s3cr3t"));
+    }
+}
+
 #[cfg(test)]
 mod peer_forward_tests;
 #[cfg(test)]
@@ -40744,14 +40781,7 @@ async fn main() {
             self_node_index,
         );
         if !unreachable.is_empty() {
-            let msg = format!(
-                "the internal cluster listener is bound to loopback ({internal_addr}) but \
-                 NANOBPMN_NODES lists peers on other hosts ({}); they cannot reach it. For a \
-                 multi-host cluster set --listen <ip> (or NANOBPM_LISTEN) to an address the \
-                 peers can reach, or NANOBPMN_INTERNAL_ADDR=<ip>:{}",
-                unreachable.join(", "),
-                internal_addr.port()
-            );
+            let msg = loopback_peers_warning(internal_addr, &unreachable);
             tracing::warn!("{msg}");
             eprintln!("nanobpm: warning: {msg}");
         }

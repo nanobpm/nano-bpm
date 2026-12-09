@@ -2245,7 +2245,8 @@ pub async fn connect_cluster_ws(
 fn ws_url(base_url: &str, tls: bool) -> Result<String, PeerError> {
     let internal = nano_server_net::cluster_addr::internal_base_url(base_url).ok_or_else(|| {
         PeerError::Connect(format!(
-            "peer {base_url}: cannot derive its internal cluster port (#2674)"
+            "peer {}: cannot derive its internal cluster port (#2674)",
+            nano_server_runtime::secret_env::redact_value(base_url)
         ))
     })?;
     let trimmed = internal.trim_end_matches('/');
@@ -2712,6 +2713,17 @@ mod tests {
             refused.is_err(),
             "a rogue client certificate must not open a peer link"
         );
+    }
+
+    /// A configured peer URL's credentials never reach an error message.
+    #[test]
+    fn ws_url_error_redacts_peer_credentials() {
+        let err = ws_url("http://alice:hunter2@host:65000/?token=s3cr3t", false)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(err.contains("host:65000"), "{err}");
     }
 
     #[test]

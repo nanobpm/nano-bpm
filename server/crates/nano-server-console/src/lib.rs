@@ -2518,6 +2518,25 @@ fn probe_base_url(base_url: &str, auto_mode: bool, cluster_tls: bool) -> Option<
 
 /// The auto-mode probe client: the node's own rotating cluster identity and
 /// trust in the derived cluster CAs (the `/cluster` uplink's configuration).
+#[cfg(test)]
+mod peer_probe_redaction_tests {
+    /// A peer probe error (surfaced in REST error bodies) never echoes the
+    /// credentials of a configured peer URL.
+    #[tokio::test]
+    async fn probe_error_redacts_peer_credentials() {
+        let err = super::peer_http_get_as(
+            "http://alice:hunter2@host:65000/?token=s3cr3t",
+            "/x",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(err.contains("host:65000"), "{err}");
+    }
+}
+
 fn auto_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
@@ -2551,7 +2570,12 @@ async fn peer_http_get_as(
         transport.upgrades_plaintext_urls(),
         transport.is_enabled(),
     )
-    .ok_or_else(|| format!("peer {base_url}: cannot derive its internal cluster port"))?;
+    .ok_or_else(|| {
+        format!(
+            "peer {}: cannot derive its internal cluster port",
+            nano_server_runtime::secret_env::redact_value(base_url)
+        )
+    })?;
     let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
