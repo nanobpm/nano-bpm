@@ -37057,10 +37057,6 @@ fn body_preview(bytes: &[u8]) -> String {
     format!(" [{} bytes] {text}{ellipsis}", bytes.len())
 }
 
-/// axum middleware, mounted only when `DEBUG_REST` is enabled, that logs each
-/// REST request and its response (method, URI, status, latency, and a preview
-/// of both bodies). Bodies are buffered so they can be logged and then handed
-/// on unchanged — intentionally opt-in, since buffering defeats streaming.
 /// Fails closed on the internal cluster listener for everything but `/cluster`
 /// and cluster-secret-authenticated GET peer probes (#2674); see
 /// [`nano_server_net::secret::internal_listener_admits`].
@@ -37084,6 +37080,10 @@ async fn internal_listener_guard(
     }
 }
 
+/// axum middleware, mounted only when `DEBUG_REST` is enabled, that logs each
+/// REST request and its response (method, URI, status, latency, and a preview
+/// of both bodies). Bodies are buffered so they can be logged and then handed
+/// on unchanged — intentionally opt-in, since buffering defeats streaming.
 async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
