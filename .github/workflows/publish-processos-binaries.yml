@@ -100,7 +100,7 @@ jobs:
             os: windows-2022
             asset: processos-win32-x64.exe
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -186,7 +186,7 @@ jobs:
       AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }} # release-preflight: optional (S3 steps skip when unset)
       S3_BUCKET: sitapati-storage
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref

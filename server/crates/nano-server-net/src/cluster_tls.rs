@@ -32,6 +32,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::server::TlsStream;
 
+use crate::cluster_link::{Admission, LinkDirection, link_stats};
 use crate::{cluster_ca, cluster_tls_kernel as kernel};
 
 /// PEM certificate chain of this node (server certificate on the internal
@@ -235,6 +236,9 @@ pub struct ClusterTlsContext {
     pub secrets: Option<Arc<crate::secret::SharedClusterSecrets>>,
     /// This node's label in auto-mode leaf subjects (e.g. its node id).
     pub node_label: String,
+    /// The auto-mode signature algorithm and leaf signature cap (#2454),
+    /// from [`AutoOptions::from_lookup`].
+    pub auto_options: AutoOptions,
 }
 
 impl ClusterTlsContext {
@@ -251,6 +255,7 @@ impl ClusterTlsContext {
             has_probe_peers: false,
             secrets,
             node_label,
+            auto_options: AutoOptions::default(),
         }
     }
 }
@@ -433,12 +438,18 @@ pub fn from_config(
                     kernel::ModeError::AutoWithoutSecret,
                 )));
             };
-            let auto = AutoTls::new(
+            let auto = AutoTls::new_with(
                 secrets,
                 ctx.node_label.clone(),
                 time::OffsetDateTime::now_utc(),
+                ctx.auto_options,
             )
             .map_err(to_config_error)?;
+            tracing::info!(
+                signature = cluster_ca::sig_alg_name(ctx.auto_options.alg),
+                leaf_max_signatures = ctx.auto_options.max_signatures,
+                "cluster TLS: auto mode"
+            );
             Ok(ClusterTls::Auto(Arc::new(auto)))
         }
     }
@@ -496,14 +507,16 @@ pub fn check_file_material(paths: &ClusterTlsPaths, now: i64) -> Result<(), Clus
 }
 
 /// The auto-mode transport (option B): the CA for every accepted cluster
-/// secret is trusted, this node's leaf is signed by the CA of the current
-/// secret, and both are swapped in place on rotation.
+/// secret is trusted (in every [`cluster_ca::ALL_SIG_ALGS`] algorithm), this
+/// node's leaf is signed by the CA of the current secret in the configured
+/// algorithm, and both are swapped in place on rotation.
 pub struct AutoTls {
     secrets: Arc<crate::secret::SharedClusterSecrets>,
-    node_label: String,
     identity: Arc<RotatingIdentity>,
     trust: Arc<AutoTrust>,
+    trust_legacy: bool,
     state: std::sync::Mutex<AutoState>,
+    leaf_issuances: std::sync::atomic::AtomicU64,
 }
 
 struct AutoState {
@@ -521,9 +534,92 @@ fn secrets_fingerprint(set: &crate::secret::ClusterSecretSet) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// The auto-mode settings besides the secret set (issue #2454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoOptions {
+    /// The algorithm of this node's CA and leaves (`NANOBPMN_CLUSTER_TLS_SIG`).
+    pub alg: cluster_ca::SigAlg,
+    /// Handshake signatures a leaf key makes before it is retired
+    /// (`NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES`).
+    pub max_signatures: u64,
+    /// Whether an `mldsa65` node also trusts the classical P-384 auto CA
+    /// (`NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`), for a rolling upgrade only.
+    /// While set, cluster authentication is not post-quantum.
+    pub trust_legacy: bool,
+}
+
+impl Default for AutoOptions {
+    fn default() -> Self {
+        Self {
+            alg: kernel::DEFAULT_SIG_ALG,
+            max_signatures: kernel::DEFAULT_LEAF_MAX_SIGNATURES,
+            trust_legacy: false,
+        }
+    }
+}
+
+/// Selects the auto-mode signature algorithm (issue #2454): `ecdsa-p384`
+/// (default) or `mldsa65` (opt-in).
+pub const CLUSTER_TLS_SIG_ENV: &str = "NANOBPMN_CLUSTER_TLS_SIG";
+/// Caps the handshake signatures of one auto-mode leaf key (default 1000).
+pub const CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV: &str = "NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES";
+/// Lets an `mldsa65` node also trust the classical P-384 auto CA during a
+/// rolling upgrade (default `false`). Remove it once every node has rotated.
+pub const CLUSTER_TLS_TRUST_LEGACY_ENV: &str = "NANOBPMN_CLUSTER_TLS_TRUST_LEGACY";
+
+impl AutoOptions {
+    /// Reads [`CLUSTER_TLS_SIG_ENV`] and [`CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV`]
+    /// through `lookup` (blank = unset). An unknown value is an error, never a
+    /// silent fallback.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let get = |n: &str| lookup(n).filter(|v| !v.trim().is_empty());
+        let alg = match get(CLUSTER_TLS_SIG_ENV) {
+            None => kernel::DEFAULT_SIG_ALG,
+            Some(v) => kernel::parse_sig_alg(v.as_bytes()).ok_or_else(|| {
+                format!("{CLUSTER_TLS_SIG_ENV} must be `mldsa65` or `ecdsa-p384`")
+            })?,
+        };
+        let max_signatures = match get(CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV) {
+            None => kernel::DEFAULT_LEAF_MAX_SIGNATURES,
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| {
+                    format!("{CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV} must be a whole number >= 1")
+                })?,
+        };
+        let trust_legacy = match get(CLUSTER_TLS_TRUST_LEGACY_ENV) {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(format!(
+                        "{CLUSTER_TLS_TRUST_LEGACY_ENV} must be `true` or `false`"
+                    ));
+                }
+            },
+        };
+        Ok(Self {
+            alg,
+            max_signatures,
+            trust_legacy,
+        })
+    }
+}
+
 struct AutoMaterial {
-    key: Arc<rustls::sign::CertifiedKey>,
+    issuer: Arc<cluster_ca::Issuer>,
+    leaf: Arc<LeafSlot>,
     roots: Arc<rustls::RootCertStore>,
+    ca_spkis: Vec<Vec<u8>>,
+}
+
+/// Whether a node with `alg` and `trust_legacy` refuses the P-384 auto CA.
+fn rejects_legacy(alg: cluster_ca::SigAlg, trust_legacy: bool) -> bool {
+    !kernel::trusts_ca_alg(alg, cluster_ca::SigAlg::EcdsaP384, trust_legacy)
 }
 
 impl AutoTls {
@@ -532,6 +628,23 @@ impl AutoTls {
         Self::from_set(
             crate::secret::ClusterSecretSet::single(secret.to_vec()),
             node_label,
+        )
+    }
+
+    /// [`Self::from_secret`] with explicit [`AutoOptions`].
+    pub fn from_secret_with(
+        secret: &[u8],
+        node_label: &str,
+        options: AutoOptions,
+    ) -> Result<Self, ClusterTlsError> {
+        let shared = Arc::new(crate::secret::SharedClusterSecrets::new(
+            crate::secret::ClusterSecretSet::single(secret.to_vec()),
+        ));
+        Self::new_with(
+            shared,
+            node_label.to_string(),
+            time::OffsetDateTime::now_utc(),
+            options,
         )
     }
 
@@ -549,51 +662,84 @@ impl AutoTls {
         )
     }
 
-    /// Derives the CA(s) and issues the first leaf at `now`.
+    /// Derives the CA(s) and issues the first leaf at `now`, with the default
+    /// [`AutoOptions`].
     pub fn new(
         secrets: Arc<crate::secret::SharedClusterSecrets>,
         node_label: String,
         now: time::OffsetDateTime,
     ) -> Result<Self, ClusterTlsError> {
+        Self::new_with(secrets, node_label, now, AutoOptions::default())
+    }
+
+    /// Derives the CA(s) and issues the first leaf at `now`.
+    pub fn new_with(
+        secrets: Arc<crate::secret::SharedClusterSecrets>,
+        node_label: String,
+        now: time::OffsetDateTime,
+        options: AutoOptions,
+    ) -> Result<Self, ClusterTlsError> {
         let set = secrets.load();
-        let m = Self::material(&set, &node_label, now)?;
+        let m = Self::material(&set, &node_label, options.alg, options.trust_legacy, now)?;
+        if options.alg == cluster_ca::SigAlg::MlDsa65 && options.trust_legacy {
+            tracing::warn!(
+                "cluster TLS: {CLUSTER_TLS_TRUST_LEGACY_ENV}=true: this mldsa65 node also \
+                 trusts the classical ECDSA P-384 cluster CA, so cluster authentication is \
+                 NOT post-quantum. Remove it once every node runs mldsa65."
+            );
+        }
         Ok(Self {
-            identity: Arc::new(RotatingIdentity(std::sync::RwLock::new(m.key))),
-            trust: Arc::new(AutoTrust(std::sync::RwLock::new(m.roots))),
+            identity: Arc::new(RotatingIdentity {
+                current: std::sync::RwLock::new(m.leaf),
+                issuer: std::sync::RwLock::new(m.issuer),
+                ca_spkis: std::sync::RwLock::new(m.ca_spkis),
+                node_label,
+                max_signatures: options.max_signatures,
+                over_cap: std::sync::atomic::AtomicU64::new(0),
+            }),
+            trust: Arc::new(AutoTrust {
+                roots: std::sync::RwLock::new(m.roots),
+                rejects_legacy: rejects_legacy(options.alg, options.trust_legacy),
+            }),
+            trust_legacy: options.trust_legacy,
             state: std::sync::Mutex::new(AutoState {
                 fingerprint: secrets_fingerprint(&set),
                 issued_at: now.unix_timestamp(),
             }),
+            leaf_issuances: std::sync::atomic::AtomicU64::new(1),
             secrets,
-            node_label,
         })
     }
 
     fn material(
         set: &crate::secret::ClusterSecretSet,
         node_label: &str,
+        alg: cluster_ca::SigAlg,
+        trust_legacy: bool,
         now: time::OffsetDateTime,
     ) -> Result<AutoMaterial, ClusterTlsError> {
         let ca_err = |e: cluster_ca::CaError| ClusterTlsError::Rustls(e.to_string());
-        let issuer = cluster_ca::derive_ca(set.current()).map_err(ca_err)?;
+        let issuer = Arc::new(cluster_ca::derive_ca(set.current(), alg).map_err(ca_err)?);
         let mut roots = rustls::RootCertStore::empty();
+        let mut ca_spkis = Vec::new();
         for secret in set.accepted() {
-            let ca = cluster_ca::derive_ca(secret).map_err(ca_err)?;
-            roots
-                .add(ca.cert_der())
-                .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+            for a in cluster_ca::ALL_SIG_ALGS {
+                if !kernel::trusts_ca_alg(alg, a, trust_legacy) {
+                    continue;
+                }
+                let ca = cluster_ca::derive_ca(secret, a).map_err(ca_err)?;
+                ca_spkis.push(ca.spki_der().to_vec());
+                roots
+                    .add(ca.cert_der())
+                    .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+            }
         }
-        let (leaf, key) = cluster_ca::auto_leaf(&issuer, node_label, now).map_err(ca_err)?;
-        let signing = nano_tls::provider_for(nano_tls::mode())
-            .key_provider
-            .load_private_key(key)
-            .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+        let leaf = issue_slot(&issuer, node_label, &ca_spkis, now)?;
         Ok(AutoMaterial {
-            key: Arc::new(rustls::sign::CertifiedKey::new(
-                vec![leaf, issuer.cert_der()],
-                signing,
-            )),
+            issuer,
+            leaf: Arc::new(leaf),
             roots: Arc::new(roots),
+            ca_spkis,
         })
     }
 
@@ -631,22 +777,92 @@ impl AutoTls {
         fingerprint: Vec<u8>,
         now: time::OffsetDateTime,
     ) -> Result<(), ClusterTlsError> {
-        let m = Self::material(set, &self.node_label, now)?;
-        *self.identity.0.write().unwrap_or_else(|e| e.into_inner()) = m.key;
-        *self.trust.0.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
+        let m = Self::material(
+            set,
+            &self.identity.node_label,
+            self.alg(),
+            self.trust_legacy,
+            now,
+        )?;
+        {
+            *self
+                .identity
+                .issuer
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = m.issuer;
+            *self
+                .identity
+                .ca_spkis
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = m.ca_spkis;
+            *self
+                .identity
+                .current
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = m.leaf;
+        }
+        *self.trust.roots.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
         state.fingerprint = fingerprint;
         state.issued_at = now.unix_timestamp();
-        tracing::info!("cluster TLS: issued a new auto-mode node certificate");
+        self.leaf_issuances
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(
+            alg = cluster_ca::sig_alg_name(self.alg()),
+            "cluster TLS: issued a new auto-mode node certificate"
+        );
         Ok(())
+    }
+
+    /// The algorithm of this node's CA and leaves.
+    pub fn alg(&self) -> cluster_ca::SigAlg {
+        self.identity
+            .issuer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .alg()
     }
 
     /// The current leaf certificate (DER), for tests and diagnostics.
     pub fn current_leaf(&self) -> CertificateDer<'static> {
-        let key = self.identity.current();
+        let key = self.identity.slot().key.clone();
         key.cert
             .first()
             .cloned()
             .unwrap_or_else(|| CertificateDer::from(Vec::new()))
+    }
+
+    /// Handshake signatures reserved on the current leaf key so far.
+    pub fn current_leaf_signatures(&self) -> u64 {
+        self.identity
+            .slot()
+            .used
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Handshake signatures made past the per-leaf cap (each by the cached
+    /// leaf: a handshake never issues a new one).
+    pub fn signatures_over_cap(&self) -> u64 {
+        self.identity
+            .over_cap
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Leaf certificates this node's CA has signed: one at startup plus one per
+    /// scheduled rotation. Test hook proving that handshakes never make the CA
+    /// sign (issue #2454).
+    pub fn leaf_issuances(&self) -> u64 {
+        self.leaf_issuances
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The public keys (SPKI DER) of every trusted derived CA. The current
+    /// handshake key is never one of them (issue #2454, CA key exposure).
+    pub fn trusted_ca_spkis(&self) -> Vec<Vec<u8>> {
+        self.identity
+            .ca_spkis
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The internal listener's configuration: mutual TLS against the derived CAs.
@@ -690,6 +906,37 @@ impl AutoTls {
     }
 }
 
+/// Issues a fresh leaf from `issuer` and loads it as a rustls signing key.
+/// The leaf key is checked against every trusted CA key, so the CA key type
+/// can never reach rustls (issue #2454).
+fn issue_slot(
+    issuer: &cluster_ca::Issuer,
+    node_label: &str,
+    ca_spkis: &[Vec<u8>],
+    now: time::OffsetDateTime,
+) -> Result<LeafSlot, ClusterTlsError> {
+    let leaf = cluster_ca::auto_leaf(issuer, node_label, now)
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    let leaf_spki = cluster_ca::cert_spki_der(&leaf.cert)
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    if ca_spkis.contains(&leaf_spki) {
+        return Err(ClusterTlsError::Policy(
+            "refusing to sign handshakes with a CA key".into(),
+        ));
+    }
+    let signing = nano_tls::provider_for(nano_tls::mode())
+        .key_provider
+        .load_private_key(leaf.key)
+        .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    Ok(LeafSlot {
+        key: Arc::new(rustls::sign::CertifiedKey::new(
+            vec![leaf.cert, issuer.cert_der()],
+            signing,
+        )),
+        used: std::sync::atomic::AtomicU64::new(0),
+    })
+}
+
 /// Auto-mode trust rotates under long-lived cached configs, so a resumed
 /// session would skip certificate verification against the *current* roots:
 /// a peer whose CA was retired could resume, and an outbound link could send
@@ -727,13 +974,58 @@ impl rustls::server::ProducesTickets for NoTickets {
     }
 }
 
-/// This node's swappable auto-mode identity.
+/// One auto-mode leaf and the handshake signatures reserved on its key.
 #[derive(Debug)]
-struct RotatingIdentity(std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>);
+struct LeafSlot {
+    key: Arc<rustls::sign::CertifiedKey>,
+    used: std::sync::atomic::AtomicU64,
+}
+
+/// This node's swappable auto-mode identity. Every handshake signs with the
+/// cached current leaf and counts the signature; signatures past the cap
+/// ([`kernel::may_sign`]) are counted and logged, never answered by issuing
+/// a leaf (issue #2454). Only startup and the scheduled rotation swap the
+/// leaf; established links are unaffected.
+#[derive(Debug)]
+struct RotatingIdentity {
+    current: std::sync::RwLock<Arc<LeafSlot>>,
+    issuer: std::sync::RwLock<Arc<cluster_ca::Issuer>>,
+    ca_spkis: std::sync::RwLock<Vec<Vec<u8>>>,
+    node_label: String,
+    max_signatures: u64,
+    over_cap: std::sync::atomic::AtomicU64,
+}
 
 impl RotatingIdentity {
-    fn current(&self) -> Arc<rustls::sign::CertifiedKey> {
-        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    fn slot(&self) -> Arc<LeafSlot> {
+        Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The key for one handshake signature: always the cached current leaf.
+    /// A handshake never issues a certificate, so an unauthenticated peer can
+    /// never make the derived CA sign (issue #2454). Leaves are issued only at
+    /// startup and by the scheduled rotation ([`AutoTls::maybe_rotate`]). A
+    /// leaf past its signature cap keeps signing; the excess is counted and
+    /// logged once per leaf so an operator can react.
+    fn reserve(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        use std::sync::atomic::Ordering;
+        let slot = self.slot();
+        let used = slot.used.fetch_add(1, Ordering::SeqCst);
+        if !kernel::may_sign(used, self.max_signatures) {
+            self.over_cap.fetch_add(1, Ordering::SeqCst);
+            link_stats()
+                .leaf_over_cap_signatures
+                .fetch_add(1, Ordering::Relaxed);
+            if used == self.max_signatures.max(1) {
+                tracing::warn!(
+                    cap = self.max_signatures,
+                    "cluster TLS: the auto-mode leaf key passed its handshake signature cap; \
+                     it is replaced at the next scheduled rotation (half its lifetime). Restrict who can reach \
+                     /cluster (see docs/security/cluster.md)"
+                );
+            }
+        }
+        Some(Arc::clone(&slot.key))
     }
 }
 
@@ -742,7 +1034,7 @@ impl rustls::server::ResolvesServerCert for RotatingIdentity {
         &self,
         _hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.current())
+        self.reserve()
     }
 }
 
@@ -752,7 +1044,7 @@ impl rustls::client::ResolvesClientCert for RotatingIdentity {
         _root_hint_subjects: &[&[u8]],
         _sigschemes: &[rustls::SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.current())
+        self.reserve()
     }
 
     fn has_certs(&self) -> bool {
@@ -762,11 +1054,38 @@ impl rustls::client::ResolvesClientCert for RotatingIdentity {
 
 /// The swappable set of trusted auto-mode CAs.
 #[derive(Debug)]
-struct AutoTrust(std::sync::RwLock<Arc<rustls::RootCertStore>>);
+struct AutoTrust {
+    roots: std::sync::RwLock<Arc<rustls::RootCertStore>>,
+    /// This node is `mldsa65` without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`,
+    /// so a P-384 peer is refused (and the refusal names the flag).
+    rejects_legacy: bool,
+}
 
 impl AutoTrust {
     fn roots(&self) -> Arc<rustls::RootCertStore> {
-        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.roots.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Passes `result` through, logging an operator-actionable error when it
+    /// refused a peer only because its certificate is classical P-384.
+    fn explain<T>(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        result: Result<T, rustls::Error>,
+    ) -> Result<T, rustls::Error> {
+        if result.is_err()
+            && self.rejects_legacy
+            && cluster_ca::cert_sig_alg(end_entity).ok().flatten()
+                == Some(cluster_ca::SigAlg::EcdsaP384)
+        {
+            tracing::error!(
+                "cluster TLS: refused a peer with a classical ECDSA P-384 cluster certificate: \
+                 this node runs mldsa65 and trusts only ML-DSA-65 CAs. During a rolling \
+                 upgrade set {CLUSTER_TLS_TRUST_LEGACY_ENV}=true on the mldsa65 nodes until \
+                 every node has rotated."
+            );
+        }
+        result
     }
 }
 
@@ -800,8 +1119,10 @@ impl rustls::client::danger::ServerCertVerifier for AutoServerVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let name = rustls::pki_types::ServerName::try_from(cluster_ca::AUTO_SERVER_NAME)
             .map_err(|e| rustls::Error::General(e.to_string()))?;
-        self.inner()?
-            .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+        let result = self.inner().and_then(|v| {
+            v.verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+        });
+        self.trust.explain(end_entity, result)
     }
 
     fn verify_tls12_signature(
@@ -857,13 +1178,14 @@ impl rustls::server::danger::ClientCertVerifier for AutoClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        rustls::server::WebPkiClientVerifier::builder_with_provider(
+        let result = rustls::server::WebPkiClientVerifier::builder_with_provider(
             self.trust.roots(),
             Arc::clone(&self.provider),
         )
         .build()
-        .map_err(|e| rustls::Error::General(e.to_string()))?
-        .verify_client_cert(end_entity, intermediates, now)
+        .map_err(|e| rustls::Error::General(e.to_string()))
+        .and_then(|v| v.verify_client_cert(end_entity, intermediates, now));
+        self.trust.explain(end_entity, result)
     }
 
     fn verify_tls12_signature(
@@ -1270,9 +1592,7 @@ pub struct TlsListener {
     _acceptor_task: Arc<AcceptorGuard>,
 }
 
-/// Aborts the accept loop once every listener fed by it is dropped. Shared
-/// by both halves of [`split_public_listener`], so one half ending (e.g. the
-/// TLS side's `serve` returning) never stops the other half accepting.
+/// Aborts the accept loop once the listener fed by it is dropped.
 struct AcceptorGuard(tokio::task::AbortHandle);
 
 impl Drop for AcceptorGuard {
@@ -1284,8 +1604,20 @@ impl Drop for AcceptorGuard {
 impl TlsListener {
     /// Wraps `listener`, terminating TLS with `config`. Must be called inside a
     /// tokio runtime.
+    ///
+    /// Every connection passes the installed [`Admission`] gate (peer source
+    /// address, per-source handshake rate) before its handshake (#2454).
     pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
-        Self::build(listener, config, false)
+        Self::build(listener, config, false, Some(Admission::effective()))
+    }
+
+    /// [`Self::new`] with an explicit admission gate.
+    pub fn with_admission(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        admission: Arc<Admission>,
+    ) -> std::io::Result<Self> {
+        Self::build(listener, config, false, Some(admission))
     }
 
     /// Like [`Self::new`], but a connection from a loopback peer that does not
@@ -1293,17 +1625,26 @@ impl TlsListener {
     /// (issue #2627: in-process workers, trigger drivers and console proxies
     /// dial `http://127.0.0.1:<port>`). Any other non-TLS connection is
     /// dropped before HTTP is read.
+    ///
+    /// This is the **public** HTTPS listener: its clients are ordinary HTTPS
+    /// clients, not cluster peers, so it never passes the cluster
+    /// [`Admission`] gate (peer-only source filter, per-source handshake rate)
+    /// and never records a cluster link. Only the concurrent-handshake cap and
+    /// handshake timeout bound it.
     pub fn with_loopback_plaintext(
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
-        Self::build(listener, config, true)
+        Self::build(listener, config, true, None)
     }
 
+    /// `admission` is `Some` for a cluster listener (gate + link accounting)
+    /// and `None` for the public HTTPS listener.
     fn build(
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
         loopback_plaintext: bool,
+        admission: Option<Arc<Admission>>,
     ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -1321,6 +1662,7 @@ impl TlsListener {
                 let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let conn_tx = tx.clone();
+                let admission = admission.clone();
                 let slots = Arc::clone(&slots);
                 // A peer that can never be served plaintext takes its handshake
                 // slot before a task is spawned, so the cap bounds its socket
@@ -1354,11 +1696,13 @@ impl TlsListener {
                                     Err(_) => return,
                                 },
                             };
-                            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
-                                .await
-                            {
-                                Ok(Ok(tls)) => ServedStream::Tls(Box::new(tls)),
-                                _ => return,
+                            let accepted = match admission.as_deref() {
+                                Some(gate) => admit_and_accept(gate, &acceptor, stream, addr).await,
+                                None => accept_public(&acceptor, stream).await,
+                            };
+                            match accepted {
+                                Some(tls) => ServedStream::Tls(Box::new(tls)),
+                                None => return,
                             }
                         }
                     };
@@ -1378,119 +1722,37 @@ impl TlsListener {
     }
 }
 
-/// Whether a connection whose first byte is `first` speaks TLS. Plaintext
-/// HTTP starts with an ASCII method letter, never `0x16`.
-pub fn is_tls_client_hello(first: u8) -> bool {
-    first == TLS_HANDSHAKE_RECORD
-}
-
-/// The plaintext half of [`split_public_listener`]: every connection that did
-/// not open with a TLS handshake, unchanged (nothing is consumed).
-pub struct SniffedPlainListener {
-    rx: mpsc::Receiver<(TcpStream, SocketAddr)>,
-    local_addr: SocketAddr,
-    _acceptor_task: Arc<AcceptorGuard>,
-}
-
-impl axum::serve::Listener for SniffedPlainListener {
-    type Io = TcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.rx.recv().await {
-            Some(pair) => pair,
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local_addr)
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, SniffedPlainListener>>
-    for crate::PeerAddr
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, SniffedPlainListener>) -> Self {
-        crate::PeerAddr(*stream.remote_addr())
-    }
-}
-
-/// Splits the public listener by its first byte (auto-mode cluster TLS,
-/// #2575): connections that open with a TLS handshake are terminated with
-/// the cluster's mutual-TLS `config` and yielded by the returned
-/// [`TlsListener`] (`/cluster` plus the public app, for authenticated peers'
-/// console probes); every other connection is
-/// yielded untouched by the [`SniffedPlainListener`] (the public HTTP app).
-/// Peers keep dialling the same `NANOBPMN_NODES` address, now over TLS.
-///
-/// The first-byte peek takes no handshake slot, and a TLS handshake that finds
-/// every slot busy is dropped rather than waited for, so idle or slow clients
-/// can never block the accept loop and starve the public plaintext API.
-pub fn split_public_listener(
-    listener: TcpListener,
-    config: Arc<rustls::ServerConfig>,
-) -> std::io::Result<(SniffedPlainListener, TlsListener)> {
-    let local_addr = listener.local_addr()?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(config);
-    let (plain_tx, plain_rx) = mpsc::channel(64);
-    let (tls_tx, tls_rx) = mpsc::channel(64);
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
-    let acceptor_task = tokio::spawn(async move {
-        loop {
-            let (stream, addr) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    continue;
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            let acceptor = acceptor.clone();
-            let conn_plain = plain_tx.clone();
-            let conn_tls = tls_tx.clone();
-            let slots = Arc::clone(&slots);
-            tokio::spawn(async move {
-                let mut first = [0u8; 1];
-                let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
-                if !matches!(peeked, Ok(Ok(1))) {
-                    return;
-                }
-                if !is_tls_client_hello(first[0]) {
-                    let _ = conn_plain.send((stream, addr)).await;
-                    return;
-                }
-                let Ok(_permit) = slots.try_acquire_owned() else {
-                    return;
-                };
-                if let Ok(Ok(tls)) =
-                    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-                {
-                    let _ = conn_tls
-                        .send((ServedStream::Tls(Box::new(tls)), addr))
-                        .await;
-                }
-            });
-            if plain_tx.is_closed() && tls_tx.is_closed() {
-                return;
-            }
-        }
+/// Admits `stream` through `admission` (refused sources are closed before any
+/// TLS byte is read, so they never make this node sign), then completes the
+/// handshake within [`HANDSHAKE_TIMEOUT`] and records the link.
+async fn admit_and_accept(
+    admission: &Admission,
+    acceptor: &tokio_rustls::TlsAcceptor,
+    stream: TcpStream,
+    addr: SocketAddr,
+) -> Option<TlsStream<TcpStream>> {
+    // One deadline covers admission (which may resolve peer DNS) and the TLS
+    // handshake, so a slow resolver cannot hold a handshake permit past it.
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        admission.admit(addr.ip()).await.ok()?;
+        acceptor.accept(stream).await.ok()
     })
-    .abort_handle();
-    let guard = Arc::new(AcceptorGuard(acceptor_task));
-    let tls = TlsListener {
-        rx: tls_rx,
-        local_addr,
-        _acceptor_task: Arc::clone(&guard),
-    };
-    Ok((
-        SniffedPlainListener {
-            rx: plain_rx,
-            local_addr,
-            _acceptor_task: guard,
-        },
-        tls,
-    ))
+    .await
+    .ok()??;
+    crate::cluster_link::record_link(LinkDirection::Inbound, tls.get_ref().1, &addr.to_string());
+    Some(tls)
+}
+
+/// Completes a public HTTPS handshake within [`HANDSHAKE_TIMEOUT`]: no
+/// cluster admission and no cluster link record.
+async fn accept_public(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    stream: TcpStream,
+) -> Option<TlsStream<TcpStream>> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .ok()?
+        .ok()
 }
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
@@ -1686,6 +1948,12 @@ mod tests {
             key: KeyPair,
         }
 
+        impl Ca {
+            fn issuer(&self) -> rcgen::Issuer<'static, &KeyPair> {
+                rcgen::Issuer::from_ca_cert_der(self.cert.der(), &self.key).unwrap()
+            }
+        }
+
         fn ca(name: &str) -> Ca {
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1726,7 +1994,7 @@ mod tests {
                 ExtendedKeyUsagePurpose::ClientAuth,
             ];
             let key = KeyPair::generate_for(alg).unwrap();
-            let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+            let cert = params.signed_by(&key, &ca.issuer()).unwrap();
             let (c, k) = (
                 dir.join(format!("{name}.pem")),
                 dir.join(format!("{name}.key")),
@@ -2091,8 +2359,9 @@ mod tests {
             );
             let leaf = a.current_leaf();
             assert_eq!(
-                crate::cluster_ca::cert_curve(&leaf).unwrap(),
-                crate::cluster_tls_kernel::KeyCurve::P384
+                crate::cluster_ca::cert_sig_alg(&leaf).unwrap(),
+                Some(crate::cluster_ca::SigAlg::EcdsaP384),
+                "auto mode signs with ECDSA P-384 by default; ML-DSA-65 is opt-in (#2454)"
             );
         }
 
@@ -2104,7 +2373,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let rogue = ca("rogue");
             let (c, k) = leaf(dir.path(), "rogue", &rogue);
-            let derived = crate::cluster_ca::derive_ca(b"shared-secret").unwrap();
+            let derived = crate::cluster_ca::derive_ca(
+                b"shared-secret",
+                crate::cluster_ca::SigAlg::EcdsaP384,
+            )
+            .unwrap();
             let ca_path = dir.path().join("derived.pem");
             std::fs::write(&ca_path, derived.cert_pem()).unwrap();
             let intruder = client_config(&ClusterTlsPaths {
@@ -2270,7 +2543,7 @@ mod tests {
             params.not_before = time::macros::datetime!(2020-01-01 0:00 UTC);
             params.not_after = time::macros::datetime!(2021-01-01 0:00 UTC);
             let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-            let cert = params.signed_by(&key, &cluster.cert, &cluster.key).unwrap();
+            let cert = params.signed_by(&key, &cluster.issuer()).unwrap();
             let (c, k) = (dir.path().join("old.pem"), dir.path().join("old.key"));
             std::fs::write(&c, cert.pem()).unwrap();
             std::fs::write(&k, key.serialize_pem()).unwrap();
@@ -2330,48 +2603,13 @@ mod tests {
         }
     }
 
-    fn sniff_fixture_config() -> Arc<rustls::ServerConfig> {
+    fn flood_fixture_config() -> Arc<rustls::ServerConfig> {
         let paths = ClusterTlsPaths {
             cert: Some(fixture("node.pem")),
             key: Some(fixture("node.key")),
             ca: Some(fixture("ca.pem")),
         };
         server_config(&paths).unwrap().unwrap()
-    }
-
-    async fn plain_roundtrip(addr: SocketAddr, plain: &mut SniffedPlainListener) {
-        use axum::serve::Listener as _;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-        let (mut served, _) = tokio::time::timeout(Duration::from_secs(5), plain.accept())
-            .await
-            .expect("plaintext connection must be yielded");
-        let mut buf = [0u8; 3];
-        served.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"GET");
-    }
-
-    /// Idle connections that never send a byte (preconnects, slowloris) and
-    /// stalled TLS handshakes must not starve the public plaintext API.
-    #[tokio::test]
-    async fn sniffed_listener_survives_idle_and_stalled_tls_floods() {
-        use tokio::io::AsyncWriteExt as _;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (mut plain, _tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
-        let mut held = Vec::new();
-        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
-            held.push(TcpStream::connect(addr).await.unwrap());
-        }
-        plain_roundtrip(addr, &mut plain).await;
-        // Fill every handshake slot with a TLS record header that never completes.
-        for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
-            let mut s = TcpStream::connect(addr).await.unwrap();
-            s.write_all(&[TLS_HANDSHAKE_RECORD]).await.unwrap();
-            held.push(s);
-        }
-        plain_roundtrip(addr, &mut plain).await;
     }
 
     /// Issue #2627 review: on a `0.0.0.0` bind loopback workers share the
@@ -2384,7 +2622,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut tls =
-            TlsListener::with_loopback_plaintext(listener, sniff_fixture_config()).unwrap();
+            TlsListener::with_loopback_plaintext(listener, flood_fixture_config()).unwrap();
         let mut held = Vec::new();
         for _ in 0..(MAX_CONCURRENT_HANDSHAKES + 16) {
             held.push(TcpStream::connect(addr).await.unwrap());
@@ -2416,7 +2654,7 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let _tls = TlsListener::new(listener, sniff_fixture_config()).unwrap();
+        let _tls = TlsListener::new(listener, flood_fixture_config()).unwrap();
         let mut held = Vec::new();
         for _ in 0..MAX_CONCURRENT_HANDSHAKES {
             held.push(TcpStream::connect(addr).await.unwrap());
@@ -2440,14 +2678,116 @@ mod tests {
         assert!(!plaintext_eligible(remote, true));
     }
 
-    /// Dropping the TLS half (its `serve` ending) must not stop the plain half.
+    /// The internal cluster listener (`TlsListener::new`, #2674) must also
+    /// drop a connection beyond the cap at once when every handshake slot is
+    /// held by a stalled TLS handshake (a record header whose body never
+    /// arrives), not only by silent sockets. Built without the admission gate:
+    /// its per-source rate limit would close a one-source flood early and so
+    /// hide the cap under test.
     #[tokio::test]
-    async fn sniffed_plain_half_outlives_tls_half() {
+    async fn tls_only_listener_drops_beyond_the_cap_under_stalled_tls_flood() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (mut plain, tls) = split_public_listener(listener, sniff_fixture_config()).unwrap();
-        drop(tls);
-        tokio::task::yield_now().await;
-        plain_roundtrip(addr, &mut plain).await;
+        let _tls = TlsListener::build(listener, flood_fixture_config(), false, None).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            // A full record header announcing a body that never arrives.
+            s.write_all(&[TLS_HANDSHAKE_RECORD, 0x03, 0x01, 0x00, 0x40])
+                .await
+                .unwrap();
+            held.push(s);
+        }
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf))
+            .await
+            .expect("a connection beyond the cap must be dropped, not parked");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+}
+
+#[cfg(test)]
+mod pq_signing_tests {
+    use super::*;
+
+    /// #2454 item 10: the handshake signer uses aws-lc-rs ML-DSA in its
+    /// default hedged (randomized) mode. Deterministic ML-DSA would sign one
+    /// message identically twice and is more exposed to fault attacks.
+    #[test]
+    fn ml_dsa_handshake_signing_is_hedged() {
+        let auto = AutoTls::from_secret_with(
+            b"s",
+            "0",
+            AutoOptions {
+                alg: cluster_ca::SigAlg::MlDsa65,
+                ..AutoOptions::default()
+            },
+        )
+        .unwrap();
+        let slot = auto.identity.slot();
+        let signer = slot
+            .key
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+            .expect("the auto-mode leaf signs ML-DSA-65");
+        assert_eq!(signer.scheme(), rustls::SignatureScheme::ML_DSA_65);
+        let m = b"the same CertificateVerify transcript";
+        let (x, y) = (signer.sign(m).unwrap(), signer.sign(m).unwrap());
+        assert_ne!(x, y, "two signatures over one message must differ");
+        // Both still verify: randomization, not corruption.
+        let leaf = auto.current_leaf();
+        let (_, cert) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        let pk = aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ML_DSA_65,
+            cert.public_key().subject_public_key.data.to_vec(),
+        );
+        assert!(pk.verify(m, &x).is_ok() && pk.verify(m, &y).is_ok());
+    }
+
+    /// `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` defaults off, parses only
+    /// `true`/`false`/`1`/`0`, and an unknown value is an error.
+    #[test]
+    fn trust_legacy_env_parsing() {
+        let parse = |v: Option<&str>| {
+            AutoOptions::from_lookup(|n| {
+                (n == CLUSTER_TLS_TRUST_LEGACY_ENV)
+                    .then_some(v)
+                    .flatten()
+                    .map(String::from)
+            })
+        };
+        assert!(!parse(None).unwrap().trust_legacy);
+        assert!(!parse(Some("  ")).unwrap().trust_legacy);
+        assert!(parse(Some("TRUE")).unwrap().trust_legacy);
+        assert!(parse(Some("1")).unwrap().trust_legacy);
+        assert!(!parse(Some("false")).unwrap().trust_legacy);
+        let e = parse(Some("yes")).unwrap_err();
+        assert!(e.contains(CLUSTER_TLS_TRUST_LEGACY_ENV), "{e}");
+    }
+
+    /// A handshake never makes the CA sign: reserving past the cap keeps
+    /// serving the cached leaf and only counts the excess (issue #2454).
+    #[test]
+    fn reserve_never_issues_a_leaf() {
+        let auto = AutoTls::from_secret_with(
+            b"s",
+            "0",
+            AutoOptions {
+                alg: cluster_ca::SigAlg::MlDsa65,
+                max_signatures: 2,
+                trust_legacy: false,
+            },
+        )
+        .unwrap();
+        let first = auto.current_leaf();
+        for _ in 0..7 {
+            let key = auto.identity.reserve().unwrap();
+            assert_eq!(key.cert.first().unwrap(), &first);
+        }
+        assert_eq!(auto.leaf_issuances(), 1, "only the startup leaf");
+        assert_eq!(auto.signatures_over_cap(), 5);
+        assert_eq!(auto.current_leaf_signatures(), 7);
     }
 }

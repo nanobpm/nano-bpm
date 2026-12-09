@@ -64,7 +64,7 @@ enum type.
    `NANOBPMN_CLUSTER_SECRET` is set. Public clients cannot reach the cluster frame set even by
    guessing the path unless they also hold the secret.
 
-4. **Optional internal listener for port isolation.** `NANOBPMN_INTERNAL_ADDR` (e.g. `10.0.0.2:9090`)
+4. **Optional internal listener for port isolation.** *(Superseded by [ADR 0070](0070-dedicated-internal-cluster-listener.md): a multi-node node always serves `/cluster` on a dedicated internal listener at its `NANOBPMN_NODES` port + 1000, and peers dial it there.)* `NANOBPMN_INTERNAL_ADDR` (e.g. `10.0.0.2:9090`)
    binds the `/cluster` router on a **separate socket** and keeps it *out* of the public app entirely.
    When unset (the default), `/cluster` is merged into the main app, isolated by path + secret. Either
    way the public `/falcon` route is untouched.

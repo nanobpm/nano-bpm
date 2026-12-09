@@ -17,6 +17,10 @@ import { fileURLToPath } from "node:url";
 
 export const DEPENDABOT = "dependabot[bot]";
 export const QUEUE_COMMAND = "@mergifyio queue";
+// The bot login of the GitHub App (vars.RELEASE_APP_ID) that posts the queue
+// comment. Mergify only accepts `queue` from senders allowed by
+// `commands_restrictions` in .mergify.yml, which must name this login (#2686).
+export const QUEUE_APP_LOGIN = "nanobpm-release[bot]";
 // A hidden marker that ties a queue comment to the head SHA it was posted for,
 // so the same head is never queued twice (CI completes once per workflow run,
 // and several runs can finish on one head).

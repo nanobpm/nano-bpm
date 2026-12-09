@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -148,7 +148,7 @@ nanobpmn-engine-wasm = { path = "../engine-wasm", features = ["read-model"] }
 # Security provider epic (#2533) test support: secret-free log assertions, test
 # certificates for cluster mTLS, JWT minting for the in-process mock IdP.
 tracing-test = "0.2"
-rcgen = "0.13"
+rcgen = "0.14"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 tempfile = "3"
 

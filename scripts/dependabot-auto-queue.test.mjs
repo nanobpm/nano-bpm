@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decide, markerFor, queueComment, readRequiredChecks } from "./dependabot-auto-queue.mjs";
+import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks } from "./dependabot-auto-queue.mjs";
 
 const BOT = "nano-release";
 
@@ -151,4 +151,52 @@ test("rerun-ci only runs for a Dependabot-actor push, matching the signal job's 
   assert.match(guard, /github\.event\.workflow_run\.actor\.login == 'dependabot\[bot\]'/);
   const signal = readFileSync(new URL("../.github/workflows/dependabot-push.yml", import.meta.url), "utf8");
   assert.match(signal, /github\.actor == 'dependabot\[bot\]'/);
+});
+
+// #2686: the queue comment was posted by the App, and Mergify rejected it with
+// "Command disallowed due to command restrictions (sender-permission >= write)":
+// a GitHub App is not a repository collaborator, so the default `queue`
+// restriction never matches it and green Dependabot PRs sat unqueued. The
+// Mergify config must let the queue App send `queue` while keeping the
+// write-permission rule for everyone else.
+test("Mergify lets the queue App send the queue command", () => {
+  const mergify = readFileSync(new URL("../.mergify.yml", import.meta.url), "utf8");
+  const start = mergify.search(/^commands_restrictions:\s*$/m);
+  assert.notEqual(start, -1, ".mergify.yml must declare commands_restrictions");
+  const rest = mergify.slice(start).split("\n").slice(1);
+  const end = rest.findIndex((l) => /^\S/.test(l) && !l.startsWith("#"));
+  const block = rest.slice(0, end === -1 ? rest.length : end).join("\n");
+  const queue = block.slice(block.search(/^ {2}queue:\s*$/m));
+  assert.match(block, /^ {2}queue:\s*$/m, "commands_restrictions.queue must be configured");
+  assert.match(queue, /^\s*- sender-permission\s*>=\s*write\s*$/m);
+  assert.match(queue, new RegExp(`^\\s*- sender\\s*=\\s*${QUEUE_APP_LOGIN.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "m"));
+});
+
+test("the queue App login names the App that mints the workflow token", () => {
+  // The workflow comments as the App behind RELEASE_APP_ID; its bot login is
+  // what Mergify sees as the command sender.
+  assert.equal(QUEUE_APP_LOGIN, "nanobpm-release[bot]");
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  assert.match(wf, /app-id: \$\{\{ vars\.RELEASE_APP_ID \}\}/);
+});
+
+// #2686: `gh pr view --json comments` reports an App's comments under the bare
+// slug ("nanobpm-release"), which decide() rightly refuses to trust, so the
+// per-SHA marker never matched and every green completion posted another queue
+// comment. The workflow must read comments from the REST API, which reports the
+// App as `<slug>[bot]`.
+test("the queue job reads comment authors from the REST API, not gh pr view", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
+  const view = job.match(/gh pr view[^\n]*\n[^\n]*--json ([\w,]+)/);
+  assert.ok(view, "queue job must call gh pr view --json");
+  assert.ok(!view[1].split(",").includes("comments"), "comments must not come from gh pr view");
+  assert.match(job, /gh api --paginate "repos\/\$REPO\/issues\/\$pr\/comments"/);
+  assert.match(job, /author: \{login: \.user\.login\}/);
+});
+
+test("a REST-sourced App marker suppresses a second queue comment", () => {
+  const pr = green();
+  pr.comments = [{ author: { login: "nanobpm-release[bot]" }, body: queueComment(SHA) }];
+  assert.equal(decide(pr, required, "nanobpm-release").queue, false);
 });
