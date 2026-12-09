@@ -256,18 +256,19 @@ fn signal_ref_placement(site: &AttributeSite) -> bool {
     !matches!(&*site.parent_tag, "intermediateThrowEvent" | "endEvent")
 }
 
-/// Nano throws errors from end events and catches them on boundary and
-/// (event-subprocess) start events; an error intermediate throw event is built
-/// as a plain pass-through, so its `errorRef` would be silently dropped.
 /// `isForCompensation="true"` makes an activity a compensation handler, but a
 /// `receiveTask` is parsed as an inert pass-through that the handler
 /// resolution does not recognise, so the flag would be silently dropped and the
 /// task would run in ordinary token flow. Reject it there until receive tasks
-/// are modelled; `"false"` (the default) is harmless everywhere.
+/// are modelled; `"false"` (the default) is harmless everywhere. The value is
+/// read as Zeebe reads it (case-insensitive), the same as the builder does.
 fn is_for_compensation_placement(site: &AttributeSite) -> bool {
-    &*site.tag != "receiveTask" || site.value != "true"
+    &*site.tag != "receiveTask" || !crate::xml::is_true(&site.value)
 }
 
+/// Nano throws errors from end events and catches them on boundary and
+/// (event-subprocess) start events; an error intermediate throw event is built
+/// as a plain pass-through, so its `errorRef` would be silently dropped.
 fn error_ref_placement(site: &AttributeSite) -> bool {
     &*site.parent_tag != "intermediateThrowEvent"
 }
@@ -507,15 +508,17 @@ mod tests {
            </bpmn:definitions>"#
             )
         };
-        assert!(
-            matches!(
-                parse_bpmn(&xml("true")),
-                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
-                    if attribute == "isForCompensation" && element_id == "r"
-            ),
-            "{:?}",
-            parse_bpmn(&xml("true"))
-        );
+        for v in ["true", "TRUE", "True", "tRuE"] {
+            assert!(
+                matches!(
+                    parse_bpmn(&xml(v)),
+                    Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
+                        if attribute == "isForCompensation" && element_id == "r"
+                ),
+                "{v}: {:?}",
+                parse_bpmn(&xml(v))
+            );
+        }
         assert!(
             parse_bpmn(&xml("false")).is_ok(),
             "{:?}",

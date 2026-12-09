@@ -590,7 +590,7 @@ pub(crate) fn parse_with_captures(
                                 let idx = acc.add_node(attrs, NodeKind::SubProcess);
                                 if let Some(i) = idx {
                                     acc.nodes[i].is_event_subprocess =
-                                        attr(attrs, "triggeredByEvent") == Some("true");
+                                        crate::xml::attr_is_true(attrs, "triggeredByEvent");
                                 }
                                 if let Some(id) = attr(attrs, "id") {
                                     if !self_closing {
@@ -1366,9 +1366,8 @@ pub(crate) fn parse_with_captures(
                             // `<completionCondition>` FEEL text is captured below.
                             "multiInstanceLoopCharacteristics" => {
                                 if let Some(&idx) = io_stack.last() {
-                                    let sequential = attr(attrs, "isSequential")
-                                        .map(|v| v == "true")
-                                        .unwrap_or(false);
+                                    let sequential =
+                                        crate::xml::attr_is_true(attrs, "isSequential");
                                     // BPMN `cancelRemainingInstances` defaults to
                                     // `true`; only an explicit "false" defers the
                                     // body's completion until its children drain.

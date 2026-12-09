@@ -525,7 +525,7 @@ impl ProcessAcc {
             error_def_dup: false,
             error_ref: None,
             is_terminate: false,
-            is_for_compensation: attr(attrs, "isForCompensation") == Some("true"),
+            is_for_compensation: crate::xml::attr_is_true(attrs, "isForCompensation"),
             agent_type: None,
         });
         let idx = self.nodes.len() - 1;

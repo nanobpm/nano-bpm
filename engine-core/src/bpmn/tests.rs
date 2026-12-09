@@ -8182,3 +8182,35 @@ fn should_reject_an_activity_ref_to_a_boundaryless_adhoc_subprocess() {
         other => panic!("expected InvalidProcess, got {other:?}"),
     }
 }
+
+/// A prefixed foreign attribute with the same local name as a BPMN attribute
+/// must never shadow the unprefixed BPMN one, whatever the attribute order:
+/// the validator only sees unprefixed attributes, so the builder must read
+/// the same one.
+#[test]
+fn should_prefer_the_unprefixed_bpmn_attribute_over_a_prefixed_one() {
+    for attrs in [
+        r#"vendor:calledElement="WrongProcess" calledElement="RightProcess""#,
+        r#"calledElement="RightProcess" vendor:calledElement="WrongProcess""#,
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:vendor="http://example.com/vendor">
+            <bpmn:process id="p" isExecutable="true">
+              <bpmn:startEvent id="start" />
+              <bpmn:callActivity id="c" {attrs} />
+              <bpmn:endEvent id="end" />
+              <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="c" />
+              <bpmn:sequenceFlow id="f1" sourceRef="c" targetRef="end" />
+            </bpmn:process>
+          </bpmn:definitions>"#
+        );
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("c").unwrap().kind {
+            ElementKind::CallActivity {
+                called_process_id, ..
+            } => assert_eq!(called_process_id, "RightProcess", "{attrs}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
