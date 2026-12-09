@@ -798,6 +798,20 @@
       ]
     },
     {
+      "match": "validation:EndEventValidator:a-compensation-end-event-waitforcompletion-attribute-must-be-true-or-not-present",
+      "status": "parity",
+      "evidence": [
+        "engine-core/tests/conformance/corpus/reject-compensation-end-wait-for-completion-false.bpmn"
+      ]
+    },
+    {
+      "match": "validation:IntermediateThrowEventValidator:a-compensation-intermediate-throwing-event-waitforcompletion-attribute-must-be-true-or-not-present",
+      "status": "parity",
+      "evidence": [
+        "engine-core/tests/conformance/corpus/reject-compensation-throw-wait-for-completion-false.bpmn"
+      ]
+    },
+    {
       "match": "validation:EndEventValidator:end-events-must-not-have-outgoing-sequence-flows-to-other-elements",
       "status": "parity",
       "evidence": [

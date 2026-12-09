@@ -78,6 +78,29 @@ pub enum ParseError {
     /// `element_id` rather than silently dropping it. Raised by the
     /// `unsupported_elements` validator (#853).
     UnsupportedElement { tag: String, element_id: String },
+    /// An attribute on a supported BPMN element carries a value Zeebe rejects at
+    /// deploy (e.g. `waitForCompletion="false"` on a compensation throw or end
+    /// event's `compensateEventDefinition`, which Zeebe's
+    /// `IntermediateThrowEventValidator` / `EndEventValidator` refuse). `reason`
+    /// carries Zeebe's message. Raised by the `attributes` validator (#2710).
+    InvalidAttributeValue {
+        process_id: String,
+        element_id: String,
+        attribute: String,
+        value: String,
+        reason: &'static str,
+    },
+    /// A BPMN-namespace attribute on a supported element that Nano neither
+    /// models nor lists as having no effect on execution. Rather than silently
+    /// drop it (and execute differently from what the author asked for), Nano
+    /// rejects the deploy. The single source of truth for which attributes are
+    /// known is the per-element table in `validate/attributes.rs` (#2710).
+    UnsupportedAttribute {
+        process_id: String,
+        element_id: String,
+        tag: String,
+        attribute: String,
+    },
     /// A gateway with more than one outgoing flow declared a non-default branch
     /// with no condition (an exclusive/inclusive gateway must gate every
     /// non-default outgoing branch with a condition, or make it the `default`).
@@ -253,6 +276,25 @@ externalReference: one of the two is required"
             ParseError::UnsupportedElement { tag, element_id } => write!(
                 f,
                 "unsupported element <{tag}> (id '{element_id}'): Nano does not model this construct"
+            ),
+            ParseError::InvalidAttributeValue {
+                process_id,
+                element_id,
+                attribute,
+                value,
+                reason,
+            } => write!(
+                f,
+                "process {process_id}: attribute {attribute}=\"{value}\" (element '{element_id}') is invalid: {reason}"
+            ),
+            ParseError::UnsupportedAttribute {
+                process_id,
+                element_id,
+                tag,
+                attribute,
+            } => write!(
+                f,
+                "process {process_id}: attribute '{attribute}' on <{tag}> (element '{element_id}') is not supported: Nano does not model it, and ignoring it would change execution"
             ),
             ParseError::InvalidGateway {
                 process_id,
