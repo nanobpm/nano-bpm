@@ -218,8 +218,24 @@ pub fn boot(args: &[String]) -> Result<Loaded, ConfigError> {
     let topology = nano_server_runtime::cluster::Topology::from_env(1);
     let standalone =
         nano_server_runtime::runtime_config::ObservabilityConfig::resolve().is_standalone_console();
+    let env_lookup = |name: &str| std::env::var(name).ok();
+    let auto_options = nano_server_net::cluster_tls::AutoOptions::from_lookup(env_lookup)
+        .map_err(|e| ConfigError::Invalid(format!("cluster TLS: {e}")))?;
+    // Handshake admission on the /cluster listener (#2454): only configured
+    // peers, each within a handshake rate, before any TLS signature.
+    let admission = nano_server_net::cluster_link::Admission::from_lookup(
+        if topology.is_single_node() {
+            &[]
+        } else {
+            &topology.peers
+        },
+        env_lookup,
+    )
+    .map_err(|e| ConfigError::Invalid(format!("cluster TLS: {e}")))?;
+    nano_server_net::cluster_link::install_admission(admission);
     let tls_ctx = ClusterTlsContext {
         has_probe_peers: standalone,
+        auto_options,
         ..ClusterTlsContext::from_env(
             !topology.is_single_node(),
             None,

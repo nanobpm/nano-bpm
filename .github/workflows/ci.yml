@@ -93,6 +93,7 @@ jobs:
           filters: |
             processos:
               - 'processos/**'
+              - 'docs/camunda-compatibility.md'  # read by ir_spec.rs element-kind index guard (#2712)
               - '.github/actions/libduckdb/**'
               - 'scripts/libduckdb-version.mjs'
               - 'engine-core/**'

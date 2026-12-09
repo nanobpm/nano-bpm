@@ -56,7 +56,8 @@ fn leaf(dir: &Path, name: &str, ca: &Ca) -> (PathBuf, PathBuf, Vec<u8>) {
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-    let cert = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+    let issuer = rcgen::Issuer::from_ca_cert_der(ca.cert.der(), &ca.key).unwrap();
+    let cert = params.signed_by(&key, &issuer).unwrap();
     let (c, k) = (
         dir.join(format!("{name}.pem")),
         dir.join(format!("{name}.key")),

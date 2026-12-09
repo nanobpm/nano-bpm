@@ -44,7 +44,7 @@ pub struct SigningKey {
 
 impl SigningKey {
     pub fn generate(kid: &str) -> Self {
-        let kp = rcgen::KeyPair::generate().unwrap();
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let raw = kp.public_key_raw();
         assert_eq!(raw.len(), 65, "uncompressed P-256 point");
         Self {
