@@ -575,3 +575,74 @@ fn targeted_throw_on_a_completed_event_subprocess_compensates_its_inner_handlers
     assert_eq!(complete_all(&mut engine, "cancel"), 1);
     assert!(engine.is_completed(instance_key));
 }
+
+/// `s -> task(comp -> cancel) -> next -> throw(activityRef=task) -> e`;
+/// `task` is multi-instance when `multi`.
+fn migration_shape(process: &str, multi: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new(process)
+        .start_event("s")
+        .service_task("task", "book");
+    if multi {
+        b = b.with_multi_instance("task", mi(false));
+    }
+    b.compensation_boundary_event("comp", "task", "cancel")
+        .service_task("cancel", "cancel")
+        .service_task("next", "next")
+        .compensation_throw_event_for("throw", "task")
+        .end_event("e")
+        .connect("s", "task")
+        .connect("task", "next")
+        .connect("next", "throw")
+        .connect("throw", "e")
+        .build()
+        .unwrap()
+}
+
+/// #2720 review: a completed PLAIN activity migrated onto a multi-instance
+/// activity keeps its compensation subscription as a plain one. A targeted
+/// throw at the (now multi-instance) activity must run its handler exactly
+/// once — never consume the subscription as an empty multi-instance body.
+#[test]
+fn completed_plain_activity_migrated_to_multi_instance_still_compensates_once() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(migration_shape("src", false)))
+        .unwrap();
+    let target_key = engine
+        .apply_command(Command::DeployProcess(migration_shape("dst", true)))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance("src"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    assert_eq!(complete_all(&mut engine, "book"), 1);
+    engine
+        .apply_command(Command::migrate_instance(
+            inst,
+            target_key,
+            ["task", "comp", "cancel", "next", "throw"]
+                .iter()
+                .map(|id| (id.to_string(), id.to_string()))
+                .collect(),
+        ))
+        .unwrap();
+    assert_eq!(engine.instance(inst).unwrap().compensable.iter().count(), 1);
+    assert_eq!(complete_all(&mut engine, "next"), 1);
+    assert_eq!(
+        complete_all(&mut engine, "cancel"),
+        1,
+        "the migrated plain subscription's handler runs exactly once"
+    );
+    assert!(engine.is_completed(inst));
+}

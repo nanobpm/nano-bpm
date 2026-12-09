@@ -324,9 +324,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             scope,
             scope_subscription,
             boundary_id,
+            multi_instance_body,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.compensable.push(CompensationSubscription {
+                    multi_instance_body: *multi_instance_body,
                     element_instance_key: *element_instance_key,
                     element_id: element_id.clone(),
                     handler: handler.clone(),

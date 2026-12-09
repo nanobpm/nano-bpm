@@ -306,9 +306,9 @@ impl Engine {
             .map(|c| activity_ref.is_some_and(|r| c.element_id == r))
             .collect();
         // A referenced multi-instance activity's BODY subscription is
-        // identified from the model (the element carries loop
-        // characteristics), never from whether completed inner instances
-        // exist: an empty input collection completes zero instances, and its
+        // identified from the flag recorded when it completed (falling back
+        // to the model's loop characteristics for older records), never from
+        // whether completed inner instances exist: an empty input collection completes zero instances, and its
         // body subscription must then be consumed without running a handler
         // (#2720 review) rather than falling back to `Trigger`.
         let process = self.process_of_instance(instance_key);
@@ -317,11 +317,18 @@ impl Engine {
             .map(|c| {
                 !c.scope_subscription
                     && activity_ref.is_some_and(|r| c.element_id == r)
-                    && process.as_ref().is_some_and(|p| {
-                        p.elements
-                            .get(c.element_id.as_str())
-                            .is_some_and(|e| e.multi_instance.is_some())
-                    })
+                    && match c.multi_instance_body {
+                        // Recorded at completion: authoritative, so a plain
+                        // activity migrated onto a multi-instance one keeps
+                        // running its handler (#2720 review).
+                        Some(body) => body,
+                        // A record predating the field: fall back to the model.
+                        None => process.as_ref().is_some_and(|p| {
+                            p.elements
+                                .get(c.element_id.as_str())
+                                .is_some_and(|e| e.multi_instance.is_some())
+                        }),
+                    }
             })
             .collect();
         let selections = super::compensation_target::select_targets(
@@ -429,6 +436,11 @@ impl Engine {
         {
             return Vec::new();
         }
+        // Recorded from the instance's own history (#2720 review): a body is
+        // still a registered multi-instance at the point its completion
+        // records the subscription.
+        let multi_instance_body =
+            self.is_multi_instance_body_structural(instance_key, element_instance_key);
         let explicit: Vec<Event> = self
             .compensation_boundaries_for(instance_key, element_id)
             .into_iter()
@@ -441,6 +453,7 @@ impl Engine {
                     scope,
                     scope_subscription: false,
                     boundary_id,
+                    multi_instance_body: Some(multi_instance_body),
                 },
             )
             .collect();
@@ -498,6 +511,10 @@ impl Engine {
                 scope,
                 scope_subscription: true,
                 boundary_id: String::new(),
+                multi_instance_body: Some(self.is_multi_instance_body_structural(
+                    instance_key,
+                    element_instance_key,
+                )),
             })
         } else {
             None
