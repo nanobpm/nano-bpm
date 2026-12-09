@@ -7689,6 +7689,9 @@ fn spawn_exporter(
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's.
             let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
+            // #2634 review: only now may the reconcile sweep inspect this
+            // sink's in-flight index (it held tail-completed keys until here).
+            store.boot_redelivered();
             let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
             if delta != 0 {
                 inflight_saturating_add_signed(&inflight, delta);

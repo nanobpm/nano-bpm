@@ -124,6 +124,10 @@ pub trait ProjectionSink: Send + Sync {
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Called once the boot-staged tail has been fully redelivered (#2634),
+    /// before the first live batch. A no-op for sinks with no boot state.
+    fn boot_redelivered(&self) {}
 }
 
 impl ProjectionSink for ReadStore {
