@@ -3853,6 +3853,16 @@ impl Journal {
     /// create-admission backpressure. It is unused on the non-shared path (which
     /// does not participate in exporter-queue accounting; `bytes` is always 0
     /// there).
+    /// Whether this journal's exporter traffic is counted in the partition's
+    /// exporter-queue byte gauge (#2634): true only for a journal backed by the
+    /// segmented shared writer, which bumps the gauge on every forward. On the
+    /// non-shared path (in-memory, legacy single-file, Raft apply without a
+    /// shared cell) batches carry 0 bytes, so a zero gauge proves nothing about
+    /// whether terminals are still queued and must not be read as "drained".
+    pub fn exporter_queue_accounted(&self) -> bool {
+        self.shared_exporter.is_some()
+    }
+
     pub fn set_exporter(&mut self, exporter: Sender<ExportBatch>, queued: Arc<AtomicU64>) {
         if let Some(cell) = self.shared_exporter.as_ref() {
             cell.lock()

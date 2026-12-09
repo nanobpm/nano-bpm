@@ -324,6 +324,9 @@ impl InflightIndex {
     /// `exporter_drained` holds: the exporter queue was observed empty AFTER
     /// `resident` was collected, so every terminal enqueued before has been
     /// applied (and reported), and a non-resident instance emits no more.
+    /// Callers must pass `false` when the queue is not observable (a journal
+    /// whose exporter batches are not counted in the gauge): retired keys are
+    /// then kept rather than dropped on a meaningless zero reading.
     pub fn retire_absent(
         &self,
         candidates: &[Key],

@@ -6883,7 +6883,22 @@ impl ReadExporterCfg {
 }
 
 /// A remote sink's in-flight index with its exporter-queue byte gauge (#2634).
-type RemoteInflight = (Arc<remote_sink::InflightIndex>, Arc<AtomicU64>);
+/// The gauge is `None` when the partition's journal does not account exporter
+/// traffic in it (see `Journal::exporter_queue_accounted`): its queue can then
+/// never be proven drained, so retired keys are kept.
+type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
+
+/// The gauge a remote reconcile may read as a drain fence (#2634): only one
+/// the journal actually accounts exporter traffic in.
+fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
+    accounted.then(|| queued.clone())
+}
+
+/// Whether a partition's exporter queue is proven empty. Without an accounted
+/// gauge this fails closed (`false`): a zero reading there proves nothing.
+fn exporter_queue_drained(queued: Option<&AtomicU64>) -> bool {
+    queued.is_some_and(|q| q.load(Ordering::Acquire) == 0)
+}
 
 fn build_server(
     mut journals: Vec<Journal>,
@@ -6924,6 +6939,13 @@ fn build_server(
                 .collect_live_instance_keys(live_by_pid.entry(journal.partition_id()).or_default());
         }
     }
+    // #2634: partitions whose exporter-queue gauge really counts queued
+    // batches (shared-writer journals); only those can prove a drained queue.
+    let accounted_pids: std::collections::HashSet<u64> = journals
+        .iter()
+        .filter(|j| j.exporter_queue_accounted())
+        .map(|j| j.partition_id())
+        .collect();
     for journal in journals.iter_mut() {
         let pid = journal.partition_id();
         if let Some((tx, queued)) = senders.get(&pid) {
@@ -7102,7 +7124,7 @@ fn build_server(
                 .remote_inflight_indexes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((index, queued.clone()));
+                .push((index, drain_gauge(accounted_pids.contains(&pid), &queued)));
         }
         // The boot-staged tail (#2634) is shipped by the exporter thread itself,
         // before its first live batch: log order is preserved, and a saturated
@@ -7426,6 +7448,20 @@ mod boot_redelivery_tests {
             reconcile_inflight_delta(local.reconcile_adjusts_gauge, 3),
             -3
         );
+    }
+
+    /// #2634 adversarial review: a journal that does not account exporter
+    /// traffic in its gauge (non-shared path) reads 0 while terminals are still
+    /// queued, so it must never count as drained; an accounted gauge does.
+    #[test]
+    fn unaccounted_exporter_gauge_never_reads_as_drained() {
+        let zero = Arc::new(AtomicU64::new(0));
+        assert!(!exporter_queue_drained(
+            drain_gauge(false, &zero).as_deref()
+        ));
+        assert!(exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
+        zero.store(42, Ordering::Relaxed);
+        assert!(!exporter_queue_drained(drain_gauge(true, &zero).as_deref()));
     }
 
     /// #2634 adversarial review: a terminal in the recovered tail must reach
@@ -29112,7 +29148,7 @@ impl ServerImpl {
         let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
             0usize,
             |acc, ((index, queued), candidates)| {
-                let drained = queued.load(Ordering::Acquire) == 0;
+                let drained = exporter_queue_drained(queued.as_deref());
                 acc.saturating_add(index.retire_absent(candidates, &live, &resident, drained))
             },
         );
