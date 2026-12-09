@@ -495,6 +495,18 @@ impl Partitions {
         Some((self.next_place.fetch_add(1, Ordering::Relaxed) % n) as u64)
     }
 
+    /// The partition the round-robin create cursor currently points at, WITHOUT
+    /// advancing it. `None` for a single-partition cluster. For callers that only
+    /// need a rotating scan start (e.g. picking a remote leader to forward to, or a
+    /// readiness probe) and must not consume a create placement slot (#2690).
+    pub fn peek_create_partition(&self) -> Option<u64> {
+        let n = self.router.partition_count();
+        if n <= 1 {
+            return None;
+        }
+        Some((self.next_place.load(Ordering::Relaxed) % n) as u64)
+    }
+
     /// Number of partitions in the whole cluster (local + remote). Used by the
     /// create-placement protection layer (ADR 0014) to bound its reroute loop and
     /// to enumerate placement slots for load-aware weighting.

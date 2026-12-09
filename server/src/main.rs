@@ -30640,15 +30640,16 @@ impl ServerImpl {
     /// falcon stream path the same spread, but leader-aware.
     fn stream_leader_placement(&self) -> Option<u32> {
         let p = self.engine.next_create_partition()?;
-        let node_id = self.engine.topology().node_id as u64;
-        match self
+        let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
-        {
-            Some(leader) if leader != node_id => Some(leader as u32),
-            _ => None,
-        }
+            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
+        // deliberately passes no static-owner fallback: its forward needs a node
+        // that leads, so an unknown leader (mid-election) creates locally among the
+        // partitions this node leads rather than forwarding to an owner that may
+        // not lead anything yet.
+        crate::placement::create_target(None, leader, self.engine.topology().node_id as u64)
     }
 
     async fn create_via_raft(
@@ -31130,7 +31131,9 @@ impl ServerImpl {
         // node that leads nothing spreads its forwarded creates over every
         // remote-led partition instead of always handing them to the leader of
         // the lowest one (#2690).
-        let start = self.engine.next_create_partition().unwrap_or(0);
+        // Peek, never advance: this is also called from fallback and readiness
+        // paths, which must not consume create placement slots.
+        let start = self.engine.peek_create_partition().unwrap_or(0);
         (0..n)
             .map(|i| (start + i) % n.max(1))
             .find_map(|p| {
@@ -55484,6 +55487,20 @@ mod clustered_startup_tests {
     }
 
     #[test]
+    fn leader_node_for_create_does_not_consume_a_placement_slot() {
+        // #2690: `leader_node_for_create` is called from fallback and readiness
+        // paths; it must read the round-robin cursor, never advance it, or every
+        // probe skews or skips a create placement slot.
+        let node0 = clustered_node(0);
+        let before = node0.engine.peek_create_partition();
+        for _ in 0..5 {
+            let _ = node0.leader_node_for_create();
+        }
+        assert_eq!(node0.engine.peek_create_partition(), before);
+        assert_eq!(node0.engine.next_create_partition(), before);
+    }
+
+    #[test]
     fn single_node_next_create_partition_is_local() {
         // A single-node cluster owns every partition, so the leader-aware stream
         // placement is always local (None) — no forwarding, byte-identical fast
@@ -60093,6 +60110,55 @@ mod clustered_startup_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("node must observe a peer partition leader before it leads nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_placement_routes_to_the_current_leader_after_failover() {
+        // #2690 red/green at the server level: node 1 loses leadership of the one
+        // partition it owns (its group shuts down, a survivor takes over). Create
+        // placement from node 2 must then route partition 1's slot to the NEW
+        // leader; routing to the static owner (node 1, which leads nothing) can
+        // never commit on partition 1.
+        let (node0, node1, node2) = boot_rf3_intake_cluster().await;
+        let part1 = node1
+            .raft_registry()
+            .get(1)
+            .expect("node1 hosts partition 1");
+        part1.raft.shutdown().await.ok();
+        let new_leader = wait_new_leader(&node0, &node2, 1).await;
+        let new_id = new_leader.engine.topology().node_id;
+        assert_ne!(new_id, 1);
+        let expected = if new_id == 2 { None } else { Some(new_id) };
+        let mut observed = false;
+        for _ in 0..LEADER_SHIP_POLL_ITERS {
+            if node2.create_target_of(1) == expected {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed,
+            "partition 1 creates must target its new leader node {new_id}"
+        );
+        // A full round-robin sweep through every placement entry point never
+        // targets the deposed owner.
+        let n = node2.engine.partition_count();
+        for _ in 0..n {
+            assert_ne!(node2.next_create_placement_leader_aware(), Some(1));
+            assert_ne!(
+                node2.next_create_placement_leader_aware_avoiding(&[]),
+                Some(1)
+            );
+            assert_ne!(node2.next_create_placement_weighted(&[]), Some(1));
+        }
+        for node in [&node0, &node1, &node2] {
+            for p in 0..3u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
