@@ -300,6 +300,11 @@ access granted by the startup TOML intact.
 For the same reasons F itself does not ship before I and J: F's initialization runs on the first
 start of the release that contains it, so that release must already contain I and J. Until then no migration runs
 and the files remain the management surface.
+F's migration is also activated only in the same release as E, never before it: if F made identity
+state authoritative while command checks still used the startup TOML grants, a write permission
+revoked through the identity API would not stop the corresponding REST/Falcon command. F's code may
+merge earlier behind a disabled switch, but the release that turns on F's migration, and retires the
+files as the management surface, is the release that turns on E.
 K needs A for the caller on each record and consumes the rejection records E produces, so its
 rejection-audit test (test 3 below) lands with K, after E.
 
