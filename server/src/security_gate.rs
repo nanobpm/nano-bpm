@@ -334,15 +334,21 @@ mod tests {
                 .layer(axum::middleware::from_fn(scope_rest_caller))
         };
         let body = |resp: axum::response::Response| async move {
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
             String::from_utf8(bytes.to_vec()).unwrap()
         };
         let mut req = axum::extract::Request::get("/who")
             .body(axum::body::Body::empty())
             .unwrap();
         req.extensions_mut().insert(
-            Principal::new("alice", nano_server_net::security::PrincipalKind::User, "basic")
-                .with_namespace("basic"),
+            Principal::new(
+                "alice",
+                nano_server_net::security::PrincipalKind::User,
+                "basic",
+            )
+            .with_namespace("basic"),
         );
         let seen = body(app().oneshot(req).await.unwrap()).await;
         let expected = format!(
