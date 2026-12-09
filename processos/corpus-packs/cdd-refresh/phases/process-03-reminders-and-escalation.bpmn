@@ -15,7 +15,7 @@
       <bpmn:startEvent id="StartEvent_WaitInner" name="Wait state entered">
         <bpmn:outgoing>Flow_InnerStartToReceive</bpmn:outgoing>
       </bpmn:startEvent>
-      <bpmn:receiveTask id="Task_ReceiveDocuments" name="Receive documents" messageRef="Message_DocumentsReceived">
+      <bpmn:receiveTask id="Task_ReceiveDocuments" name="Receive documents">
         <bpmn:incoming>Flow_InnerStartToReceive</bpmn:incoming>
         <bpmn:outgoing>Flow_ReceiveToInnerEnd</bpmn:outgoing>
       </bpmn:receiveTask>
