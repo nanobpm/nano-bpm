@@ -215,8 +215,6 @@ mod tests {
         assert!(checked > 100_000);
     }
 
-    /// The Zeebe shape (#2711): creation order at the top, depth-first into a
-    /// scope subscription as soon as it is reached.
     /// Review on https://github.com/nanobpm/nano-bpm/pull/2755: a wide fan-out
     /// (many completed sub-processes, each holding one subscription) must be
     /// walked from dense buckets, not by rescanning every subscription per
@@ -242,6 +240,8 @@ mod tests {
         assert_eq!(order, expected);
     }
 
+    /// The Zeebe shape (#2711): creation order at the top, depth-first into a
+    /// scope subscription as soon as it is reached.
     #[test]
     fn creation_order_depth_first() {
         // 0: a task nested in the sub-process (recorded first), 1: the
