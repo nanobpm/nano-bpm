@@ -280,8 +280,8 @@ in this order:
 A. Caller claims on commands (+ record field, replay)      ──┐
 B. Identity state + policy commands on p0, distributed     ──┼─> D. Engine check kernel (CslAuthorizationCheck parity)
 C. Permission table as one generated source of truth       ──┘        │
-                                                                       ├─> E. Per-command checks wired, gateway mapping reduced (also needs F, I)
-B, I ─> F. Initialization config + migration of TOML grants           │
+                                                                       ├─> E. Per-command checks wired, gateway mapping reduced (also needs F, I, J)
+B, I, J ─> F. Initialization config + migration of TOML grants        │
 B ─> G. Default roles at bootstrap                                     ├─> H. User-task property grants (8.9)
 B ─> I. /v2 identity APIs (users, groups, roles, tenants,              ├─> J. Read-model filtering by permission
         mapping rules, authorizations)                                 │
@@ -294,8 +294,11 @@ and on the replicated enforcement-policy command (section 4, rule 4) that B deli
 E is also gated on I: once F migrates the TOML grants and basic-user file into the log, edits to
 those files no longer take effect, so the /v2 identity APIs must work before E ships. Otherwise an
 upgraded deployment would have no supported way to revoke a migrated grant or change a password.
-For the same reason F itself does not ship before I: F's initialization runs on the first start of
-the release that contains it, so that release must already contain I. Until then no migration runs
+E is likewise gated on J: once identity state is authoritative, read-model searches and point reads
+must be checked against it too, or a READ revoked through the identity API would leave existing read
+access granted by the startup TOML intact.
+For the same reasons F itself does not ship before I and J: F's initialization runs on the first
+start of the release that contains it, so that release must already contain I and J. Until then no migration runs
 and the files remain the management surface.
 K needs A for the caller on each record and consumes the rejection records E produces, so its
 rejection-audit test (test 3 below) lands with K, after E.
