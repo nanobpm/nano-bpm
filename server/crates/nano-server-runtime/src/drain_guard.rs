@@ -42,6 +42,20 @@
 //! window simply stalls (or it retries after a backoff), exactly like every other
 //! backpressure signal.
 //!
+//! # Drain demand: "stalled" vs "nobody is draining" (#2839)
+//!
+//! A completion rate of 0 has two causes the brakes must not confuse: a *wedge*
+//! (consumers are activating jobs but completions cannot commit) and *no
+//! consumers* (nobody is activating at all, e.g. a deliberate pre-load before the
+//! workers start). Pacing creates to the completion rate protects nothing in the
+//! second case; it only deadlocks the pre-load. So both brakes act only while
+//! there is **drain demand**: a job activation attempt (poll, long-poll or stream
+//! pull) or a completion within the last [`DrainGuardCfg::demand_hold_ticks`]
+//! ticks. Without demand the guard stands down and the configured hard backlog cap
+//! (`NANOBPMN_ADMISSION_MAX_BACKLOG`) is the only create-admission rail. Every
+//! create the guard holds back is counted (`nanobpm_drain_guard_paced_total`), so
+//! a paced client never sees a silent stall.
+//!
 //! Both brakes are a **liveness rail, not a latency policy**, so they apply in
 //! *both* [`crate::backpressure::SlaMode`]s — even "start every process" cannot be
 //! allowed to wedge the partition.
@@ -114,6 +128,13 @@ pub struct DrainGuardCfg {
     pub halt_engage_ticks: u32,
     /// Consecutive recovered ticks before the hard valve releases (hysteresis).
     pub halt_release_ticks: u32,
+
+    // ---- Drain demand (#2839) ---------------------------------------------------
+    /// Ticks after the last observed drain demand (an activation attempt or a
+    /// completion) during which demand still counts as present. Bridges the gaps
+    /// between a worker's polls; once it lapses the guard stands down (no metering,
+    /// no hard valve), because with no consumer there is no drain to protect.
+    pub demand_hold_ticks: u32,
 }
 
 impl Default for DrainGuardCfg {
@@ -154,6 +175,9 @@ impl Default for DrainGuardCfg {
             // Wait ~3 s of sustained stall before cutting intake entirely.
             halt_engage_ticks: 3,
             halt_release_ticks: 2,
+            // ~30 s: far longer than any long-poll re-issue gap or a wedged worker's
+            // wait on its in-flight completions.
+            demand_hold_ticks: 30,
         }
     }
 }
@@ -171,16 +195,31 @@ impl DrainGuardCfg {
     /// * `NANOBPMN_DRAIN_GUARD_HALT_FLOOR=<f>` overrides [`Self::halt_completes_floor`].
     /// * `NANOBPMN_DRAIN_GUARD_RECOVER_RATE=<f>` overrides [`Self::recover_completes_rate`].
     ///
+    /// * `NANOBPMN_DRAIN_GUARD_ENGAGE_PCT=<1..=100>` overrides
+    ///   [`Self::meter_engage_frac_pct`] (servo engage level, % of the live cap).
+    /// * `NANOBPMN_DRAIN_GUARD_RELEASE_PCT=<0..engage>` overrides
+    ///   [`Self::meter_release_frac_pct`] (servo release level, % of the live cap;
+    ///   must stay strictly below the engage percentage).
+    /// * `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS=<n>` overrides
+    ///   [`Self::demand_hold_ticks`].
+    ///
     /// Invalid values fall back to the default for that field.
     pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// [`Self::from_env`] over an arbitrary variable lookup (testable without
+    /// mutating the process environment).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let var = |k: &str| get(k).ok_or(());
         let mut cfg = Self::default();
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD") {
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD") {
             let v = v.trim().to_ascii_lowercase();
             if matches!(v.as_str(), "off" | "false" | "no" | "0") {
                 cfg.enabled = false;
             }
         }
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD_ENGAGE_BACKLOG")
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_ENGAGE_BACKLOG")
             && let Ok(n) = v.trim().parse::<i64>()
             && n > 0
         {
@@ -189,29 +228,50 @@ impl DrainGuardCfg {
             cfg.meter_release_backlog = cfg.meter_release_backlog.min(n / 2);
             cfg.halt_min_backlog = cfg.halt_min_backlog.min(n);
         }
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD_BURST")
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_BURST")
             && let Ok(n) = v.trim().parse::<i64>()
             && n > 0
         {
             cfg.burst = n;
         }
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD_MINT_FLOOR_PERMILLE")
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_MINT_FLOOR_PERMILLE")
             && let Ok(n) = v.trim().parse::<i64>()
             && (0..=1000).contains(&n)
         {
             cfg.drain_mint_floor_permille = n;
         }
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD_HALT_FLOOR")
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_HALT_FLOOR")
             && let Ok(f) = v.trim().parse::<f64>()
             && f >= 0.0
         {
             cfg.halt_completes_floor = f;
         }
-        if let Ok(v) = std::env::var("NANOBPMN_DRAIN_GUARD_RECOVER_RATE")
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_RECOVER_RATE")
             && let Ok(f) = v.trim().parse::<f64>()
             && f > cfg.halt_completes_floor
         {
             cfg.recover_completes_rate = f;
+        }
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_ENGAGE_PCT")
+            && let Ok(n) = v.trim().parse::<u32>()
+            && (1..=100).contains(&n)
+        {
+            cfg.meter_engage_frac_pct = n;
+        }
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_RELEASE_PCT")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            cfg.meter_release_frac_pct = n;
+        }
+        // Keep the hysteresis band non-empty: release strictly below engage.
+        if cfg.meter_release_frac_pct >= cfg.meter_engage_frac_pct {
+            cfg.meter_release_frac_pct = cfg.meter_engage_frac_pct.saturating_sub(1);
+        }
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS")
+            && let Ok(n) = v.trim().parse::<u32>()
+            && n > 0
+        {
+            cfg.demand_hold_ticks = n;
         }
         cfg
     }
@@ -232,6 +292,21 @@ pub struct DrainGuard {
     /// the engine's true drain throughput. Bumped next to the
     /// `nanobpm_job_completions_total` metric so the two never drift.
     completions: AtomicU64,
+    /// Monotonic count of job-activation attempts (REST poll / long-poll, stream
+    /// pull, peer activation), whether or not they returned a job. Its delta is the
+    /// drain-demand signal (#2839): no activations and no completions means no
+    /// consumer, not a wedge.
+    activations: AtomicU64,
+    /// Drain-side work in flight right now: activations and job settlements
+    /// (complete / fail / throw) that entered but have not yet returned (e.g.
+    /// blocked on Raft commit or fsync). Non-zero counts as drain demand, so a
+    /// consumer stuck on a saturated log longer than the demand hold is never
+    /// mistaken for "no consumer" and the brakes stay on.
+    in_flight: AtomicU64,
+    /// Monotonic count of create admissions the guard held back (a metered credit
+    /// grant cut short, or a grant withheld by the hard valve). Exported as
+    /// `nanobpm_drain_guard_paced_total` so pacing is never a silent stall.
+    paced: AtomicU64,
     /// Completion-paced create-admission token bucket. Refilled per completion
     /// (see `mint_permille`, clamped to `capacity`), spent by submission-credit
     /// grants while metering.
@@ -263,6 +338,9 @@ impl DrainGuard {
     pub fn new(cfg: DrainGuardCfg) -> Self {
         Self {
             completions: AtomicU64::new(0),
+            activations: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            paced: AtomicU64::new(0),
             budget: AtomicI64::new(cfg.burst),
             mint_permille: AtomicI64::new(1000),
             mint_acc: AtomicI64::new(0),
@@ -345,6 +423,56 @@ impl DrainGuard {
         self.completions.load(Ordering::Relaxed)
     }
 
+    /// Records one job-activation attempt (drain demand). Hot-path cheap.
+    #[inline]
+    pub fn note_activation_demand(&self) {
+        self.activations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks one unit of drain-side work (an activation or a job settlement) as in
+    /// flight until the returned token drops. While any token is alive the window
+    /// reports drain demand (see [`DrainWindowDelta::demand`]).
+    #[inline]
+    pub fn begin_drain_work(&self) -> DrainWork<'_> {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        DrainWork { guard: self }
+    }
+
+    /// Owned twin of [`begin_drain_work`](Self::begin_drain_work) for work that
+    /// outlives the caller's borrow — a settlement whose durability is awaited by a
+    /// detached task (#2839 review).
+    #[inline]
+    pub fn begin_drain_work_owned(self: &std::sync::Arc<Self>) -> OwnedDrainWork {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        OwnedDrainWork {
+            guard: std::sync::Arc::clone(self),
+        }
+    }
+
+    /// Drain-side work currently in flight.
+    #[inline]
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Current monotonic activation-attempt count (sampled each monitor tick).
+    #[inline]
+    pub fn activations(&self) -> u64 {
+        self.activations.load(Ordering::Relaxed)
+    }
+
+    /// Records one create admission the guard held back (see [`Self::paced`]).
+    #[inline]
+    pub fn note_paced(&self) {
+        self.paced.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Monotonic count of create admissions the guard held back.
+    #[inline]
+    pub fn paced(&self) -> u64 {
+        self.paced.load(Ordering::Relaxed)
+    }
+
     /// Spends up to `want` create tokens, returning how many were granted. Called
     /// from the submission-credit grant path *only while metering* — it is the
     /// point at which intake is paced to the completion-fed bucket. A CAS loop; no
@@ -357,6 +485,7 @@ impl DrainGuard {
         let mut cur = self.budget.load(Ordering::Relaxed);
         loop {
             if cur <= 0 {
+                self.note_paced();
                 return 0;
             }
             let grant = want.min(cur);
@@ -366,7 +495,12 @@ impl DrainGuard {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return grant,
+                Ok(_) => {
+                    if grant < want {
+                        self.note_paced();
+                    }
+                    return grant;
+                }
                 Err(v) => cur = v,
             }
         }
@@ -435,6 +569,100 @@ pub struct DrainSample {
     /// actor is a different failure (crash/panic) handled elsewhere; the valve
     /// must not fire on it (cutting creates would not revive a dead thread).
     pub actor_alive: bool,
+    /// Whether this window saw drain demand: at least one job-activation attempt
+    /// or completion. Folded through [`demand_active`] (with the
+    /// [`DrainGuardCfg::demand_hold_ticks`] hold) into whether the brakes may act.
+    pub drain_demand: bool,
+}
+
+/// RAII token for in-flight drain work ([`DrainGuard::begin_drain_work`]).
+#[must_use = "drain work is only in flight while the token is alive"]
+pub struct DrainWork<'a> {
+    guard: &'a DrainGuard,
+}
+
+impl Drop for DrainWork<'_> {
+    fn drop(&mut self) {
+        self.guard.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owned RAII token for in-flight drain work
+/// ([`DrainGuard::begin_drain_work_owned`]).
+#[must_use = "drain work is only in flight while the token is alive"]
+pub struct OwnedDrainWork {
+    guard: std::sync::Arc<DrainGuard>,
+}
+
+impl Drop for OwnedDrainWork {
+    fn drop(&mut self) {
+        self.guard.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Per-tick deltas of the guard's monotonic counters — the one place the monitor
+/// derives a window's completions, activation attempts and held-back creates, so
+/// the demand signal and the paced metric cannot drift between call sites.
+#[derive(Clone, Copy, Debug)]
+pub struct DrainWindow {
+    completions: u64,
+    activations: u64,
+    paced: u64,
+}
+
+/// One window's counter deltas (see [`DrainWindow::advance`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrainWindowDelta {
+    pub completed: u64,
+    pub activated: u64,
+    pub paced: u64,
+    /// Drain work (activations / settlements) still in flight at the window close.
+    pub in_flight: u64,
+}
+
+impl DrainWindowDelta {
+    /// Drain demand this window: any activation attempt or completion, or drain
+    /// work still in flight (a consumer waiting on a stalled log is demand).
+    pub fn demand(&self) -> bool {
+        self.activated > 0 || self.completed > 0 || self.in_flight > 0
+    }
+}
+
+impl DrainWindow {
+    /// Starts a window at the guard's current counters.
+    pub fn new(g: &DrainGuard) -> Self {
+        Self {
+            completions: g.completions(),
+            activations: g.activations(),
+            paced: g.paced(),
+        }
+    }
+
+    /// Closes the current window and opens the next; returns its deltas.
+    pub fn advance(&mut self, g: &DrainGuard) -> DrainWindowDelta {
+        let next = Self::new(g);
+        let d = DrainWindowDelta {
+            completed: next.completions.saturating_sub(self.completions),
+            activated: next.activations.saturating_sub(self.activations),
+            paced: next.paced.saturating_sub(self.paced),
+            in_flight: g.in_flight(),
+        };
+        *self = next;
+        d
+    }
+}
+
+/// Pure drain-demand kernel (#2839). Given whether this tick saw demand and the
+/// number of consecutive demand-free ticks before it, returns the updated
+/// demand-free tick count and whether demand counts as present (seen within the
+/// last `hold` ticks). Total: saturating, no panics.
+pub fn demand_active(demand_this_tick: bool, idle_ticks: u32, hold: u32) -> (u32, bool) {
+    let idle = if demand_this_tick {
+        0
+    } else {
+        idle_ticks.saturating_add(1)
+    };
+    (idle, idle < hold)
 }
 
 /// The published outcome of one observation.
@@ -465,6 +693,9 @@ pub struct DrainStateMachine {
     halt_stall_ticks: u32,
     /// Consecutive ticks the hard-valve *release* precondition held.
     halt_recover_ticks: u32,
+    /// Consecutive ticks without drain demand. Starts saturated (no consumer seen
+    /// yet), so a cold pre-load with no workers is never paced.
+    idle_ticks: u32,
 }
 
 impl DrainStateMachine {
@@ -477,6 +708,7 @@ impl DrainStateMachine {
             meter_release_ticks: 0,
             halt_stall_ticks: 0,
             halt_recover_ticks: 0,
+            idle_ticks: cfg.demand_hold_ticks,
         }
     }
 
@@ -493,6 +725,26 @@ impl DrainStateMachine {
     ///   wide before the servo re-evaluates.
     pub fn observe(&mut self, s: DrainSample) -> DrainDecision {
         if !self.cfg.enabled {
+            return DrainDecision {
+                metering: false,
+                halted: false,
+                mint_permille: 1000,
+            };
+        }
+
+        // ---- Drain demand (#2839): no consumer ⇒ nothing to protect. ----------
+        // A completion rate of 0 with nobody activating jobs is not a wedge; the
+        // configured hard backlog cap (outside this guard) is the only rail then.
+        let (idle, demand) =
+            demand_active(s.drain_demand, self.idle_ticks, self.cfg.demand_hold_ticks);
+        self.idle_ticks = idle;
+        if !demand {
+            self.metering = false;
+            self.halted = false;
+            self.meter_engage_ticks = 0;
+            self.meter_release_ticks = 0;
+            self.halt_stall_ticks = 0;
+            self.halt_recover_ticks = 0;
             return DrainDecision {
                 metering: false,
                 halted: false,
@@ -619,6 +871,7 @@ mod tests {
             backlog,
             backlog_cap: 0,
             actor_alive: true,
+            drain_demand: true,
         }
     }
 
@@ -630,6 +883,7 @@ mod tests {
             backlog,
             backlog_cap: cap,
             actor_alive: true,
+            drain_demand: true,
         }
     }
 
@@ -733,6 +987,7 @@ mod tests {
             backlog: cap,
             backlog_cap: cap,
             actor_alive: true,
+            drain_demand: true,
         };
         for _ in 0..(c.halt_engage_ticks + 5) {
             let d = sm.observe(stalled_at_cap);
@@ -745,6 +1000,7 @@ mod tests {
             backlog: cap * c.halt_arm_mult_pct as i64 / 100 + 1_000,
             backlog_cap: cap,
             actor_alive: true,
+            drain_demand: true,
         };
         let mut d = sm.observe(wedged);
         for _ in 0..c.halt_engage_ticks {
@@ -765,6 +1021,7 @@ mod tests {
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: true,
+            drain_demand: true,
         };
         let mut d = sm.observe(stall);
         assert!(!d.halted, "one stalled tick must not halt");
@@ -780,6 +1037,7 @@ mod tests {
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: true,
+            drain_demand: true,
         };
         for _ in 0..c.halt_release_ticks {
             d = sm.observe(recover);
@@ -796,6 +1054,7 @@ mod tests {
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: false,
+            drain_demand: true,
         };
         for _ in 0..(c.halt_engage_ticks + 5) {
             let d = sm.observe(dead);
@@ -815,6 +1074,7 @@ mod tests {
             backlog: c.halt_min_backlog - 1,
             backlog_cap: 0,
             actor_alive: true,
+            drain_demand: true,
         };
         for _ in 0..(c.halt_engage_ticks + 5) {
             let d = sm.observe(idle);
@@ -832,6 +1092,7 @@ mod tests {
             backlog: 1_000_000,
             backlog_cap: 0,
             actor_alive: true,
+            drain_demand: true,
         };
         for _ in 0..20 {
             let d = sm.observe(stall);
@@ -1059,5 +1320,202 @@ mod tests {
                 mint_permille: 1000
             }
         );
+    }
+}
+
+/// #2839: the guard must tell "drain stalled" from "no drain demand".
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+
+    fn sample(completes_per_sec: f64, backlog: i64, cap: i64, demand: bool) -> DrainSample {
+        DrainSample {
+            completes_per_sec,
+            backlog,
+            backlog_cap: cap,
+            actor_alive: true,
+            drain_demand: demand,
+        }
+    }
+
+    /// Review on #2841: a consumer whose activation / completion is blocked on a
+    /// saturated log for longer than the hold window is still demand, so the
+    /// brakes stay on instead of re-admitting creates into the stalled log.
+    #[test]
+    fn in_flight_drain_work_keeps_demand_past_the_hold() {
+        let cfg = DrainGuardCfg::default();
+        let g = DrainGuard::new(cfg);
+        let mut w = DrainWindow::new(&g);
+        let work = g.begin_drain_work();
+        for _ in 0..(cfg.demand_hold_ticks.saturating_mul(3).max(3)) {
+            assert!(w.advance(&g).demand(), "in-flight work is demand");
+        }
+        drop(work);
+        assert_eq!(g.in_flight(), 0);
+        assert!(!w.advance(&g).demand(), "nothing in flight, no activity");
+    }
+
+    #[test]
+    fn owned_drain_work_is_demand_until_dropped() {
+        let cfg = DrainGuardCfg::default();
+        let g = std::sync::Arc::new(DrainGuard::new(cfg));
+        let mut w = DrainWindow::new(&g);
+        let work = g.begin_drain_work_owned();
+        let moved = std::thread::spawn(move || work);
+        let work = moved.join().unwrap();
+        for _ in 0..(cfg.demand_hold_ticks.saturating_mul(3).max(3)) {
+            assert!(w.advance(&g).demand(), "owned in-flight work is demand");
+        }
+        drop(work);
+        assert_eq!(g.in_flight(), 0);
+        assert!(!w.advance(&g).demand());
+    }
+
+    #[test]
+    fn demand_kernel_holds_then_lapses() {
+        let hold = 3;
+        let (i, d) = demand_active(true, u32::MAX, hold);
+        assert_eq!((i, d), (0, true));
+        let (i, d) = demand_active(false, i, hold);
+        assert!(d && i == 1);
+        let (i, d) = demand_active(false, i, hold);
+        assert!(d && i == 2);
+        let (i, d) = demand_active(false, i, hold);
+        assert!(!d && i == 3);
+        // Saturates instead of overflowing.
+        assert_eq!(demand_active(false, u32::MAX, hold), (u32::MAX, false));
+    }
+
+    /// Exhaustive over a small bound: demand is present iff a demand tick lies
+    /// within the last `hold` ticks.
+    #[test]
+    fn demand_kernel_matches_window_definition_exhaustively() {
+        for hold in 1..=4u32 {
+            for mask in 0u32..(1 << 8) {
+                let mut idle = hold; // cold start: no demand seen
+                let mut last: Option<u32> = None;
+                for t in 0..8u32 {
+                    let seen = mask & (1 << t) != 0;
+                    if seen {
+                        last = Some(t);
+                    }
+                    let (i, d) = demand_active(seen, idle, hold);
+                    idle = i;
+                    let expect = matches!(last, Some(l) if t - l < hold);
+                    assert_eq!(d, expect, "hold={hold} mask={mask:#b} t={t}");
+                }
+            }
+        }
+    }
+
+    /// The reported deadlock: a pre-load with no workers past 75% of the cap must
+    /// never be metered (or halted) — paced to 0 — below the hard cap.
+    #[test]
+    fn no_consumer_preload_never_meters_below_the_hard_cap() {
+        let c = DrainGuardCfg::default();
+        let cap = 800_000;
+        let mut sm = DrainStateMachine::new(c);
+        let mut backlog = 0;
+        while backlog < cap {
+            let d = sm.observe(sample(0.0, backlog, cap, false));
+            assert!(
+                !d.metering && !d.halted && d.mint_permille == 1000,
+                "no-consumer pre-load paced at backlog={backlog}"
+            );
+            backlog += 7_919;
+        }
+    }
+
+    /// The wedge signature (consumers polling, completions ~0) still engages both
+    /// the servo and the hard valve.
+    #[test]
+    fn wedge_with_demand_still_engages() {
+        let c = DrainGuardCfg::default();
+        let mut sm = DrainStateMachine::new(c);
+        let wedged = sample(0.0, c.halt_min_backlog + 10_000, 0, true);
+        let mut d = sm.observe(wedged);
+        for _ in 0..c.halt_engage_ticks {
+            d = sm.observe(wedged);
+        }
+        assert!(d.metering && d.halted, "a demand-side wedge must engage");
+    }
+
+    /// A wedged worker that stops polling while it waits on stuck completions
+    /// keeps demand alive for the hold window, so the valve does not drop early.
+    #[test]
+    fn demand_hold_bridges_poll_gaps() {
+        let c = DrainGuardCfg::default();
+        let mut sm = DrainStateMachine::new(c);
+        let backlog = c.halt_min_backlog + 10_000;
+        for _ in 0..=c.halt_engage_ticks {
+            sm.observe(sample(0.0, backlog, 0, true));
+        }
+        for _ in 0..(c.demand_hold_ticks - 1) {
+            let d = sm.observe(sample(0.0, backlog, 0, false));
+            assert!(
+                d.halted,
+                "within the hold window the wedge is still a wedge"
+            );
+        }
+        let d = sm.observe(sample(0.0, backlog, 0, false));
+        assert!(
+            !d.halted && !d.metering,
+            "no consumer for the whole hold: stand down"
+        );
+    }
+
+    /// After a no-consumer pre-load, workers connecting re-engage the servo, which
+    /// paces against completions (the drain works), never against zero.
+    #[test]
+    fn preload_then_workers_connect_meters_against_the_drain() {
+        let c = DrainGuardCfg::default();
+        let cap = 800_000;
+        let mut sm = DrainStateMachine::new(c);
+        for _ in 0..10 {
+            assert!(!sm.observe(sample(0.0, 700_000, cap, false)).metering);
+        }
+        let mut d = sm.observe(sample(500.0, 700_000, cap, true));
+        for _ in 0..c.meter_engage_ticks {
+            d = sm.observe(sample(500.0, 700_000, cap, true));
+        }
+        assert!(d.metering && !d.halted && d.mint_permille == 1000);
+    }
+
+    #[test]
+    fn band_percentages_are_configurable() {
+        let env = |k: &str| match k {
+            "NANOBPMN_DRAIN_GUARD_ENGAGE_PCT" => Some("90".to_string()),
+            "NANOBPMN_DRAIN_GUARD_RELEASE_PCT" => Some("60".to_string()),
+            "NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS" => Some("5".to_string()),
+            _ => None,
+        };
+        let c = DrainGuardCfg::from_lookup(env);
+        assert_eq!(c.meter_engage_frac_pct, 90);
+        assert_eq!(c.meter_release_frac_pct, 60);
+        assert_eq!(c.demand_hold_ticks, 5);
+
+        // An inverted band is repaired to keep hysteresis; out-of-range ignored.
+        let bad = |k: &str| match k {
+            "NANOBPMN_DRAIN_GUARD_ENGAGE_PCT" => Some("0".to_string()),
+            "NANOBPMN_DRAIN_GUARD_RELEASE_PCT" => Some("80".to_string()),
+            _ => None,
+        };
+        let c = DrainGuardCfg::from_lookup(bad);
+        assert_eq!(c.meter_engage_frac_pct, 75);
+        assert_eq!(c.meter_release_frac_pct, 74);
+    }
+
+    #[test]
+    fn short_metered_grants_are_counted_as_paced() {
+        let g = DrainGuard::new(DrainGuardCfg {
+            burst: 3,
+            ..DrainGuardCfg::default()
+        });
+        assert_eq!(g.take_credits(2), 2);
+        assert_eq!(g.paced(), 0);
+        assert_eq!(g.take_credits(5), 1);
+        assert_eq!(g.paced(), 1);
+        assert_eq!(g.take_credits(5), 0);
+        assert_eq!(g.paced(), 2);
     }
 }

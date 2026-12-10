@@ -3151,7 +3151,13 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
 /// so intake self-limits to the sustainable rate; otherwise it grants the full
 /// request.
 fn grant_submission_credit_if_clear(server: &ServerImpl, conn: &Arc<Connection>, n: i64) {
-    if n <= 0 || server.create_admission_blocked() {
+    if n <= 0 {
+        return;
+    }
+    if server.create_admission_blocked() {
+        if server.drain_guard().blocks_creates() {
+            server.drain_guard().note_paced();
+        }
         return;
     }
     let n = if server.drain_guard().is_metering() {
@@ -3781,6 +3787,15 @@ fn dispatch_concurrency() -> usize {
         .unwrap_or(DEFAULT_DISPATCH_CONCURRENCY)
 }
 
+/// Whether any live connection's submission window is below full (a credit grant
+/// the dispatcher would otherwise make).
+fn any_credit_deficit(registry: &Registry) -> bool {
+    registry.all_connections().iter().any(|conn| {
+        !conn.closed.load(Ordering::Relaxed)
+            && conn.submission_window - conn.submission_outstanding.load(Ordering::Relaxed) > 0
+    })
+}
+
 /// Refills each connection's submission window when intake is clear, pacing the
 /// grant against the drain-stall guard's completion-fed token bucket while the
 /// servo is metering. Under a hard block it grants nothing (windows drain); while
@@ -3789,6 +3804,12 @@ fn dispatch_concurrency() -> usize {
 /// topped back to full.
 fn topup_submission_credits(server: &ServerImpl, registry: &Arc<Registry>) {
     if server.create_admission_blocked() {
+        // Count a withheld grant only when the valve actually withholds one: some
+        // live connection has a credit deficit. An empty registry or full windows
+        // hold nothing back, so a halted sweep over them is not pacing.
+        if server.drain_guard().blocks_creates() && any_credit_deficit(registry) {
+            server.drain_guard().note_paced();
+        }
         return;
     }
     let metering = server.drain_guard().is_metering();
@@ -4030,6 +4051,38 @@ mod registry_tests {
             rx.try_recv().is_err(),
             "the intra-cluster peer wire is never reconciled or rejected"
         );
+    }
+
+    /// Review on #2841: a halted dispatcher sweep counts a withheld create only
+    /// when some live connection actually lacks credit — an empty registry, full
+    /// windows or a closed connection hold nothing back.
+    #[test]
+    fn halted_sweep_counts_paced_only_for_a_real_credit_deficit() {
+        let server = crate::ServerImpl::default();
+        server.drain_guard().publish(true, true);
+        let registry = Arc::new(Registry::new());
+        let base = server.drain_guard().paced();
+
+        topup_submission_credits(&server, &registry);
+        assert_eq!(server.drain_guard().paced(), base, "empty registry");
+
+        registry.register(test_connection(1)); // window 0: already full
+        topup_submission_credits(&server, &registry);
+        assert_eq!(server.drain_guard().paced(), base, "full window");
+
+        let Ok(mut c) = Arc::try_unwrap(test_connection(2)) else {
+            panic!("fresh connection is uniquely owned");
+        };
+        c.submission_window = 4;
+        let c = Arc::new(c);
+        c.closed.store(true, Ordering::Relaxed);
+        registry.register(c.clone());
+        topup_submission_credits(&server, &registry);
+        assert_eq!(server.drain_guard().paced(), base, "closed connection");
+
+        c.closed.store(false, Ordering::Relaxed);
+        topup_submission_credits(&server, &registry);
+        assert_eq!(server.drain_guard().paced(), base + 1, "real deficit held");
     }
 
     #[test]

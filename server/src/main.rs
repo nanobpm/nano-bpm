@@ -21800,14 +21800,32 @@ impl ServerImpl {
     where
         M: Send + 'static,
     {
+        // A job settlement is drain demand until its write settles (#2839
+        // review): hold the token across the actor apply AND the durability wait
+        // the caller (or Falcon's detached waiter) performs, so a stalled apply
+        // or fsync never reads as "no consumer".
+        // The token moves INTO the engine-thread job, and is attached to the
+        // commit there, so it is owned by the queued write rather than by this
+        // request future: cancelling the request at the await below cannot
+        // release it while the write is still pending.
+        let work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
+        let rt = tokio::runtime::Handle::current();
         self.engine
             .by_key(job_key)
             .with(move |journal| {
                 let meta = pre_apply(journal);
-                (
-                    meta,
-                    journal.apply_command_ref_at(command, now_millis(), operation_reference),
-                )
+                let result =
+                    journal.apply_command_ref_at(command, now_millis(), operation_reference);
+                let result = match work {
+                    Some(work) => {
+                        // `hold_until_settled` spawns its waiter; the engine
+                        // thread is outside the runtime, so enter it first.
+                        let _rt = rt.enter();
+                        result.map(|(events, commit)| (events, commit.hold_until_settled(work)))
+                    }
+                    None => result,
+                };
+                (meta, result)
             })
             .await
     }
@@ -30879,6 +30897,15 @@ impl ServerImpl {
         fetch_variable: Option<&[String]>,
         with_lease: bool,
     ) -> Vec<models::ActivatedJobResult> {
+        // Drain demand for the drain-stall guard (#2839): any activation attempt
+        // with capacity, even one that returns no job, means a consumer is
+        // present. A zero-capacity poll can drain nothing, so it is not demand.
+        // Demand stays asserted while the activation is in flight (e.g. waiting
+        // on a saturated Raft log past the demand hold).
+        let _drain_work = (max_jobs > 0).then(|| {
+            self.drain_guard.note_activation_demand();
+            self.drain_guard.begin_drain_work()
+        });
         let handles = self.engine.all();
         let n = handles.len();
         // Raft path: activation is a state mutation (it locks jobs), so when this
@@ -32715,26 +32742,41 @@ impl ServerImpl {
                 None,
             ));
         }
-        let response = part
-            .propose_result_ref(command, now_millis(), operation_reference)
-            .await
-            .map_err(|e| {
-                if record_stream_outcome {
-                    crate::metrics::record_complete_outcome("propose_err");
-                }
-                match e {
-                    // The leader pre-check above runs before the batched
-                    // `client_write`, so leadership can still turn over while the
-                    // command is queued. That `ForwardToLeader` race is retryable
-                    // (503), not an internal fault (500). #1306.
-                    crate::raft::ProposeError::Leader => (
-                        503,
-                        crate::deploy_leader_probe::leader_unavailable_detail(p),
-                        None,
-                    ),
-                    other => (500, other.to_string(), None),
-                }
-            })?;
+        // A job settlement waiting on the log is drain demand (#2839 review): hold
+        // it in flight so a long commit stall never reads as "no consumer".
+        // The proposal runs in its own task that owns the token, so a cancelled
+        // request cannot release it while the proposal is still in the log. The
+        // caller-preserving spawn keeps the request's caller on the proposal
+        // (ADR 0071): a plain `tokio::spawn` would drop its audit attribution.
+        let drain_work =
+            is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
+        let proposing = Arc::clone(&part);
+        let response = nano_server_storage::caller_scope::spawn(async move {
+            let response = proposing
+                .propose_result_ref(command, now_millis(), operation_reference)
+                .await;
+            drop(drain_work);
+            response
+        })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        .map_err(|e| {
+            if record_stream_outcome {
+                crate::metrics::record_complete_outcome("propose_err");
+            }
+            match e {
+                // The leader pre-check above runs before the batched
+                // `client_write`, so leadership can still turn over while the
+                // command is queued. That `ForwardToLeader` race is retryable
+                // (503), not an internal fault (500). #1306.
+                crate::raft::ProposeError::Leader => (
+                    503,
+                    crate::deploy_leader_probe::leader_unavailable_detail(p),
+                    None,
+                ),
+                other => (500, other.to_string(), None),
+            }
+        })?;
         if let Some((status, message)) = response.error {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("apply_err");
@@ -36020,6 +36062,19 @@ fn backoff_wake_delay(retries: i32, retry_back_off: i64) -> Option<Duration> {
     let ms = u64::try_from(retry_back_off).ok().filter(|&ms| ms > 0)?;
     // A millisecond of slack so the woken poll's clock is past the deadline.
     (retries > 0).then(|| Duration::from_millis(ms.saturating_add(1)))
+}
+
+/// Whether `command` is drain-side work (activation or a job settlement) for the
+/// drain-stall guard's in-flight demand signal.
+fn is_drain_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+    )
 }
 
 fn job_command_with_lease(command: Command, lease_token: Option<String>) -> Command {
@@ -41628,7 +41683,8 @@ async fn main() {
             let mut drain_sm = crate::drain_guard::DrainStateMachine::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
             );
-            let mut prev_completions = monitor_server.drain_guard().completions();
+            let mut drain_window =
+                crate::drain_guard::DrainWindow::new(monitor_server.drain_guard());
             let mut prev_drain_instant = std::time::Instant::now();
             let mut drain_meter_lit = false;
             let mut drain_halt_lit = false;
@@ -41923,9 +41979,9 @@ async fn main() {
                     let now = std::time::Instant::now();
                     let dt = now.duration_since(prev_drain_instant).as_secs_f64();
                     prev_drain_instant = now;
-                    let completions_now = monitor_server.drain_guard().completions();
-                    let completed = completions_now.saturating_sub(prev_completions);
-                    prev_completions = completions_now;
+                    let window = drain_window.advance(monitor_server.drain_guard());
+                    let completed = window.completed;
+                    crate::metrics::add_drain_guard_paced(window.paced);
                     let completes_per_sec = if dt > 0.0 { completed as f64 / dt } else { 0.0 };
                     let backlog = monitor_server.active_backlog();
 
@@ -42054,6 +42110,10 @@ async fn main() {
                         backlog,
                         backlog_cap: effective_cap as i64,
                         actor_alive: any_actor_alive,
+                        // #2839: demand = any activation attempt or completion this
+                        // window; without it the guard stands down (no consumer is
+                        // not a wedge).
+                        drain_demand: window.demand(),
                     });
                     let guard = monitor_server.drain_guard();
                     guard.publish(decision.metering, decision.halted);
@@ -42099,7 +42159,9 @@ async fn main() {
                                 backlog,
                                 budget = guard.budget(),
                                 "drain-stall guard: servo engaged — backlog in the pressure \
-                                 band; pacing create admission to the completion rate"
+                                 band with consumers draining; pacing create admission to the \
+                                 completion rate (held creates count in \
+                                 nanobpm_drain_guard_paced_total)"
                             );
                         } else {
                             tracing::info!(
@@ -57248,6 +57310,131 @@ mod clustered_startup_tests {
         // Cleared: the guard no longer blocks creates.
         guard.publish(false, false);
         assert!(!server.drain_guard().blocks_creates());
+    }
+
+    /// #2839 server-level: a pre-load with no workers past 75% of the backlog cap
+    /// must never be paced to zero by the drain-stall guard; once a worker
+    /// connects, activation demand re-arms the guard and the drain works. Drives
+    /// the guard exactly as the ~1 Hz monitor does (the shared `DrainWindow`
+    /// sampler + `DrainStateMachine`), one tick per batch.
+    #[tokio::test]
+    async fn drain_guard_admits_a_no_worker_preload_then_drains() {
+        use crate::drain_guard::{DrainSample, DrainStateMachine, DrainWindow};
+        let server = ServerImpl::default();
+        let proc = ProcessBuilder::new("preload")
+            .start_event("s")
+            .service_task("work", "preload-work")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .expect("valid definition");
+        let mut names = std::collections::HashMap::new();
+        names.insert("preload".to_string(), "preload.bpmn".to_string());
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+
+        let guard = server.drain_guard().clone();
+        let cfg = crate::drain_guard::DrainGuardCfg {
+            meter_engage_ticks: 1,
+            ..crate::drain_guard::DrainGuardCfg::default()
+        };
+        let mut sm = DrainStateMachine::new(cfg);
+        let mut window = DrainWindow::new(&guard);
+        // Small cap: 75% engage = 30 instances, pre-load to 38 (95%).
+        let cap: i64 = 40;
+        let mut tick = |sm: &mut DrainStateMachine, backlog: i64| {
+            let w = window.advance(&guard);
+            let d = sm.observe(DrainSample {
+                completes_per_sec: w.completed as f64,
+                backlog,
+                backlog_cap: cap,
+                actor_alive: true,
+                drain_demand: w.demand(),
+            });
+            guard.publish(d.metering, d.halted);
+            d
+        };
+
+        let mut created = 0i64;
+        while created < 38 {
+            for _ in 0..2 {
+                server
+                    .create_for_stream(Some("preload".into()), None, Default::default())
+                    .await
+                    .expect("pre-load create admitted");
+                created += 1;
+            }
+            let d = tick(&mut sm, created);
+            assert!(
+                !d.metering && !d.halted,
+                "no-worker pre-load paced at backlog {created}/{cap}"
+            );
+            assert!(!server.create_admission_blocked());
+        }
+        assert_eq!(guard.paced(), 0, "nothing held back during the pre-load");
+
+        // A worker connects: activation demand re-arms the guard, which now
+        // meters against the real drain, and the backlog drains.
+        let mut drained = 0i64;
+        let mut metered = false;
+        while drained < created {
+            let jobs = server
+                .activate_for_stream("preload-work", "w", 8, 60_000, None)
+                .await;
+            assert!(!jobs.is_empty(), "pre-loaded jobs activate");
+            for j in jobs {
+                let key: u64 = j.job_key.0.parse().expect("numeric job key");
+                server
+                    .complete_job_for_stream(key, Default::default(), None, None)
+                    .await
+                    .expect("complete")
+                    .wait()
+                    .await;
+                server.note_job_completion("stream");
+                drained += 1;
+            }
+            let d = tick(&mut sm, created - drained);
+            assert!(!d.halted, "a working drain never trips the hard valve");
+            metered |= d.metering;
+        }
+        assert!(
+            metered,
+            "with a consumer present the servo engages over the cap band"
+        );
+    }
+
+    /// Review on #2841: a zero-capacity activation poll can drain nothing, so it
+    /// must not register drain demand (else repeated `maxJobsToActivate <= 0`
+    /// polls would arm the guard and pace a no-worker pre-load to zero). A
+    /// positive-capacity poll is demand even when it returns no job, and leaves
+    /// nothing in flight once it returns.
+    #[tokio::test]
+    async fn zero_capacity_activation_is_not_drain_demand() {
+        let server = ServerImpl::default();
+        let guard = server.drain_guard().clone();
+        let before = guard.activations();
+        let _ = server
+            .activate_for_stream("nobody", "w", 0, 60_000, None)
+            .await;
+        assert_eq!(
+            guard.activations(),
+            before,
+            "zero-capacity poll is not demand"
+        );
+        let _ = server
+            .activate_for_stream("nobody", "w", 1, 60_000, None)
+            .await;
+        assert_eq!(guard.activations(), before + 1, "a capacity poll is demand");
+        assert_eq!(guard.in_flight(), 0, "no drain work left in flight");
     }
 
     #[tokio::test]

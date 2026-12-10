@@ -363,6 +363,9 @@ struct Metrics {
     /// completion (intake≈drain, the metering hold); below `1000` while draining an
     /// overshoot down to the setpoint (intake < drain); `0` under the hard valve.
     drain_mint_permille: prometheus::IntGauge,
+    /// Creates the drain-stall guard held back (`nanobpm_drain_guard_paced_total`):
+    /// a metered credit grant cut short or withheld by the hard valve (#2839).
+    drain_guard_paced_total: IntCounter,
     /// The configured admission thresholds the ceiling rails trip at, labelled by
     /// `limit` (`backlog`, `create_queue` — counts; `pipeline_bytes`,
     /// `mem_watermark` — bytes; `0` = rail disabled). Reference lines so a dashboard
@@ -1073,6 +1076,11 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         "Drain-stall servo token-bucket level: create submission credits available to grant. Refilled +1 per completion (capped at the burst); while metering, a floor near 0 means intake is fully paced to the completion drain.",
     )
     .expect("valid gauge");
+    let drain_guard_paced_total = IntCounter::new(
+        "nanobpm_drain_guard_paced_total",
+        "Create admissions the drain-stall guard held back: a completion-paced submission-credit grant cut short while metering, or withheld by the hard valve. Non-zero growth with every shed counter at 0 means the guard, not a shed rail, is pacing intake.",
+    )
+    .expect("valid counter");
     let drain_mint_permille = prometheus::IntGauge::new(
         "nanobpm_drain_mint_permille",
         "Drain-stall servo completion→create mint ratio in per-thousand: 1000 = one create token per completion (intake≈drain hold); below 1000 while draining an overshoot toward the setpoint (intake<drain); 0 under the hard valve.",
@@ -1227,6 +1235,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(drain_completes_per_sec.clone())))
         .and(registry.register(Box::new(drain_credit_budget.clone())))
         .and(registry.register(Box::new(drain_mint_permille.clone())))
+        .and(registry.register(Box::new(drain_guard_paced_total.clone())))
         .and(registry.register(Box::new(admission_limit.clone())))
         .and(registry.register(Box::new(backlog_governor.clone())))
         .and(registry.register(Box::new(tier2_pressure.clone())))
@@ -1321,6 +1330,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         drain_completes_per_sec,
         drain_credit_budget,
         drain_mint_permille,
+        drain_guard_paced_total,
         admission_limit,
         backlog_governor,
         tier2_pressure,
@@ -1629,6 +1639,15 @@ pub fn set_drain_guard(metering: bool, halted: bool, completes_per_sec: f64, cre
 /// (`nanobpm_drain_mint_permille`). Called ~1 Hz from the monitor supervisor.
 pub fn set_drain_mint_permille(permille: i64) {
     METRICS.drain_mint_permille.set(permille);
+}
+
+/// Adds `n` creates the drain-stall guard held back to
+/// `nanobpm_drain_guard_paced_total`. Called ~1 Hz from the monitor supervisor
+/// with the delta of the guard's own counter.
+pub fn add_drain_guard_paced(n: u64) {
+    if n > 0 {
+        METRICS.drain_guard_paced_total.inc_by(n);
+    }
 }
 
 /// Publishes one configured admission threshold as a reference line
