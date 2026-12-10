@@ -302,6 +302,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
         "staged_deployment_install_fragment_ever_used",
         FieldRule::Exact,
     ),
+    ("staged_identity_ever_used", FieldRule::Exact),
     (
         "staged_deployment_install_marker_ever_used",
         FieldRule::Exact,
