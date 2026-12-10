@@ -1,0 +1,14 @@
+{
+  "$comment": "Camunda defaults hidden in camunda-security-library (https://github.com/nanobpm/nano-bpm/issues/2707). Source of truth for the table in docs/camunda-compatibility.md (checked by identity.test.mjs). observe-defaults.mjs compares every entry against a running Camunda's /actuator/configprops; `observed` names the Camunda image the value was last confirmed on (null = taken from the library source, not yet confirmed by a live run). Keys set by start-camunda.sh (authentication.method, unprotectedApi, authorizations.enabled, initialization.*) are deliberately absent: they are not defaults there.",
+  "defaults": [
+    { "key": "camunda.security.authentication.oidc.usernameClaim", "value": "sub", "observed": null, "note": "claim read as the user id" },
+    { "key": "camunda.security.authentication.oidc.clientIdClaim", "value": null, "observed": null, "note": "no client-id claim unless configured; machine callers need it set" },
+    { "key": "camunda.security.authentication.oidc.groupsClaim", "value": null, "observed": null, "note": "groups come from Camunda's own groups unless a claim is configured" },
+    { "key": "camunda.security.authentication.oidc.preferUsernameClaim", "value": false, "observed": null, "note": "when both claims are present, the client id wins" },
+    { "key": "camunda.security.authentication.oidc.scope", "value": ["openid", "profile"], "observed": null, "note": "scopes requested at login" },
+    { "key": "camunda.security.authentication.oidc.grantType", "value": "authorization_code", "observed": null, "note": "webapp login flow" },
+    { "key": "camunda.security.authentication.oidc.clientAuthenticationMethod", "value": "client_secret_basic", "observed": null, "note": "token-endpoint client auth" },
+    { "key": "camunda.security.multiTenancy.checksEnabled", "value": false, "observed": null, "note": "tenant checks off by default" },
+    { "key": "camunda.security.multiTenancy.apiEnabled", "value": true, "observed": null, "note": "tenant endpoints available" }
+  ]
+}

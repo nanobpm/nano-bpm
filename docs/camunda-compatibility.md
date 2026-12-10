@@ -632,6 +632,28 @@ Camunda 8 platform. The following are intentionally not present:
 
 ---
 
+## 7. Identity and authorization (differential against a real Camunda)
+
+The identity-parity plan ([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) is checked by a differential harness, [`formal/parity/identity/`](../formal/parity/identity/README.md) (https://github.com/nanobpm/nano-bpm/issues/2707). It plays the same identity and authorization scenarios (built-in roles, direct/group/role/mapping-rule grants, the `*` wildcard, process-instance creation, job operations, user-task grants by property, search filtering, `/v2/authentication/me`, identity CRUD validation errors and audit-log entries) against Nano and a live Camunda 8.9+, and compares status codes and normalised response bodies. Scenarios whose Nano side has not landed are marked *pending* (run against Camunda only) and are turned on as their issues land. It runs on a schedule (`.github/workflows/parity-identity-daily.yml`), not as a PR gate.
+
+### Camunda security defaults (camunda-security-library)
+
+Camunda reads these `camunda.security.*` defaults from `camunda-security-library`; they are not in its REST spec, so Nano has to match them deliberately. The values below come from [`formal/parity/identity/camunda-security-defaults.json`](../formal/parity/identity/camunda-security-defaults.json) (the source; a test keeps this table in sync). The scheduled job's `observe-defaults.mjs` step checks each one against the running Camunda's `/actuator/configprops` and fails on drift. The *Observed on* column names the Camunda image a value was last confirmed on.
+
+| Key | Default | Observed on | Meaning |
+|---|---|---|---|
+| `camunda.security.authentication.oidc.usernameClaim` | `"sub"` | library source; not yet observed live | claim read as the user id |
+| `camunda.security.authentication.oidc.clientIdClaim` | `null` | library source; not yet observed live | no client-id claim unless configured; machine callers need it set |
+| `camunda.security.authentication.oidc.groupsClaim` | `null` | library source; not yet observed live | groups come from Camunda's own groups unless a claim is configured |
+| `camunda.security.authentication.oidc.preferUsernameClaim` | `false` | library source; not yet observed live | when both claims are present, the client id wins |
+| `camunda.security.authentication.oidc.scope` | `["openid","profile"]` | library source; not yet observed live | scopes requested at login |
+| `camunda.security.authentication.oidc.grantType` | `"authorization_code"` | library source; not yet observed live | webapp login flow |
+| `camunda.security.authentication.oidc.clientAuthenticationMethod` | `"client_secret_basic"` | library source; not yet observed live | token-endpoint client auth |
+| `camunda.security.multiTenancy.checksEnabled` | `false` | library source; not yet observed live | tenant checks off by default |
+| `camunda.security.multiTenancy.apiEnabled` | `true` | library source; not yet observed live | tenant endpoints available |
+
+Nano's matching OIDC settings are `username-claim`, `client-id-claim`, `groups-claim` and `prefer-username-claim` in `[[security.oidc]]` ([security/oidc.md](security/oidc.md)).
+
 ## How to read a gap
 
 Where a gap has an issue or ADR, it is linked above. If you hit an element that
