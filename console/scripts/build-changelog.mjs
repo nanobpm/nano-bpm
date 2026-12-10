@@ -12,10 +12,18 @@
 // clone without tags, git absent, detached history) degrades to an empty
 // changelog and a clean exit rather than breaking the asset build.
 //
+// Release builds are *strict* (#2807): every released console once shipped an
+// empty "What's new" because the release checkout was shallow and tagless, and
+// the soft degrade hid it. The single signal is NANO_CHANGELOG_REQUIRED: when
+// set (non-empty, not "0"), the build FAILS if no product `v*` tag is visible.
+// When its value is itself a version (e.g. `v0.19.0`, as the tag-pushed
+// release build passes `github.ref_name`), the build also fails unless that
+// tag exists and the document carries an entry for it.
+//
 // The shape written here must match ChangelogDoc in src/lib/changelog.ts.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -115,8 +123,26 @@ function tagDate(ref) {
   return git(["tag", "--list", ref, "--format=%(creatordate:short)"]);
 }
 
-/** Builds the ordered list of ChangelogVersion entries from the git history. */
-export function buildVersions() {
+/**
+ * Parses NANO_CHANGELOG_REQUIRED into the strict-mode policy:
+ * `{ required: false }` (soft, local/dev), `{ required: true, version: null }`
+ * (any product tag must exist) or `{ required: true, version: "1.2.3" }`.
+ */
+export function strictPolicy(value) {
+  const v = (value ?? "").trim();
+  if (v === "" || v === "0" || v.toLowerCase() === "false") {
+    return { required: false, version: null };
+  }
+  const m = /^v?(\d+\.\d+\.\d+.*)$/.exec(v);
+  return { required: true, version: m ? m[1] : null };
+}
+
+/**
+ * Builds the ordered list of ChangelogVersion entries from the git history.
+ * `keepVersion` (bare X.Y.Z) is kept even when it has no user-facing entries,
+ * so a strict release build always lists the version being released.
+ */
+export function buildVersions(keepVersion = null) {
   const tagsRaw = git([
     "tag",
     "--list",
@@ -142,9 +168,11 @@ export function buildVersions() {
     const older = tags[i + 1];
     const range = older ? `${older}..${tag}` : tag;
     const groups = groupSubjects(subjectsInRange(range));
-    if (groups.length === 0) continue; // maintenance-only release — omit
+    const version = tag.replace(/^v/, "");
+    // maintenance-only release — omit (unless it is the one being released)
+    if (groups.length === 0 && version !== keepVersion) continue;
     versions.push({
-      version: tag.replace(/^v/, ""),
+      version,
       date: tagDate(tag),
       groups,
     });
@@ -153,13 +181,68 @@ export function buildVersions() {
   return versions;
 }
 
+/** Product tags visible in the current repository (empty when none/no git). */
+function productTags() {
+  const raw = git(["tag", "--list", PRODUCT_TAG_GLOB]);
+  return raw ? raw.split("\n").filter(Boolean) : [];
+}
+
+/**
+ * Strict-mode check (#2807). Returns an error message, or null when the
+ * document is acceptable under `policy`.
+ */
+export function strictError(policy, tags, versions) {
+  if (!policy.required) return null;
+  if (tags.length === 0) {
+    return "no product v* tags are visible (shallow or tagless checkout?) — a release build must check out with fetch-depth: 0";
+  }
+  if (policy.version) {
+    if (!tags.includes(`v${policy.version}`)) {
+      return `release tag v${policy.version} is not visible in this checkout`;
+    }
+    if (!versions.some((v) => v.version === policy.version)) {
+      return `changelog has no entry for the version being released (${policy.version})`;
+    }
+  } else if (versions.length === 0) {
+    return "changelog has no version entries";
+  }
+  return null;
+}
+
+/**
+ * `--check FILE`: re-validate an already-built changelog (the SHIPPED
+ * dist/changelog.json) under the same strict policy, so CI asserts on the
+ * artifact itself rather than on the intermediate public/ copy.
+ */
+function check(file) {
+  const policy = strictPolicy(process.env.NANO_CHANGELOG_REQUIRED);
+  const doc = JSON.parse(readFileSync(file, "utf8"));
+  const err = strictError(policy, productTags(), doc.versions ?? []);
+  if (err) {
+    console.error(`build-changelog: ${file}: ${err}`);
+    process.exit(1);
+  }
+  console.log(`build-changelog: ${file} lists ${doc.versions.length} version(s)`);
+}
+
 function main() {
+  const checkAt = process.argv.indexOf("--check");
+  if (checkAt !== -1) {
+    check(process.argv[checkAt + 1]);
+    return;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   const outPath = join(here, "..", "public", "changelog.json");
+  const policy = strictPolicy(process.env.NANO_CHANGELOG_REQUIRED);
   const doc = {
     generatedAt: new Date().toISOString(),
-    versions: buildVersions(),
+    versions: buildVersions(policy.version),
   };
+  const err = strictError(policy, productTags(), doc.versions);
+  if (err) {
+    console.error(`build-changelog: NANO_CHANGELOG_REQUIRED is set: ${err}`);
+    process.exit(1);
+  }
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`);
   const total = doc.versions.reduce(
