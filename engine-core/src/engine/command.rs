@@ -1368,12 +1368,12 @@ impl Engine {
                 // (the deadline indexes, #2204), oldest deadline first.
                 // Messages reserved by an in-flight remote delivery (#1949)
                 // are skipped by the collector itself (#2578).
-                let cap = fanout_budget::truncate(usize::MAX, self.fanout_cap);
+                let cap = fanout_budget::tick_budget(self.fanout_cap);
                 let expired = self.state.expired_buffered_messages_by_deadline(now, cap);
                 let expired_starts = self.state.expired_deferred_starts(now, cap);
                 // Rotation: the source holding the oldest due item takes the
-                // indivisible remainder (#2662 review), so a cap below the
-                // source count cannot starve a backlogged source.
+                // indivisible remainder (#2662 review). Starvation is ruled
+                // out by the kernel clamping the budget to >= one per source.
                 let rotate = fanout_budget::oldest_source([
                     due.iter().map(|&(at, _)| at).min(),
                     due_starts.iter().map(|&(at, _)| at).min(),

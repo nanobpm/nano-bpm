@@ -61,14 +61,17 @@ fn timer_backlog_drains_cap_per_tick_oldest_first() {
         if keys.is_empty() {
             break;
         }
-        assert!(keys.len() <= CAP, "a tick fires at most the cap");
+        assert!(
+            keys.len() <= fanout_budget::tick_budget(CAP),
+            "a tick fires at most the (clamped) tick budget"
+        );
         for key in keys {
             assert!(fired.insert(key), "a timer fires exactly once");
         }
         ticks += 1;
     }
     assert_eq!(fired.len(), 10, "every due timer eventually fires");
-    assert_eq!(ticks, 4);
+    assert_eq!(ticks, 10usize.div_ceil(fanout_budget::tick_budget(CAP)));
 }
 
 #[test]
@@ -1819,13 +1822,12 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     assert_eq!((timers, starts, expired), (8, 4, 8), "everything drains");
 }
 
-/// #2662 review: with a cap below the source count, the indivisible budget
-/// must not follow the clock (repeated or periodic `now` would pin it to one
-/// source and starve the others while that source stays supplied). It goes
-/// to the source holding the oldest due item, so repeated ticks at the SAME
-/// `now` interleave the sources oldest-first.
+/// #2662 review: a cap below the source count is clamped up to it, so a
+/// backlogged source can never be starved by another that stays supplied
+/// (e.g. newly armed past-date timers, or a repeated `now`): every tick at
+/// the SAME `now` serves BOTH the timer and the message source.
 #[test]
-fn cap_one_ticks_at_a_repeated_now_serve_sources_oldest_first() {
+fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
     let mut engine = Engine::new();
     engine.set_fanout_cap(1);
     engine
@@ -1852,15 +1854,30 @@ fn cap_one_ticks_at_a_repeated_now_serve_sources_oldest_first() {
             .unwrap();
     }
     let now = base + 100_000;
-    let mut order = Vec::new();
-    for _ in 0..6 {
+    let (mut timers_left, mut messages_left) = (3usize, 3usize);
+    for _ in 0..4 {
         let events = engine
             .apply_command(Command::TriggerTimers { now })
             .unwrap();
         let t = count(&events, |e| matches!(e, Event::TimerTriggered { .. }));
         let m = count(&events, |e| matches!(e, Event::MessageExpired { .. }));
-        assert_eq!(t + m, 1, "cap 1: one item per tick");
-        order.push(if t == 1 { 't' } else { 'm' });
+        if t + m == 0 {
+            break;
+        }
+        assert!(
+            t + m <= fanout_budget::tick_budget(1),
+            "bounded by the tick budget"
+        );
+        assert!(
+            t >= 1 || timers_left == 0,
+            "the timer source progresses every tick it has demand"
+        );
+        assert!(
+            m >= 1 || messages_left == 0,
+            "the message source progresses every tick it has demand"
+        );
+        timers_left -= t;
+        messages_left -= m;
     }
-    assert_eq!(order, vec!['m', 't', 'm', 't', 'm', 't'], "oldest first");
+    assert_eq!((timers_left, messages_left), (0, 0), "everything drains");
 }

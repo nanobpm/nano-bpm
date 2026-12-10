@@ -106,23 +106,35 @@ pub fn charge(remaining: usize, count: usize) -> Option<usize> {
 /// and deferred-start expiry, in that order.
 pub const TICK_SOURCES: usize = 4;
 
-/// Splits one fan-out budget `cap` (zero treated as one) across the
+/// The effective per-tick budget for a configured fan-out `cap` (#2662):
+/// `max(cap, TICK_SOURCES)`, so one tick can always give every source with
+/// demand at least one grant and no source can starve another. Total.
+pub fn tick_budget(cap: usize) -> usize {
+    if cap < TICK_SOURCES {
+        TICK_SOURCES
+    } else {
+        cap
+    }
+}
+
+/// Splits one fan-out budget across the
 /// [`TICK_SOURCES`] sources of a tick, given how many items each has due
 /// (`demand`, each already capped by the collector). Deterministic
 /// water-filling (#2662):
 ///
-/// - the grants sum to at most `cap` (the whole tick fans out at most `cap`),
-///   and never exceed a source's demand;
-/// - every unit of budget a source cannot use passes to the others, so the
-///   grants sum to `min(cap, total demand)`;
-/// - each source with demand gets an equal share first, so no source starves
-///   another when `cap >= TICK_SOURCES`. Below that, the indivisible
-///   remainder goes round-robin starting at source `rotate % TICK_SOURCES`.
-///   The caller passes [`oldest_source`] (the source holding the oldest due
-///   item), so every backlogged source progresses: a source's head only
-///   gets older relative to newly due work, so it becomes the oldest and is
-///   served. Derived from replicated state, never from the clock or the
-///   target's word size.
+/// - the effective budget is [`tick_budget`]`(cap)` = `max(cap, TICK_SOURCES)`: a configured cap
+///   below [`TICK_SOURCES`] (including zero) is raised to it, so the tick
+///   can always give every source with demand at least one grant.
+///   Starvation is impossible by construction, with no replicated cursor;
+///   the tick fans out at most `max(cap, TICK_SOURCES)` items;
+/// - grants never exceed a source's demand, and every unit of budget a
+///   source cannot use passes to the others, so the grants sum to
+///   `min(max(cap, TICK_SOURCES), total demand)`;
+/// - each source with demand gets an equal share first (at least one); the
+///   indivisible remainder goes round-robin starting at source
+///   `rotate % TICK_SOURCES`. The caller passes [`oldest_source`] (the source
+///   holding the oldest due item), derived from replicated state, never from
+///   the clock or the target's word size.
 ///
 /// Total: no panic, no overflow, no unchecked indexing. Each round either
 /// fully satisfies at least one source or exhausts the budget, so at most
@@ -133,7 +145,7 @@ pub fn share_tick_budget(
     rotate: usize,
 ) -> [usize; TICK_SOURCES] {
     let mut grant = [0usize; TICK_SOURCES];
-    let mut remaining = if cap == 0 { 1 } else { cap };
+    let mut remaining = tick_budget(cap);
     let mut round = 0;
     while round <= TICK_SOURCES && remaining > 0 {
         let mut active = 0usize;

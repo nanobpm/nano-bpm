@@ -105,7 +105,7 @@ fn share_tick_budget_is_bounded_work_conserving_and_fair() {
         for cap in 0..=9usize {
             for rotate in 0..TICK_SOURCES {
                 let g = share_tick_budget(demand, cap, rotate);
-                let budget = cap.max(1);
+                let budget = cap.max(TICK_SOURCES);
                 let total: usize = demand.iter().sum();
                 assert_eq!(
                     g.iter().sum::<usize>(),
@@ -120,7 +120,8 @@ fn share_tick_budget_is_bounded_work_conserving_and_fair() {
                             assert!(g[j] <= g[i] + 1, "{demand:?} {cap} {g:?}");
                         }
                     }
-                    if budget >= hungry && demand[i] > 0 {
+                    if demand[i] > 0 {
+                        assert!(budget >= hungry);
                         assert!(g[i] >= 1, "starved: {demand:?} {cap} {g:?}");
                     }
                 }
@@ -138,15 +139,34 @@ fn share_tick_budget_is_bounded_work_conserving_and_fair() {
     }
 }
 
-/// #2662: below `TICK_SOURCES` units, the rotation moves the indivisible
-/// units round the sources, so every source progresses over ticks.
+/// #2662 review: a cap below `TICK_SOURCES` (0..=3) is clamped up, so every
+/// source with demand progresses on every tick, whatever the rotation:
+/// starvation is impossible by construction.
+#[test]
+fn share_tick_budget_clamps_small_caps_so_every_source_progresses() {
+    for cap in 0..TICK_SOURCES {
+        for rotate in 0..TICK_SOURCES {
+            assert_eq!(share_tick_budget([5, 5, 5, 5], cap, rotate), [1, 1, 1, 1]);
+            assert_eq!(
+                share_tick_budget([5, 0, 5, 5], cap, rotate)
+                    .iter()
+                    .filter(|g| **g >= 1)
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+/// #2662: above the clamp, the indivisible remainder goes round-robin from
+/// the rotation offset.
 #[test]
 fn share_tick_budget_rotates_the_remainder() {
     let demand = [5, 5, 5, 5];
     for rotate in 0..TICK_SOURCES {
-        let g = share_tick_budget(demand, 1, rotate);
-        let mut want = [0; TICK_SOURCES];
-        want[rotate] = 1;
+        let g = share_tick_budget(demand, 5, rotate);
+        let mut want = [1; TICK_SOURCES];
+        want[rotate] = 2;
         assert_eq!(g, want);
     }
 }

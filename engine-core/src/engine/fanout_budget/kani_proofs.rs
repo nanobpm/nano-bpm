@@ -73,7 +73,8 @@ fn fanout_capped_charge_matches_full_count() {
 
 /// #2662: for any demands and caps, `share_tick_budget` is total, never
 /// grants more than a source's demand, and grants exactly
-/// `min(max(cap, 1), total demand)`: one shared budget per tick.
+/// `min(max(cap, TICK_SOURCES), total demand)`: one shared budget per tick,
+/// and every source with demand gets at least one grant (no starvation).
 #[kani::proof]
 #[kani::unwind(7)]
 fn tick_budget_is_shared_and_bounded() {
@@ -98,7 +99,16 @@ fn tick_budget_is_shared_and_bounded() {
         total += demand[j];
         j += 1;
     }
-    let budget = if cap == 0 { 1 } else { cap };
+    let budget = if cap < TICK_SOURCES {
+        TICK_SOURCES
+    } else {
+        cap
+    };
     assert_eq!(sum, if total < budget { total } else { budget });
+    let mut k = 0;
+    while k < TICK_SOURCES {
+        assert!(demand[k] == 0 || g[k] >= 1);
+        k += 1;
+    }
     kani::cover!(sum == budget && g[0] < demand[0] && g[3] > 0);
 }
