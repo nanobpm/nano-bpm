@@ -51,11 +51,19 @@ pub enum PermissionType {
     Evaluate,
     SuspendProcessDefinition,
     SuspendProcessInstance,
+    Restore,
+    Pause,
+    CreateTaskListener,
+    ReadTaskListener,
+    UpdateTaskListener,
+    DeleteTaskListener,
+    Answer,
+    Reveal,
 }
 
 impl PermissionType {
     /// Every permission, in declaration order.
-    pub const ALL: [PermissionType; 41] = {
+    pub const ALL: [PermissionType; 49] = {
         use PermissionType as P;
         [
             P::Access,
@@ -99,6 +107,14 @@ impl PermissionType {
             P::Evaluate,
             P::SuspendProcessDefinition,
             P::SuspendProcessInstance,
+            P::Restore,
+            P::Pause,
+            P::CreateTaskListener,
+            P::ReadTaskListener,
+            P::UpdateTaskListener,
+            P::DeleteTaskListener,
+            P::Answer,
+            P::Reveal,
         ]
     };
 
@@ -163,6 +179,14 @@ impl PermissionType {
             P::Evaluate => "EVALUATE",
             P::SuspendProcessDefinition => "SUSPEND_PROCESS_DEFINITION",
             P::SuspendProcessInstance => "SUSPEND_PROCESS_INSTANCE",
+            P::Restore => "RESTORE",
+            P::Pause => "PAUSE",
+            P::CreateTaskListener => "CREATE_TASK_LISTENER",
+            P::ReadTaskListener => "READ_TASK_LISTENER",
+            P::UpdateTaskListener => "UPDATE_TASK_LISTENER",
+            P::DeleteTaskListener => "DELETE_TASK_LISTENER",
+            P::Answer => "ANSWER",
+            P::Reveal => "REVEAL",
         }
     }
 
@@ -184,19 +208,24 @@ impl PermissionType {
 pub enum AuthorizationResourceType {
     AuditLog,
     Authorization,
+    Backup,
     Batch,
     ClusterVariable,
     Component,
     DecisionDefinition,
     DecisionRequirementsDefinition,
     Document,
+    Exporter,
     Expression,
+    GlobalListener,
     Group,
     MappingRule,
     Message,
+    Probe,
     ProcessDefinition,
     Resource,
     Role,
+    Secret,
     System,
     Tenant,
     User,
@@ -205,24 +234,29 @@ pub enum AuthorizationResourceType {
 
 impl AuthorizationResourceType {
     /// Every resource type, in declaration order.
-    pub const ALL: [AuthorizationResourceType; 19] = {
+    pub const ALL: [AuthorizationResourceType; 24] = {
         use AuthorizationResourceType as R;
         [
             R::AuditLog,
             R::Authorization,
+            R::Backup,
             R::Batch,
             R::ClusterVariable,
             R::Component,
             R::DecisionDefinition,
             R::DecisionRequirementsDefinition,
             R::Document,
+            R::Exporter,
             R::Expression,
+            R::GlobalListener,
             R::Group,
             R::MappingRule,
             R::Message,
+            R::Probe,
             R::ProcessDefinition,
             R::Resource,
             R::Role,
+            R::Secret,
             R::System,
             R::Tenant,
             R::User,
@@ -236,19 +270,24 @@ impl AuthorizationResourceType {
         match self {
             R::AuditLog => "AUDIT_LOG",
             R::Authorization => "AUTHORIZATION",
+            R::Backup => "BACKUP",
             R::Batch => "BATCH",
             R::ClusterVariable => "CLUSTER_VARIABLE",
             R::Component => "COMPONENT",
             R::DecisionDefinition => "DECISION_DEFINITION",
             R::DecisionRequirementsDefinition => "DECISION_REQUIREMENTS_DEFINITION",
             R::Document => "DOCUMENT",
+            R::Exporter => "EXPORTER",
             R::Expression => "EXPRESSION",
+            R::GlobalListener => "GLOBAL_LISTENER",
             R::Group => "GROUP",
             R::MappingRule => "MAPPING_RULE",
             R::Message => "MESSAGE",
+            R::Probe => "PROBE",
             R::ProcessDefinition => "PROCESS_DEFINITION",
             R::Resource => "RESOURCE",
             R::Role => "ROLE",
+            R::Secret => "SECRET",
             R::System => "SYSTEM",
             R::Tenant => "TENANT",
             R::User => "USER",
@@ -292,7 +331,17 @@ impl AuthorizationResourceType {
                 P::Read,
                 P::Update,
             ],
+            R::Backup => &[P::Create, P::Read, P::Delete, P::Restore],
             R::Component => &[P::Access],
+            R::Exporter => &[P::Pause],
+            R::GlobalListener => &[
+                P::CreateTaskListener,
+                P::ReadTaskListener,
+                P::UpdateTaskListener,
+                P::DeleteTaskListener,
+            ],
+            R::Probe => &[P::Create, P::Answer],
+            R::Secret => &[P::Read, P::Reveal],
             R::DecisionDefinition => &[
                 P::CreateDecisionInstance,
                 P::ReadDecisionDefinition,
@@ -363,8 +412,7 @@ fn any(r: AuthorizationResourceType, perms: Vec<PermissionType>) -> DefaultGrant
 
 /// Camunda's default roles, mirroring upstream `PlatformDefaultEntities`
 /// (camunda/camunda@2dd529bc, the implementation the 8.9 engine seeds), in a
-/// fixed order. Upstream's `SECRET`/`PROBE` grants for `connectors` are omitted:
-/// nano has no such resource types.
+/// fixed order.
 pub(super) fn default_roles() -> Vec<DefaultRole> {
     use AuthorizationResourceType as R;
     use PermissionType as P;
@@ -408,6 +456,8 @@ pub(super) fn default_roles() -> Vec<DefaultRole> {
                 any(R::ClusterVariable, vec![P::Read]),
                 any(R::Expression, vec![P::Evaluate]),
                 any(R::Resource, vec![P::Read]),
+                any(R::Secret, vec![P::Reveal]),
+                any(R::Probe, vec![P::Answer]),
             ],
         ),
         (
@@ -464,5 +514,29 @@ mod registry_parity {
             got.sort_unstable();
             assert_eq!(got, want, "{}", r.as_str());
         }
+    }
+
+    /// The reverse direction: every resource type and permission the spec
+    /// registry names is modelled here (no intentional exclusions), so no
+    /// valid authorization payload fails to deserialize.
+    #[test]
+    fn spec_registry_is_fully_modelled() {
+        let spec = include_str!("../../../spec/resource-permissions.json");
+        let json: serde_json::Value = serde_json::from_str(spec).unwrap();
+        let map = json["resourcePermissions"].as_object().unwrap();
+        for (name, perms) in map {
+            assert!(
+                AuthorizationResourceType::parse(name).is_some(),
+                "resource type {name} not modelled"
+            );
+            for p in perms.as_array().unwrap() {
+                let p = p.as_str().unwrap();
+                assert!(
+                    PermissionType::parse(p).is_some(),
+                    "permission {p} not modelled"
+                );
+            }
+        }
+        assert_eq!(map.len(), AuthorizationResourceType::ALL.len());
     }
 }

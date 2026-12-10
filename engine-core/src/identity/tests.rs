@@ -79,6 +79,8 @@ fn default_role_grant_sets_match_upstream_exactly() {
             ("CLUSTER_VARIABLE", "*", &["READ"]),
             ("EXPRESSION", "*", &["EVALUATE"]),
             ("RESOURCE", "*", &["READ"]),
+            ("SECRET", "*", &["REVEAL"]),
+            ("PROBE", "*", &["ANSWER"]),
         ])
     );
     assert_eq!(
