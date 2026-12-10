@@ -199,6 +199,25 @@ describe("sarifAlerts", () => {
     assert.deepEqual(sarifAlerts(sarif, "u", "analysis-7").map((a) => [a.rule, a.severity, a.path]), [["r/hi", "high", "a.rs"], ["r/crit", "critical", undefined], ["r/none", null, undefined]]);
     assert.deepEqual([severityLevel("3"), severityLevel("4"), severityLevel(""), severityLevel("x")], ["low", "medium", null, null]);
   });
+
+  it("resolves index-only and component-scoped rule references", () => {
+    const sarif = { runs: [{
+      tool: {
+        driver: { name: "CodeQL", rules: [{ id: "r/shared", properties: { "security-severity": "2" } }, { id: "r/idx", properties: { "security-severity": "8" } }] },
+        extensions: [{ name: "pack", rules: [{ id: "r/shared", properties: { "security-severity": "9.5" } }] }],
+      },
+      results: [
+        { ruleIndex: 1 },
+        { rule: { index: 1 } },
+        { ruleId: "r/shared", rule: { id: "r/shared", toolComponent: { index: 0 } } },
+        { rule: { index: 0, toolComponent: { name: "pack" } } },
+        { ruleId: "r/shared" },
+      ],
+    }] };
+    assert.deepEqual(sarifAlerts(sarif, "u").map((a) => [a.rule, a.severity]), [
+      ["r/idx", "high"], ["r/idx", "high"], ["r/shared", "critical"], ["r/shared", "critical"], ["r/shared", "low"],
+    ]);
+  });
 });
 
 describe("evaluate", () => {
@@ -639,6 +658,44 @@ describe("collectCodeScanning", () => {
   it("reads the commit's own analysis when the recheck hits an outage after showing an out-of-order category (#2684)", async () => {
     const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: outOfOrderOutage({ ok: true, data: sarif }) });
+    assert.equal(r.status, "ok", r.message);
+    assert.match(r.message, /out of order.*analysis 42/);
+    assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);
+  });
+
+  it("keeps known alerts and checks when reading the out-of-order analysis hits an outage", async () => {
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: outOfOrderOutage({ ok: false, status: 502, message: "bad gateway" }) });
+    assert.equal(r.status, "ok", r.message);
+    assert.equal(r.infra, undefined);
+    assert.match(r.message, /reading analysis 42.*not checked/);
+    assert.match(r.message, /freshness was not verified/);
+  });
+
+  it("keeps the ref's alerts when reading an out-of-order analysis hits an outage on a complete recheck", async () => {
+    const list = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, analysis(OLDER, "js", -100)];
+    const { api: inner } = fakeApi([list]);
+    const api = (args) => (args.at(-1).endsWith("/analyses/42") ? { ok: false, status: 502, message: "bad gateway" } : inner(args));
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.deepEqual(r.alerts.map((a) => a.rule), ["js/xss"]);
+    assert.ok(evaluate(base, { ...clean, "code-scanning": r }).blocked);
+  });
+
+  it("finds the commit's own analysis from the wait when the recheck outage hides it (#2684)", async () => {
+    let poll = 0;
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
+    const page1 = [analysis(PREV, "js", 35), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 34 - i * 0.1))];
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.endsWith("/analyses/42")) return { ok: true, data: sarif };
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: [[]] };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: [{ ...analysis(SHA, "js", 30), id: 42 }, analysis(PREV, "js", 20), analysis(OLDER, "js", -100)] };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
     assert.match(r.message, /out of order.*analysis 42/);
     assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);

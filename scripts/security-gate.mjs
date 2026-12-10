@@ -277,18 +277,36 @@ export function severityLevel(score) {
 /**
  * Alerts for the unsuppressed results of a SARIF log (one analysis), in the
  * shape collectCodeScanning returns. Severity comes from the rule's
- * `security-severity` property (driver or extension rules).
+ * `security-severity` property. A result names its rule by `ruleIndex` /
+ * `rule.index` and/or by id, scoped to `rule.toolComponent` (an extension, by
+ * index or name) or else the driver; the rule is resolved in that component
+ * only, so an extension rule never inherits a driver rule's severity.
  */
 export function sarifAlerts(sarif, url, number = null) {
   const alerts = [];
   for (const run of sarif?.runs ?? []) {
-    const rules = new Map();
-    const components = [run.tool?.driver, ...(run.tool?.extensions ?? [])];
-    for (const c of components) for (const r of c?.rules ?? []) if (r?.id && !rules.has(r.id)) rules.set(r.id, r);
+    const driver = run.tool?.driver;
+    const extensions = run.tool?.extensions ?? [];
     for (const res of run.results ?? []) {
       if ((res.suppressions ?? []).length) continue;
-      const id = res.ruleId ?? res.rule?.id;
-      const rule = rules.get(id);
+      const tc = res.rule?.toolComponent;
+      let component = driver;
+      if (tc) {
+        component = Number.isInteger(tc.index) ? extensions[tc.index]
+          : extensions.find((e) => e?.name === tc.name) ?? (driver?.name === tc.name ? driver : undefined);
+      }
+      const rules = component?.rules ?? [];
+      const index = Number.isInteger(res.ruleIndex) ? res.ruleIndex : res.rule?.index;
+      let rule = Number.isInteger(index) && index >= 0 ? rules[index] : undefined;
+      const id = res.ruleId ?? res.rule?.id ?? rule?.id;
+      if (!rule && id !== undefined) rule = rules.find((r) => r?.id === id);
+      // An unscoped id the driver lacks: look it up in the extensions.
+      if (!rule && !tc && id !== undefined) {
+        for (const e of extensions) {
+          rule = (e?.rules ?? []).find((r) => r?.id === id);
+          if (rule) break;
+        }
+      }
       alerts.push({
         number,
         severity: severityLevel(rule?.properties?.["security-severity"]),
@@ -702,10 +720,25 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // results read from its analysis. Fails closed when they cannot be read.
   // Shared by the complete recheck and the outage (partial) recheck.
   const readBehind = (behind) => {
-    for (const { key, own } of behind) {
+    for (const { key, own: found } of behind) {
+      // A recheck cut short (outage) may miss the commit's own analysis that
+      // the wait already verified: fall back to the collected analyses.
+      let own = found;
+      if (!own?.id) {
+        for (const b of collected) {
+          if (!b.error && b.id && b.commit_sha === sha && analysisKey(b) === key && isNewer(b, own)) own = b;
+        }
+      }
       if (!own?.id) return fail(`the latest analysis of ${ref} for ${key} is of an ancestor of ${sha.slice(0, 12)}, and ${sha.slice(0, 12)}'s own analysis could not be identified, so its alerts cannot be checked.`);
       const sarif = overBudget() ? budgetExhausted() : api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${own.id}`]);
-      if (!sarif.ok) return apiError(sarif, `reading analysis ${own.id} (${key}) of ${sha.slice(0, 12)} failed: ${sarif.message}`);
+      if (!sarif.ok) {
+        // Only an outage fails open, and then only this read: alerts already
+        // collected still block, and the remaining checks still run.
+        const text = `reading analysis ${own.id} (${key}) of ${sha.slice(0, 12)} failed: ${sarif.message}`;
+        if (!isOutage(sarif)) return apiError(sarif, text);
+        message = message ? `${message} Also, ${text}, so its own findings were not checked.` : `${text}, so its own findings were not checked.`;
+        continue;
+      }
       alerts.push(...sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`));
       const text = `code scanning analysed ${key} out of order (an ancestor's analysis finished after ${sha.slice(0, 12)}'s), so its results were read from analysis ${own.id} of ${sha.slice(0, 12)}.`;
       message = message ? `${message} ${text}` : text;
