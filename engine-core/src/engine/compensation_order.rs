@@ -272,8 +272,12 @@ mod kani_proofs {
     /// from an already triggered scope subscription that precedes it in the
     /// order; and every subscription recorded directly in the throw scope is
     /// triggered.
+    ///
+    /// Unwind 8 is complete: the count/fill loops run <= n <= 3 times, the
+    /// prefix sum <= n + 1 times, and the walk <= 7 times (<= n + 1 frame
+    /// pops plus <= n child visits, each bucket scanned by one frame at most).
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(8)]
     fn compensation_trigger_order_total_and_sound() {
         const N: usize = 3;
         let len: usize = kani::any();

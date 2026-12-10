@@ -14000,7 +14000,9 @@ mod tests {
     fn has_due_timers_covers_expired_buffered_messages() {
         let mut journal = Journal::in_memory();
         journal.set_fanout_cap(1);
-        for i in 0..2 {
+        // The cap is raised to the tick's source count (#2662): five
+        // expired messages leave one after the first sweep.
+        for i in 0..5 {
             journal
                 .apply_synced(Command::CorrelateMessage {
                     message_name: format!("nobody-{i}"),
@@ -14031,12 +14033,14 @@ mod tests {
 
     // #2578 review: process-level start timers are capped per tick too; the
     // tick gate must see a due start-timer backlog with no ordinary timer.
+    // A cap below the tick's source count is raised to it (#2662), so one
+    // more start timer than that leaves a backlog after the first tick.
     #[test]
     fn has_due_timers_covers_due_start_timers() {
         use nanobpmn_engine_core::ProcessBuilder;
         let mut journal = Journal::in_memory();
         journal.set_fanout_cap(1);
-        for i in 0..2 {
+        for i in 0..5 {
             let def = ProcessBuilder::new(format!("delayed-{i}"))
                 .timer_start_event_once("start", 10)
                 .end_event("end")
