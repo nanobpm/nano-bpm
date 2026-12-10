@@ -16,6 +16,14 @@
 //      own credentials or App permissions are wrong: that is a configuration
 //      error and blocks in enforce mode (warns in report mode).
 //   3. The summary names the fail-open class "GitHub outage".
+//   4. Out-of-order analyses (#2684). When the newest analysis of a category
+//      is for an ANCESTOR of the commit (CodeQL analysed two pushes at once and
+//      the parent's finished last), the ref has not "moved on": the commit's
+//      own analysis exists, it just is not what the ref's alerts reflect.
+//      Upstream reports "moved on" and blocks until the next push. We instead
+//      read that category's results from the commit's own analysis (SARIF of
+//      GET /code-scanning/analyses/{id}) and add them to the ref's alerts, so
+//      nothing new in the commit is missed (a superset; it can only block more).
 //
 // Decision logic for .github/workflows/security-gate.yml.
 //
@@ -226,10 +234,13 @@ export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
 /**
  * For each of `keys`, the newest successful analysis in `analyses`. Alerts
  * listed by ref reflect exactly these. Returns the first key whose newest
- * analysis is for another commit (`moved`), and the keys with no successful
- * analysis in the window (`unresolved`).
+ * analysis is for a commit other than `sha` and not one of its `ancestors`
+ * (`moved`), the keys with no successful analysis in the window
+ * (`unresolved`), and `behind`: keys whose newest analysis is for an ancestor
+ * of `sha` (analyses finished out of order), each with `sha`'s own newest
+ * successful analysis of that key (`own`, null when there is none).
  */
-export function movedPast(analyses, sha, keys) {
+export function movedPast(analyses, sha, keys, ancestors = []) {
   const newest = new Map();
   for (const a of analyses) {
     if (a.error) continue;
@@ -237,8 +248,57 @@ export function movedPast(analyses, sha, keys) {
     if (isNewer(a, newest.get(k))) newest.set(k, a);
   }
   const unresolved = keys.filter((k) => !newest.has(k));
-  const moved = keys.map((k) => newest.get(k)).find((a) => a && a.commit_sha !== sha)?.commit_sha ?? null;
-  return { moved, unresolved };
+  const history = new Set(ancestors.filter((c) => c !== sha));
+  const moved = keys.map((k) => newest.get(k))
+    .find((a) => a && a.commit_sha !== sha && !history.has(a.commit_sha))?.commit_sha ?? null;
+  const behind = [];
+  for (const key of keys) {
+    const a = newest.get(key);
+    if (!a || !history.has(a.commit_sha)) continue;
+    let own = null;
+    for (const b of analyses) {
+      if (!b.error && b.commit_sha === sha && analysisKey(b) === key && isNewer(b, own)) own = b;
+    }
+    behind.push({ key, own });
+  }
+  return { moved, unresolved, behind };
+}
+
+/** GitHub's mapping of a numeric `security-severity` to a level. */
+export function severityLevel(score) {
+  const n = Number(score);
+  if (score === undefined || score === null || score === "" || !Number.isFinite(n) || n <= 0) return null;
+  if (n >= 9) return "critical";
+  if (n >= 7) return "high";
+  if (n >= 4) return "medium";
+  return "low";
+}
+
+/**
+ * Alerts for the unsuppressed results of a SARIF log (one analysis), in the
+ * shape collectCodeScanning returns. Severity comes from the rule's
+ * `security-severity` property (driver or extension rules).
+ */
+export function sarifAlerts(sarif, url, number = null) {
+  const alerts = [];
+  for (const run of sarif?.runs ?? []) {
+    const rules = new Map();
+    const components = [run.tool?.driver, ...(run.tool?.extensions ?? [])];
+    for (const c of components) for (const r of c?.rules ?? []) if (r?.id && !rules.has(r.id)) rules.set(r.id, r);
+    for (const res of run.results ?? []) {
+      if ((res.suppressions ?? []).length) continue;
+      const id = res.ruleId ?? res.rule?.id;
+      const rule = rules.get(id);
+      alerts.push({
+        number,
+        severity: severityLevel(rule?.properties?.["security-severity"]),
+        rule: id,
+        path: res.locations?.[0]?.physicalLocation?.artifactLocation?.uri,
+        url,
+      });
+    }
+  }
+  return alerts;
 }
 
 /**
@@ -643,7 +703,7 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])]);
+    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
     if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     const stale = staleAlerts(after.data);
     if (stale) return stale;
@@ -664,9 +724,20 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // has since moved on, its alerts describe another commit.
   const analysed = [...new Set([...coverage.present, ...late.present])];
   if (analysed.length) {
-    const { moved, unresolved } = movedPast(after.data, sha, analysed);
+    const { moved, unresolved, behind } = movedPast(after.data, sha, analysed, ancestorShas);
     if (unresolved.length) {
       return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
+    }
+    // Out of order (#2684): an ancestor's analysis finished after the commit's,
+    // so the ref's alerts for these categories describe the ancestor. Add the
+    // commit's own results for them, read from its analysis.
+    for (const { key, own } of behind) {
+      if (!own?.id) return fail(`the latest analysis of ${ref} for ${key} is of an ancestor of ${sha.slice(0, 12)}, and ${sha.slice(0, 12)}'s own analysis could not be identified, so its alerts cannot be checked.`);
+      const sarif = overBudget() ? budgetExhausted() : api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${own.id}`]);
+      if (!sarif.ok) return apiError(sarif, `reading analysis ${own.id} (${key}) of ${sha.slice(0, 12)} failed: ${sarif.message}`);
+      alerts.push(...sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`));
+      const text = `code scanning analysed ${key} out of order (an ancestor's analysis finished after ${sha.slice(0, 12)}'s), so its results were read from analysis ${own.id} of ${sha.slice(0, 12)}.`;
+      message = message ? `${message} ${text}` : text;
     }
     if (moved) {
       const text = movedText(moved);

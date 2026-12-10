@@ -6,6 +6,8 @@
 //   2. Fail-open cases cover only GitHub outages; token and permission
 //      failures are asserted to block (see the script's header and
 //      docs/adr/0069-security-gate-fork.md). Adds isOutage tests.
+//   3. Out-of-order analyses (#2684): movedPast, sarifAlerts and the
+//      collectCodeScanning case where an ancestor's analysis finished last.
 //
 // Tests for scripts/security-gate.mjs, the decision logic behind
 // .github/workflows/security-gate.yml. A bug here either lets a release
@@ -31,6 +33,8 @@ import {
   isOutage,
   OUTAGE_PATTERN,
   movedPast,
+  sarifAlerts,
+  severityLevel,
 } from "./security-gate.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -158,16 +162,42 @@ describe("analysisCoverage", () => {
 describe("movedPast", () => {
   it("reports the commit whose analysis now determines the ref's alerts", () => {
     const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(SHA, "actions", 31)];
-    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [] });
-    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [], behind: [] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"], behind: [] });
   });
 
   it("breaks created_at ties by id, whatever the input order", () => {
     const mine = { ...analysis(SHA, "js", 30), id: 100 };
     const next = { ...analysis(NEXT, "js", 30), id: 101 };
     for (const analyses of [[mine, next], [next, mine]]) {
-      assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js"]), { moved: NEXT, unresolved: [] });
+      assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js"]), { moved: NEXT, unresolved: [], behind: [] });
     }
+  });
+});
+
+describe("movedPast out of order (#2684)", () => {
+  it("does not report an ancestor's later-finishing analysis as moved on, and names the commit's own analysis", () => {
+    const own = { ...analysis(SHA, "rust", 20), id: 7 };
+    const analyses = [analysis(PREV, "rust", 30), own];
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|rust"], HISTORY), { moved: null, unresolved: [], behind: [{ key: "CodeQL|rust", own }] });
+    // A non-ancestor still moves the ref on.
+    assert.equal(movedPast([analysis(NEXT, "rust", 30), own], SHA, ["CodeQL|rust"], HISTORY).moved, NEXT);
+  });
+});
+
+describe("sarifAlerts", () => {
+  it("maps unsuppressed results to alerts with GitHub's severity levels", () => {
+    const sarif = { runs: [{
+      tool: { driver: { rules: [{ id: "r/hi", properties: { "security-severity": "7.5" } }] }, extensions: [{ rules: [{ id: "r/crit", properties: { "security-severity": "9.8" } }] }] },
+      results: [
+        { ruleId: "r/hi", locations: [{ physicalLocation: { artifactLocation: { uri: "a.rs" } } }] },
+        { ruleId: "r/crit" },
+        { ruleId: "r/hi", suppressions: [{ kind: "external" }] },
+        { ruleId: "r/none" },
+      ],
+    }] };
+    assert.deepEqual(sarifAlerts(sarif, "u", "analysis-7").map((a) => [a.rule, a.severity, a.path]), [["r/hi", "high", "a.rs"], ["r/crit", "critical", undefined], ["r/none", null, undefined]]);
+    assert.deepEqual([severityLevel("3"), severityLevel("4"), severityLevel(""), severityLevel("x")], ["low", "medium", null, null]);
   });
 });
 
@@ -402,6 +432,30 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "error");
     assert.match(r.message, /do not reach back far enough/);
+  });
+
+  it("reads the commit's own analysis when an ancestor's analysis finished last (#2684)", async () => {
+    const own = { ...analysis(SHA, "js", 30), id: 42 };
+    const list = [analysis(PREV, "js", 35), own, analysis(OLDER, "js", -100)];
+    const { api: base, calls } = fakeApi([list]);
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
+    const api = (args) => (args.at(-1).endsWith("/analyses/42") ? { ok: true, data: sarif } : base(args));
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "ok", r.message);
+    assert.doesNotMatch(r.message, /moved on/);
+    assert.match(r.message, /out of order.*analysis 42/);
+    assert.ok(calls.length);
+    // The ref's alerts plus the commit's own findings.
+    assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/xss", "high"], ["js/new", "high"]]);
+  });
+
+  it("fails closed when the commit's own out-of-order analysis cannot be read", async () => {
+    const list = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, analysis(OLDER, "js", -100)];
+    const { api: base } = fakeApi([list]);
+    const api = (args) => (args.at(-1).endsWith("/analyses/42") ? { ok: false, status: 403, message: "HTTP 403" } : base(args));
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.equal(r.infra, undefined);
   });
 
   it("fails closed when the ref moved past the commit before alerts were read", async () => {

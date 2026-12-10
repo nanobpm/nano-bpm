@@ -64,6 +64,21 @@ The classification is `isOutage` in `scripts/security-gate.mjs` (code scanning) 
 the workflow's collect step (Dependabot, secret scanning), with the same rule; tests cover both
 classes.
 
+### Out-of-order analyses are not "moved on"
+
+CodeQL default setup can analyse two pushes to `main` at once and finish the parent's analysis
+last (https://github.com/nanobpm/nano-bpm/issues/2684). The ref's alerts follow the newest analysis
+per category, so they then describe the parent, and upstream's `movedPast` reports "moved on" and
+blocks until the next push is analysed in order. Waiting does not resolve it, and accepting it with
+a warning would miss findings new in the commit. We read that category's results from the
+commit's **own** analysis instead (SARIF of `GET /code-scanning/analyses/{id}`, unsuppressed
+results, severity from the rule's `security-severity`) and add them to the ref's alerts. The union
+can only block more than the commit's own alerts would, never less; a failure to read the analysis
+fails closed (or open on an outage, as above). A newest analysis of a commit that is not an
+ancestor still means the ref moved on. Reported upstream as
+https://github.com/camunda/sdk-infra/issues/156; once upstream fixes it, the fix is ported through
+the drift process above.
+
 ### Wiring and its guard
 
 Every workflow that publishes calls the gate as a `security-gate` job and lists it in the publish
