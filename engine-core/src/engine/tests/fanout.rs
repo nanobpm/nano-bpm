@@ -1612,3 +1612,37 @@ fn snapshot_format_version_orders_the_latches() {
     assert_eq!(v(true, true), V7);
     const { assert!(V5 < V6 && V6 < V7) };
 }
+
+/// #2663: the capped cancel collectors read each phase in key order and stop
+/// at the limit. Each capped read is the key-ordered prefix of the full phase
+/// (the pre-#2663 sort-then-truncate), and the capped count agrees with the
+/// full count up to the limit, so chunks emit the same records as before.
+#[test]
+fn capped_cancel_collectors_are_the_key_ordered_prefix() {
+    let mut engine = Engine::new();
+    let (inst, _) = mi_instance(&mut engine, 8);
+    for phase in 0..7 {
+        let full = engine.cancel_phase_events(inst, phase, usize::MAX);
+        for limit in 0..=full.len() + 1 {
+            let capped = engine.cancel_phase_events(inst, phase, limit);
+            assert_eq!(capped.as_slice(), &full[..limit.min(full.len())]);
+            assert_eq!(
+                engine.cancel_phase_count_capped(inst, phase, limit),
+                limit.min(full.len())
+            );
+        }
+    }
+    let jobs = engine.cancel_phase_events(inst, 0, usize::MAX);
+    let job_keys: Vec<Key> = jobs
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::JobCanceled { job_key, .. } => Some(job_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(job_keys.len(), 8);
+    assert!(
+        job_keys.windows(2).all(|w| w[0] < w[1]),
+        "ascending key order"
+    );
+}
