@@ -10,20 +10,28 @@ use super::{
 };
 
 /// The class of an identity rejection, as Camunda's identity processors
-/// classify it (`INVALID_ARGUMENT`, `NOT_FOUND`, `ALREADY_EXISTS`). Mapped to
-/// the HTTP problem kind in `crate::problem`.
+/// classify it (`INVALID_ARGUMENT`, `NOT_FOUND`, `ALREADY_EXISTS`,
+/// `INVALID_STATE`, `NULL_VAL`). Mapped to the HTTP problem kind in
+/// `crate::problem`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectionKind {
     InvalidArgument,
     NotFound,
     AlreadyExists,
+    /// A default role, or an authorization it owns, cannot be changed
+    /// (`RoleUpdateProcessor`, `RoleDeleteProcessor`,
+    /// `AuthorizationDeleteProcessor`).
+    InvalidState,
+    /// A required mapping-rule field is blank (`MappingRuleCreateProcessor`,
+    /// `MappingRuleUpdateProcessor`).
+    NullVal,
 }
 
 /// Why an identity command was rejected: Camunda's rejection type and
 /// message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityRejection {
-    /// `InvalidArgument`, `NotFound` or `AlreadyExists`.
+    /// Camunda's rejection type.
     pub kind: RejectionKind,
     /// Camunda's rejection reason.
     pub message: String,
@@ -45,6 +53,18 @@ impl IdentityRejection {
     fn exists(message: String) -> Self {
         IdentityRejection {
             kind: RejectionKind::AlreadyExists,
+            message,
+        }
+    }
+    fn invalid_state(message: String) -> Self {
+        IdentityRejection {
+            kind: RejectionKind::InvalidState,
+            message,
+        }
+    }
+    fn null_val(message: String) -> Self {
+        IdentityRejection {
+            kind: RejectionKind::NullVal,
             message,
         }
     }
@@ -153,31 +173,45 @@ fn cascade(
     out
 }
 
+/// Whether an authorization's create or update is checked for an
+/// overlapping existing grant: Camunda's `AuthorizationCreateProcessor`
+/// runs `permissionsAlreadyExist`, `AuthorizationUpdateProcessor` does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorizationOp {
+    Create,
+    Update,
+}
+
+impl AuthorizationOp {
+    fn verb(self) -> &'static str {
+        match self {
+            AuthorizationOp::Create => "create",
+            AuthorizationOp::Update => "update",
+        }
+    }
+}
+
+/// The checks of Camunda's `AuthorizationCreateProcessor` /
+/// `AuthorizationUpdateProcessor`, in their order: the gateway's required
+/// fields and non-empty `permissionTypes` (400 `No permissionTypes
+/// provided.`), the supported permissions, the resource matcher, the
+/// duplicate (create only), then owner and resource existence
+/// (`AuthorizationEntityValidator.ownerAndResourceExists`).
 fn validate_authorization(
     state: &IdentityState,
     spec: &AuthorizationSpec,
-    skip_key: Option<Key>,
+    op: AuthorizationOp,
+    local_users: bool,
 ) -> Result<(), IdentityRejection> {
+    let verb = op.verb();
     require_id(
         "create or update an authorization",
         "ownerId",
         &spec.owner_id,
     )?;
-    match &spec.resource {
-        ResourceMatcher::Any => {}
-        ResourceMatcher::Id(id) => {
-            require_id("create or update an authorization", "resourceId", id)?
-        }
-        ResourceMatcher::Property(p) => require_id(
-            "create or update an authorization",
-            "resourcePropertyName",
-            p,
-        )?,
-    }
     if spec.permissions.is_empty() {
         return Err(IdentityRejection::invalid(
-            "Expected to create or update an authorization, but no permission types were provided"
-                .to_string(),
+            "No permissionTypes provided.".to_string(),
         ));
     }
     let unsupported: Vec<&str> = spec
@@ -194,36 +228,100 @@ fn validate_authorization(
             .map(|p| p.as_str())
             .collect();
         return Err(IdentityRejection::invalid(format!(
-            "Expected to create authorization with permission types '[{}]' and resource type '{}', but these permissions are not supported. Supported permission types are: '[{}]'",
+            "Expected to {verb} authorization with permission types '[{}]' and resource type '{}', but these permissions are not supported. Supported permission types are: '[{}]'",
             unsupported.join(", "),
             spec.resource_type.as_str(),
             supported.join(", ")
         )));
     }
-    // Owners that live in the engine must exist; users and clients may come
-    // from an identity provider, as in Camunda.
-    let owner_exists = match spec.owner_type {
-        OwnerType::User | OwnerType::Client => true,
-        OwnerType::Group => state.groups.contains_key(&spec.owner_id),
-        OwnerType::Role => state.roles.contains_key(&spec.owner_id),
-        OwnerType::MappingRule => state.mapping_rules.contains_key(&spec.owner_id),
-        OwnerType::Tenant => state.tenants.contains_key(&spec.owner_id),
-    };
-    if !owner_exists {
-        return Err(IdentityRejection::not_found(format!(
-            "Expected to create or update authorization with ownerId '{}', but a {} with this ID does not exist.",
-            spec.owner_id,
-            spec.owner_type.as_str().to_lowercase().replace('_', " ")
-        )));
+    match &spec.resource {
+        ResourceMatcher::Any => {}
+        ResourceMatcher::Id(id) => {
+            require_id("create or update an authorization", "resourceId", id)?
+        }
+        ResourceMatcher::Property(p) => require_id(
+            "create or update an authorization",
+            "resourcePropertyName",
+            p,
+        )?,
     }
+    if op == AuthorizationOp::Create {
+        reject_duplicate_authorization(state, spec)?;
+    }
+    if let Some(noun) =
+        missing_authorization_entity(state, spec.owner_type, &spec.owner_id, local_users)
+    {
+        return Err(authorization_entity_not_found(&spec.owner_id, noun));
+    }
+    // Camunda checks the resource unless its id is `*`; a property matcher
+    // carries an empty resource id, which never exists.
+    let resource_id = match &spec.resource {
+        ResourceMatcher::Any => None,
+        ResourceMatcher::Id(id) => Some(id.as_str()),
+        ResourceMatcher::Property(_) => Some(""),
+    };
+    if let Some(id) = resource_id {
+        if let Some(noun) = missing_resource_entity(state, spec.resource_type, id, local_users) {
+            return Err(authorization_entity_not_found(id, noun));
+        }
+    }
+    Ok(())
+}
+
+fn authorization_entity_not_found(id: &str, noun: &str) -> IdentityRejection {
+    IdentityRejection::not_found(format!(
+        "Expected to create or update authorization with ownerId or resourceId '{id}', but a {noun} with this ID does not exist."
+    ))
+}
+
+/// The entity noun when an authorization owner of `owner_type` named `id`
+/// must exist and does not (`ownerAndResourceExists`: groups, mapping rules
+/// and roles always; users only with local users enabled; clients and
+/// tenants never).
+fn missing_authorization_entity(
+    state: &IdentityState,
+    owner_type: OwnerType,
+    id: &str,
+    local_users: bool,
+) -> Option<&'static str> {
+    let (exists, noun) = match owner_type {
+        OwnerType::Group => (state.groups.contains_key(id), "group"),
+        OwnerType::MappingRule => (state.mapping_rules.contains_key(id), "mapping rule"),
+        OwnerType::Role => (state.roles.contains_key(id), "role"),
+        OwnerType::User => (!local_users || state.users.contains_key(id), "user"),
+        OwnerType::Client | OwnerType::Tenant => (true, ""),
+    };
+    (!exists).then_some(noun)
+}
+
+/// The entity noun when a non-`*` resource of an identity resource type
+/// must exist and does not (the resource half of `ownerAndResourceExists`).
+fn missing_resource_entity(
+    state: &IdentityState,
+    resource_type: super::AuthorizationResourceType,
+    id: &str,
+    local_users: bool,
+) -> Option<&'static str> {
+    use super::AuthorizationResourceType as R;
+    let owner = match resource_type {
+        R::Group => OwnerType::Group,
+        R::MappingRule => OwnerType::MappingRule,
+        R::Role => OwnerType::Role,
+        R::User => OwnerType::User,
+        _ => return None,
+    };
+    missing_authorization_entity(state, owner, id, local_users)
+}
+
+fn reject_duplicate_authorization(
+    state: &IdentityState,
+    spec: &AuthorizationSpec,
+) -> Result<(), IdentityRejection> {
     let resource_id = match &spec.resource {
         ResourceMatcher::Any => "*",
         ResourceMatcher::Id(id) | ResourceMatcher::Property(id) => id.as_str(),
     };
     for a in state.authorizations.values() {
-        if Some(a.key) == skip_key {
-            continue;
-        }
         if a.owner_type == spec.owner_type
             && a.owner_id == spec.owner_id
             && a.resource_type == spec.resource_type
@@ -277,6 +375,12 @@ fn named_update(
     description: &str,
 ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
     let noun = kind.noun();
+    // `RoleUpdateProcessor` rejects a default role before looking it up.
+    if matches!(kind, Named::Role) && super::is_default_role(id) {
+        return Err(IdentityRejection::invalid_state(format!(
+            "Expected to update role with ID '{id}', which is a default role and cannot be modified."
+        )));
+    }
     let Some(existing) = kind.map(state).get(id) else {
         return Err(IdentityRejection::not_found(format!(
             "Expected to update {noun} with ID '{id}', but a {noun} with this ID does not exist."
@@ -295,11 +399,20 @@ fn named_delete(
     id: &str,
 ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
     let noun = kind.noun();
+    // `RoleDeleteProcessor` rejects a default role before looking it up.
+    if matches!(kind, Named::Role) && super::is_default_role(id) {
+        return Err(IdentityRejection::invalid_state(format!(
+            "Expected to delete role with ID '{id}', which is a default role and cannot be deleted."
+        )));
+    }
     let Some(existing) = kind.map(state).get(id) else {
         return Err(IdentityRejection::not_found(format!(
             "Expected to delete {noun} with ID '{id}', but a {noun} with this ID does not exist."
         )));
     };
+    // A Nano deviation (Camunda's `TenantDeleteProcessor` has no such guard):
+    // every single-tenant resource belongs to the default tenant, so
+    // deleting it would orphan them (docs/camunda-compatibility.md).
     if matches!(kind, Named::Tenant) && id == DEFAULT_TENANT_ID {
         return Err(IdentityRejection::invalid(format!(
             "Expected to delete tenant with ID '{id}', but the default tenant cannot be deleted."
@@ -316,9 +429,13 @@ fn named_delete(
 }
 
 /// Validates `command` against `state` and returns its records.
+/// `local_users` is Camunda's `isCamundaUsersEnabled`: when set, a user
+/// named as an authorization owner or resource, or added as a member, must
+/// exist in the engine.
 pub(super) fn decide(
     state: &IdentityState,
     command: &IdentityCommand,
+    local_users: bool,
     mint: &mut dyn FnMut() -> Key,
 ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
     match command {
@@ -421,15 +538,14 @@ pub(super) fn decide(
             claim_name,
             claim_value,
         } => {
-            require_id("create mapping rule", "mappingRuleId", mapping_rule_id)?;
-            require_id("create mapping rule", "claimName", claim_name)?;
-            require_id("create mapping rule", "claimValue", claim_value)?;
+            require_mapping_rule_fields("create", mapping_rule_id, name, claim_name, claim_value)?;
+            // `MappingRuleCreateProcessor`: the claim before the id.
+            reject_duplicate_claim(state, "create", None, claim_name, claim_value)?;
             if state.mapping_rules.contains_key(mapping_rule_id) {
                 return Err(IdentityRejection::exists(format!(
-                    "Expected to create mapping rule with ID '{mapping_rule_id}', but a mapping rule with this ID already exists."
+                    "Expected to create mapping rule with id '{mapping_rule_id}', but a mapping rule with this id already exists."
                 )));
             }
-            reject_duplicate_claim(state, None, claim_name, claim_value)?;
             Ok(vec![IdentityRecord::MappingRuleCreated(MappingRule {
                 key: mint(),
                 mapping_rule_id: mapping_rule_id.clone(),
@@ -444,14 +560,19 @@ pub(super) fn decide(
             claim_name,
             claim_value,
         } => {
+            require_mapping_rule_fields("update", mapping_rule_id, name, claim_name, claim_value)?;
             let Some(existing) = state.mapping_rules.get(mapping_rule_id) else {
                 return Err(IdentityRejection::not_found(format!(
-                    "Expected to update mapping rule with ID '{mapping_rule_id}', but a mapping rule with this ID does not exist."
+                    "Expected to update mapping rule with id '{mapping_rule_id}', but a mapping rule with this id does not exist."
                 )));
             };
-            require_id("update mapping rule", "claimName", claim_name)?;
-            require_id("update mapping rule", "claimValue", claim_value)?;
-            reject_duplicate_claim(state, Some(mapping_rule_id), claim_name, claim_value)?;
+            reject_duplicate_claim(
+                state,
+                "update",
+                Some(mapping_rule_id),
+                claim_name,
+                claim_value,
+            )?;
             Ok(vec![IdentityRecord::MappingRuleUpdated(MappingRule {
                 name: name.clone(),
                 claim_name: claim_name.clone(),
@@ -475,7 +596,7 @@ pub(super) fn decide(
             Ok(out)
         }
         IdentityCommand::CreateAuthorization(spec) => {
-            validate_authorization(state, spec, None)?;
+            validate_authorization(state, spec, AuthorizationOp::Create, local_users)?;
             Ok(vec![IdentityRecord::AuthorizationCreated(Authorization {
                 key: mint(),
                 owner_type: spec.owner_type,
@@ -494,7 +615,7 @@ pub(super) fn decide(
                     "Expected to update authorization with key {authorization_key}, but an authorization with this key does not exist"
                 )));
             }
-            validate_authorization(state, spec, Some(*authorization_key))?;
+            validate_authorization(state, spec, AuthorizationOp::Update, local_users)?;
             Ok(vec![IdentityRecord::AuthorizationUpdated(Authorization {
                 key: *authorization_key,
                 owner_type: spec.owner_type,
@@ -510,11 +631,19 @@ pub(super) fn decide(
                     "Expected to delete authorization with key {authorization_key}, but an authorization with this key does not exist"
                 )));
             };
+            // `AuthorizationDeleteProcessor.rejectIfProtectedRoleOwner`.
+            if existing.owner_type == OwnerType::Role && super::is_default_role(&existing.owner_id)
+            {
+                return Err(IdentityRejection::invalid_state(format!(
+                    "Expected to delete authorization with key {authorization_key}, but it belongs to default role '{}' whose authorizations cannot be deleted.",
+                    existing.owner_id
+                )));
+            }
             Ok(vec![IdentityRecord::AuthorizationDeleted(existing.clone())])
         }
         IdentityCommand::AddMember(m) => {
             let noun = m.target.noun();
-            check_membership_shape(state, m, "add")?;
+            check_membership_shape(state, m, "add", local_users)?;
             if state.memberships.contains(m) {
                 return Err(IdentityRejection::exists(format!(
                     "Expected to add entity with ID '{}' to {noun} with ID '{}', but the entity is already assigned to this {noun}.",
@@ -525,7 +654,7 @@ pub(super) fn decide(
         }
         IdentityCommand::RemoveMember(m) => {
             let noun = m.target.noun();
-            check_membership_shape(state, m, "remove")?;
+            check_membership_shape(state, m, "remove", false)?;
             if !state.memberships.contains(m) {
                 return Err(IdentityRejection::not_found(format!(
                     "Expected to remove entity with ID '{}' from {noun} with ID '{}', but the entity is not assigned to this {noun}.",
@@ -534,12 +663,33 @@ pub(super) fn decide(
             }
             Ok(vec![IdentityRecord::MemberRemoved(m.clone())])
         }
-        IdentityCommand::Initialize(init) => initialize(state, init, mint),
+        IdentityCommand::Initialize(init) => initialize(state, init, local_users, mint),
     }
+}
+
+/// `MappingRuleCreateProcessor` / `MappingRuleUpdateProcessor`: every field
+/// (id, name, claim name, claim value) is required, else `NULL_VAL`.
+fn require_mapping_rule_fields(
+    verb: &str,
+    mapping_rule_id: &str,
+    name: &str,
+    claim_name: &str,
+    claim_value: &str,
+) -> Result<(), IdentityRejection> {
+    let blank = [mapping_rule_id, name, claim_name, claim_value]
+        .iter()
+        .any(|v| v.trim().is_empty());
+    if blank {
+        return Err(IdentityRejection::null_val(format!(
+            "Expected to {verb} mapping rule with claimName '{claim_name}' and claimValue '{claim_value}' and name '{name}' and mappingRuleId '{mapping_rule_id}', but at least one of them is null."
+        )));
+    }
+    Ok(())
 }
 
 fn reject_duplicate_claim(
     state: &IdentityState,
+    verb: &str,
     except: Option<&str>,
     claim_name: &str,
     claim_value: &str,
@@ -551,33 +701,32 @@ fn reject_duplicate_claim(
     });
     if dup {
         return Err(IdentityRejection::exists(format!(
-            "Expected to create or update mapping rule with claimName '{claim_name}' and claimValue '{claim_value}', but a mapping rule with this claim already exists."
+            "Expected to {verb} mapping rule with claimName '{claim_name}' and claimValue '{claim_value}', but a mapping rule with this claim already exists."
         )));
     }
     Ok(())
 }
 
+/// The checks of Camunda's `*AddEntityProcessor` / `*RemoveEntityProcessor`
+/// before the assignment check: the gateway's required `entityId`, the
+/// target (NOT_FOUND), then the entity (NOT_FOUND). An entity of a type the
+/// target does not accept is reported as not existing, as Camunda's
+/// `isEntityPresent` does.
 fn check_membership_shape(
     state: &IdentityState,
     m: &Membership,
     verb: &str,
+    local_users: bool,
 ) -> Result<(), IdentityRejection> {
     let noun = m.target.noun();
     require_id(&format!("{verb} an entity"), "entityId", &m.entity_id)?;
-    if !m.target.accepts(m.entity_type) {
-        return Err(IdentityRejection::invalid(format!(
-            "Expected to {verb} entity of type '{}' to {noun} with ID '{}', but entities of this type cannot be members of a {noun}.",
-            m.entity_type.as_str(),
-            m.target_id
-        )));
-    }
     if !state.target_exists(m.target, &m.target_id) {
         return Err(IdentityRejection::not_found(format!(
             "Expected to {verb} an entity to {noun} with ID '{}', but a {noun} with this ID does not exist.",
             m.target_id
         )));
     }
-    if !state.entity_exists(m.entity_type, &m.entity_id) {
+    if !state.member_present(m.target, m.entity_type, &m.entity_id, local_users) {
         return Err(IdentityRejection::not_found(format!(
             "Expected to {verb} an entity with ID '{}' and type '{}' to {noun} with ID '{}', but the entity doesn't exist.",
             m.entity_id,
@@ -595,6 +744,7 @@ fn check_membership_shape(
 fn initialize(
     state: &IdentityState,
     init: &IdentityInitialization,
+    local_users: bool,
     mint: &mut dyn FnMut() -> Key,
 ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
     if state.initialized {
@@ -612,6 +762,19 @@ fn initialize(
         let exists = matches!(&c, IdentityCommand::CreateRole { role_id, .. } if state.roles.contains_key(role_id));
         if !exists {
             commands.push(c);
+        }
+    }
+    // `PlatformDefaultEntities`: every default role but `readonly-admin` is
+    // a member of the default tenant.
+    for role_id in super::DEFAULT_ROLE_IDS {
+        let m = Membership {
+            target: MembershipTarget::Tenant,
+            target_id: DEFAULT_TENANT_ID.to_string(),
+            entity_type: EntityType::Role,
+            entity_id: role_id.to_string(),
+        };
+        if !state.memberships.contains(&m) {
+            commands.push(IdentityCommand::AddMember(m));
         }
     }
     for u in &init.users {
@@ -655,7 +818,7 @@ fn initialize(
     let mut scratch = state.clone();
     let mut out = Vec::new();
     for c in &commands {
-        let records = decide(&scratch, c, mint).map_err(|r| IdentityRejection {
+        let records = decide(&scratch, c, local_users, mint).map_err(|r| IdentityRejection {
             kind: r.kind,
             message: format!(
                 "Expected to initialize identity, but {}: {}",

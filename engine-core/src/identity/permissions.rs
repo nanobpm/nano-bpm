@@ -195,9 +195,62 @@ impl PermissionType {
         PermissionType::ALL.into_iter().find(|p| p.as_str() == s)
     }
 
-    /// Whether this permission only reads.
+    /// Whether this permission only reads: Camunda's per-permission
+    /// `isReadPermission` flag (`PermissionType(true)`), which builds the
+    /// `readonly-admin` role. Exhaustive, so a new permission must decide.
     pub fn is_read(self) -> bool {
-        self.as_str().starts_with("READ")
+        use PermissionType as P;
+        match self {
+            P::Access
+            | P::Read
+            | P::ReadDecisionDefinition
+            | P::ReadDecisionInstance
+            | P::ReadJobMetric
+            | P::ReadProcessDefinition
+            | P::ReadProcessInstance
+            | P::ReadUsageMetric
+            | P::ReadUserTask
+            | P::ReadTaskListener => true,
+            P::Create
+            | P::CreateBatchOperationCancelProcessInstance
+            | P::CreateBatchOperationDeleteProcessInstance
+            | P::CreateBatchOperationMigrateProcessInstance
+            | P::CreateBatchOperationModifyProcessInstance
+            | P::CreateBatchOperationResolveIncident
+            | P::CreateBatchOperationDeleteDecisionInstance
+            | P::CreateBatchOperationDeleteDecisionDefinition
+            | P::CreateBatchOperationDeleteProcessDefinition
+            | P::CreateBatchOperationSuspendProcessInstance
+            | P::CreateBatchOperationUpdateJob
+            | P::CreateProcessInstance
+            | P::CreateDecisionInstance
+            | P::Update
+            | P::UpdateProcessInstance
+            | P::UpdateUserTask
+            | P::Claim
+            | P::Complete
+            | P::ClaimUserTask
+            | P::CompleteUserTask
+            | P::CancelProcessInstance
+            | P::ModifyProcessInstance
+            | P::Delete
+            | P::DeleteProcess
+            | P::DeleteDrd
+            | P::DeleteForm
+            | P::DeleteResource
+            | P::DeleteProcessInstance
+            | P::DeleteDecisionInstance
+            | P::Evaluate
+            | P::SuspendProcessDefinition
+            | P::SuspendProcessInstance
+            | P::Restore
+            | P::Pause
+            | P::CreateTaskListener
+            | P::UpdateTaskListener
+            | P::DeleteTaskListener
+            | P::Answer
+            | P::Reveal => false,
+        }
     }
 }
 

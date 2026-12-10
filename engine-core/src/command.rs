@@ -954,6 +954,14 @@ pub enum Command {
     /// new variant.
     Identity {
         command: crate::identity::IdentityCommand,
+        /// Camunda's `isCamundaUsersEnabled`: when set, a user named as an
+        /// authorization owner or resource, or added as a member, must exist
+        /// in the engine (`AuthorizationEntityValidator`,
+        /// `*AddEntityProcessor`). The writer's config at command time, as in
+        /// Camunda; `false` (users may live in an identity provider) for
+        /// records written before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        local_users_enabled: bool,
     },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
@@ -1666,7 +1674,7 @@ impl Command {
         h.str(self.kind());
         match self {
             Command::DeployProcess(d) => h.str(&d.id),
-            Command::Identity { command } => {
+            Command::Identity { command, .. } => {
                 h.str(command.name());
                 for part in command.identity_parts() {
                     h.str(part);
@@ -2427,6 +2435,7 @@ impl Command {
             // An initialization carries the whole initial config (#2701).
             Command::Identity {
                 command: crate::identity::IdentityCommand::Initialize(init),
+                ..
             } => init.approx_bytes(),
             // The stamp's strings are leader-resolved metadata of unbounded
             // length (#1574 review): count them so the batcher's byte budget

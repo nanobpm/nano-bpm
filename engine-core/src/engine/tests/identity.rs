@@ -11,15 +11,35 @@ use crate::identity::{
 };
 
 fn id(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>, EngineError> {
-    engine.apply_command(Command::Identity { command })
+    engine.apply_command(Command::Identity {
+        command,
+        local_users_enabled: false,
+    })
+}
+
+/// An identity command with Camunda's `isCamundaUsersEnabled` set.
+fn id_local(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>, EngineError> {
+    engine.apply_command(Command::Identity {
+        command,
+        local_users_enabled: true,
+    })
 }
 
 fn ok(engine: &mut Engine, command: IdentityCommand) -> Vec<Event> {
     id(engine, command).expect("identity command accepted")
 }
 
-fn rejected(engine: &mut Engine, command: IdentityCommand) -> (ProblemKind, String) {
-    match id(engine, command) {
+fn rejected_with(
+    engine: &mut Engine,
+    local_users: bool,
+    command: IdentityCommand,
+) -> (ProblemKind, String) {
+    let result = if local_users {
+        id_local(engine, command)
+    } else {
+        id(engine, command)
+    };
+    match result {
         Err(EngineError::IdentityRejected { kind, message }) => {
             assert_eq!(
                 engine.state().identity,
@@ -34,9 +54,20 @@ fn rejected(engine: &mut Engine, command: IdentityCommand) -> (ProblemKind, Stri
 
 /// A rejection leaves the state and the key space untouched.
 fn assert_rejected(engine: &mut Engine, command: IdentityCommand, kind: ProblemKind, needle: &str) {
+    assert_rejected_with(engine, false, command, kind, needle);
+}
+
+/// [`assert_rejected`] with Camunda's `isCamundaUsersEnabled` set or not.
+fn assert_rejected_with(
+    engine: &mut Engine,
+    local_users: bool,
+    command: IdentityCommand,
+    kind: ProblemKind,
+    needle: &str,
+) {
     let before = engine.state().identity.clone();
     let next = engine.peek_next_key();
-    let (k, msg) = rejected(engine, command);
+    let (k, msg) = rejected_with(engine, local_users, command);
     assert_eq!(k, kind, "{msg}");
     assert!(msg.contains(needle), "{msg:?} lacks {needle:?}");
     assert_eq!(engine.state().identity, before);
@@ -314,7 +345,7 @@ fn mapping_rules_create_update_delete_and_reject_duplicates() {
         &mut e,
         rule("r1", "groups", "ops"),
         ProblemKind::AlreadyExists,
-        "a mapping rule with this ID already exists",
+        "a mapping rule with this id already exists",
     );
     assert_rejected(
         &mut e,
@@ -325,8 +356,8 @@ fn mapping_rules_create_update_delete_and_reject_duplicates() {
     assert_rejected(
         &mut e,
         rule("r2", "", "eng"),
-        ProblemKind::InvalidArgument,
-        "claimName",
+        ProblemKind::NullVal,
+        "at least one of them is null",
     );
     ok(&mut e, rule("r2", "groups", "ops"));
     // An update to its own claim is not a duplicate; to another's is.
@@ -413,15 +444,11 @@ fn authorizations_validate_permissions_owners_and_duplicates() {
             &[],
         )),
         ProblemKind::InvalidArgument,
-        "no permission types",
+        "No permissionTypes provided.",
     );
-    // Unknown engine-held owners.
-    for owner in [
-        OwnerType::Group,
-        OwnerType::Role,
-        OwnerType::MappingRule,
-        OwnerType::Tenant,
-    ] {
+    // Unknown engine-held owners (a tenant owner is not checked, as in
+    // Camunda's `AuthorizationEntityValidator.ownerAndResourceExists`).
+    for owner in [OwnerType::Group, OwnerType::Role, OwnerType::MappingRule] {
         assert_rejected(
             &mut e,
             IdentityCommand::CreateAuthorization(spec(
@@ -480,7 +507,7 @@ fn authorizations_validate_permissions_owners_and_duplicates() {
             &[P::ReadProcessInstance],
         )),
     );
-    // Update is validated against every OTHER authorization.
+    // Update is not checked for overlap (`AuthorizationUpdateProcessor`).
     ok(
         &mut e,
         IdentityCommand::UpdateAuthorization {
@@ -574,8 +601,8 @@ fn memberships_add_remove_and_reject() {
             EntityType::Role,
             "dev",
         )),
-        ProblemKind::InvalidArgument,
-        "cannot be members of a group",
+        ProblemKind::NotFound,
+        "but the entity doesn't exist",
     );
     assert_rejected(
         &mut e,
@@ -585,8 +612,8 @@ fn memberships_add_remove_and_reject() {
             EntityType::Role,
             "dev",
         )),
-        ProblemKind::InvalidArgument,
-        "cannot be members of a role",
+        ProblemKind::NotFound,
+        "but the entity doesn't exist",
     );
     for m in [
         member(MembershipTarget::Group, "eng", EntityType::Client, "ci"),
@@ -758,7 +785,11 @@ fn initialize_creates_defaults_and_config_exactly_once() {
             .all(|a| a.permissions.iter().all(|p| p.is_read())));
     }
     assert_eq!(s.users["demo"].password_hash, "$argon2id$hash");
-    assert_eq!(s.memberships.len(), 3);
+    // 3 configured + the 5 default roles in the default tenant.
+    assert_eq!(
+        s.memberships.len(),
+        3 + crate::identity::DEFAULT_ROLE_IDS.len()
+    );
     assert!(matches!(
         records(&first).last(),
         Some(IdentityRecord::Initialized)
@@ -978,4 +1009,493 @@ fn a_whole_state_sync_repairs_a_partition_that_missed_a_copy() {
     }
     // Its key covers every entity key, so a replica's allocator stays ahead.
     assert_eq!(sync.max_key(), p0.state().identity.max_key());
+}
+
+/// Behavioural parity with Camunda's identity processors (ADR 0071,
+/// https://github.com/nanobpm/nano-bpm/issues/2810), each test citing the
+/// camunda/camunda (main 586970bc8e) source it matches.
+mod camunda_parity {
+    use super::*;
+
+    fn initialized() -> Engine {
+        let mut engine = Engine::new();
+        ok(
+            &mut engine,
+            IdentityCommand::Initialize(IdentityInitialization::default()),
+        );
+        engine
+    }
+
+    fn grants_of(engine: &Engine, role: &str) -> Vec<(R, Vec<P>)> {
+        engine
+            .state()
+            .identity
+            .authorizations
+            .values()
+            .filter(|a| a.owner_type == OwnerType::Role && a.owner_id == role)
+            .map(|a| (a.resource_type, a.permissions.iter().copied().collect()))
+            .collect()
+    }
+
+    /// PermissionType.java:11 `ACCESS(true)`; PlatformDefaultEntities.java:85-88
+    /// builds readonly-admin from `isReadPermission`.
+    #[test]
+    fn readonly_admin_gets_component_access() {
+        let engine = initialized();
+        let grants = grants_of(&engine, crate::identity::READONLY_ADMIN_ROLE_ID);
+        assert!(
+            grants.contains(&(R::Component, vec![P::Access])),
+            "{grants:?}"
+        );
+        assert!(P::Access.is_read());
+        assert!(P::ReadTaskListener.is_read());
+        assert!(!P::Reveal.is_read());
+    }
+
+    /// The read flags, exactly as PermissionType.java:11,48-56 sets them.
+    #[test]
+    fn read_flags_match_camunda() {
+        let camunda_read = [
+            "ACCESS",
+            "READ",
+            "READ_DECISION_DEFINITION",
+            "READ_DECISION_INSTANCE",
+            "READ_JOB_METRIC",
+            "READ_PROCESS_DEFINITION",
+            "READ_PROCESS_INSTANCE",
+            "READ_USAGE_METRIC",
+            "READ_USER_TASK",
+            "READ_TASK_LISTENER",
+        ];
+        for p in P::ALL {
+            assert_eq!(p.is_read(), camunda_read.contains(&p.as_str()), "{p:?}");
+        }
+    }
+
+    /// PlatformDefaultEntities.java:120-124, 201-205, 235-239, 262-266,
+    /// 287-291: admin, connectors, app-integrations, rpa and task-worker
+    /// (not readonly-admin) are ROLE members of `<default>`.
+    #[test]
+    fn default_roles_are_members_of_the_default_tenant() {
+        let engine = initialized();
+        let mut in_default: Vec<String> = engine
+            .state()
+            .identity
+            .memberships
+            .iter()
+            .filter(|m| {
+                m.target == MembershipTarget::Tenant
+                    && m.target_id == DEFAULT_TENANT_ID
+                    && m.entity_type == EntityType::Role
+            })
+            .map(|m| m.entity_id.clone())
+            .collect();
+        in_default.sort();
+        let mut want: Vec<String> = crate::identity::DEFAULT_ROLE_IDS
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
+        want.sort();
+        assert_eq!(in_default, want);
+        assert!(!in_default.contains(&crate::identity::READONLY_ADMIN_ROLE_ID.to_string()));
+    }
+
+    /// RoleUpdateProcessor.java:70-73 and RoleDeleteProcessor.java:96-99:
+    /// a default role cannot be updated or deleted (INVALID_STATE), checked
+    /// before the role is looked up; readonly-admin is not protected
+    /// (DefaultRole.java).
+    #[test]
+    fn default_roles_cannot_be_updated_or_deleted() {
+        let mut engine = initialized();
+        for r in crate::identity::DEFAULT_ROLE_IDS {
+            assert_rejected(
+                &mut engine,
+                IdentityCommand::UpdateRole {
+                    role_id: r.into(),
+                    name: "x".into(),
+                    description: String::new(),
+                },
+                ProblemKind::InvalidState,
+                "is a default role and cannot be modified",
+            );
+            assert_rejected(
+                &mut engine,
+                IdentityCommand::DeleteRole { role_id: r.into() },
+                ProblemKind::InvalidState,
+                "is a default role and cannot be deleted",
+            );
+        }
+        // Before the lookup: an uninitialized engine still answers INVALID_STATE.
+        let mut fresh = Engine::new();
+        assert_rejected(
+            &mut fresh,
+            IdentityCommand::DeleteRole {
+                role_id: ADMIN_ROLE_ID.into(),
+            },
+            ProblemKind::InvalidState,
+            "default role",
+        );
+        ok(
+            &mut engine,
+            IdentityCommand::DeleteRole {
+                role_id: crate::identity::READONLY_ADMIN_ROLE_ID.into(),
+            },
+        );
+    }
+
+    /// AuthorizationDeleteProcessor.java:98,133-145: an authorization owned
+    /// by a default role cannot be deleted (INVALID_STATE), after the
+    /// existence check.
+    #[test]
+    fn default_role_authorizations_cannot_be_deleted() {
+        let mut engine = initialized();
+        let key = engine
+            .state()
+            .identity
+            .authorizations
+            .values()
+            .find(|a| a.owner_type == OwnerType::Role && a.owner_id == ADMIN_ROLE_ID)
+            .map(|a| a.key)
+            .expect("admin grant");
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::DeleteAuthorization {
+                authorization_key: key,
+            },
+            ProblemKind::InvalidState,
+            "belongs to default role 'admin'",
+        );
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::DeleteAuthorization {
+                authorization_key: 1,
+            },
+            ProblemKind::NotFound,
+            "does not exist",
+        );
+    }
+
+    /// MappingRuleCreateProcessor.java:75-90 / MappingRuleUpdateProcessor.java:78:
+    /// any blank field, `name` included, is NULL_VAL; :93-108: a duplicate
+    /// claim is reported before a duplicate id.
+    #[test]
+    fn mapping_rules_require_every_field_and_check_the_claim_first() {
+        let mut engine = Engine::new();
+        for (id, name, claim, value) in [
+            ("", "n", "c", "v"),
+            ("r", "", "c", "v"),
+            ("r", " ", "c", "v"),
+            ("r", "n", "", "v"),
+            ("r", "n", "c", ""),
+        ] {
+            let create = IdentityCommand::CreateMappingRule {
+                mapping_rule_id: id.into(),
+                name: name.into(),
+                claim_name: claim.into(),
+                claim_value: value.into(),
+            };
+            assert_rejected(
+                &mut engine,
+                create,
+                ProblemKind::NullVal,
+                "but at least one of them is null",
+            );
+        }
+        ok(&mut engine, rule("r1", "groups", "a"));
+        ok(&mut engine, rule("r2", "groups", "b"));
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::UpdateMappingRule {
+                mapping_rule_id: "r1".into(),
+                name: String::new(),
+                claim_name: "groups".into(),
+                claim_value: "a".into(),
+            },
+            ProblemKind::NullVal,
+            "Expected to update mapping rule",
+        );
+        // Same id and same claim: the claim wins.
+        assert_rejected(
+            &mut engine,
+            rule("r1", "groups", "b"),
+            ProblemKind::AlreadyExists,
+            "a mapping rule with this claim already exists",
+        );
+        assert_rejected(
+            &mut engine,
+            rule("r1", "groups", "c"),
+            ProblemKind::AlreadyExists,
+            "a mapping rule with this id already exists",
+        );
+        // Update: blank before missing.
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::UpdateMappingRule {
+                mapping_rule_id: "nope".into(),
+                name: "".into(),
+                claim_name: "c".into(),
+                claim_value: "v".into(),
+            },
+            ProblemKind::NullVal,
+            "at least one of them is null",
+        );
+    }
+
+    /// AuthorizationCreateProcessor.java:82-83: the duplicate check runs
+    /// before owner/resource existence.
+    #[test]
+    fn authorization_create_checks_the_duplicate_before_the_owner() {
+        let mut engine = Engine::new();
+        ok(&mut engine, group("g"));
+        // A duplicate on a GROUP resource whose group is gone: the
+        // duplicate is reported, not the missing resource.
+        ok(&mut engine, group("target"));
+        let on_group = spec(
+            OwnerType::Group,
+            "g",
+            R::Group,
+            ResourceMatcher::Id("target".into()),
+            &[P::Read],
+        );
+        ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(on_group.clone()),
+        );
+        ok(
+            &mut engine,
+            IdentityCommand::DeleteGroup {
+                group_id: "target".into(),
+            },
+        );
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(on_group),
+            ProblemKind::AlreadyExists,
+            "already exists",
+        );
+    }
+
+    /// AuthorizationEntityValidator.java:104-150: a USER owner must exist
+    /// with local users enabled, and a non-`*` GROUP, MAPPING_RULE, ROLE or
+    /// USER resource must exist (NOT_FOUND).
+    #[test]
+    fn authorization_owner_and_resource_must_exist() {
+        let mut engine = Engine::new();
+        let user_owner = spec(
+            OwnerType::User,
+            "ghost",
+            R::Message,
+            ResourceMatcher::Any,
+            &[P::Create],
+        );
+        assert_rejected_with(
+            &mut engine,
+            true,
+            IdentityCommand::CreateAuthorization(user_owner.clone()),
+            ProblemKind::NotFound,
+            "ownerId or resourceId 'ghost', but a user with this ID does not exist.",
+        );
+        // Without local users, the user may live in the identity provider.
+        ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(user_owner),
+        );
+        ok(&mut engine, user("alice"));
+        id_local(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::User,
+                "alice",
+                R::Document,
+                ResourceMatcher::Any,
+                &[P::Read],
+            )),
+        )
+        .expect("an existing user owner");
+        for (rt, noun, perm) in [
+            (R::Group, "group", P::Read),
+            (R::MappingRule, "mapping rule", P::Read),
+            (R::Role, "role", P::Read),
+            (R::User, "user", P::Read),
+        ] {
+            let s = spec(
+                OwnerType::Client,
+                "c",
+                rt,
+                ResourceMatcher::Id("missing".into()),
+                &[perm],
+            );
+            assert_rejected_with(
+                &mut engine,
+                true,
+                IdentityCommand::CreateAuthorization(s),
+                ProblemKind::NotFound,
+                &format!("'missing', but a {noun} with this ID does not exist."),
+            );
+        }
+        // A wildcard resource and a resource type outside identity are not checked.
+        ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::Client,
+                "c",
+                R::Group,
+                ResourceMatcher::Any,
+                &[P::Read],
+            )),
+        );
+        ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::Client,
+                "c",
+                R::ProcessDefinition,
+                ResourceMatcher::Id("missing".into()),
+                &[P::ReadProcessDefinition],
+            )),
+        );
+        // A user resource without local users is not checked.
+        ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::Client,
+                "c",
+                R::User,
+                ResourceMatcher::Id("missing".into()),
+                &[P::Read],
+            )),
+        );
+    }
+
+    /// The REST gateway rejects an empty `permissionTypes` with 400
+    /// `No permissionTypes provided.`
+    /// (qa/c8-orchestration-cluster-e2e-test-suite/tests/api/v2/authorization/update-authorization-api.spec.ts:931-982).
+    #[test]
+    fn empty_permissions_are_rejected_as_camunda_gateway_does() {
+        let mut engine = Engine::new();
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::Client,
+                "c",
+                R::Message,
+                ResourceMatcher::Any,
+                &[],
+            )),
+            ProblemKind::InvalidArgument,
+            "No permissionTypes provided.",
+        );
+        assert_eq!(
+            EngineError::IdentityRejected {
+                kind: ProblemKind::NullVal,
+                message: String::new(),
+            }
+            .problem_kind()
+            .status(),
+            400
+        );
+        assert_eq!(
+            EngineError::IdentityRejected {
+                kind: ProblemKind::InvalidState,
+                message: String::new(),
+            }
+            .problem_kind()
+            .title(),
+            "INVALID_STATE"
+        );
+    }
+
+    /// GroupAddEntityProcessor.java:163-166, RoleAddEntityProcessor.java:168-172,
+    /// TenantAddEntityProcessor.java:171: an entity type the target does not
+    /// accept is NOT_FOUND (not INVALID_ARGUMENT), after the target exists;
+    /// users must exist with local users enabled.
+    #[test]
+    fn add_entity_rejects_as_camunda() {
+        let mut engine = Engine::new();
+        ok(&mut engine, group("g"));
+        ok(&mut engine, role("r"));
+        ok(&mut engine, tenant("t"));
+        // Missing target first, even with an unaccepted type.
+        assert_rejected(
+            &mut engine,
+            IdentityCommand::AddMember(member(
+                MembershipTarget::Group,
+                "nope",
+                EntityType::Role,
+                "r",
+            )),
+            ProblemKind::NotFound,
+            "a group with this ID does not exist",
+        );
+        for (target, tid, et, eid) in [
+            (MembershipTarget::Group, "g", EntityType::Group, "g"),
+            (MembershipTarget::Group, "g", EntityType::Role, "r"),
+            (MembershipTarget::Role, "r", EntityType::Role, "r"),
+        ] {
+            assert_rejected(
+                &mut engine,
+                IdentityCommand::AddMember(member(target, tid, et, eid)),
+                ProblemKind::NotFound,
+                "but the entity doesn't exist",
+            );
+        }
+        for target in [
+            (MembershipTarget::Group, "g"),
+            (MembershipTarget::Role, "r"),
+            (MembershipTarget::Tenant, "t"),
+        ] {
+            let m = member(target.0, target.1, EntityType::User, "ghost");
+            assert_rejected_with(
+                &mut engine,
+                true,
+                IdentityCommand::AddMember(m.clone()),
+                ProblemKind::NotFound,
+                "but the entity doesn't exist",
+            );
+            ok(&mut engine, IdentityCommand::AddMember(m));
+        }
+        ok(&mut engine, user("alice"));
+        id_local(
+            &mut engine,
+            IdentityCommand::AddMember(member(
+                MembershipTarget::Group,
+                "g",
+                EntityType::User,
+                "alice",
+            )),
+        )
+        .expect("an existing local user");
+    }
+
+    /// AuthorizationUpdateProcessor.java:74-88 runs no duplicate check, and
+    /// `ownerAndResourceExists` does not check a TENANT owner.
+    #[test]
+    fn authorization_update_has_no_duplicate_check_and_tenant_owners_are_unchecked() {
+        let mut engine = Engine::new();
+        let s = spec(
+            OwnerType::Tenant,
+            "ghost",
+            R::Message,
+            ResourceMatcher::Any,
+            &[P::Create],
+        );
+        ok(&mut engine, IdentityCommand::CreateAuthorization(s.clone()));
+        let other = auth_key(&ok(
+            &mut engine,
+            IdentityCommand::CreateAuthorization(spec(
+                OwnerType::Tenant,
+                "ghost",
+                R::Message,
+                ResourceMatcher::Any,
+                &[P::Read],
+            )),
+        ));
+        ok(
+            &mut engine,
+            IdentityCommand::UpdateAuthorization {
+                authorization_key: other,
+                spec: s,
+            },
+        );
+    }
 }

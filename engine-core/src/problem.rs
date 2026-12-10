@@ -103,6 +103,10 @@ impl EngineError {
                 crate::identity::RejectionKind::InvalidArgument => ProblemKind::InvalidArgument,
                 crate::identity::RejectionKind::NotFound => ProblemKind::NotFound,
                 crate::identity::RejectionKind::AlreadyExists => ProblemKind::AlreadyExists,
+                crate::identity::RejectionKind::InvalidState => ProblemKind::InvalidState,
+                // Camunda's REST gateway rejects blank mapping-rule fields
+                // with 400 before the broker's `NULL_VAL` is reached.
+                crate::identity::RejectionKind::NullVal => ProblemKind::InvalidArgument,
             },
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition

@@ -14,10 +14,11 @@
 //! same log position.
 //!
 //! The validation mirrors Camunda's processors (`UserCreateProcessor`,
-//! `RoleCreateProcessor`, `AuthorizationCreateProcessor`, …): duplicate ids
-//! are `ALREADY_EXISTS`, unknown entities `NOT_FOUND`, and permissions the
-//! resource type does not support `INVALID_ARGUMENT`, using the
-//! [`AuthorizationResourceType`] table.
+//! `RoleCreateProcessor`, `AuthorizationCreateProcessor`, …), in their check
+//! order: duplicate ids are `ALREADY_EXISTS`, unknown entities `NOT_FOUND`,
+//! permissions the resource type does not support `INVALID_ARGUMENT`, blank
+//! mapping-rule fields `NULL_VAL`, and changes to a protected default role
+//! `INVALID_STATE`, using the [`AuthorizationResourceType`] table.
 //!
 //! **Passwords** arrive already hashed (argon2id, hashed at the gateway like
 //! the basic provider's users file). The hash is part of the replicated user
@@ -63,6 +64,22 @@ pub const APP_INTEGRATIONS_ROLE_ID: &str = "app-integrations";
 pub const RPA_ROLE_ID: &str = "rpa";
 /// The id of Camunda's built-in `task-worker` role.
 pub const TASK_WORKER_ROLE_ID: &str = "task-worker";
+
+/// Camunda's protected default roles (`DefaultRole`): they cannot be updated
+/// or deleted, nor their authorizations deleted (`INVALID_STATE`), and each
+/// is a member of the default tenant. `readonly-admin` is not among them.
+pub const DEFAULT_ROLE_IDS: [&str; 5] = [
+    ADMIN_ROLE_ID,
+    RPA_ROLE_ID,
+    CONNECTORS_ROLE_ID,
+    APP_INTEGRATIONS_ROLE_ID,
+    TASK_WORKER_ROLE_ID,
+];
+
+/// Whether `id` names a protected default role ([`DEFAULT_ROLE_IDS`]).
+pub fn is_default_role(id: &str) -> bool {
+    DEFAULT_ROLE_IDS.contains(&id)
+}
 
 /// Who an authorization is granted to (Camunda `AuthorizationOwnerType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -764,12 +781,24 @@ impl IdentityState {
         }
     }
 
-    /// Whether an entity of this type and id exists. Users and clients are
-    /// not required to exist (OIDC users and clients live in the identity
-    /// provider, as in Camunda), so they always do.
-    pub fn entity_exists(&self, entity: EntityType, id: &str) -> bool {
+    /// Whether `id` can be a member of `target` as an `entity` (Camunda's
+    /// `isEntityPresent` in the add/remove-entity processors): the target
+    /// must accept the type, and the entity must exist. Users must exist only
+    /// with `local_users` (Camunda's `isCamundaUsersEnabled`); clients live in
+    /// the identity provider and always do.
+    pub fn member_present(
+        &self,
+        target: MembershipTarget,
+        entity: EntityType,
+        id: &str,
+        local_users: bool,
+    ) -> bool {
+        if !target.accepts(entity) {
+            return false;
+        }
         match entity {
-            EntityType::User | EntityType::Client => true,
+            EntityType::User => !local_users || self.users.contains_key(id),
+            EntityType::Client => true,
             EntityType::Group => self.groups.contains_key(id),
             EntityType::Role => self.roles.contains_key(id),
             EntityType::MappingRule => self.mapping_rules.contains_key(id),
@@ -787,13 +816,15 @@ impl IdentityState {
 
     /// Validates `command` against this state and returns the records it
     /// produces, minting keys with `mint`. Pure in the state: a rejection
-    /// leaves nothing behind.
+    /// leaves nothing behind. `local_users` is Camunda's
+    /// `isCamundaUsersEnabled` (users must exist in the engine).
     pub fn decide(
         &self,
         command: &IdentityCommand,
+        local_users: bool,
         mint: &mut dyn FnMut() -> Key,
     ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
-        validate::decide(self, command, mint)
+        validate::decide(self, command, local_users, mint)
     }
 }
 

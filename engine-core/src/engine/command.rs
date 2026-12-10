@@ -458,17 +458,23 @@ impl Engine {
                 );
             }
 
-            Command::Identity { command } => {
+            Command::Identity {
+                command,
+                local_users_enabled,
+            } => {
                 // Keys are minted from a local counter and committed only on
                 // acceptance, so a rejected command leaves the key space
                 // exactly as replay (which folds events, never rejections)
                 // rebuilds it.
                 let partition = self.partition_id;
                 let mut next = self.next_local;
-                let decided = self.state.identity.decide(&command, &mut || {
-                    next = next.saturating_add(1);
-                    crate::state::compose_key(partition, next)
-                });
+                let decided =
+                    self.state
+                        .identity
+                        .decide(&command, local_users_enabled, &mut || {
+                            next = next.saturating_add(1);
+                            crate::state::compose_key(partition, next)
+                        });
                 match decided {
                     Ok(records) => {
                         self.next_local = next;

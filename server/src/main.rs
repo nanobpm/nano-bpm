@@ -23998,7 +23998,18 @@ impl ServerImpl {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             let events = Arc::new(
                 owner
-                    .apply_on_deploy_partition(Command::Identity { command }, None)
+                    .apply_on_deploy_partition(
+                        Command::Identity {
+                            command,
+                            // Camunda's `isCamundaUsersEnabled`: false, because no
+                            // Nano provider authenticates against engine users
+                            // (`basic` reads its own file), so a user named in an
+                            // authorization or membership may live elsewhere, as
+                            // with Camunda under OIDC.
+                            local_users_enabled: false,
+                        },
+                        None,
+                    )
                     .await?,
             );
             if events.is_empty() {

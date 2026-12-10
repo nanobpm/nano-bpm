@@ -1782,6 +1782,7 @@ mod codec_tests {
             for command in [
                 Command::Identity {
                     command: IdentityCommand::Initialize(Default::default()),
+                    local_users_enabled: false,
                 },
                 install(vec![id_event.clone()], None),
                 install(
