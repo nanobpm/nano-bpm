@@ -372,3 +372,31 @@ async fn rest_resource_deletion_keeps_its_caller() {
         );
     }
 }
+
+/// #2702 review: an identity write runs in a detached owner task, which
+/// does not inherit the request's task-local caller; the authoritative
+/// apply must still journal it.
+#[tokio::test]
+async fn identity_writes_journal_their_caller() {
+    let server = ServerImpl::default();
+    let events = caller_scope::scope(
+        alice(),
+        server.apply_identity_command(
+            nanobpmn_engine_core::identity::IdentityCommand::CreateGroup {
+                group_id: "auditors".to_string(),
+                name: "Auditors".to_string(),
+                description: String::new(),
+            },
+        ),
+    )
+    .await
+    .expect("created");
+    let callers: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::CallerAttributed { caller, .. } => Some(caller.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callers, alice().into_iter().collect::<Vec<_>>());
+}

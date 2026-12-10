@@ -5,7 +5,7 @@ use nanobpmn_engine_core::{
     Event,
     identity::{
         Authorization, AuthorizationResourceType, IdentityRecord, IdentityState, MappingRule,
-        NamedEntity, OwnerType, PermissionType, ResourceMatcher, User,
+        MembershipTarget, NamedEntity, OwnerType, PermissionType, ResourceMatcher, User,
     },
 };
 
@@ -248,6 +248,24 @@ pub fn authorization_result(a: &Authorization) -> models::AuthorizationResult {
 
 fn not_found(noun: &str, field: &str, id: &str) -> IdentityProblem {
     IdentityProblem::not_found(format!("{noun} with {field} '{id}' not found"))
+}
+
+/// The parent of a member search must exist (`404` otherwise, like a get).
+pub fn require_target(
+    s: &IdentityState,
+    target: MembershipTarget,
+    id: &str,
+) -> Result<(), IdentityProblem> {
+    let noun = match target {
+        MembershipTarget::Group => "Group",
+        MembershipTarget::Role => "Role",
+        MembershipTarget::Tenant => "Tenant",
+    };
+    if s.target_exists(target, id) {
+        Ok(())
+    } else {
+        Err(not_found(noun, "ID", id))
+    }
 }
 
 /// `GET /users/{username}`.

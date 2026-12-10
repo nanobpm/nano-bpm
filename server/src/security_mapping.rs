@@ -260,6 +260,28 @@ fn is_admin_console_get(path: &str) -> bool {
 }
 
 /// Maps one REST request. `None` = a path this gateway does not register.
+/// The routes the spec declares with `x-required-permissions: []`: any
+/// authenticated caller may use them, whatever its grants (Camunda lets
+/// every caller read who it is and its own authorizations). Kept in sync
+/// with `spec/` by the `grant_free_routes_match_spec` test.
+const GRANT_FREE_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/authentication/me"),
+    ("POST", "/authentication/me/authorizations/search"),
+    ("GET", "/license"),
+    ("GET", "/system/configuration"),
+];
+
+/// Whether `method path` needs no grant beyond authentication (see
+/// [`GRANT_FREE_ROUTES`]).
+pub fn grant_free(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.trim_end_matches('/').strip_prefix("/v2") else {
+        return false;
+    };
+    GRANT_FREE_ROUTES
+        .iter()
+        .any(|(m, p)| *p == rest && method.as_str() == *m)
+}
+
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
     if let Some(rest) = path.strip_prefix("/v2/") {
@@ -378,6 +400,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::HandoffComplete { .. }
         | F::HandoffFailed { .. }
         | F::ApplyClusterVariable { .. }
+        | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),
     };
@@ -861,6 +884,40 @@ mod tests {
         let ours: std::collections::BTreeSet<String> =
             QUERY_ROUTES.iter().map(|s| s.to_string()).collect();
         assert_eq!(ours, spec);
+    }
+
+    /// #2702 review: the grant-free routes are exactly the spec's
+    /// `x-required-permissions: []` operations.
+    #[test]
+    fn grant_free_routes_match_spec() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec");
+        let mut spec = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir).expect("spec dir") {
+            let text = std::fs::read_to_string(entry.expect("entry").path()).unwrap_or_default();
+            let (mut path, mut method) = (String::new(), String::new());
+            for line in text.lines() {
+                if let Some(p) = line.strip_prefix("  /").and_then(|p| p.strip_suffix(':')) {
+                    path = format!("/{p}");
+                } else if let Some(m) = line
+                    .strip_prefix("    ")
+                    .and_then(|m| m.strip_suffix(':'))
+                    .filter(|m| matches!(*m, "get" | "post" | "put" | "patch" | "delete"))
+                {
+                    method = m.to_ascii_uppercase();
+                } else if line.trim() == "x-required-permissions: []" {
+                    spec.insert((method.clone(), path.clone()));
+                }
+            }
+        }
+        let ours: std::collections::BTreeSet<(String, String)> = GRANT_FREE_ROUTES
+            .iter()
+            .map(|(m, p)| (m.to_string(), p.to_string()))
+            .collect();
+        assert_eq!(ours, spec);
+        assert!(grant_free(&Method::GET, "/v2/authentication/me"));
+        assert!(!grant_free(&Method::POST, "/v2/authentication/me"));
+        assert!(!grant_free(&Method::GET, "/v2/authentication/me/x"));
+        assert!(!grant_free(&Method::GET, "/authentication/me"));
     }
 
     /// A user-chosen id equal to a query keyword is never a query route.

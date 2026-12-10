@@ -70,8 +70,26 @@ fn write_problem((status, detail, kind): crate::Refusal) -> models::ProblemDetai
     rejection(kind, detail)
 }
 
-fn hasher(password: &str) -> Result<String, String> {
-    hash_secret(password).map_err(|e| e.to_string())
+/// At most this many argon2 hashes run at once on the blocking pool.
+const PASSWORD_HASH_PERMITS: usize = 4;
+
+static PASSWORD_HASHING: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PASSWORD_HASH_PERMITS);
+
+/// Hashes a password for storage off the async workers: argon2 is
+/// deliberately expensive, so it runs on the blocking pool, bounded by a
+/// semaphore, like the security gate's password checks.
+async fn hash_password(password: &str) -> Answer<String> {
+    let invalid = |detail: String| rejection(ProblemKind::InvalidArgument, detail);
+    let _permit = PASSWORD_HASHING
+        .acquire()
+        .await
+        .map_err(|e| crate::problem("Password hashing failed", 500, e.to_string()))?;
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || hash_secret(&password).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| crate::problem("Password hashing failed", 500, e.to_string()))?
+        .map_err(invalid)
 }
 
 /// A required JSON body the generated extractor admits as absent.
@@ -223,7 +241,7 @@ macro_rules! member_searches {
                 q: &Option<models::$query>,
             ) -> Answer<models::$out> {
                 let (id, q) = (p.$field.clone(), q.clone());
-                Ok(self.identity_read(move |s| search::$search(s, &id, q.as_ref())).await)
+                shared(self.identity_read(move |s| search::$search(s, &id, q.as_ref())).await)
             }
         )*}
     };
@@ -270,7 +288,7 @@ impl ServerImpl {
         _claims: &RestCaller,
         body: &models::UserRequest,
     ) -> Answer<models::UserCreateResult> {
-        let cmd = shared(commands::create_user(body, &hasher))?;
+        let cmd = commands::create_user(body, hash_password(&body.password).await?);
         let events = self.identity_write(cmd).await?;
         shared(results::committed_user(&events).map(results::user_create_result))
     }
@@ -281,7 +299,11 @@ impl ServerImpl {
         p: &models::UpdateUserPathParams,
         body: &models::UserUpdateRequest,
     ) -> Answer<models::UserUpdateResult> {
-        let cmd = shared(commands::update_user(&p.username, body, &hasher))?;
+        let password_hash = match commands::new_password(body) {
+            Some(password) => Some(hash_password(password).await?),
+            None => None,
+        };
+        let cmd = commands::update_user(&p.username, body, password_hash);
         let events = self.identity_write(cmd).await?;
         shared(results::committed_user(&events).map(results::user_update_result))
     }

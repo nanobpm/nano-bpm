@@ -172,6 +172,11 @@ impl RequestGate for SecurityGate {
         if principal.provider == EXEMPT_NAME {
             return GateVerdict::Allow(principal);
         }
+        // Self-service routes (`x-required-permissions: []`) need no grant:
+        // any authenticated caller reads who it is and its own authorizations.
+        if crate::security_mapping::grant_free(method, req.path) {
+            return GateVerdict::Allow(principal);
+        }
         let (action, resource) = crate::security_mapping::rest(method, req.path).unwrap_or((
             nano_server_net::security::authz::Action::Read,
             Resource::of(ResourceType::System),
@@ -461,6 +466,52 @@ mod tests {
                     "{other}"
                 );
             }
+        }
+    }
+
+    /// #2702 review: the self-service identity routes need authentication
+    /// but no grant; their neighbours stay grant-checked.
+    #[test]
+    fn self_service_routes_need_no_grant() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let gate = grants_gate(JOB_WORK);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
+        );
+        let at = |headers: &HeaderMap, method: &Method, path: &str| {
+            gate.check(
+                method,
+                &RequestParts::new(headers, Some(remote), path, None),
+            )
+        };
+        for (method, path) in [
+            (Method::GET, "/v2/authentication/me"),
+            (Method::POST, "/v2/authentication/me/authorizations/search"),
+        ] {
+            assert!(
+                matches!(at(&headers, &method, path), GateVerdict::Allow(_)),
+                "{method} {path}"
+            );
+            assert!(
+                matches!(
+                    at(&HeaderMap::new(), &method, path),
+                    GateVerdict::Unauthorized(_)
+                ),
+                "{method} {path} without a credential"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/v2/users/alice"),
+            (Method::POST, "/v2/users/search"),
+            (Method::POST, "/v2/authorizations/search"),
+        ] {
+            assert!(
+                matches!(at(&headers, &method, path), GateVerdict::Forbidden(_)),
+                "{method} {path}"
+            );
         }
     }
 

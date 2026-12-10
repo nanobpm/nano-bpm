@@ -680,24 +680,29 @@ struct Target<'a> {
     query: Result<BTreeMap<String, String>, Problem>,
 }
 
-/// Decode one `application/x-www-form-urlencoded` component: `+` is a space
-/// and `%XX` a byte; a malformed escape or non-UTF-8 result is a 400.
-fn form_decode(raw: &str) -> Result<String, Problem> {
+/// Why a percent-decode failed.
+enum DecodeError {
+    BadEscape,
+    NotUtf8,
+}
+
+/// Decodes the `%XX` escapes of `raw`, and `+` as a space when
+/// `plus_is_space` (form encoding; a path keeps a literal `+`). The one
+/// percent-decoder of both the query and the path captures.
+fn percent_decode_with(raw: &str, plus_is_space: bool) -> Result<String, DecodeError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             b'%' => {
                 let byte = bytes
                     .get(i + 1..i + 3)
                     .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                     .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
-                    .ok_or_else(|| {
-                        Problem::bad_request(format!("invalid percent-escape in query: {raw:?}"))
-                    })?;
+                    .ok_or(DecodeError::BadEscape)?;
                 out.push(byte);
                 i += 2;
             }
@@ -705,8 +710,20 @@ fn form_decode(raw: &str) -> Result<String, Problem> {
         }
         i += 1;
     }
-    String::from_utf8(out)
-        .map_err(|_| Problem::bad_request(format!("query component is not UTF-8: {raw:?}")))
+    String::from_utf8(out).map_err(|_| DecodeError::NotUtf8)
+}
+
+/// Decode one `application/x-www-form-urlencoded` component: `+` is a space
+/// and `%XX` a byte; a malformed escape or non-UTF-8 result is a 400.
+fn form_decode(raw: &str) -> Result<String, Problem> {
+    percent_decode_with(raw, true).map_err(|e| match e {
+        DecodeError::BadEscape => {
+            Problem::bad_request(format!("invalid percent-escape in query: {raw:?}"))
+        }
+        DecodeError::NotUtf8 => {
+            Problem::bad_request(format!("query component is not UTF-8: {raw:?}"))
+        }
+    })
 }
 
 fn split_target(raw: &str) -> Target<'_> {
@@ -742,12 +759,21 @@ fn match_template(template: &str, path: &str) -> Option<Vec<String>> {
             if ps.is_empty() {
                 return None;
             }
-            params.push((*ps).to_string());
+            params.push(percent_decode(ps));
         } else if ts != ps {
             return None;
         }
     }
     Some(params)
+}
+
+/// A path segment with its `%XX` escapes decoded, as the server's router
+/// decodes captures (so `/users/alice%40example.com` finds `alice@example.com`
+/// on both transports). A literal `+` stays a `+` (paths are not form
+/// encoded); a malformed escape, or one decoding to invalid UTF-8, leaves the
+/// segment as sent.
+fn percent_decode(segment: &str) -> String {
+    percent_decode_with(segment, false).unwrap_or_else(|_| segment.to_string())
 }
 
 /// Resolve `(method, path)` to a route. A path served under a different method
@@ -1461,7 +1487,7 @@ impl TestEngine {
         match op {
             I::CreateUser => {
                 let req = required_body::<models::UserRequest>(raw)?;
-                let cmd = commands::create_user(&req, &no_password_store).map_err(shared)?;
+                let cmd = commands::create_user(&req, no_password_store());
                 let events = self.identity_exec(cmd)?;
                 ok_json(
                     &results::committed_user(&events)
@@ -1471,8 +1497,8 @@ impl TestEngine {
             }
             I::UpdateUser => {
                 let req = required_body::<models::UserUpdateRequest>(raw)?;
-                let cmd =
-                    commands::update_user(param(0), &req, &no_password_store).map_err(shared)?;
+                let password_hash = commands::new_password(&req).map(|_| no_password_store());
+                let cmd = commands::update_user(param(0), &req, password_hash);
                 let events = self.identity_exec(cmd)?;
                 ok_json(
                     &results::committed_user(&events)
@@ -1511,11 +1537,15 @@ impl TestEngine {
             }
             I::SearchUsersForGroup => {
                 let q = search::<models::GroupUserSearchQueryRequest>(raw)?;
-                ok_json(&find::search_users_for_group(state(), param(0), q.as_ref()))
+                ok_json(
+                    &find::search_users_for_group(state(), param(0), q.as_ref()).map_err(shared)?,
+                )
             }
             I::SearchRolesForGroup => {
                 let q = search::<models::RoleSearchQueryRequest>(raw)?;
-                ok_json(&find::search_roles_for_group(state(), param(0), q.as_ref()))
+                ok_json(
+                    &find::search_roles_for_group(state(), param(0), q.as_ref()).map_err(shared)?,
+                )
             }
             I::CreateRole => {
                 let req = required_body::<models::RoleCreateRequest>(raw)?;
@@ -1618,11 +1648,11 @@ impl TestEngine {
     }
 }
 
-/// The in-browser engine's password "hasher": nothing authenticates against
+/// The in-browser engine's stored password: nothing authenticates against
 /// an engine user in the browser and the engine has no argon2, so the password
 /// is discarded rather than kept (the stored hash is empty).
-fn no_password_store(_: &str) -> Result<String, String> {
-    Ok(String::new())
+fn no_password_store() -> String {
+    String::new()
 }
 
 /// The request headers (a JSON object of name → string value; empty ⇒ none).

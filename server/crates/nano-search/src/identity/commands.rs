@@ -11,43 +11,38 @@ use nanobpmn_engine_core::identity::{
 use super::IdentityProblem;
 use crate::models;
 
-/// Hashes a plaintext password for storage (argon2id on the server). The
-/// in-browser engine has no authentication and passes a hasher of its own.
-pub type PasswordHasher<'a> = &'a dyn Fn(&str) -> Result<String, String>;
-
-fn hash(hasher: PasswordHasher<'_>, password: &str) -> Result<String, IdentityProblem> {
-    hasher(password).map_err(IdentityProblem::invalid)
-}
-
-/// `POST /users`.
-pub fn create_user(
-    req: &models::UserRequest,
-    hasher: PasswordHasher<'_>,
-) -> Result<IdentityCommand, IdentityProblem> {
-    Ok(IdentityCommand::CreateUser {
+/// `POST /users`: `password_hash` is the stored form of `req.password`,
+/// computed by the transport (argon2id on the server, off the async
+/// workers; nothing in the browser).
+pub fn create_user(req: &models::UserRequest, password_hash: String) -> IdentityCommand {
+    IdentityCommand::CreateUser {
         username: req.username.clone(),
         name: req.name.clone().unwrap_or_default(),
         email: req.email.clone().unwrap_or_default(),
-        password_hash: hash(hasher, &req.password)?,
-    })
+        password_hash,
+    }
 }
 
-/// `PUT /users/{username}`: an absent field keeps the stored value.
+/// The new password of a `PUT /users/{username}`: a blank password (empty
+/// or whitespace only) leaves the stored one unchanged, like an absent one
+/// (`spec/users.yaml`).
+pub fn new_password(req: &models::UserUpdateRequest) -> Option<&str> {
+    req.password.as_deref().filter(|p| !p.trim().is_empty())
+}
+
+/// `PUT /users/{username}`: an absent field keeps the stored value;
+/// `password_hash` is the stored form of [`new_password`], if any.
 pub fn update_user(
     username: &str,
     req: &models::UserUpdateRequest,
-    hasher: PasswordHasher<'_>,
-) -> Result<IdentityCommand, IdentityProblem> {
-    let password_hash = match &req.password {
-        Some(p) => Some(hash(hasher, p)?),
-        None => None,
-    };
-    Ok(IdentityCommand::UpdateUser {
+    password_hash: Option<String>,
+) -> IdentityCommand {
+    IdentityCommand::UpdateUser {
         username: username.to_string(),
         name: req.name.clone(),
         email: req.email.clone(),
         password_hash,
-    })
+    }
 }
 
 pub fn delete_user(username: &str) -> IdentityCommand {
@@ -263,5 +258,24 @@ pub fn membership(
         IdentityCommand::AddMember(m)
     } else {
         IdentityCommand::RemoveMember(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(password: Option<&str>) -> models::UserUpdateRequest {
+        serde_json::from_value(serde_json::json!({ "password": password })).expect("decodes")
+    }
+
+    /// A blank update password leaves the stored one unchanged, like an
+    /// absent one (`spec/users.yaml`); anything else is the new password.
+    #[test]
+    fn blank_update_password_keeps_the_stored_one() {
+        for blank in [None, Some(""), Some("   "), Some("\t\n")] {
+            assert_eq!(new_password(&update(blank)), None, "{blank:?}");
+        }
+        assert_eq!(new_password(&update(Some(" s3cret "))), Some(" s3cret "));
     }
 }

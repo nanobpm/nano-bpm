@@ -13,6 +13,7 @@ mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
 mod identity_api;
+mod identity_forward;
 mod identity_init;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
@@ -24032,15 +24033,69 @@ impl ServerImpl {
         &self,
         command: nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<Arc<Vec<Event>>, Refusal> {
+        // Only partition 0's leader can propose (#2702 review): any other
+        // node forwards the command, with its caller, over the peer link.
+        if self.deploy_target_node() == self.engine.topology().node_id {
+            return self.apply_identity_command_local(command).await;
+        }
+        self.identity_cluster_ready()
+            .await
+            .map_err(|(status, message)| (status, message, None))?;
+        let caller = nano_server_storage::caller_scope::current();
+        let order = self.deploy_forward_order();
+        deploy_leader_probe::probe_forward(&order, |owner| {
+            self.forward_identity_command_to(owner, command.clone(), caller.clone())
+        })
+        .await
+        .map_err(|(status, message)| (status, message, None))?
+    }
+
+    /// One identity-command forward attempt to `owner` (#2702). An engine
+    /// rejection on the owner is final (`Ok(Err)`, its class kept); anything
+    /// else non-200 is an `Err` the probe may retry on the next replica.
+    async fn forward_identity_command_to(
+        &self,
+        owner: u32,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<Result<Arc<Vec<Event>>, Refusal>, (u16, String)> {
+        let link = self.peers.link(owner).await.map_err(|e| {
+            (
+                503,
+                format!("deploy-partition owner (node {owner}) unreachable: {e}"),
+            )
+        })?;
+        // An unknown outcome is not retried blindly: the caller sees 503 and
+        // a repeated create is a deterministic ALREADY_EXISTS.
+        let res = link
+            .apply_identity_command(command, caller)
+            .await
+            .map_err(|e| (503, format!("identity command forward failed: {e}")))?;
+        crate::identity_forward::decode_reply(res.status, res.body)
+    }
+
+    /// [`apply_identity_command`](Self::apply_identity_command) on the
+    /// partition-0 leader itself (also the target of a forwarded
+    /// `ApplyIdentityCommand` frame, which must never forward again).
+    pub(crate) async fn apply_identity_command_local(
+        &self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<Arc<Vec<Event>>, Refusal> {
         self.identity_cluster_ready()
             .await
             .map_err(|(status, message)| (status, message, None))?;
         let owner = self.clone();
+        // The detached owner task does not inherit the request's task-local
+        // caller: carry it into the authoritative apply only, so the command
+        // is journaled with its caller while the partition copies stay
+        // unattributed (as for a resource deletion).
+        let caller = nano_server_storage::caller_scope::current();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             let events = Arc::new(
-                owner
-                    .apply_on_deploy_partition_kinded(
+                nano_server_storage::caller_scope::scope(
+                    caller,
+                    owner.apply_on_deploy_partition_kinded(
                         Command::Identity {
                             command,
                             // Camunda's `isCamundaUsersEnabled`: false, because no
@@ -24051,8 +24106,9 @@ impl ServerImpl {
                             local_users_enabled: false,
                         },
                         None,
-                    )
-                    .await?,
+                    ),
+                )
+                .await?,
             );
             if events.is_empty() {
                 return Ok(events);
@@ -80271,6 +80327,9 @@ mod no_direct_engine_apply_guard {
         // steps (#2447: opening the attempt, deciding, aborting) commit
         // through this one helper.
         "ServerImpl::apply_on_deploy_partition",
+        // Its kind-preserving body (#2702): the same owner path, keeping the
+        // engine rejection class for identity commands.
+        "ServerImpl::apply_on_deploy_partition_kinded",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies
