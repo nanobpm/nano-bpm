@@ -18,6 +18,7 @@
 //! gateway's sharded read model and the WASM engine's single store share it.
 
 pub mod agent;
+pub mod audit_log;
 pub mod convert;
 pub mod decision;
 pub mod get;

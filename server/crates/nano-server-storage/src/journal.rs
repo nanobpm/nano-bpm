@@ -594,6 +594,11 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// This partition's read-model shard, where a rejected caller-attributed
+    /// command records its `FAIL` audit entry (#2705): a rejection journals
+    /// no record, so the exported projection never sees it. `None` until
+    /// [`set_audit_store`](Self::set_audit_store) wires it.
+    audit_store: Option<Arc<nanobpmn_read_model::ReadStore>>,
     /// Per-job-type rotation cursor for cold activation candidates (#1388): the
     /// last key whose cold row was unreadable, so the next poll starts after it
     /// and an unreadable oldest row cannot starve healthy later instances.
@@ -1522,6 +1527,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1565,6 +1571,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1903,6 +1910,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1955,6 +1963,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2015,6 +2024,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2069,6 +2079,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2198,6 +2209,12 @@ impl Journal {
     /// state-machine application (see [`set_replicated_apply`](Self::set_replicated_apply)).
     pub fn replicated_apply(&self) -> bool {
         self.replicated_apply
+    }
+
+    /// Wires the read-model shard that records the `FAIL` audit entries of
+    /// this partition's rejected commands (#2705).
+    pub fn set_audit_store(&mut self, store: Arc<nanobpmn_read_model::ReadStore>) {
+        self.audit_store = Some(store);
     }
 
     /// Wires the engine-actor → Raft-leader propose channel (#1447). Called by
@@ -4505,13 +4522,32 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
-        let records = self.engine.apply_command_records_attributed_at(
+        // #2705: a rejected command a caller issued is a `FAIL` audit entry.
+        // Kept only for an audited command, so nothing else pays the clone.
+        let audited = match (caller, &self.audit_store) {
+            (Some(caller), Some(store))
+                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
+            {
+                let owner = self.engine.command_target_instance(&command);
+                Some((command.clone(), caller, store, owner))
+            }
+            _ => None,
+        };
+        let records = match self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
             caller,
-        )?;
+        ) {
+            Ok(records) => records,
+            Err(e) => {
+                if let Some((command, caller, store, owner)) = audited {
+                    store.record_audit_rejection(&command, caller, owner, now);
+                }
+                return Err(e);
+            }
+        };
         // #2578 review: persist the EFFECTIVE reference the engine stamped,
         // not the caller's argument — a tick-proposed `ContinueFanout` chunk
         // passes `None` but runs under its originating command's reference.
