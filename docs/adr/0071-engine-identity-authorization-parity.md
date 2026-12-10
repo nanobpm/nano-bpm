@@ -237,8 +237,11 @@ Each command processor asks a single check before it changes state:
    the gateway check stays in force (section 3), so no partition runs unchecked meanwhile. The policy
    command is delivered by slice B and seeded by slice F. Identity commands, and enforcement, are
    also gated on the `CLUSTER_VERSION` capability event (see Risks, rolling upgrade): each partition
-   switches on at that event's distributed copy in its own log, so every partition switches at the
-   same logical point (the same event), even though wall-clock times differ. Re-applying a command evaluates it against the policy in force at its log
+   switches on at that event's distributed copy in its own log, at a different position per
+   partition but deterministically (replay reaches the same point). The two gates combine as a
+   conjunction: a partition enforces from the later of the two positions in its own log (the policy
+   command's copy and the `CLUSTER_VERSION` copy), in whichever order they were committed; until both
+   are in its log the gateway check stays in force. Re-applying a command evaluates it against the policy in force at its log
    position, never against node config.
 5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`. The tenant rejection
    type is **per command**, as in Camunda, not one global rule: lookups that must hide records owned
@@ -421,10 +424,12 @@ a slice that comes after it:
    principal, command, rejection type and reason. The test restarts the node (and, in a cluster test,
    fails over the leader) and asserts that both rejections are still in `/v2/audit-logs` and rebuild
    identically from replay.
-4. **Mixed-version cluster cuts over at one log position** (slice B, extended by E). In a cluster with
-   old- and new-version nodes, identity commands are refused before the `CLUSTER_VERSION` event is
-   committed; after it they are accepted and enforced on every partition from the event's log position,
-   including after replay; and a node downgraded to the previous version refuses to start on that log.
+4. **Mixed-version cluster cuts over at the `CLUSTER_VERSION` event's position in each partition's
+   log** (slice B, extended by E). In a cluster with old- and new-version nodes, identity commands are
+   refused before the `CLUSTER_VERSION` event is committed; after it they are accepted, and each
+   partition enforces from the later of its copies of the `CLUSTER_VERSION` event and the policy
+   command (tested with both commit orders), with the gateway check in force until then, including
+   after replay; and a node downgraded to the previous version refuses to start on that log.
 
 ## Consequences
 
@@ -453,8 +458,10 @@ a slice that comes after it:
   https://github.com/nanobpm/nano-bpm/issues/2810 item 7).** Once every node runs a version that knows
   identity commands, a single capability event (`CLUSTER_VERSION`) is committed on partition 0 and
   distributed to every partition the same way identity changes are (section 2). Identity commands and
-  engine enforcement (section 4, slice E) switch on at that event's log position on every partition,
-  so all partitions switch at the same point in their logs and replay reaches the same decision.
+  engine enforcement (section 4, slice E) switch on at that event's distributed copy in each
+  partition's own log (partitions have no shared position, so they switch at different times, each
+  deterministically, and replay reaches the same decision). Enforcement also needs the policy
+  command's copy in that log: a partition enforces from the later of the two (section 4, rule 4).
   Before the event, identity commands are refused. After it the cluster can only roll forward: a node
   of an older version refuses to start on a log that contains the event (downgrade is refused). Slice B
   lands the event, its distribution and the command gate; slice E keys enforcement on it. Required
