@@ -99,7 +99,17 @@ fn crud(a: Action) -> Option<&'static [P]> {
 /// `None` (fail closed) for anything that is not `basic:`, `static:` or
 /// `oidc:` followed by a non-empty id: an unknown provider prefix must never
 /// silently become a `USER`.
+///
+/// The shape check is the gateway's own [`validate_principal_owner`] (one
+/// canonical definition), so an `oidc:` id needs a non-empty issuer *and*
+/// subject: `oidc:corp` or `oidc::alice` can never match an authenticated
+/// caller and must not become a (sole) admin binding.
+///
+/// [`validate_principal_owner`]: nano_server_net::security::config::validate_principal_owner
 fn principal_kinds(id: &str) -> Option<&'static [EntityType]> {
+    if nano_server_net::security::config::validate_principal_owner(id).is_err() {
+        return None;
+    }
     let qualified = |prefix: &str| {
         id.strip_prefix(prefix)
             .is_some_and(|r| !r.trim().is_empty())
@@ -590,6 +600,9 @@ permissions = ["READ"]
             "group: ",
             "basic:",
             "oidc:",
+            "oidc:corp",
+            "oidc::alice",
+            "oidc:corp:",
             "static:",
             "bob",
         ] {
