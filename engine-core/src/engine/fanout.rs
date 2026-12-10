@@ -532,6 +532,21 @@ impl Engine {
                     })
                 }
                 Event::UserTaskCanceled { user_task_key, .. } => !kept(user_task_key),
+                // An incident raised by a retained chain (a failing listener
+                // expression, or its job's retries running out) is that
+                // chain's recovery path: resolving it would leave the task
+                // pending forever. Earlier incidents on the element were
+                // resolved by the chunk that ran this phase before starting
+                // the chain, so every one still open here is the chain's.
+                Event::IncidentResolved { incident_key, .. } => {
+                    !self.state.incidents.get(incident_key).is_some_and(|i| {
+                        self.state.user_tasks.values().any(|t| {
+                            t.instance_key == instance_key
+                                && t.element_instance_key == i.element_instance_key
+                                && kept(&t.key)
+                        })
+                    })
+                }
                 _ => true,
             })
             .collect()

@@ -1080,3 +1080,149 @@ fn cancel_budgets_canceling_listener_starts_and_waits_for_every_chain() {
         assert_eq!(terminated, i + 1 == n, "only the last chain terminates");
     }
 }
+
+/// #2661 review: an incident raised by a `canceling` chain started in an
+/// earlier chunk (here a failing `retries` expression) is the chain's
+/// recovery path. A later chunk must not resolve it: the task would stay
+/// pending with nothing left to redrive, blocking termination forever.
+#[test]
+fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
+    let def = ProcessBuilder::new("approvals")
+        .start_event("start")
+        .user_task("review")
+        .with_multi_instance(
+            "review",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .with_task_listeners(
+            "review",
+            vec![TaskListener {
+                event_type: TaskListenerEventType::Canceling,
+                job_type: "onCancel".to_string(),
+                retries: Some("=count(missing)".to_string()),
+            }],
+        )
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = Value::List((0..7).map(Value::Int).collect());
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "approvals",
+            vars(&[("items", items)]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let mut log = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    assert_eq!(recorded(&log), 1, "chunked");
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        log.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+    }
+    let raised = count(&log, |e| matches!(e, Event::IncidentRaised { .. }));
+    assert!(raised > 0, "the listener expression must fail: {log:?}");
+    assert_eq!(
+        count(&log, |e| matches!(e, Event::IncidentResolved { .. })),
+        0,
+        "no chain incident may be resolved by a later chunk: {log:?}"
+    );
+    let open = engine
+        .state()
+        .incidents
+        .values()
+        .filter(|i| i.instance_key == inst && i.state == state::IncidentState::Active)
+        .count();
+    assert_eq!(open, raised);
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminating
+    );
+}
+
+/// #2661 review: a call-activity descendant halted by a chunked cancel stays
+/// resident. Cold-spilling it would break the ancestor walk of
+/// `cancel_is_pending`, so a host would hydrate a recipient it must skip.
+#[test]
+fn pending_cancel_descendants_are_pinned_against_cold_spill() {
+    let leaf = ProcessBuilder::new("leaf")
+        .start_event("ls")
+        .service_task("leaf_work", "leaf-job")
+        .end_event("le")
+        .connect("ls", "leaf_work")
+        .connect("leaf_work", "le")
+        .build()
+        .unwrap();
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .call_activity("c", "leaf")
+        .with_multi_instance(
+            "c",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("done")
+        .connect("start", "c")
+        .connect("c", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(leaf)).unwrap();
+    engine.apply_command(Command::DeployProcess(orch)).unwrap();
+    let items = Value::List((0..6).map(Value::Int).collect());
+    let root = engine
+        .apply_command(Command::create_instance_with(
+            "orch",
+            vars(&[("items", items)]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let first = engine
+        .apply_command(Command::cancel_instance(root))
+        .unwrap();
+    assert_eq!(recorded(&first), 1, "chunked");
+    let live: Vec<Key> = engine
+        .state()
+        .instances
+        .values()
+        .filter(|i| {
+            i.parent_process_instance_key == Some(root) && i.state == ProcessInstanceState::Active
+        })
+        .map(|i| i.key)
+        .collect();
+    assert!(!live.is_empty(), "some descendants outlive chunk one");
+    assert_eq!(engine.cold_spillable_count(), 0);
+    for child in live {
+        assert!(engine.cancel_is_pending(child));
+        assert!(engine.snapshot_instance(child).is_none());
+    }
+}

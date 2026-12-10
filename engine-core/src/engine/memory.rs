@@ -957,6 +957,9 @@ impl Engine {
             // #2145: a stranded instance stays resident, so the safety net's
             // resident scan finds it whatever this replica's spill history.
             || self.is_stranded(*key)
+            // #2661: a descendant halted by a chunked cancel stays resident,
+            // so the ancestor walk of `cancel_is_pending` keeps seeing it.
+            || self.cancel_is_pending(*key)
         {
             return false;
         }
@@ -1055,6 +1058,11 @@ impl Engine {
         // #2145: same rule as `is_cold_spillable` — a stranded instance stays
         // resident so the safety net sees it on every replica.
         if self.is_stranded(key) {
+            return None;
+        }
+        // #2661: same rule as `is_cold_spillable` — an instance under a
+        // chunked cancel (itself or via an ancestor) stays resident.
+        if self.cancel_is_pending(key) {
             return None;
         }
         self.lift_instance(key)
