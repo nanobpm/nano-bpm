@@ -107,10 +107,14 @@ export function groupSubjects(subjects) {
   }));
 }
 
-/** Subjects (newest-first, merges excluded) in a git range, or [] on failure. */
+/**
+ * Subjects (newest-first, merges excluded) in a git range; [] for an empty
+ * range, null when the history could not be read (so strict mode can tell a
+ * failed read from a maintenance-only release).
+ */
 function subjectsInRange(range) {
   const out = git(["log", "--no-merges", "--format=%s", range]);
-  if (!out) return [];
+  if (out === null) return null;
   return out.split("\n").filter(Boolean);
 }
 
@@ -141,6 +145,8 @@ export function strictPolicy(value) {
  * Builds the ordered list of ChangelogVersion entries from the git history.
  * `keepVersion` (bare X.Y.Z) is kept even when it has no user-facing entries,
  * so a strict release build always lists the version being released.
+ * Returns `{ versions, unreadable }`, where `unreadable` lists the git ranges
+ * whose history could not be read (treated as empty in soft mode only).
  */
 export function buildVersions(keepVersion = null) {
   const tagsRaw = git([
@@ -152,10 +158,19 @@ export function buildVersions(keepVersion = null) {
   const tags = tagsRaw ? tagsRaw.split("\n").filter(Boolean) : [];
 
   const versions = [];
+  const unreadable = [];
+  const read = (range) => {
+    const subjects = subjectsInRange(range);
+    if (subjects === null) {
+      unreadable.push(range);
+      return [];
+    }
+    return subjects;
+  };
 
   // Changes landed after the most recent tag (only when there are any).
   if (tags.length > 0) {
-    const unreleased = groupSubjects(subjectsInRange(`${tags[0]}..HEAD`));
+    const unreleased = groupSubjects(read(`${tags[0]}..HEAD`));
     if (unreleased.length > 0) {
       versions.push({ version: "Unreleased", date: null, groups: unreleased });
     }
@@ -167,7 +182,7 @@ export function buildVersions(keepVersion = null) {
     const tag = tags[i];
     const older = tags[i + 1];
     const range = older ? `${older}..${tag}` : tag;
-    const groups = groupSubjects(subjectsInRange(range));
+    const groups = groupSubjects(read(range));
     const version = tag.replace(/^v/, "");
     // maintenance-only release — omit (unless it is the one being released)
     if (groups.length === 0 && version !== keepVersion) continue;
@@ -178,7 +193,7 @@ export function buildVersions(keepVersion = null) {
     });
   }
 
-  return versions;
+  return { versions, unreadable };
 }
 
 /** Product tags visible in the current repository (empty when none/no git). */
@@ -191,8 +206,11 @@ function productTags() {
  * Strict-mode check (#2807). Returns an error message, or null when the
  * document is acceptable under `policy`.
  */
-export function strictError(policy, tags, versions) {
+export function strictError(policy, tags, versions, unreadable = []) {
   if (!policy.required) return null;
+  if (unreadable.length > 0) {
+    return `git history could not be read for ${unreadable.join(", ")} — refusing to ship an empty release entry`;
+  }
   if (tags.length === 0) {
     return "no product v* tags are visible (shallow or tagless checkout?) — a release build must check out with fetch-depth: 0";
   }
@@ -217,7 +235,9 @@ export function strictError(policy, tags, versions) {
 function check(file) {
   const policy = strictPolicy(process.env.NANO_CHANGELOG_REQUIRED);
   const doc = JSON.parse(readFileSync(file, "utf8"));
-  const err = strictError(policy, productTags(), doc.versions ?? []);
+  // The artifact alone cannot show a failed history read, so re-read it here.
+  const unreadable = policy.required ? buildVersions(policy.version).unreadable : [];
+  const err = strictError(policy, productTags(), doc.versions ?? [], unreadable);
   if (err) {
     console.error(`build-changelog: ${file}: ${err}`);
     process.exit(1);
@@ -234,11 +254,9 @@ function main() {
   const here = dirname(fileURLToPath(import.meta.url));
   const outPath = join(here, "..", "public", "changelog.json");
   const policy = strictPolicy(process.env.NANO_CHANGELOG_REQUIRED);
-  const doc = {
-    generatedAt: new Date().toISOString(),
-    versions: buildVersions(policy.version),
-  };
-  const err = strictError(policy, productTags(), doc.versions);
+  const { versions, unreadable } = buildVersions(policy.version);
+  const doc = { generatedAt: new Date().toISOString(), versions };
+  const err = strictError(policy, productTags(), doc.versions, unreadable);
   if (err) {
     console.error(`build-changelog: NANO_CHANGELOG_REQUIRED is set: ${err}`);
     process.exit(1);

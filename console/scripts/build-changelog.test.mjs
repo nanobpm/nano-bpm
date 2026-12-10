@@ -93,7 +93,7 @@ test("groupSubjects returns [] when nothing is user-facing", () => {
 // that shipped an empty "What's new" in every release is exercised end to end.
 // ---------------------------------------------------------------------------
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,6 +192,46 @@ test("strict mode: lists the version being released, even maintenance-only", () 
     assert.equal(ok.status, 0, ok.stderr);
     // An unknown release tag fails rather than shipping a stale changelog.
     assert.notEqual(run(dir, "v9.9.9").status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("strict mode: an unreadable release history fails, unlike a maintenance-only one", () => {
+  const dir = fixtureRepo({ tags: true });
+  try {
+    // A visible product tag whose history `git log` cannot read: the tagged
+    // commit exists (so the tag lists) but its parent object is missing.
+    const g = (...a) =>
+      execFileSync("git", a, {
+        cwd: dir,
+        encoding: "utf8",
+        env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_AUTHOR_DATE: "2026-03-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-03-01T00:00:00Z" },
+      }).trim();
+    g("commit", "-q", "--allow-empty", "-m", "feat: lost parent");
+    const lost = g("rev-parse", "HEAD");
+    g("commit", "-q", "--allow-empty", "-m", "feat: tagged");
+    g("tag", "v0.3.0");
+    rmSync(join(dir, ".git", "objects", lost.slice(0, 2), lost.slice(2)));
+    const r = run(dir, "v0.3.0");
+    assert.notEqual(r.status, 0, "strict build must fail on unreadable history");
+    assert.match(r.stderr, /git history could not be read/);
+    assert.equal(r.doc, null);
+    // --check against a hand-made artifact listing the version fails too.
+    mkdirSync(join(dir, "console", "public"), { recursive: true });
+    writeFileSync(
+      join(dir, "console", "public", "changelog.json"),
+      JSON.stringify({ versions: [{ version: "0.3.0", date: null, groups: [] }] }),
+    );
+    const chk = spawnSync(
+      process.execPath,
+      ["console/scripts/build-changelog.mjs", "--check", "console/public/changelog.json"],
+      { cwd: dir, env: { ...process.env, NANO_CHANGELOG_REQUIRED: "v0.3.0" }, encoding: "utf8" },
+    );
+    assert.notEqual(chk.status, 0);
+    assert.match(chk.stderr, /git history could not be read/);
+    // Soft mode stays soft.
+    assert.equal(run(dir).status, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
