@@ -198,6 +198,51 @@ async fn config_reports_the_sign_in_methods() {
 }
 
 #[tokio::test]
+async fn session_endpoint_reports_the_signed_in_user() {
+    let login = login_with_basic();
+    let app = router(login.clone());
+    let get = |cookie: Option<String>| {
+        let mut b = Request::get(SESSION_PATH);
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let r = send(&app, get(None)).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "no session");
+    let alice =
+        crate::security::Principal::new("alice", crate::security::PrincipalKind::User, "basic");
+    let n = login.sessions().create(alice, None).unwrap();
+    let cookie = format!("{SESSION_COOKIE}={}", n.id);
+    let r = send(&app, get(Some(cookie.clone()))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["username"], "alice");
+    assert_eq!(v["canLogout"], true);
+    login.sessions().remove(&n.id);
+    let r = send(&app, get(Some(cookie))).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "after logout");
+}
+
+#[test]
+fn proxied_apps_never_see_gateway_cookies() {
+    let mut h = HeaderMap::new();
+    h.append(
+        "cookie",
+        format!("{SESSION_COOKIE}=s; a=1 ; {LOGIN_BINDING_COOKIE}=b")
+            .parse()
+            .unwrap(),
+    );
+    h.append("cookie", "b=2".parse().unwrap());
+    assert_eq!(app_cookie_header(&h).as_deref(), Some("a=1; b=2"));
+    let mut only = HeaderMap::new();
+    only.insert("cookie", format!("{SESSION_COOKIE}=s").parse().unwrap());
+    assert_eq!(app_cookie_header(&only), None);
+    assert_eq!(app_cookie_header(&HeaderMap::new()), None);
+}
+
+#[tokio::test]
 async fn oidc_routes_without_an_issuer_are_not_found() {
     let app = router(login_with_basic());
     for uri in [

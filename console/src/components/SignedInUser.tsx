@@ -4,9 +4,8 @@ import { useEffect, useState } from "react";
 import {
   type CurrentUser,
   fetchCurrentUser,
-  fetchLoginConfig,
+  initConsoleSession,
   logout,
-  setLoginEnabled,
   userLabel,
 } from "../lib/consoleSession";
 
@@ -15,9 +14,8 @@ export function SignedInUser({ compact = false }: { compact?: boolean }) {
   useEffect(() => {
     let live = true;
     void (async () => {
-      const cfg = await fetchLoginConfig();
+      const cfg = await initConsoleSession();
       if (!cfg || !live) return;
-      setLoginEnabled(true);
       const me = await fetchCurrentUser();
       if (live) setUser(me);
     })();

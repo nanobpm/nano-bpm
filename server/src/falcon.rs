@@ -819,15 +819,22 @@ fn reaper_interval_ms() -> u64 {
         .unwrap_or(REAPER_INTERVAL_MS)
 }
 
+/// How often a console-session socket re-checks that its session is live.
+const SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn ws_handler(
     State(state): State<CsState>,
     Query(params): Query<ConnectParams>,
     principal: Option<axum::Extension<nano_server_net::security::Principal>>,
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     // The principal the security gate admitted on the upgrade (epic #2533) is
     // kept for the session; each frame is authorized against it.
     let principal = principal.map(|axum::Extension(p)| p);
+    // A console session (#2706) stays revocable for the socket's life: the
+    // connection ends when the session is logged out or expires.
+    let session = crate::security_gate::session_handle(principal.as_ref(), &headers);
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
     let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
@@ -843,7 +850,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal).await
+        handle_socket(socket, state, worker, principal, session).await
     })
 }
 
@@ -921,7 +928,8 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None));
+    let mut response =
+        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -950,6 +958,7 @@ async fn handle_socket(
     state: CsState,
     default_worker: String,
     principal: Option<nano_server_net::security::Principal>,
+    session: Option<nano_server_net::security::session::SessionHandle>,
 ) {
     let CsState {
         server,
@@ -1008,7 +1017,10 @@ async fn handle_socket(
         &conn,
         &default_worker,
         channel,
-        principal.as_ref(),
+        ClientAuth {
+            principal: principal.as_ref(),
+            session: session.as_ref(),
+        },
     )
     .await;
 
@@ -1065,6 +1077,14 @@ fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
     }
 }
 
+/// Who a client connection acts as: the principal the gate admitted on the
+/// upgrade, and the console session it rides on, if any (#2706).
+#[derive(Clone, Copy)]
+struct ClientAuth<'a> {
+    principal: Option<&'a nano_server_net::security::Principal>,
+    session: Option<&'a nano_server_net::security::session::SessionHandle>,
+}
+
 async fn reader_loop(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
     server: &ServerImpl,
@@ -1072,12 +1092,24 @@ async fn reader_loop(
     conn: &Arc<Connection>,
     default_worker: &str,
     channel: Channel,
-    principal: Option<&nano_server_net::security::Principal>,
+    auth: ClientAuth<'_>,
 ) {
+    let ClientAuth { principal, session } = auth;
+    // A console-session socket (#2706) re-checks its session periodically, so
+    // an idle socket also ends after logout or expiry, not just at its next frame.
+    let mut session_check = tokio::time::interval(SESSION_RECHECK);
+    session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
             // Reaped as a phantom: stop reading so the connection tears down.
             _ = conn.shutdown.notified() => break,
+            _ = session_check.tick(), if session.is_some() => {
+                if session.is_some_and(|s| !s.is_live()) {
+                    crate::metrics::record_stream_frame("session_ended");
+                    break;
+                }
+                continue;
+            }
             next = stream.next() => match next {
                 Some(Ok(message)) => message,
                 // Stream ended or errored (clean close, FIN/RST): disconnect.
@@ -1111,6 +1143,10 @@ async fn reader_loop(
                         "frame type not permitted on the client channel",
                     ));
                     continue;
+                }
+                if session.is_some_and(|s| !s.is_live()) {
+                    crate::metrics::record_stream_frame("session_ended");
+                    break;
                 }
                 if let Some(p) = principal
                     && !crate::security_gate::authorize_frame(p, &frame)

@@ -229,9 +229,11 @@ async fn oidc_session_expires_with_the_id_token() {
     let session = set_cookie(&r, SESSION).unwrap();
     let r = get(&http, &base, "/v2/authentication/me", &session).await;
     assert_eq!(r.status(), 200);
+    let mut ws = falcon_with(gw.port, &session).await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let r = get(&http, &base, "/v2/authentication/me", &session).await;
     assert_eq!(r.status(), 401, "expired with the token");
+    assert_socket_ends(&mut ws).await;
 }
 
 fn write_users(path: &Path) {
@@ -297,6 +299,15 @@ async fn basic_form_login_and_logout() {
     assert_eq!(me["username"], "alice", "{me}");
     assert_eq!(me["canLogout"], true);
 
+    // The standalone-compatible session endpoint reports the same user.
+    let r = get(&http, &base, "/console/auth/session", &session).await;
+    assert_eq!(r.status(), 200);
+    let me: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(me["username"], "alice", "{me}");
+
+    // A Falcon socket opened with the session (#2706) ends at logout.
+    let mut ws = falcon_with(gw.port, &session).await;
+
     let r = http
         .post(format!("{base}/console/auth/logout"))
         .header("cookie", &session)
@@ -308,6 +319,44 @@ async fn basic_form_login_and_logout() {
     assert_eq!(location(&r), "/console/auth/login");
     let r = get(&http, &base, "/v2/authentication/me", &session).await;
     assert_eq!(r.status(), 401);
+    let r = get(&http, &base, "/console/auth/session", &session).await;
+    assert_eq!(r.status(), 401);
+    assert_socket_ends(&mut ws).await;
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens `/falcon` with the session `cookie` and reads its welcome frame.
+async fn falcon_with(port: u16, cookie: &str) -> Ws {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let mut req = format!("ws://127.0.0.1:{port}/falcon")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+        .await
+        .unwrap();
+    assert!(matches!(first, Some(Ok(_))), "{first:?}");
+    ws
+}
+
+/// The idle socket is closed by the server once its session is gone.
+async fn assert_socket_ends(ws: &mut Ws) {
+    use futures_util::StreamExt as _;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) => return,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the socket outlived its session");
 }
 
 /// No login provider: loopback stays as it was, and there are no login routes.

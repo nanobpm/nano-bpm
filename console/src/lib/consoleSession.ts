@@ -31,6 +31,8 @@ export interface CurrentUser {
 }
 
 export const LOGIN_PATH = "/console/auth/login";
+/** The session's user, served with the login routes (also standalone). */
+export const SESSION_PATH = "/console/auth/session";
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -56,10 +58,14 @@ export async function fetchCurrentUser(
   fetcher: FetchLike = fetch,
 ): Promise<CurrentUser | null> {
   try {
-    const r = await fetcher("/v2/authentication/me", {
-      credentials: "same-origin",
+    const opts = {
+      credentials: "same-origin" as const,
       headers: { Accept: "application/json" },
-    });
+    };
+    let r = await fetcher("/v2/authentication/me", opts);
+    // The standalone console has no `/v2`: read the session's user from the
+    // login routes instead.
+    if (r.status === 404) r = await fetcher(SESSION_PATH, opts);
     if (!r.ok) return null;
     const b = (await r.json()) as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : null);
@@ -92,6 +98,23 @@ export function loginUrl(here: string): string {
 
 let loginEnabled = false;
 let redirecting = false;
+
+let loginConfig: Promise<LoginConfig | null> | null = null;
+
+/**
+ * Reads the login configuration once per page and turns on the 401-to-login
+ * redirect when console login is on. Called from the always-mounted app
+ * shell, so the redirect works however the chrome is laid out.
+ */
+export function initConsoleSession(
+  fetcher: FetchLike = fetch,
+): Promise<LoginConfig | null> {
+  loginConfig ??= fetchLoginConfig(fetcher).then((cfg) => {
+    if (cfg) setLoginEnabled(true);
+    return cfg;
+  });
+  return loginConfig;
+}
 
 /** Records whether console login is on (set once at startup). */
 export function setLoginEnabled(on: boolean): void {
@@ -132,6 +155,7 @@ export async function logout(
 
 /** Test hook: reset module state. */
 export function resetConsoleSessionForTests(): void {
+  loginConfig = null;
   loginEnabled = false;
   redirecting = false;
 }

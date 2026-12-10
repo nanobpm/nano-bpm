@@ -183,6 +183,36 @@ impl SessionStore {
     }
 }
 
+/// A revocable reference to one session, for a connection that outlives the
+/// request that opened it (a Falcon WebSocket upgraded with the session
+/// cookie). The connection re-checks [`Self::is_live`] and ends when the
+/// session is logged out or expires.
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    store: std::sync::Arc<SessionStore>,
+    id: String,
+}
+
+impl SessionHandle {
+    /// A handle on session `id` in `store`.
+    pub fn new(store: std::sync::Arc<SessionStore>, id: impl Into<String>) -> Self {
+        Self {
+            store,
+            id: id.into(),
+        }
+    }
+
+    /// Whether the session is still live as of `now`.
+    pub fn is_live_at(&self, now: u64) -> bool {
+        self.store.lookup_at(&self.id, now).is_some()
+    }
+
+    /// [`Self::is_live_at`] now.
+    pub fn is_live(&self) -> bool {
+        self.is_live_at(now_secs())
+    }
+}
+
 /// The value of cookie `name` in the request's `Cookie` headers.
 pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
     headers
@@ -293,6 +323,20 @@ mod tests {
         assert!(s.lookup_at(&a.id, 1_001).is_none());
         assert!(s.lookup_at(&b.id, 1_001).is_some());
         assert!(s.lookup_at(&c.id, 1_001).is_some());
+    }
+
+    #[test]
+    fn handle_ends_with_logout_and_expiry() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let n = store.create_at(alice(), None, 1_000).unwrap();
+        let h = SessionHandle::new(store.clone(), n.id.clone());
+        assert!(h.is_live_at(1_050));
+        assert!(!h.is_live_at(1_100), "expired");
+        let n = store.create_at(alice(), None, 1_000).unwrap();
+        let h = SessionHandle::new(store.clone(), n.id.clone());
+        assert!(h.is_live_at(1_001));
+        store.remove(&n.id);
+        assert!(!h.is_live_at(1_001), "logged out");
     }
 
     #[test]

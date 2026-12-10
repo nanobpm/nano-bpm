@@ -53,8 +53,35 @@ pub const MAX_PENDING: usize = 1024;
 pub const IDP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where a login lands by default.
 pub const DEFAULT_RETURN: &str = "/console/";
+/// The signed-in user of the browser's console session. Served wherever the
+/// login routes are, so the standalone console (which has no `/v2`) can show
+/// the user and a "Sign out" button too.
+pub const SESSION_PATH: &str = "/console/auth/session";
 
 /// `true` for a path the gate must let through unauthenticated.
+/// The cookies the gateway owns: never forwarded to a proxied app (#2706).
+pub const GATEWAY_COOKIES: [&str; 2] = [super::session::SESSION_COOKIE, LOGIN_BINDING_COOKIE];
+
+/// The request's `Cookie` headers merged into one value with the gateway's own
+/// cookies ([`GATEWAY_COOKIES`]) removed, for a proxy to forward to an app: the
+/// session id is a replayable credential and must not reach an app backend.
+/// App-owned cookies pass through unchanged. `None` when nothing is left.
+pub fn app_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    let kept: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(k, _)| k).trim();
+            !GATEWAY_COOKIES.contains(&name)
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
 pub fn is_auth_path(path: &str) -> bool {
     path.starts_with(AUTH_PREFIX)
 }
@@ -194,6 +221,7 @@ pub fn router(login: Arc<ConsoleLogin>) -> axum::Router {
         .route(CALLBACK_PATH, get(oidc_callback))
         .route("/console/auth/logout", post(logout))
         .route("/console/auth/config", get(config))
+        .route(SESSION_PATH, get(current_session))
         .with_state(login)
 }
 
@@ -524,6 +552,31 @@ async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> R
         see_other(LOGIN_PATH)
     };
     with_cookie(resp, &clear_session_cookie())
+}
+
+/// The current console session's user, in the shape of Camunda's
+/// `/v2/authentication/me` subset the console reads; `401` without a live
+/// session.
+async fn current_session(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
+    let principal =
+        cookie_value(&headers, SESSION_COOKIE).and_then(|id| login.sessions().lookup(id));
+    let mut resp = match principal {
+        Some(p) => {
+            let claim = |k: &str| p.claims.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+            axum::Json(serde_json::json!({
+                "username": p.id,
+                "displayName": claim("name"),
+                "email": claim("email"),
+                "canLogout": true,
+                "isAnonymous": false,
+            }))
+            .into_response()
+        }
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn config(State(login): State<Arc<ConsoleLogin>>) -> Response {

@@ -18,12 +18,12 @@ providers = ["loopback", "oidc", "basic"]
 [security.console]
 session-ttl-secs = 28800        # upper bound on a session; default 8 h
 
-[[security.oidc.issuers]]
+[[security.oidc]]
 name = "corp"
 issuer = "https://login.example.com/realms/corp"
 audiences = ["nano-api"]
 
-[security.oidc.issuers.console-login]
+[security.oidc.console-login]
 client-id = "nano-console"
 # client-secret = "..."         # only for a confidential client
 # redirect-uri = "https://nano.example.com/console/auth/oidc/callback"
@@ -41,8 +41,10 @@ A successful login creates a server-side session. The browser holds only its ran
 - The cookie is refused on a cross-site request (`Sec-Fetch-Site: cross-site`), and login and logout require a same-origin `POST`.
 - `POST /console/auth/logout` deletes the session on the server and clears the cookie.
 - Sessions live in memory: a gateway restart signs everyone out.
+- A Falcon WebSocket opened with the session cookie ends when the session is logged out or expires (re-checked on every frame and every 5 s).
+- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`) to an app; the app's own cookies pass through.
 
-The console reads the user from `GET /v2/authentication/me` and shows a "Sign out" button when `canLogout` is true. When a request comes back `401` (the session ended), it returns to the login page and then to where the user was.
+The console reads the user from `GET /v2/authentication/me` (the standalone console, which has no `/v2`, from `GET /console/auth/session`) and shows a "Sign out" button when `canLogout` is true. When a request comes back `401` (the session ended), it returns to the login page and then to where the user was.
 
 ## Routes
 
@@ -53,6 +55,7 @@ The console reads the user from `GET /v2/authentication/me` and shows a "Sign ou
 | `GET /console/auth/oidc/start` | Starts the OIDC flow; binds `state` to the browser with a short-lived cookie. |
 | `GET /console/auth/oidc/callback` | Exchanges the code (with the PKCE verifier) and verifies the ID token (signature, `iss`, `aud` = client id, `exp`, `nonce`). |
 | `POST /console/auth/logout` | Ends the session. |
+| `GET /console/auth/session` | The session's user (`username`, `canLogout`); `401` without a live session. |
 | `GET /console/auth/config` | What the console needs to know (which login methods exist). |
 
 These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.

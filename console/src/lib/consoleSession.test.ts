@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   fetchCurrentUser,
   fetchLoginConfig,
+  initConsoleSession,
   loginUrl,
   logout,
   redirectToLoginOn401,
@@ -51,6 +52,36 @@ describe("console session (#2706)", () => {
     assert.equal(userLabel({ ...me!, displayName: null }), "oidc:idp:alice");
     assert.equal(userLabel({ ...me!, isAnonymous: true }), null);
     assert.equal(await fetchCurrentUser(() => json(401, {})), null);
+  });
+
+  it("falls back to the session endpoint where /v2 is absent (standalone)", async () => {
+    const fetcher = mock.fn((url: string) =>
+      url === "/console/auth/session"
+        ? json(200, { username: "alice", canLogout: true })
+        : json(404, {}),
+    );
+    const me = await fetchCurrentUser(fetcher);
+    assert.equal(userLabel(me), "alice");
+    assert.equal(me?.canLogout, true);
+    assert.deepEqual(
+      fetcher.mock.calls.map((c) => c.arguments[0]),
+      ["/v2/authentication/me", "/console/auth/session"],
+    );
+  });
+
+  it("init turns the 401 redirect on once, without any user chrome", async () => {
+    const fetcher = mock.fn(() =>
+      json(200, { loginEnabled: true, basic: true, oidc: null }),
+    );
+    await initConsoleSession(fetcher);
+    await initConsoleSession(fetcher);
+    assert.equal(fetcher.mock.callCount(), 1, "memoized");
+    assert.equal(redirectToLoginOn401(401, loc()), true);
+  });
+
+  it("init leaves the redirect off without console login", async () => {
+    await initConsoleSession(() => json(404, {}));
+    assert.equal(redirectToLoginOn401(401, loc()), false);
   });
 
   it("keeps the login return target on the console", () => {

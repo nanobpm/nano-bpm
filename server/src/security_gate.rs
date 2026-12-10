@@ -311,6 +311,21 @@ pub fn authorize_frame(principal: &Principal, frame: &ClientFrame) -> bool {
     gate.authorize_frame(principal, frame)
 }
 
+/// The revocable session behind a Falcon upgrade (#2706): `Some` when the
+/// request carries a live console session cookie whose user is the admitted
+/// `principal`, so the socket can end when that session is logged out or
+/// expires. `None` for a principal admitted by any other credential.
+pub fn session_handle(
+    principal: Option<&Principal>,
+    headers: &axum::http::HeaderMap,
+) -> Option<nano_server_net::security::session::SessionHandle> {
+    use nano_server_net::security::session;
+    let principal = principal?;
+    let store = INSTALLED.get()?.console_login.as_ref()?.sessions();
+    let id = session::cookie_value(headers, session::SESSION_COOKIE)?;
+    (store.lookup(id).as_ref() == Some(principal)).then(|| session::SessionHandle::new(store, id))
+}
+
 impl SecurityGate {
     /// Authorizes one Falcon frame against this gate's authorizer (the
     /// per-frame check [`authorize_frame`] runs for every admitted session).

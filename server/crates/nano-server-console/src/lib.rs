@@ -1590,10 +1590,14 @@ async fn app_view_proxy_inner(
 
     let mut req = client.request(up_method, &url);
     for (k, v) in headers.iter() {
-        if app_view_strip_request_header(k.as_str()) {
+        // Cookies are forwarded below without the gateway's own (#2706).
+        if app_view_strip_request_header(k.as_str()) || k == header::COOKIE {
             continue;
         }
         req = req.header(k, v);
+    }
+    if let Some(cookie) = nano_server_net::security::console_login::app_cookie_header(&headers) {
+        req = req.header(header::COOKIE, cookie);
     }
     req = req.header(local_operator::PROXIED_HEADER, "1");
     req = req.header(APP_VIEW_PREFIX_HEADER, app_view_public_prefix(&name));
@@ -1732,10 +1736,15 @@ async fn app_view_ws_tunnel(
     // otherwise silently fail to authenticate its WebSocket. This forwards
     // credentials the browser already presented — it injects none — so the
     // "self-authenticates end-to-end, injects no credentials" posture holds.
-    for name in [header::COOKIE, header::AUTHORIZATION] {
-        if let Some(v) = headers.get(&name).cloned() {
-            request.headers_mut().insert(name, v);
-        }
+    // The gateway's own cookies (the console session) are removed (#2706): they
+    // are the gateway's credential, not the app's.
+    if let Some(v) = nano_server_net::security::console_login::app_cookie_header(&headers)
+        .and_then(|c| axum::http::HeaderValue::from_str(&c).ok())
+    {
+        request.headers_mut().insert(header::COOKIE, v);
+    }
+    if let Some(v) = headers.get(header::AUTHORIZATION).cloned() {
+        request.headers_mut().insert(header::AUTHORIZATION, v);
     }
     request.headers_mut().insert(
         local_operator::PROXIED_HEADER,
@@ -5893,9 +5902,14 @@ mod app_view_ws_tests {
         // can assert the tunnel forwards whatever end-to-end auth arrived.
         let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
         let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("cookie", HeaderValue::from_static("session=abc123"));
+        // The gateway's own cookies (#2706: the console session and the login
+        // binding) are a gateway credential and never reach the app.
+        request.headers_mut().insert(
+            "cookie",
+            HeaderValue::from_static(
+                "__Host-nano_session=sid; session=abc123; __Host-nano_login=bind",
+            ),
+        );
         request
             .headers_mut()
             .insert("authorization", HeaderValue::from_static("Bearer tok-42"));
@@ -5912,6 +5926,58 @@ mod app_view_ws_tests {
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
 
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    /// #2706: the HTTP app-view proxy forwards app cookies but never the
+    /// gateway's console session or login-binding cookie.
+    #[tokio::test]
+    async fn http_proxy_strips_gateway_cookies() {
+        let _g = glock();
+        let name = "http_cookie_strip";
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        super::projects::supervisor()
+            .test_force_running(name, port)
+            .await;
+        let console = start_console().await;
+        let resp = nano_tls::reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/x"
+            ))
+            .header(
+                "cookie",
+                "__Host-nano_session=sid; app=1; __Host-nano_login=bind",
+            )
+            .header("cookie", "other=2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let head = server.await.unwrap();
+        assert!(head.contains("cookie: app=1; other=2"), "{head}");
+        assert!(!head.contains("nano_session"), "{head}");
+        assert!(!head.contains("nano_login"), "{head}");
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
