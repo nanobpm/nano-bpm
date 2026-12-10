@@ -22,6 +22,7 @@ pub mod audit_log;
 pub mod convert;
 pub mod decision;
 pub mod get;
+pub mod identity;
 pub mod incident;
 pub mod job;
 pub mod process_instance;

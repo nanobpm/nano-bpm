@@ -411,6 +411,564 @@
           }
         }
       ]
+    },
+    {
+      "name": "identity",
+      "description": "identity management (#2702): users, groups, roles, tenants, mapping rules, authorizations and memberships through engine commands, read back through searches",
+      "steps": [
+        {
+          "name": "identity-create-user",
+          "request": {
+            "method": "POST",
+            "path": "/v2/users",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"username\":\"alice\",\"password\":\"s3cret\",\"name\":\"Alice\",\"email\":\"alice@example.com\"}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "username": "alice",
+              "name": "Alice",
+              "email": "alice@example.com"
+            }
+          }
+        },
+        {
+          "name": "identity-get-user",
+          "request": {
+            "method": "GET",
+            "path": "/v2/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "username": "alice",
+              "name": "Alice",
+              "email": "alice@example.com"
+            }
+          }
+        },
+        {
+          "name": "identity-update-user",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/users/alice",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"name\":\"Alice A.\"}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "username": "alice",
+              "name": "Alice A.",
+              "email": "alice@example.com"
+            }
+          }
+        },
+        {
+          "name": "identity-create-user-duplicate",
+          "request": {
+            "method": "POST",
+            "path": "/v2/users",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"username\":\"alice\",\"password\":\"s3cret\"}"
+          },
+          "expect": {
+            "status": 409,
+            "body": {
+              "status": 409,
+              "title": "ALREADY_EXISTS"
+            },
+            "headers": {
+              "content-type": "application/problem+json"
+            }
+          }
+        },
+        {
+          "name": "identity-search-users",
+          "request": {
+            "method": "POST",
+            "path": "/v2/users/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"filter\":{\"username\":\"alice\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "username": "alice",
+                  "name": "Alice A."
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-create-group",
+          "request": {
+            "method": "POST",
+            "path": "/v2/groups",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"groupId\":\"ops\",\"name\":\"Operations\"}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "groupId": "ops",
+              "name": "Operations"
+            }
+          }
+        },
+        {
+          "name": "identity-get-group",
+          "request": {
+            "method": "GET",
+            "path": "/v2/groups/ops",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "groupId": "ops",
+              "name": "Operations"
+            }
+          }
+        },
+        {
+          "name": "identity-assign-user-to-group",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/groups/ops/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-search-users-for-group",
+          "request": {
+            "method": "POST",
+            "path": "/v2/groups/ops/users/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "username": "alice"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-create-role",
+          "request": {
+            "method": "POST",
+            "path": "/v2/roles",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"roleId\":\"auditor\",\"name\":\"Auditor\",\"description\":\"Reads audit logs\"}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "roleId": "auditor",
+              "name": "Auditor",
+              "description": "Reads audit logs"
+            }
+          }
+        },
+        {
+          "name": "identity-assign-role-to-group",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/roles/auditor/groups/ops",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-search-roles-for-group",
+          "request": {
+            "method": "POST",
+            "path": "/v2/groups/ops/roles/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "roleId": "auditor",
+                  "name": "Auditor"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-search-roles",
+          "request": {
+            "method": "POST",
+            "path": "/v2/roles/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"filter\":{\"roleId\":\"auditor\"},\"sort\":[{\"field\":\"name\"}]}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "roleId": "auditor"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-unassign-user-from-group",
+          "request": {
+            "method": "DELETE",
+            "path": "/v2/groups/ops/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-search-users-for-group-empty",
+          "request": {
+            "method": "POST",
+            "path": "/v2/groups/ops/users/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [],
+              "page": {
+                "totalItems": 0
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-create-tenant",
+          "request": {
+            "method": "POST",
+            "path": "/v2/tenants",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"tenantId\":\"acme\",\"name\":\"Acme\"}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "tenantId": "acme",
+              "name": "Acme"
+            }
+          }
+        },
+        {
+          "name": "identity-assign-user-to-tenant",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/tenants/acme/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-search-tenants",
+          "request": {
+            "method": "POST",
+            "path": "/v2/tenants/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"filter\":{\"tenantId\":\"acme\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "tenantId": "acme",
+                  "name": "Acme"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-create-mapping-rule",
+          "request": {
+            "method": "POST",
+            "path": "/v2/mapping-rules",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"mappingRuleId\":\"eng\",\"claimName\":\"dept\",\"claimValue\":\"eng\",\"name\":\"Engineering\"}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "mappingRuleId": "eng",
+              "claimName": "dept",
+              "claimValue": "eng",
+              "name": "Engineering"
+            }
+          }
+        },
+        {
+          "name": "identity-get-mapping-rule",
+          "request": {
+            "method": "GET",
+            "path": "/v2/mapping-rules/eng",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "mappingRuleId": "eng"
+            }
+          }
+        },
+        {
+          "name": "identity-search-mapping-rules",
+          "request": {
+            "method": "POST",
+            "path": "/v2/mapping-rules/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"filter\":{\"claimName\":\"dept\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "mappingRuleId": "eng"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-create-authorization",
+          "request": {
+            "method": "POST",
+            "path": "/v2/authorizations",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"ownerId\":\"alice\",\"ownerType\":\"USER\",\"resourceId\":\"*\",\"resourceType\":\"PROCESS_DEFINITION\",\"permissionTypes\":[\"READ_PROCESS_DEFINITION\"]}"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "authorizationKey": {
+                "$type": "string"
+              }
+            }
+          },
+          "capture": {
+            "authorizationKey": "/authorizationKey"
+          }
+        },
+        {
+          "name": "identity-get-authorization",
+          "request": {
+            "method": "GET",
+            "path": "/v2/authorizations/${authorizationKey}",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "authorizationKey": "${authorizationKey}",
+              "ownerId": "alice",
+              "ownerType": "USER",
+              "resourceId": "*",
+              "resourceType": "PROCESS_DEFINITION",
+              "permissionTypes": [
+                "READ_PROCESS_DEFINITION"
+              ]
+            }
+          }
+        },
+        {
+          "name": "identity-search-authorizations",
+          "request": {
+            "method": "POST",
+            "path": "/v2/authorizations/search",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "body": "{\"filter\":{\"ownerId\":\"alice\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "authorizationKey": "${authorizationKey}"
+                }
+              ],
+              "page": {
+                "totalItems": 1
+              }
+            }
+          }
+        },
+        {
+          "name": "identity-delete-authorization",
+          "request": {
+            "method": "DELETE",
+            "path": "/v2/authorizations/${authorizationKey}",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-get-deleted-authorization",
+          "request": {
+            "method": "GET",
+            "path": "/v2/authorizations/${authorizationKey}",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 404,
+            "body": {
+              "status": 404,
+              "title": "NOT_FOUND"
+            },
+            "headers": {
+              "content-type": "application/problem+json"
+            }
+          }
+        },
+        {
+          "name": "identity-delete-user",
+          "request": {
+            "method": "DELETE",
+            "path": "/v2/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 204,
+            "body": null
+          }
+        },
+        {
+          "name": "identity-get-deleted-user",
+          "request": {
+            "method": "GET",
+            "path": "/v2/users/alice",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 404,
+            "body": {
+              "status": 404,
+              "title": "NOT_FOUND"
+            },
+            "headers": {
+              "content-type": "application/problem+json"
+            }
+          }
+        },
+        {
+          "name": "identity-get-unknown-group",
+          "request": {
+            "method": "GET",
+            "path": "/v2/groups/nobody",
+            "headers": {},
+            "body": ""
+          },
+          "expect": {
+            "status": 404,
+            "body": {
+              "status": 404,
+              "title": "NOT_FOUND"
+            },
+            "headers": {
+              "content-type": "application/problem+json"
+            }
+          }
+        }
+      ]
     }
   ]
 }

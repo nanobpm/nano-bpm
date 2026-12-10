@@ -1010,7 +1010,25 @@ mod tests {
         // The bundle parses and the motivating operation is present + implemented.
         assert!(is_implemented("searchElementInstanceWaitStates"));
         // An unimplemented operation is known but not validated.
-        assert!(!is_implemented("createUser"));
+        assert!(!is_implemented("createDocument"));
+    }
+
+    #[test]
+    fn identity_operations_are_validated() {
+        // #2702: every identity tag is wired by derivation (`IDENTITY_MODULES`
+        // in gen-stub-server.py), so its responses are contract-checked.
+        for op in [
+            "createUser",
+            "searchUsers",
+            "assignUserToGroup",
+            "searchRolesForGroup",
+            "createMappingRule",
+            "searchAuthorizations",
+            "getAuthentication",
+            "searchOwnAuthorizations",
+        ] {
+            assert!(is_implemented(op), "{op} is not contract-validated");
+        }
     }
 
     #[test]
@@ -1282,17 +1300,17 @@ mod middleware_tests {
     }
 
     /// Acceptance: an unimplemented operation still returns 501 — the guard never
-    /// reinterprets a stub's 501 as a 500. `createUser` is a 501 stub (not in
-    /// OVERRIDES), so its route is not validated.
+    /// reinterprets a stub's 501 as a 500. `createDocument` is a 501 stub (not
+    /// in OVERRIDES), so its route is not validated.
     #[tokio::test]
     async fn unimplemented_operation_still_returns_501() {
         assert!(
-            !is_implemented("createUser"),
-            "test precondition: createUser is an unwired stub"
+            !is_implemented("createDocument"),
+            "test precondition: createDocument is an unwired stub"
         );
         // The generated stub returns 501 with no JSON body; the guard must pass
         // it straight through.
-        let route = "/v2/users";
+        let route = "/v2/documents";
         let app = Router::new()
             .route(
                 route,

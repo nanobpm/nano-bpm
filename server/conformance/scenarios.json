@@ -335,6 +335,304 @@
           "compare": "status"
         }
       ]
+    },
+    {
+      "name": "identity-management",
+      "steps": [
+        {
+          "id": "create-user",
+          "op": "createUser",
+          "body": {
+            "username": "alice",
+            "password": "s3cret",
+            "name": "Alice",
+            "email": "alice@example.com"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "create-user-duplicate",
+          "op": "createUser",
+          "body": {
+            "username": "alice",
+            "password": "s3cret"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "update-user",
+          "op": "updateUser",
+          "params": {
+            "username": "alice"
+          },
+          "body": {
+            "name": "Alice A."
+          },
+          "compare": "body"
+        },
+        {
+          "id": "get-user",
+          "op": "getUser",
+          "params": {
+            "username": "alice"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "search-users",
+          "op": "searchUsers",
+          "body": {
+            "filter": {
+              "username": "alice"
+            }
+          },
+          "compare": "body"
+        },
+        {
+          "id": "create-group",
+          "op": "createGroup",
+          "body": {
+            "groupId": "ops",
+            "name": "Operations"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "get-group",
+          "op": "getGroup",
+          "params": {
+            "groupId": "ops"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "assign-user-to-group",
+          "op": "assignUserToGroup",
+          "params": {
+            "groupId": "ops",
+            "username": "alice"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "search-users-for-group",
+          "op": "searchUsersForGroup",
+          "params": {
+            "groupId": "ops"
+          },
+          "body": {},
+          "compare": "body"
+        },
+        {
+          "id": "search-groups",
+          "op": "searchGroups",
+          "body": {
+            "sort": [
+              {
+                "field": "name"
+              }
+            ]
+          },
+          "compare": "body"
+        },
+        {
+          "id": "create-role",
+          "op": "createRole",
+          "body": {
+            "roleId": "auditor",
+            "name": "Auditor",
+            "description": "Reads audit logs"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "get-role",
+          "op": "getRole",
+          "params": {
+            "roleId": "auditor"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "assign-role-to-group",
+          "op": "assignRoleToGroup",
+          "params": {
+            "roleId": "auditor",
+            "groupId": "ops"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "search-roles-for-group",
+          "op": "searchRolesForGroup",
+          "params": {
+            "groupId": "ops"
+          },
+          "body": {},
+          "compare": "body"
+        },
+        {
+          "id": "search-roles",
+          "op": "searchRoles",
+          "body": {
+            "filter": {
+              "roleId": "auditor"
+            }
+          },
+          "compare": "body"
+        },
+        {
+          "id": "unassign-user-from-group",
+          "op": "unassignUserFromGroup",
+          "params": {
+            "groupId": "ops",
+            "username": "alice"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "create-tenant",
+          "op": "createTenant",
+          "body": {
+            "tenantId": "acme",
+            "name": "Acme"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "assign-user-to-tenant",
+          "op": "assignUserToTenant",
+          "params": {
+            "tenantId": "acme",
+            "username": "alice"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "get-tenant",
+          "op": "getTenant",
+          "params": {
+            "tenantId": "acme"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "search-tenants",
+          "op": "searchTenants",
+          "body": {
+            "filter": {
+              "tenantId": "acme"
+            }
+          },
+          "compare": "body"
+        },
+        {
+          "id": "create-mapping-rule",
+          "op": "createMappingRule",
+          "body": {
+            "mappingRuleId": "eng",
+            "claimName": "dept",
+            "claimValue": "eng",
+            "name": "Engineering"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "get-mapping-rule",
+          "op": "getMappingRule",
+          "params": {
+            "mappingRuleId": "eng"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "search-mapping-rules",
+          "op": "searchMappingRule",
+          "body": {
+            "filter": {
+              "claimName": "dept"
+            }
+          },
+          "compare": "body"
+        },
+        {
+          "id": "create-authorization",
+          "op": "createAuthorization",
+          "body": {
+            "ownerId": "alice",
+            "ownerType": "USER",
+            "resourceId": "*",
+            "resourceType": "PROCESS_DEFINITION",
+            "permissionTypes": [
+              "READ_PROCESS_DEFINITION"
+            ]
+          },
+          "capture": {
+            "auth": [
+              "/authorizationKey"
+            ]
+          },
+          "compare": "body"
+        },
+        {
+          "id": "get-authorization",
+          "op": "getAuthorization",
+          "params": {
+            "authorizationKey": "${auth}"
+          },
+          "compare": "body"
+        },
+        {
+          "id": "search-authorizations",
+          "op": "searchAuthorizations",
+          "body": {
+            "filter": {
+              "ownerId": "alice"
+            }
+          },
+          "compare": "body"
+        },
+        {
+          "id": "delete-authorization",
+          "op": "deleteAuthorization",
+          "params": {
+            "authorizationKey": "${auth}"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "get-deleted-authorization",
+          "op": "getAuthorization",
+          "params": {
+            "authorizationKey": "${auth}"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "delete-role",
+          "op": "deleteRole",
+          "params": {
+            "roleId": "auditor"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "delete-user",
+          "op": "deleteUser",
+          "params": {
+            "username": "alice"
+          },
+          "compare": "status"
+        },
+        {
+          "id": "get-deleted-user",
+          "op": "getUser",
+          "params": {
+            "username": "alice"
+          },
+          "compare": "status"
+        }
+      ]
     }
   ]
 }

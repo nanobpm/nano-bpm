@@ -63,6 +63,43 @@ pub(crate) enum Op {
     SearchIncidents,
     SearchAgentInstances,
     SearchAgentInstanceHistory,
+    /// An identity operation (#2702), served by [`TestEngine::identity_op`].
+    Identity(IdentityOp),
+}
+
+/// The identity operations the in-browser engine serves (#2702): the
+/// management subset the conformance suite drives. The server serves every
+/// identity operation through the same `nanobpmn_search::identity` core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityOp {
+    CreateUser,
+    SearchUsers,
+    GetUser,
+    UpdateUser,
+    DeleteUser,
+    CreateGroup,
+    SearchGroups,
+    GetGroup,
+    AssignUserToGroup,
+    UnassignUserFromGroup,
+    SearchUsersForGroup,
+    SearchRolesForGroup,
+    CreateRole,
+    SearchRoles,
+    GetRole,
+    DeleteRole,
+    AssignRoleToGroup,
+    CreateTenant,
+    SearchTenants,
+    GetTenant,
+    AssignUserToTenant,
+    CreateMappingRule,
+    SearchMappingRule,
+    GetMappingRule,
+    CreateAuthorization,
+    SearchAuthorizations,
+    GetAuthorization,
+    DeleteAuthorization,
 }
 
 /// A route: the spec operation an [`Op`] serves.
@@ -122,6 +159,230 @@ const fn route(
 
 /// The served operations. Checked against `spec/*.yaml` by the drift guard.
 pub(crate) const ROUTES: &[Route] = &[
+    route(
+        "POST",
+        "/users",
+        "createUser",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateUser),
+    ),
+    route(
+        "POST",
+        "/users/search",
+        "searchUsers",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchUsers),
+    ),
+    route(
+        "GET",
+        "/users/{username}",
+        "getUser",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetUser),
+    ),
+    route(
+        "PUT",
+        "/users/{username}",
+        "updateUser",
+        200,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::UpdateUser),
+    ),
+    route(
+        "DELETE",
+        "/users/{username}",
+        "deleteUser",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteUser),
+    ),
+    route(
+        "POST",
+        "/groups",
+        "createGroup",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateGroup),
+    ),
+    route(
+        "POST",
+        "/groups/search",
+        "searchGroups",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchGroups),
+    ),
+    route(
+        "GET",
+        "/groups/{groupId}",
+        "getGroup",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetGroup),
+    ),
+    route(
+        "PUT",
+        "/groups/{groupId}/users/{username}",
+        "assignUserToGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignUserToGroup),
+    ),
+    route(
+        "DELETE",
+        "/groups/{groupId}/users/{username}",
+        "unassignUserFromGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::UnassignUserFromGroup),
+    ),
+    route(
+        "POST",
+        "/groups/{groupId}/users/search",
+        "searchUsersForGroup",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchUsersForGroup),
+    ),
+    route(
+        "POST",
+        "/groups/{groupId}/roles/search",
+        "searchRolesForGroup",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchRolesForGroup),
+    ),
+    route(
+        "POST",
+        "/roles",
+        "createRole",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateRole),
+    ),
+    route(
+        "POST",
+        "/roles/search",
+        "searchRoles",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchRoles),
+    ),
+    route(
+        "GET",
+        "/roles/{roleId}",
+        "getRole",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetRole),
+    ),
+    route(
+        "DELETE",
+        "/roles/{roleId}",
+        "deleteRole",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteRole),
+    ),
+    route(
+        "PUT",
+        "/roles/{roleId}/groups/{groupId}",
+        "assignRoleToGroup",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignRoleToGroup),
+    ),
+    route(
+        "POST",
+        "/tenants",
+        "createTenant",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateTenant),
+    ),
+    route(
+        "POST",
+        "/tenants/search",
+        "searchTenants",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchTenants),
+    ),
+    route(
+        "GET",
+        "/tenants/{tenantId}",
+        "getTenant",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetTenant),
+    ),
+    route(
+        "PUT",
+        "/tenants/{tenantId}/users/{username}",
+        "assignUserToTenant",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::AssignUserToTenant),
+    ),
+    route(
+        "POST",
+        "/mapping-rules",
+        "createMappingRule",
+        201,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::CreateMappingRule),
+    ),
+    route(
+        "POST",
+        "/mapping-rules/search",
+        "searchMappingRule",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchMappingRule),
+    ),
+    route(
+        "GET",
+        "/mapping-rules/{mappingRuleId}",
+        "getMappingRule",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetMappingRule),
+    ),
+    route(
+        "POST",
+        "/authorizations",
+        "createAuthorization",
+        201,
+        BodyKind::RequiredJson,
+        Op::Identity(IdentityOp::CreateAuthorization),
+    ),
+    route(
+        "POST",
+        "/authorizations/search",
+        "searchAuthorizations",
+        200,
+        BodyKind::OptionalJson,
+        Op::Identity(IdentityOp::SearchAuthorizations),
+    ),
+    route(
+        "GET",
+        "/authorizations/{authorizationKey}",
+        "getAuthorization",
+        200,
+        BodyKind::None,
+        Op::Identity(IdentityOp::GetAuthorization),
+    ),
+    route(
+        "DELETE",
+        "/authorizations/{authorizationKey}",
+        "deleteAuthorization",
+        204,
+        BodyKind::None,
+        Op::Identity(IdentityOp::DeleteAuthorization),
+    ),
     route(
         "POST",
         "/deployments",
@@ -1183,8 +1444,185 @@ impl TestEngine {
                 .map_err(source_failure)?;
                 ok_json(&result)
             }
+            Op::Identity(op) => self.identity_op(op, params, raw),
         }
     }
+
+    /// An identity operation (#2702): the request → command and state →
+    /// response mapping is `nanobpmn_search::identity`, shared with the
+    /// server; writes are engine `Identity` commands.
+    fn identity_op(&mut self, op: IdentityOp, params: &[String], raw: &str) -> Handled {
+        use nanobpmn_engine_core::identity::{EntityType as E, MembershipTarget as T};
+        use nanobpmn_search::identity::{commands, results, search as find};
+        use IdentityOp as I;
+        let param = |i: usize| params.get(i).map(String::as_str).unwrap_or_default();
+        let shared = |p: nanobpmn_search::identity::IdentityProblem| Problem::of(p.kind, p.detail);
+        let state = || &self.engine.state().identity;
+        match op {
+            I::CreateUser => {
+                let req = required_body::<models::UserRequest>(raw)?;
+                let cmd = commands::create_user(&req, &no_password_store).map_err(shared)?;
+                let events = self.identity_exec(cmd)?;
+                ok_json(
+                    &results::committed_user(&events)
+                        .map(results::user_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::UpdateUser => {
+                let req = required_body::<models::UserUpdateRequest>(raw)?;
+                let cmd =
+                    commands::update_user(param(0), &req, &no_password_store).map_err(shared)?;
+                let events = self.identity_exec(cmd)?;
+                ok_json(
+                    &results::committed_user(&events)
+                        .map(results::user_update_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetUser => ok_json(&results::get_user(state(), param(0)).map_err(shared)?),
+            I::DeleteUser => self.identity_unit(commands::delete_user(param(0))),
+            I::SearchUsers => {
+                let q = search::<models::UserSearchQueryRequest>(raw)?;
+                ok_json(&find::search_users(state(), q.as_ref()))
+            }
+            I::CreateGroup => {
+                let req = required_body::<models::GroupCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_group(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::group_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetGroup => ok_json(&results::get_group(state(), param(0)).map_err(shared)?),
+            I::SearchGroups => {
+                let q = search::<models::GroupSearchQueryRequest>(raw)?;
+                ok_json(&find::search_groups(state(), q.as_ref()))
+            }
+            I::AssignUserToGroup | I::UnassignUserFromGroup => {
+                self.identity_unit(commands::membership(
+                    op == I::AssignUserToGroup,
+                    T::Group,
+                    param(0),
+                    E::User,
+                    param(1),
+                ))
+            }
+            I::SearchUsersForGroup => {
+                let q = search::<models::GroupUserSearchQueryRequest>(raw)?;
+                ok_json(&find::search_users_for_group(state(), param(0), q.as_ref()))
+            }
+            I::SearchRolesForGroup => {
+                let q = search::<models::RoleSearchQueryRequest>(raw)?;
+                ok_json(&find::search_roles_for_group(state(), param(0), q.as_ref()))
+            }
+            I::CreateRole => {
+                let req = required_body::<models::RoleCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_role(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::role_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetRole => ok_json(&results::get_role(state(), param(0)).map_err(shared)?),
+            I::DeleteRole => self.identity_unit(commands::delete_role(param(0))),
+            I::SearchRoles => {
+                let q = search::<models::RoleSearchQueryRequest>(raw)?;
+                ok_json(&find::search_roles(state(), q.as_ref()))
+            }
+            I::AssignRoleToGroup => self.identity_unit(commands::membership(
+                true,
+                T::Role,
+                param(0),
+                E::Group,
+                param(1),
+            )),
+            I::CreateTenant => {
+                let req = required_body::<models::TenantCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_tenant(&req))?;
+                ok_json(
+                    &results::committed_named(&events)
+                        .map(results::tenant_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetTenant => ok_json(&results::get_tenant(state(), param(0)).map_err(shared)?),
+            I::SearchTenants => {
+                let q = search::<models::TenantSearchQueryRequest>(raw)?;
+                ok_json(&find::search_tenants(state(), q.as_ref()))
+            }
+            I::AssignUserToTenant => self.identity_unit(commands::membership(
+                true,
+                T::Tenant,
+                param(0),
+                E::User,
+                param(1),
+            )),
+            I::CreateMappingRule => {
+                let req = required_body::<models::MappingRuleCreateRequest>(raw)?;
+                let events = self.identity_exec(commands::create_mapping_rule(&req))?;
+                ok_json(
+                    &results::committed_mapping_rule(&events)
+                        .map(results::mapping_rule_create_result)
+                        .map_err(shared)?,
+                )
+            }
+            I::GetMappingRule => {
+                ok_json(&results::get_mapping_rule(state(), param(0)).map_err(shared)?)
+            }
+            I::SearchMappingRule => {
+                let q = search::<models::MappingRuleSearchQueryRequest>(raw)?;
+                ok_json(&find::search_mapping_rules(state(), q.as_ref()))
+            }
+            I::CreateAuthorization => {
+                let req = required_body::<models::AuthorizationRequest>(raw)?;
+                let cmd = commands::create_authorization(&req).map_err(shared)?;
+                let events = self.identity_exec(cmd)?;
+                ok_json(&results::committed_authorization_key(&events).map_err(shared)?)
+            }
+            I::GetAuthorization => {
+                ok_json(&results::get_authorization(state(), param(0)).map_err(shared)?)
+            }
+            I::DeleteAuthorization => {
+                let cmd = commands::delete_authorization(param(0)).map_err(shared)?;
+                self.identity_unit(cmd)
+            }
+            I::SearchAuthorizations => {
+                let q = search::<models::AuthorizationSearchQuery>(raw)?;
+                ok_json(&find::search_authorizations(state(), q.as_ref()))
+            }
+        }
+    }
+
+    /// Applies an identity command. No engine user authenticates in the
+    /// browser (`local_users_enabled: false`, as on the server).
+    fn identity_exec(
+        &mut self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<Vec<Event>, Problem> {
+        self.exec(Command::Identity {
+            command,
+            local_users_enabled: false,
+        })
+    }
+
+    /// An identity write answering `204 No Content`.
+    fn identity_unit(
+        &mut self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Handled {
+        self.identity_exec(command)?;
+        Ok(None)
+    }
+}
+
+/// The in-browser engine's password "hasher": nothing authenticates against
+/// an engine user in the browser and the engine has no argon2, so the password
+/// is discarded rather than kept (the stored hash is empty).
+fn no_password_store(_: &str) -> Result<String, String> {
+    Ok(String::new())
 }
 
 /// The request headers (a JSON object of name → string value; empty ⇒ none).

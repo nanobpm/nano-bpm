@@ -12,6 +12,7 @@
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod identity_api;
 mod identity_init;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
