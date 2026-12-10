@@ -127,7 +127,20 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<&'static [Target]> 
         (T::Document, A::Read) => &[(R::Document, &[P::Read])],
         (T::Document, A::Delete) => &[(R::Document, &[P::Delete])],
         (T::AuditLog, A::Read) => &[(R::AuditLog, &[P::Read])],
-        (T::System, A::Read) => &[(R::System, &[P::Read])],
+        // Legacy SYSTEM/READ gates every read the gateway routes under
+        // `SYSTEM` (`security_mapping.rs`): node status, topology, license,
+        // health, metrics, Falcon, plus reads Camunda gates elsewhere —
+        // usage metrics (`SYSTEM/READ_USAGE_METRIC`), backups
+        // (`BACKUP/READ`) and global task listeners
+        // (`GLOBAL_LISTENER/READ_TASK_LISTENER`). Exactly that union, so no
+        // read is lost and no mutation is granted. The legacy SYSTEM
+        // mutations (`ADMIN`, `CLUSTER_PEER`) are not migrated (gateway
+        // checks). Pinned by `system_read_covers_every_system_get`.
+        (T::System, A::Read) => &[
+            (R::System, &[P::Read, P::ReadUsageMetric]),
+            (R::Backup, &[P::Read]),
+            (R::GlobalListener, &[P::ReadTaskListener]),
+        ],
         (T::Tenant, a) => crud(a, R::Tenant)?,
         (T::User, a) => crud(a, R::User)?,
         (T::Group, a) => crud(a, R::Group)?,
@@ -690,6 +703,87 @@ permissions = ["READ"]
                 )][..]
             )
         );
+    }
+
+    /// The Camunda permission Camunda requires for a read the gateway routes
+    /// under legacy `SYSTEM/READ` (see `~/work/camunda`
+    /// `service/.../authorization/Authorizations.java`).
+    fn camunda_system_read(path: &str) -> (R, P) {
+        if path.split('/').any(|s| s == "backups") {
+            (R::Backup, P::Read)
+        } else if path.starts_with("/v2/system/usage-metrics") {
+            (R::System, P::ReadUsageMetric)
+        } else if path.starts_with("/v2/global-task-listeners") {
+            (R::GlobalListener, P::ReadTaskListener)
+        } else {
+            (R::System, P::Read)
+        }
+    }
+
+    /// Every spec read (GET, and POST query routes) the gateway gates on
+    /// legacy SYSTEM/READ, plus the non-`/v2` health/metrics/Falcon reads,
+    /// is allowed by the migrated SYSTEM/READ grant; nothing else is granted
+    /// and the SYSTEM mutations stay unmigrated (still denied).
+    #[test]
+    fn system_read_covers_every_system_get() {
+        use http::Method;
+        use nano_server_net::security::authz::Resource;
+
+        use crate::security_mapping::rest;
+        let sys = Resource::of(ResourceType::System);
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec");
+        let mut paths: Vec<(Method, String)> = vec![
+            (Method::GET, "/health".into()),
+            (Method::GET, "/metrics".into()),
+            (Method::GET, "/falcon".into()),
+        ];
+        for entry in std::fs::read_dir(dir).expect("spec dir") {
+            let text = std::fs::read_to_string(entry.expect("entry").path()).unwrap_or_default();
+            let mut cur: Option<String> = None;
+            for line in text.lines() {
+                if let Some(p) = line.strip_prefix("  /").and_then(|p| p.strip_suffix(':')) {
+                    let p: Vec<&str> = p
+                        .split('/')
+                        .map(|s| if s.starts_with('{') { "x1" } else { s })
+                        .collect();
+                    cur = Some(format!("/v2/{}", p.join("/")));
+                } else if let (Some(c), Some(m)) = (&cur, line.strip_prefix("    ")) {
+                    let m = match m {
+                        "get:" => Method::GET,
+                        "post:" => Method::POST,
+                        _ => continue,
+                    };
+                    paths.push((m, c.clone()));
+                }
+            }
+        }
+        let granted = translate(ResourceType::System, Action::Read).expect("migrated");
+        let allows = |(r, p): (R, P)| granted.iter().any(|(gr, ps)| *gr == r && ps.contains(&p));
+        let mut needed = BTreeSet::new();
+        let mut seen = 0;
+        for (m, path) in &paths {
+            if rest(m, path) != Some((Action::Read, sys.clone())) {
+                continue;
+            }
+            seen += 1;
+            let need = camunda_system_read(path);
+            assert!(allows(need), "{m} {path} needs {need:?}");
+            needed.insert(format!("{need:?}"));
+        }
+        assert!(seen > 10, "too few SYSTEM reads found: {seen}");
+        // Exactly the union: nothing beyond what those reads need.
+        let all: BTreeSet<String> = granted
+            .iter()
+            .flat_map(|(r, ps)| ps.iter().map(move |p| format!("{:?}", (*r, *p))))
+            .collect();
+        assert_eq!(all, needed);
+        // A SYSTEM mutation is still gated on ADMIN, which is not migrated.
+        assert_eq!(
+            rest(&Method::PUT, "/v2/clock"),
+            Some((Action::Admin, sys.clone()))
+        );
+        assert_eq!(translate(ResourceType::System, Action::Admin), None);
+        assert_eq!(translate(ResourceType::System, Action::ClusterPeer), None);
     }
 
     /// Camunda USER_TASK/UPDATE would also allow assignment/completion,
