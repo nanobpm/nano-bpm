@@ -264,17 +264,27 @@ pub fn router(login: Arc<ConsoleLogin>) -> axum::Router {
         .with_state(login)
 }
 
-/// A safe post-login target: a path under `/console`, never the login routes,
-/// never another origin (`//host`, `\`), never control characters. Anything
-/// else is [`DEFAULT_RETURN`].
+/// A safe post-login target: a console SPA page under `/console`. Never the
+/// login routes, the JSON API (`/console/api/…`) or app-view proxy
+/// (`/console/app-view…`) — a cross-site login link must not become a
+/// same-origin request to an endpoint (#2706) — never a dot-segment or
+/// percent-encoded alias of those, never another origin (`//host`, `\`),
+/// never control characters. Anything else is [`DEFAULT_RETURN`].
 pub fn sanitize_return(raw: Option<&str>) -> String {
     let Some(r) = raw else {
         return DEFAULT_RETURN.to_string();
     };
     let path = r.split(['?', '#']).next().unwrap_or("");
     let under_console = path == "/console" || path.starts_with("/console/");
+    let lower = path.to_ascii_lowercase();
+    let aliased = lower.contains('%') || path.split('/').any(|seg| seg == "." || seg == "..");
+    let endpoint = lower == "/console/api"
+        || lower.starts_with("/console/api/")
+        || lower.starts_with("/console/app-view");
     let ok = under_console
-        && !is_auth_path(path)
+        && !aliased
+        && !endpoint
+        && !is_auth_path(&lower)
         && !r.contains("//")
         && !r.contains('\\')
         && !r.chars().any(char::is_control)
@@ -921,6 +931,15 @@ async fn oidc_callback(
             "The sign-in was started in another browser. Sign in again.",
         );
     }
+    // Acquire the permit before the outbound exchange and hold it through
+    // verification, so unauthenticated callbacks cannot open unbounded
+    // connections to a slow IdP (#2706).
+    let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is busy. Try again shortly.",
+        );
+    };
     let id_token = match exchange_code(oidc, &code, &pending).await {
         Ok(t) => t,
         Err(e) => {
@@ -930,12 +949,6 @@ async fn oidc_callback(
                 "The identity provider did not complete the sign-in.",
             );
         }
-    };
-    let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
-        return fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Sign-in is busy. Try again shortly.",
-        );
     };
     let (provider, name, client_id, nonce) = (
         Arc::clone(&oidc.provider),

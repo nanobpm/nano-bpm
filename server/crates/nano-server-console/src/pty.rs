@@ -186,56 +186,23 @@ async fn run_pty(
         }
     });
 
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let session_ended = nano_server_net::security::session::ended(session);
-    tokio::pin!(session_ended);
-
-    loop {
-        tokio::select! {
-            () = &mut session_ended => break,
-            out = out_rx.recv() => {
-                match out {
-                    Some(chunk) => {
-                        if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    // Reader thread ended → shell exited.
-                    None => break,
-                }
-            }
-            msg = ws_rx.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(b))) => {
-                        if in_tx.send(b.to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(t))) => {
-                        match serde_json::from_str::<Control>(&t) {
-                            Ok(Control::Resize { cols, rows }) => {
-                                let _ = master.resize(PtySize {
-                                    rows,
-                                    cols,
-                                    pixel_width: 0,
-                                    pixel_height: 0,
-                                });
-                            }
-                            // Not a control frame: ignore (protocol is
-                            // Binary-for-input, Text-for-control).
-                            Err(_) => {}
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    // A receive error means the socket is broken: stop so the
-                    // PTY and child get torn down instead of spinning.
-                    Some(Err(_)) => break,
-                    // Ping/Pong handled by axum; ignore the rest.
-                    _ => {}
-                }
-            }
-        }
-    }
+    let (ws_tx, ws_rx) = socket.split();
+    relay_pty(
+        ws_tx,
+        ws_rx,
+        &mut out_rx,
+        &in_tx,
+        move |cols, rows| {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        },
+        nano_server_net::security::session::ended(session),
+    )
+    .await;
 
     // Tear down: end both bridge threads, signal the shell, then reap it
     // *off* the async runtime. Dropping the output receiver unblocks the
@@ -250,6 +217,69 @@ async fn run_pty(
     drop(out_rx);
     let _ = child.kill();
     detach_wait(child);
+}
+
+/// The PTY <-> WebSocket relay, generic over the socket halves so it is
+/// testable with a client that stops reading. The whole loop is raced against
+/// `session_ended`, so an output `send` blocked on a stalled client cannot
+/// delay revocation and the caller's teardown (`child.kill()`) always runs
+/// (#2706).
+async fn relay_pty<Tx, Rx, E>(
+    mut ws_tx: Tx,
+    mut ws_rx: Rx,
+    out_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    in_tx: &std::sync::mpsc::Sender<Vec<u8>>,
+    mut resize: impl FnMut(u16, u16),
+    session_ended: impl std::future::Future<Output = ()>,
+) where
+    Tx: futures_util::Sink<Message> + Unpin,
+    Rx: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let relay = async {
+        loop {
+            tokio::select! {
+                out = out_rx.recv() => {
+                    match out {
+                        Some(chunk) => {
+                            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        // Reader thread ended → shell exited.
+                        None => break,
+                    }
+                }
+                msg = ws_rx.next() => {
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => {
+                            if in_tx.send(b.to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Text(t))) => {
+                            // Not a control frame: ignore (protocol is
+                            // Binary-for-input, Text-for-control).
+                            if let Ok(Control::Resize { cols, rows }) =
+                                serde_json::from_str::<Control>(&t)
+                            {
+                                resize(cols, rows);
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        // A receive error means the socket is broken: stop so
+                        // the PTY and child get torn down instead of spinning.
+                        Some(Err(_)) => break,
+                        // Ping/Pong handled by axum; ignore the rest.
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = relay => {}
+        () = session_ended => {}
+    }
 }
 
 /// Reap a spawned shell without blocking the async runtime.
@@ -269,6 +299,61 @@ fn detach_wait(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink whose peer has stopped reading: never ready.
+    struct Stalled;
+    impl<T> futures_util::Sink<T> for Stalled {
+        type Error = ();
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: T) -> Result<(), ()> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// #2706: revocation ends the relay even when the terminal client has
+    /// stopped reading and an output `send` is blocked, so teardown (and
+    /// `child.kill()`) is reached.
+    #[tokio::test]
+    async fn revocation_ends_relay_when_client_stops_reading() {
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        out_tx.send(b"output".to_vec()).await.unwrap();
+        let (in_tx, _in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let ws_rx = futures_util::stream::pending::<Result<Message, ()>>();
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay_pty(
+                Stalled,
+                ws_rx,
+                &mut out_rx,
+                &in_tx,
+                |_, _| {},
+                tokio::time::sleep(std::time::Duration::from_millis(20)),
+            ),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "revoked terminal must tear down despite a stalled client"
+        );
+        drop(out_tx);
+    }
 
     #[test]
     fn resize_control_frame_parses() {

@@ -40,6 +40,15 @@ fn return_targets_stay_on_the_console() {
         "/v2/topology",
         "/console/auth/logout",
         "/console/\nx",
+        "/console/api/config/ide",
+        "/console/api",
+        "/console/API/config/ide",
+        "/console/app-view/Workforce/app/",
+        "/console/app-view",
+        "/console/./api/config/ide",
+        "/console/x/../api/config/ide",
+        "/console/%61pi/config/ide",
+        "/console/%2e%2e/console/api",
         "",
     ] {
         assert_eq!(sanitize_return(Some(bad)), DEFAULT_RETURN, "{bad:?}");
