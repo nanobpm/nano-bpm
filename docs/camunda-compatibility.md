@@ -427,18 +427,25 @@ with these differences:
 - **Identity values.** The value is the provider-qualified id
   (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`
   or `none`-provider (`anonymous`) caller is recorded as the client id
-  `loopback` / `anonymous`; Nano never sets `authorized_anonymous_user`
-  (in Camunda it bypasses authorization).
+  `loopback` / `anonymous`. Today Nano never sets `authorized_anonymous_user`
+  (in Camunda it bypasses authorization); this changes when
+  [ADR 0071](adr/0071-engine-identity-authorization-parity.md) lands (see the
+  planned deviations below).
 - **Token claims are allow-listed.** `user_token_claims` records only the
   verified OIDC claims named in `[security.caller-claims] token-claims`
   (default: none), each as its JSON text. The claims reach the replicated log,
   snapshots and every export, so nothing is persisted unless configured.
   `user_groups_claims` is the OIDC groups claim only.
-- **Tenants.** `authorized_tenants` is resolved from engine state when tenant
-  checks land, never from the principal; it is recorded empty today.
+- **Tenants.** `authorized_tenants` is not a gateway claim: as in Camunda, the
+  engine resolves the caller's tenants from engine state when tenant checks
+  land, never from the principal. It is recorded empty today.
 - **No behaviour change.** Recording the caller changes no status code, error
   body or authorization decision. With authorizations disabled (the zero-config
   default) the only difference is the extra lead record.
+- **One identity claim.** Exactly one of `authorized_username` /
+  `authorized_client_id` is set, matching the admitted principal's kind.
+  Camunda can set both on one command; Nano admits a request as exactly one
+  principal.
 - **Compatibility.** Journals, snapshots, Raft entries and peer frames written
   before #2700 decode with no caller; the new Raft envelope field and the
   peer-frame `caller` member are additive and ignored by older nodes. A
@@ -492,6 +499,27 @@ recorded as a `FAIL` entry. Where Nano differs:
   (`USER_TASK:READ` or `PROCESS_DEFINITION:READ_USER_TASK`), as Camunda does.
 - **No secrets.** An entry stores the caller's id, never a token, password or
   variable value.
+
+### Identity and authorization deviations (ADR 0071)
+
+Planned behaviour of engine-level authorization
+([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) that differs from
+Camunda 8.8/8.9:
+
+- **Provider-qualified ids.** Principals are `basic:alice`, `oidc:<issuer>:<id>`,
+  `static:ci`, not bare usernames / client ids.
+- **One identity claim per command** (see above). Internal only: clients cannot
+  observe it. (`none`-provider callers will get `authorized_anonymous_user` and
+  skip the check, as in Camunda; startup is refused when `none` is combined
+  with authorizations enabled unless `allow-unprotected-anonymous = true`, and
+  always while any grant names owner `anonymous`.)
+- **Tenant rejection types follow Camunda per command** (not a deviation, noted
+  for clients): `NOT_FOUND` where a lookup hides another tenant's record (user
+  tasks), `FORBIDDEN` for creation (deployment create), `403` for search
+  get-by-key.
+- **Identity changes are eventually visible across partitions**, as in Camunda;
+  a command racing a revocation on another partition may pass once. The owner
+  has accepted this window.
 
 ## 6. What is deliberately absent
 
