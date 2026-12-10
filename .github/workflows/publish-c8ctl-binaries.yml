@@ -84,7 +84,13 @@ jobs:
     name: Generate REST layer + build console
     runs-on: ubuntu-24.04
     steps:
+      # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
+      # the embedded "What's new" (console/dist/changelog.json) from the v* tags
+      # and the commits between them. The default shallow, tagless checkout
+      # silently shipped an empty changelog in every release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       # Fail fast if the pushed tag and the gateway crate version disagree. The
       # tag is the source of truth for the stamped binary (NANOBPM_VERSION in
@@ -182,10 +188,17 @@ jobs:
       - name: Build web console
         shell: bash
         working-directory: console
+        env:
+          # Strict changelog (#2807): the single release-build signal. A tag
+          # build passes the tag, so the build fails unless the changelog lists
+          # it; a PR dry run passes `1` (fail on a tagless checkout).
+          NANO_CHANGELOG_REQUIRED: ${{ github.ref_type == 'tag' && github.ref_name || '1' }}
         run: |
           set -euo pipefail
           npm ci
           npm run build
+          # Belt and braces: the SHIPPED dist/changelog.json lists the release.
+          node scripts/build-changelog.mjs --check dist/changelog.json
           # The console must embed the engine-wasm build of THIS commit at the
           # server's version (#1871): the bundle records it as engine-wasm.json.
           node ../scripts/engine-parity.mjs dist/engine-wasm.json
