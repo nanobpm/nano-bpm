@@ -3800,6 +3800,7 @@ pub fn set_trace_config(
 /// intermediaries from dropping an idle connection.
 async fn stream(
     State(server): State<ConsoleServerRef>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let store = server.store().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
@@ -3816,7 +3817,20 @@ async fn stream(
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     });
-    Sse::new(s).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(s, session)).keep_alive(KeepAlive::default())
+}
+
+/// Ends `s` once the console session that opened it is logged out or expires
+/// (#2706), so a session-authenticated SSE stream cannot outlive its session.
+/// Streams admitted by another credential (no session) are unaffected. Every
+/// long-lived console SSE response is wrapped in this.
+fn session_bound<S: Stream>(
+    s: S,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+) -> impl Stream<Item = S::Item> {
+    s.take_until(Box::pin(nano_server_net::security::session::ended(
+        session.map(|axum::Extension(h)| h),
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -4459,6 +4473,7 @@ enum LogStreamState {
 /// Replays the recent buffer on connect, then streams live lines.
 async fn worker_logs(
     Path(name): Path<String>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let sup = workers::supervisor();
     let history = sup.log_history(&name).await;
@@ -4476,7 +4491,7 @@ async fn worker_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
 }
 
 fn log_event(line: &workers::LogLine) -> Event {
@@ -7396,6 +7411,7 @@ enum ProjLogState {
 /// `GET /console/api/projects/{name}/logs` — SSE stream of run/compile output.
 async fn project_logs(
     Path(name): Path<String>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let sup = projects::supervisor();
     let history = sup.log_history(&name).await;
@@ -7412,7 +7428,7 @@ async fn project_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
 }
 
 fn proj_log_event(line: &projects::LogLine) -> Event {
@@ -8083,5 +8099,70 @@ mod peer_probe_credential_tests {
             );
         }
         assert_eq!(super::probe_base_url("http://h:65000", true, true), None);
+    }
+}
+
+#[cfg(test)]
+mod session_bound_sse_tests {
+    use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+
+    use super::*;
+
+    fn session() -> (Arc<SessionStore>, String, SessionHandle) {
+        let store = Arc::new(SessionStore::new(Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let h = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        (store, n.id, h)
+    }
+
+    /// #2706: logout ends a session-bound SSE stream that would otherwise
+    /// deliver forever.
+    #[tokio::test]
+    async fn logout_ends_a_session_bound_stream() {
+        let (store, id, h) = session();
+        let mut s = Box::pin(session_bound(
+            futures_util::stream::repeat(1u8).then(|x| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                x
+            }),
+            Some(axum::Extension(h)),
+        ));
+        assert_eq!(s.next().await, Some(1));
+        store.remove(&id);
+        let ended = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            while s.next().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "stream must end after logout");
+    }
+
+    /// A stream admitted without a session is not cut off.
+    #[tokio::test]
+    async fn sessionless_stream_is_unaffected() {
+        let mut s = Box::pin(session_bound(futures_util::stream::iter([1u8, 2]), None));
+        assert_eq!(s.next().await, Some(1));
+        assert_eq!(s.next().await, Some(2));
+        assert_eq!(s.next().await, None);
+    }
+
+    /// Class guard: every SSE response in this crate is session-bound.
+    #[test]
+    fn every_sse_response_is_session_bound() {
+        let src = include_str!("lib.rs");
+        let needle = concat!("Sse::", "new(");
+        for (i, line) in src.lines().enumerate() {
+            if line.contains(needle) {
+                assert!(
+                    line.contains("session_bound("),
+                    "line {}: SSE stream not wrapped in session_bound",
+                    i + 1
+                );
+            }
+        }
     }
 }
