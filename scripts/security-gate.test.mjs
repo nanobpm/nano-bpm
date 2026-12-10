@@ -212,10 +212,11 @@ describe("sarifAlerts", () => {
         { ruleId: "r/shared", rule: { id: "r/shared", toolComponent: { index: 0 } } },
         { rule: { index: 0, toolComponent: { name: "pack" } } },
         { ruleId: "r/shared" },
+        { rule: { index: 0, toolComponent: { name: "pack", index: -1 } } },
       ],
     }] };
     assert.deepEqual(sarifAlerts(sarif, "u").map((a) => [a.rule, a.severity]), [
-      ["r/idx", "high"], ["r/idx", "high"], ["r/shared", "critical"], ["r/shared", "critical"], ["r/shared", "low"],
+      ["r/idx", "high"], ["r/idx", "high"], ["r/shared", "critical"], ["r/shared", "critical"], ["r/shared", "low"], ["r/shared", "critical"],
     ]);
   });
 });
@@ -698,6 +699,38 @@ describe("collectCodeScanning", () => {
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
     assert.match(r.message, /out of order.*analysis 42/);
+    assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);
+  });
+
+  // A recheck outage must not discard analyses the wait already verified.
+  const waitedOutOfOrder = (recheckPage1) => {
+    let poll = 0;
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
+    return (args) => {
+      const path = args.at(-1);
+      if (path.endsWith("/analyses/42")) return { ok: true, data: sarif };
+      if (path.endsWith("/analyses/41")) return { ok: true, data: { runs: [] } };
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: [[]] };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, { ...analysis(SHA, "js", 25), id: 41 }, analysis(OLDER, "js", -100)] };
+      if (recheckPage1 && /[?&]page=1(&|$)/.test(path)) return { ok: true, data: recheckPage1 };
+      return { ok: false, status: 502, message: "bad gateway" };
+    };
+  };
+
+  it("keeps the wait's out-of-order category when the recheck outage returns no page", async () => {
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: waitedOutOfOrder(null) });
+    assert.equal(r.status, "ok", r.message);
+    assert.match(r.message, /out of order.*analysis 42/);
+    assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);
+  });
+
+  it("reads the newest own analysis when a partial recheck page shows only an older one", async () => {
+    const page1 = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 25), id: 41 }, ...Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "other", 24 - i * 0.1))];
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: waitedOutOfOrder(page1) });
+    assert.equal(r.status, "ok", r.message);
+    assert.match(r.message, /analysis 42/);
     assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);
   });
 

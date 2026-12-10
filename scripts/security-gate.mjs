@@ -292,7 +292,7 @@ export function sarifAlerts(sarif, url, number = null) {
       const tc = res.rule?.toolComponent;
       let component = driver;
       if (tc) {
-        component = Number.isInteger(tc.index) ? extensions[tc.index]
+        component = Number.isInteger(tc.index) && tc.index >= 0 ? extensions[tc.index]
           : extensions.find((e) => e?.name === tc.name) ?? (driver?.name === tc.name ? driver : undefined);
       }
       const rules = component?.rules ?? [];
@@ -750,8 +750,16 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     // What the pages read before the error prove still counts.
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
-    const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved, behind } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
+    // A partial page may miss analyses the wait already verified (an empty
+    // page skips an out-of-order category; a short one can surface only an
+    // older own analysis), so merge them back in before deciding.
+    // Deduplicated by id; an analysis without one is kept (it only adds a
+    // duplicate, which neither newest-selection nor coverage counts twice).
+    const page = after.data ?? [];
+    const pageIds = new Set(page.map((a) => a?.id).filter((id) => id !== undefined));
+    const merged = [...page, ...collected.filter((a) => !a?.error && !(a?.id !== undefined && pageIds.has(a.id)))];
+    const partial = analysisCoverage(merged, sha, ancestorShas);
+    const { moved, behind } = movedPast(merged, sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
     if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     const stale = staleAlerts(after.data);
     if (stale) return stale;
