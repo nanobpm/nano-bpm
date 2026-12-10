@@ -555,8 +555,10 @@ The identity endpoints answer in Camunda's shapes, with these differences:
   `POST /v2/authentication/me/authorizations/search` reports
   `authorizationsEnabled: false`. Behaviour of every other endpoint is
   unchanged whether or not `[security.authorizations]` is enabled.
-- **`canLogout` is always `false`**: Nano has no gateway login session;
-  credentials travel on every request. `salesPlanType` is `null` and
+- **`canLogout` is `true` only for a console login session** (#2706,
+  [security/console-login.md](security/console-login.md)), as for a Camunda
+  webapp session; a request with per-request credentials (token, Basic header)
+  has nothing to log out and reports `false`. `salesPlanType` is `null` and
   `c8Links` is empty.
 - **The caller is anonymous** (`isAnonymous: true`, `username: null`) when no
   security provider is configured or the request is admitted as the
@@ -585,6 +587,27 @@ The identity endpoints answer in Camunda's shapes, with these differences:
   tenant memberships the REST conformance suite drives
   (`engine-wasm/src/gateway.rs` `IdentityOp`); the rest are unrouted there
   (`404`, or `405` where the path serves another method).
+
+### Console login deviations (#2706)
+
+Camunda's web apps sign people in with Spring Security: a login form for
+Basic users, or the OIDC authorization-code flow, then a server-side web
+session. Nano's console does the same ([security/console-login.md](security/console-login.md)),
+and the session carries the user's principal to every request, as in
+Camunda. The differences:
+
+- **Routes and cookie names are Nano's**: `/console/auth/login`,
+  `/console/auth/oidc/callback` and `/console/auth/logout`, and the cookie
+  `__Host-nano_session`, not Camunda's `/login`, `/sso-callback`, `/logout`
+  and session cookie.
+- **Sessions are in memory.** Camunda can persist web sessions in secondary
+  storage; a Nano gateway restart signs everyone out.
+- **An OIDC session ends when its ID token expires** (and at the latest after
+  `[security.console] session-ttl-secs`). Nano does not refresh the token.
+- **Logout is local.** Nano ends its own session; it does not redirect to the
+  IdP's end-session endpoint.
+- With authorizations disabled, behaviour is unchanged: a signed-in user is
+  admitted as any authenticated caller is.
 
 ### Identity and authorization deviations (ADR 0071)
 
