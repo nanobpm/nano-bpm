@@ -280,6 +280,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
     ("pending_fanouts", FieldRule::Exact),
+    ("fanout_continuations_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
