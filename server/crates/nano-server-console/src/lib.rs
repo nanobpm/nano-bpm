@@ -1466,8 +1466,16 @@ async fn app_view_proxy_index(
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let ws = ws.map(|w| (w, session.map(|axum::Extension(h)| h)));
-    app_view_proxy_inner(name, String::new(), query, method, headers, ws, body).await
+    app_view_proxy_inner(
+        name,
+        String::new(),
+        query,
+        method,
+        headers,
+        (ws, session),
+        body,
+    )
+    .await
 }
 
 /// Wildcard (`/console/app-view/{name}/{*rest}`).
@@ -1480,8 +1488,7 @@ async fn app_view_proxy(
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let ws = ws.map(|w| (w, session.map(|axum::Extension(h)| h)));
-    app_view_proxy_inner(name, rest, query, method, headers, ws, body).await
+    app_view_proxy_inner(name, rest, query, method, headers, (ws, session), body).await
 }
 
 /// An optional [`WebSocketUpgrade`] extractor: `Some` for a well-formed
@@ -1519,11 +1526,13 @@ async fn app_view_proxy_inner(
     query: Option<String>,
     method: axum::http::Method,
     headers: HeaderMap,
-    // The upgrade, with the console session it rides on (#2706), if any.
-    ws: Option<(
-        WebSocketUpgrade,
-        Option<nano_server_net::security::session::SessionHandle>,
-    )>,
+    // The upgrade (if any) and the console session the request rides on
+    // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
+    // end when the session does.
+    (ws, session): (
+        Option<WebSocketUpgrade>,
+        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    ),
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
@@ -1549,7 +1558,8 @@ async fn app_view_proxy_inner(
             .map(|v| v.eq_ignore_ascii_case("websocket"))
             .unwrap_or(false);
         return match (is_websocket, ws) {
-            (true, Some((ws, session))) => {
+            (true, Some(ws)) => {
+                let session = session.map(|axum::Extension(h)| h);
                 app_view_ws_tunnel(ws, session, name, rest, query, headers).await
             }
             (true, None) => (
@@ -1628,7 +1638,10 @@ async fn app_view_proxy_inner(
     // Stream the upstream body rather than buffering it: a running app can emit
     // an arbitrarily large (or long-lived) response — e.g. a file download — and
     // buffering it whole in the console would be a memory-exhaustion hazard.
-    let body_stream = axum::body::Body::from_stream(upstream.bytes_stream());
+    // Session-bound (#2706): a long-lived response (SSE feed, download) must
+    // not keep flowing after the console session is logged out or expires.
+    let body_stream =
+        axum::body::Body::from_stream(session_bound(upstream.bytes_stream(), session));
 
     let mut out = Response::new(body_stream);
     *out.status_mut() = status;
@@ -8150,18 +8163,52 @@ mod session_bound_sse_tests {
         assert_eq!(s.next().await, None);
     }
 
-    /// Class guard: every SSE response in this crate is session-bound.
+    /// Class guard: every long-lived streaming response (SSE or a streamed
+    /// body) in any source file of this crate is session-bound.
     #[test]
-    fn every_sse_response_is_session_bound() {
-        let src = include_str!("lib.rs");
-        let needle = concat!("Sse::", "new(");
-        for (i, line) in src.lines().enumerate() {
-            if line.contains(needle) {
+    fn every_streaming_response_is_session_bound() {
+        let sources: &[(&str, &str)] = &[
+            ("lib.rs", include_str!("lib.rs")),
+            ("agent_brief.rs", include_str!("agent_brief.rs")),
+            ("app_log.rs", include_str!("app_log.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("connectors.rs", include_str!("connectors.rs")),
+            ("extensions.rs", include_str!("extensions.rs")),
+            ("history.rs", include_str!("history.rs")),
+            ("local_operator.rs", include_str!("local_operator.rs")),
+            ("projects.rs", include_str!("projects.rs")),
+            ("pty.rs", include_str!("pty.rs")),
+            ("server_update.rs", include_str!("server_update.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+            ("terminal_settings.rs", include_str!("terminal_settings.rs")),
+            ("trigger_sources.rs", include_str!("trigger_sources.rs")),
+            ("triggers.rs", include_str!("triggers.rs")),
+            ("urban.rs", include_str!("urban.rs")),
+            ("worker_export.rs", include_str!("worker_export.rs")),
+            ("workers.rs", include_str!("workers.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+        ];
+        // The list above must cover every top-level source file.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            if n.ends_with(".rs") {
                 assert!(
-                    line.contains("session_bound("),
-                    "line {}: SSE stream not wrapped in session_bound",
-                    i + 1
+                    sources.iter().any(|(f, _)| *f == n),
+                    "{n} is not scanned by this guard"
                 );
+            }
+        }
+        let needles = [concat!("Sse::", "new("), concat!("Body::", "from_stream(")];
+        for (file, src) in sources {
+            for (i, line) in src.lines().enumerate() {
+                if needles.iter().any(|n| line.contains(n)) {
+                    assert!(
+                        line.contains("session_bound("),
+                        "{file}:{}: streaming response not wrapped in session_bound",
+                        i + 1
+                    );
+                }
             }
         }
     }
