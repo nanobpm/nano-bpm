@@ -427,8 +427,10 @@ with these differences:
 - **Identity values.** The value is the provider-qualified id
   (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`
   or `none`-provider (`anonymous`) caller is recorded as the client id
-  `loopback` / `anonymous`; Nano never sets `authorized_anonymous_user`
-  (in Camunda it bypasses authorization).
+  `loopback` / `anonymous`. Today Nano never sets `authorized_anonymous_user`
+  (in Camunda it bypasses authorization); this changes when
+  [ADR 0071](adr/0071-engine-identity-authorization-parity.md) lands (see the
+  planned deviations below).
 - **Token claims are allow-listed.** `user_token_claims` records only the
   verified OIDC claims named in `[security.caller-claims] token-claims`
   (default: none), each as its JSON text. The claims reach the replicated log,
@@ -508,8 +510,9 @@ Camunda 8.8/8.9:
   `static:ci`, not bare usernames / client ids.
 - **One identity claim per command** (see above). Internal only: clients cannot
   observe it. (`none`-provider callers will get `authorized_anonymous_user` and
-  skip the check, as in Camunda; startup is refused while any grant names owner
-  `anonymous`.)
+  skip the check, as in Camunda; startup is refused when `none` is combined
+  with authorizations enabled unless `allow-unprotected-anonymous = true`, and
+  always while any grant names owner `anonymous`.)
 - **Tenant rejection types follow Camunda per command** (not a deviation, noted
   for clients): `NOT_FOUND` where a lookup hides another tenant's record (user
   tasks), `FORBIDDEN` for creation (deployment create), `403` for search
