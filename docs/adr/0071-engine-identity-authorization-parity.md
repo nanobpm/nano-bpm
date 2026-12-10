@@ -64,8 +64,9 @@ Nano admits a request as exactly one principal, so a token admitted as a user is
 as a client (listed in `docs/camunda-compatibility.md`). The value is the provider-qualified id, so the
 claim always matches the principal the gateway admitted.
 
-Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
-key, so the no-cross-issuer-leak property of today's grants survives. `metrics` maps to an internal caller
+Nano keeps its provider-qualified ids (`oidc:corp:alice`, `static:ci`) as the principal key; a basic
+user is keyed by its bare username (`alice`; TOML grants and `admins` still write `basic:alice`, mapped
+on migration), so the no-cross-issuer-leak property of today's grants survives. `metrics` maps to an internal caller
 kind, not to a Camunda claim. **The authenticated principal is preserved end to end.** When a request
 is forwarded (a follower forwarding to the leader, a gateway routing to another node's partition, or a
 Falcon request), the original caller's claims travel unchanged and the receiving engine checks them.
@@ -179,7 +180,7 @@ not *empty cluster*. A cluster upgraded from the previous release already holds 
 identity state, and its journals and snapshots contain no identity events. On the first start of the
 new release, partition 0 sees that identity is uninitialized and runs the same initialization from
 the existing TOML grants and users file, so every existing identity keeps its permissions: the
-same provider-qualified id (`basic:alice`, `oidc:corp:alice`, `static:ci`), the same password hash,
+same id (`oidc:corp:alice`, `static:ci`; a basic user `basic:alice` becomes the bare `alice`), the same password hash,
 and a Camunda grant for each existing grant through the published action table. Initialization is
 itself a journaled command, so it runs exactly once per cluster: a restart, a replay or a second node
 starting later reads the initialized state and does not re-seed. Enforcement in the engine (slice E)

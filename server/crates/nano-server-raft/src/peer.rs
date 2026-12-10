@@ -1529,6 +1529,22 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards an identity command (#2702) to this peer, the deploy-partition
+    /// leader, which applies it with `caller` and fans it out. A 200 reply
+    /// carries the committed events.
+    pub async fn apply_identity_command(
+        &self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ApplyIdentityCommand {
+            corr,
+            command,
+            caller,
+        })
+        .await
+    }
+
     /// Applies a cluster-variable command (#1657) on global `partition`, which
     /// the peer leads, through the peer's replicated funnel.
     pub async fn apply_cluster_variable(

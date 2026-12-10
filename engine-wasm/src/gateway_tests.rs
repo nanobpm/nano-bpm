@@ -1233,3 +1233,31 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
         }
     }
 }
+
+/// #2702 review: path captures are percent-decoded once, as the server's
+/// router decodes them, so an id with reserved characters round-trips; a
+/// literal `+` stays a `+`.
+#[test]
+fn path_captures_are_percent_decoded() {
+    let mut eng = TestEngine::new();
+    for username in ["alice@example.com", "a+b"] {
+        let res = call(
+            &mut eng,
+            "POST",
+            "/v2/users",
+            &json!({"username": username, "password": "pw"}),
+        );
+        assert_eq!(res.status, 201, "{username}: {}", res.body);
+    }
+    for (path, username) in [
+        ("/v2/users/alice%40example.com", "alice@example.com"),
+        ("/v2/users/alice@example.com", "alice@example.com"),
+        ("/v2/users/a+b", "a+b"),
+        ("/v2/users/a%2Bb", "a+b"),
+        ("/v2/users/%61lice%40example.com", "alice@example.com"),
+    ] {
+        let res = call(&mut eng, "GET", path, &json!(null));
+        assert_eq!(res.status, 200, "{path}: {}", res.body);
+        assert_eq!(json_body(&res)["username"], json!(username), "{path}");
+    }
+}
