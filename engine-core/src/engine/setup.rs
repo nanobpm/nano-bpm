@@ -448,6 +448,14 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `fanout-bounds-v1` (#2660): a chunked fan-out continuation was ever
+    /// recorded, so a snapshot may carry `pending_fanouts` a pre-#2578 peer
+    /// would drop. One-way (sticky after the continuation clears).
+    pub fn fanout_continuations_required(&self) -> bool {
+        self.state.fanout_continuations_latched
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched
@@ -526,6 +534,16 @@ impl Engine {
     /// one-way and snapshot-persisted.
     pub fn deployment_install_fragment_ever_used(&self) -> bool {
         self.state.staged_deployment_install_fragment_ever_used
+    }
+
+    /// Whether this partition's retained state may hold identity records
+    /// (#2701): identity was initialized here, or an `IdentityChanged`
+    /// record was EVER staged (whole or as a fragment), even if its unit has
+    /// not committed yet. One-way and snapshot-persisted, so a node
+    /// restarted mid-install keeps the `identity-v1` peer requirement and
+    /// never ships such a snapshot to an identity-less peer.
+    pub fn identity_ever_used(&self) -> bool {
+        self.state.staged_identity_ever_used || !self.state.identity.is_unused()
     }
 
     /// Whether this partition has EVER applied a resource deletion (#1954).

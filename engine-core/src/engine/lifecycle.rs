@@ -3813,25 +3813,22 @@ impl Engine {
                 &scanned
             }
         };
+        use boundary::{
+            conditional_cancel_event, job_cancel_event, signal_cancel_event, timer_cancel_event,
+            user_task_cancel_event,
+        };
         let mut cancels: Vec<Event> = Vec::new();
 
         let mut jobs = res.jobs.clone();
         jobs.sort_unstable_by_key(|j| j.key);
-        cancels.extend(jobs.iter().map(|j| Event::JobCanceled {
-            job_key: j.key,
-            instance_key,
-            canceled_at: self.now,
-            deadline: None, // stamped centrally in `emit` (#1440)
-        }));
+        cancels.extend(
+            jobs.iter()
+                .map(|j| job_cancel_event(j, instance_key, self.now)),
+        );
 
         let mut timers = res.timers.clone();
         timers.sort_unstable_by_key(|t| t.key);
-        cancels.extend(timers.iter().map(|t| Event::TimerCanceled {
-            timer_key: t.key,
-            instance_key,
-            element_instance_key: t.element_instance_key,
-            element_id: t.element_id.clone(),
-        }));
+        cancels.extend(timers.iter().map(|t| timer_cancel_event(t, instance_key)));
 
         let mut subs = res.message_subscriptions.clone();
         subs.sort_unstable_by_key(|s| s.key);
@@ -3839,32 +3836,27 @@ impl Engine {
 
         let mut sig_subs = res.signal_subscriptions.clone();
         sig_subs.sort_unstable_by_key(|s| s.key);
-        cancels.extend(sig_subs.iter().map(|s| Event::SignalSubscriptionCanceled {
-            subscription_key: s.key,
-            instance_key,
-            element_instance_key: s.element_instance_key,
-            element_id: s.element_id.clone(),
-        }));
+        cancels.extend(
+            sig_subs
+                .iter()
+                .map(|s| signal_cancel_event(s, instance_key)),
+        );
 
         let mut cond_subs = res.conditional_subscriptions.clone();
         cond_subs.sort_unstable_by_key(|s| s.key);
         cancels.extend(
             cond_subs
                 .iter()
-                .map(|s| Event::ConditionalSubscriptionCanceled {
-                    subscription_key: s.key,
-                    instance_key,
-                    element_instance_key: s.element_instance_key,
-                    element_id: s.element_id.clone(),
-                }),
+                .map(|s| conditional_cancel_event(s, instance_key)),
         );
 
         let mut user_tasks = res.user_tasks.clone();
         user_tasks.sort_unstable_by_key(|t| t.key);
-        cancels.extend(user_tasks.iter().map(|t| Event::UserTaskCanceled {
-            user_task_key: t.key,
-            instance_key,
-        }));
+        cancels.extend(
+            user_tasks
+                .iter()
+                .map(|t| user_task_cancel_event(t, instance_key)),
+        );
 
         cancels
     }

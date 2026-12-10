@@ -1,0 +1,825 @@
+//! Identity searches over the folded [`IdentityState`]: the spec's filters,
+//! sort and paging through the shared [`query`] helpers.
+
+use nanobpmn_engine_core::identity::{
+    Authorization, EntityType, IdentityState, MappingRule, MembershipTarget, NamedEntity, User,
+};
+
+use super::{
+    IdentityProblem,
+    results::{
+        authorization_result, group_result, mapping_rule_result, require_target, resource_fields,
+        role_result, tenant_result, user_result,
+    },
+};
+use crate::{
+    models,
+    query::{self, SortKey, SortVal},
+    types::Nullable,
+};
+
+/// The `$or` clauses of a filter: absent, `null` and `[]` all mean none.
+fn or_clauses<T>(v: &Option<Nullable<Vec<T>>>) -> &[T] {
+    match v {
+        Some(Nullable::Present(c)) => c.as_slice(),
+        _ => &[],
+    }
+}
+
+/// `base AND (any $or clause)`, the semantics every search applies.
+fn with_or<T>(base: bool, clauses: &[T], one: impl Fn(&T) -> bool) -> bool {
+    base && (clauses.is_empty() || clauses.iter().any(one))
+}
+
+fn sort_of<S>(
+    sort: Option<&Vec<S>>,
+    field: impl Fn(&S) -> (String, Option<models::SortOrderEnum>),
+) -> Vec<SortKey> {
+    query::sort_keys(sort, field)
+}
+
+/// Filters, sorts (entity key as the final tiebreaker) and pages entities.
+fn entity_page<'a, E, R>(
+    rows: impl Iterator<Item = &'a E>,
+    key: impl Fn(&E) -> u64,
+    keep: impl Fn(&E) -> bool,
+    sort: &[SortKey],
+    project: impl Fn(&E, &str) -> SortVal,
+    page: Option<&models::SearchQueryPageRequest>,
+    shape: impl Fn(&E) -> R,
+) -> (Vec<R>, models::SearchQueryPageResponse)
+where
+    E: 'a,
+{
+    let mut matched: Vec<&E> = rows.filter(|e| keep(e)).collect();
+    query::sort_items(&mut matched, sort, |e, f| project(e, f), |e| key(e));
+    let sorted: Vec<(u64, &E)> = matched.into_iter().map(|e| (key(e), e)).collect();
+    let p = query::paginate(sorted, page);
+    (p.items.into_iter().map(shape).collect(), p.response)
+}
+
+/// Pages bare member ids (usernames, client ids, group ids). The only sort
+/// field is the id itself, so the cursor is the id: a page resumes strictly
+/// after (or before) it in sort order, which stays correct when members are
+/// added or removed between pages (a positional cursor would skip or repeat).
+fn id_page<R>(
+    mut ids: Vec<String>,
+    sort: &[SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+    shape: impl Fn(String) -> R,
+) -> (Vec<R>, models::SearchQueryPageResponse) {
+    ids.sort();
+    ids.dedup();
+    let descending = sort.first().is_some_and(|k| k.descending);
+    if descending {
+        ids.reverse();
+    }
+    // `a` precedes `b` in the requested order.
+    let precedes = |a: &str, b: &str| if descending { a > b } else { a < b };
+    let total = ids.len() as i64;
+    let (begin, end) = match page {
+        Some(models::SearchQueryPageRequest::LimitPagination(p)) => (0, page_limit(p.limit)),
+        Some(models::SearchQueryPageRequest::OffsetPagination(p)) => {
+            let from = p
+                .from
+                .map_or(0, |f| usize::try_from(f).unwrap_or(usize::MAX));
+            (from, from.saturating_add(page_limit(p.limit)))
+        }
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let from = p
+                .after
+                .as_deref()
+                .and_then(decode_id_cursor)
+                .map_or(0, |c| ids.partition_point(|id| !precedes(&c, id)));
+            (from, from.saturating_add(page_limit(p.limit)))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let to = p
+                .before
+                .as_deref()
+                .and_then(decode_id_cursor)
+                .map_or(0, |c| ids.partition_point(|id| precedes(id, &c)));
+            (to.saturating_sub(page_limit(p.limit)), to)
+        }
+        None => (0, page_limit(None::<u16>)),
+    };
+    let window: Vec<String> = ids
+        .into_iter()
+        .skip(begin)
+        .take(end.saturating_sub(begin))
+        .collect();
+    let cursor = |id: Option<&String>| {
+        id.map_or(Nullable::Null, |id| Nullable::Present(encode_id_cursor(id)))
+    };
+    let response = models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(window.first()),
+        end_cursor: cursor(window.last()),
+    };
+    (window.into_iter().map(shape).collect(), response)
+}
+
+/// The spec's page size: 100 when absent, at most 10 000.
+fn page_limit<T: Into<u64>>(limit: Option<T>) -> usize {
+    limit.map_or(100, |l| {
+        usize::try_from(l.into().min(10_000)).unwrap_or(10_000)
+    })
+}
+
+/// A member-id cursor: a pad-count byte, the id's UTF-8 and that many zero
+/// bytes so the length is a multiple of three, in unpadded base64 (the
+/// spec's cursor charset: no `=`, length a multiple of four).
+fn encode_id_cursor(id: &str) -> String {
+    let pad = (3 - (id.len() + 1) % 3) % 3;
+    let mut bytes = Vec::with_capacity(id.len() + 1 + pad);
+    bytes.push(pad as u8);
+    bytes.extend_from_slice(id.as_bytes());
+    bytes.resize(bytes.len() + pad, 0);
+    query::base64_encode(&bytes)
+}
+
+fn decode_id_cursor(cursor: &str) -> Option<String> {
+    let bytes = query::base64_decode(cursor)?;
+    let (&pad, rest) = bytes.split_first()?;
+    let pad = usize::from(pad);
+    if pad > 2 || rest.len() < pad || rest[rest.len() - pad..].iter().any(|b| *b != 0) {
+        return None;
+    }
+    String::from_utf8(rest[..rest.len() - pad].to_vec()).ok()
+}
+
+/// Member ids of one type in a target, ascending and unique.
+fn members(
+    s: &IdentityState,
+    target: MembershipTarget,
+    target_id: &str,
+    ty: EntityType,
+) -> Vec<String> {
+    s.memberships
+        .iter()
+        .filter(|m| m.target == target && m.target_id == target_id && m.entity_type == ty)
+        .map(|m| m.entity_id.clone())
+        .collect()
+}
+
+/// Targets of one kind an entity belongs to, ascending and unique.
+fn memberships_of(
+    s: &IdentityState,
+    target: MembershipTarget,
+    ty: EntityType,
+    entity_id: &str,
+) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .memberships
+        .iter()
+        .filter(|m| m.target == target && m.entity_type == ty && m.entity_id == entity_id)
+        .map(|m| m.target_id.clone())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn str_val(s: &str) -> SortVal {
+    SortVal::Str(s.to_string())
+}
+
+// ---- users ----
+
+/// An optional text the engine stores as `""` when unset, as the response
+/// projects it ([`super::results::nullable`]): absent when empty, so
+/// `$exists` agrees with what a get returns.
+fn stored_opt(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn user_matches(u: &User, f: &models::UserFilterFields) -> bool {
+    query::match_string(&f.username, &u.username)
+        && query::match_string_opt(&f.name, stored_opt(&u.name))
+        && query::match_string_opt(&f.email, stored_opt(&u.email))
+}
+
+fn user_sort(u: &User, field: &str) -> SortVal {
+    match field {
+        "username" => str_val(&u.username),
+        "name" => query::opt_str_sort_val(stored_opt(&u.name)),
+        "email" => query::opt_str_sort_val(stored_opt(&u.email)),
+        _ => SortVal::Null,
+    }
+}
+
+fn user_filter_base(f: &models::UserFilter) -> models::UserFilterFields {
+    models::UserFilterFields {
+        username: f.username.clone(),
+        name: f.name.clone(),
+        email: f.email.clone(),
+    }
+}
+
+fn users_where<'a>(
+    rows: impl Iterator<Item = &'a User>,
+    q: Option<&models::UserSearchQueryRequest>,
+) -> models::UserSearchResult {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let base = f.map(user_filter_base);
+    let ors = f.map(|f| or_clauses(&f.dollar_or)).unwrap_or(&[]);
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::UserSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let (items, page) = entity_page(
+        rows,
+        |u| u.key,
+        |u| {
+            with_or(base.as_ref().is_none_or(|b| user_matches(u, b)), ors, |c| {
+                user_matches(u, c)
+            })
+        },
+        &sort,
+        user_sort,
+        q.and_then(|q| q.page.as_ref()),
+        user_result,
+    );
+    models::UserSearchResult { page, items }
+}
+
+/// `POST /users/search`.
+pub fn search_users(
+    s: &IdentityState,
+    q: Option<&models::UserSearchQueryRequest>,
+) -> models::UserSearchResult {
+    users_where(s.users.values(), q)
+}
+
+// ---- groups / roles ----
+
+fn group_matches(g: &NamedEntity, f: &models::GroupFilterFields) -> bool {
+    query::match_string(&f.group_id, &g.id) && query::match_string(&f.name, &g.name)
+}
+
+fn role_matches(r: &NamedEntity, f: &models::RoleFilterFields) -> bool {
+    query::match_string(&f.role_id, &r.id) && query::match_string(&f.name, &r.name)
+}
+
+fn named_sort(id_field: &'static str) -> impl Fn(&NamedEntity, &str) -> SortVal {
+    move |e, field| match field {
+        "name" => str_val(&e.name),
+        "key" => SortVal::Num(i128::from(e.key)),
+        f if f == id_field => str_val(&e.id),
+        _ => SortVal::Null,
+    }
+}
+
+/// `POST /groups/search`.
+pub fn search_groups(
+    s: &IdentityState,
+    q: Option<&models::GroupSearchQueryRequest>,
+) -> models::GroupSearchQueryResult {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let base = f.map(|f| models::GroupFilterFields {
+        group_id: f.group_id.clone(),
+        name: f.name.clone(),
+    });
+    let ors = f.map(|f| or_clauses(&f.dollar_or)).unwrap_or(&[]);
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::GroupSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let (items, page) = entity_page(
+        s.groups.values(),
+        |g| g.key,
+        |g| {
+            with_or(
+                base.as_ref().is_none_or(|b| group_matches(g, b)),
+                ors,
+                |c| group_matches(g, c),
+            )
+        },
+        &sort,
+        named_sort("groupId"),
+        q.and_then(|q| q.page.as_ref()),
+        group_result,
+    );
+    models::GroupSearchQueryResult { page, items }
+}
+
+fn roles_where<'a>(
+    rows: impl Iterator<Item = &'a NamedEntity>,
+    q: Option<&models::RoleSearchQueryRequest>,
+) -> (Vec<models::RoleResult>, models::SearchQueryPageResponse) {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let base = f.map(|f| models::RoleFilterFields {
+        role_id: f.role_id.clone(),
+        name: f.name.clone(),
+    });
+    let ors = f.map(|f| or_clauses(&f.dollar_or)).unwrap_or(&[]);
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::RoleSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    entity_page(
+        rows,
+        |r| r.key,
+        |r| {
+            with_or(base.as_ref().is_none_or(|b| role_matches(r, b)), ors, |c| {
+                role_matches(r, c)
+            })
+        },
+        &sort,
+        named_sort("roleId"),
+        q.and_then(|q| q.page.as_ref()),
+        role_result,
+    )
+}
+
+/// `POST /roles/search`.
+pub fn search_roles(
+    s: &IdentityState,
+    q: Option<&models::RoleSearchQueryRequest>,
+) -> models::RoleSearchQueryResult {
+    let (items, page) = roles_where(s.roles.values(), q);
+    models::RoleSearchQueryResult { page, items }
+}
+
+/// `POST /groups/{groupId}/roles/search`: the roles the group is assigned to.
+pub fn search_roles_for_group(
+    s: &IdentityState,
+    group_id: &str,
+    q: Option<&models::RoleSearchQueryRequest>,
+) -> Result<models::GroupRoleSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Group, group_id)?;
+    let ids = memberships_of(s, MembershipTarget::Role, EntityType::Group, group_id);
+    let (items, page) = roles_where(ids.iter().filter_map(|id| s.roles.get(id)), q);
+    Ok(models::GroupRoleSearchResult { page, items })
+}
+
+/// `POST /tenants/{tenantId}/roles/search`: the roles assigned to the tenant.
+pub fn search_roles_for_tenant(
+    s: &IdentityState,
+    tenant_id: &str,
+    q: Option<&models::RoleSearchQueryRequest>,
+) -> Result<models::TenantRoleSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Tenant, tenant_id)?;
+    let ids = members(s, MembershipTarget::Tenant, tenant_id, EntityType::Role);
+    let (items, page) = roles_where(ids.iter().filter_map(|id| s.roles.get(id)), q);
+    Ok(models::TenantRoleSearchResult { page, items })
+}
+
+// ---- tenants ----
+
+/// `POST /tenants/search`.
+pub fn search_tenants(
+    s: &IdentityState,
+    q: Option<&models::TenantSearchQueryRequest>,
+) -> models::TenantSearchQueryResult {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::TenantSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let (items, page) = entity_page(
+        s.tenants.values(),
+        |t| t.key,
+        |t| {
+            f.is_none_or(|f| {
+                f.tenant_id.as_ref().is_none_or(|v| *v == t.id)
+                    && f.name.as_ref().is_none_or(|v| *v == t.name)
+            })
+        },
+        &sort,
+        named_sort("tenantId"),
+        q.and_then(|q| q.page.as_ref()),
+        tenant_result,
+    );
+    models::TenantSearchQueryResult { page, items }
+}
+
+// ---- mapping rules ----
+
+fn rule_matches(r: &MappingRule, f: &models::MappingRuleFilterFields) -> bool {
+    f.claim_name.as_ref().is_none_or(|v| *v == r.claim_name)
+        && f.claim_value.as_ref().is_none_or(|v| *v == r.claim_value)
+        && query::match_string(&f.name, &r.name)
+        && query::match_string(&f.mapping_rule_id, &r.mapping_rule_id)
+}
+
+fn rule_sort(r: &MappingRule, field: &str) -> SortVal {
+    match field {
+        "mappingRuleId" => str_val(&r.mapping_rule_id),
+        "claimName" => str_val(&r.claim_name),
+        "claimValue" => str_val(&r.claim_value),
+        "name" => str_val(&r.name),
+        _ => SortVal::Null,
+    }
+}
+
+fn rules_where<'a>(
+    rows: impl Iterator<Item = &'a MappingRule>,
+    q: Option<&models::MappingRuleSearchQueryRequest>,
+) -> (
+    Vec<models::MappingRuleResult>,
+    models::SearchQueryPageResponse,
+) {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let base = f.map(|f| models::MappingRuleFilterFields {
+        claim_name: f.claim_name.clone(),
+        claim_value: f.claim_value.clone(),
+        name: f.name.clone(),
+        mapping_rule_id: f.mapping_rule_id.clone(),
+    });
+    let ors = f.map(|f| or_clauses(&f.dollar_or)).unwrap_or(&[]);
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::MappingRuleSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    entity_page(
+        rows,
+        |r| r.key,
+        |r| {
+            with_or(base.as_ref().is_none_or(|b| rule_matches(r, b)), ors, |c| {
+                rule_matches(r, c)
+            })
+        },
+        &sort,
+        rule_sort,
+        q.and_then(|q| q.page.as_ref()),
+        mapping_rule_result,
+    )
+}
+
+/// `POST /mapping-rules/search`.
+pub fn search_mapping_rules(
+    s: &IdentityState,
+    q: Option<&models::MappingRuleSearchQueryRequest>,
+) -> models::MappingRuleSearchQueryResult {
+    let (items, page) = rules_where(s.mapping_rules.values(), q);
+    models::MappingRuleSearchQueryResult { page, items }
+}
+
+fn member_rules<'a>(
+    s: &'a IdentityState,
+    target: MembershipTarget,
+    id: &str,
+) -> impl Iterator<Item = &'a MappingRule> {
+    members(s, target, id, EntityType::MappingRule)
+        .into_iter()
+        .filter_map(move |r| s.mapping_rules.get(&r))
+}
+
+/// `POST /groups/{groupId}/mapping-rules/search`.
+pub fn search_mapping_rules_for_group(
+    s: &IdentityState,
+    id: &str,
+    q: Option<&models::MappingRuleSearchQueryRequest>,
+) -> Result<models::GroupMappingRuleSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Group, id)?;
+    let (items, page) = rules_where(member_rules(s, MembershipTarget::Group, id), q);
+    Ok(models::GroupMappingRuleSearchResult { page, items })
+}
+
+/// `POST /roles/{roleId}/mapping-rules/search`.
+pub fn search_mapping_rules_for_role(
+    s: &IdentityState,
+    id: &str,
+    q: Option<&models::MappingRuleSearchQueryRequest>,
+) -> Result<models::RoleMappingRuleSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Role, id)?;
+    let (items, page) = rules_where(member_rules(s, MembershipTarget::Role, id), q);
+    Ok(models::RoleMappingRuleSearchResult { page, items })
+}
+
+/// `POST /tenants/{tenantId}/mapping-rules/search`.
+pub fn search_mapping_rules_for_tenant(
+    s: &IdentityState,
+    id: &str,
+    q: Option<&models::MappingRuleSearchQueryRequest>,
+) -> Result<models::TenantMappingRuleSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Tenant, id)?;
+    let (items, page) = rules_where(member_rules(s, MembershipTarget::Tenant, id), q);
+    Ok(models::TenantMappingRuleSearchResult { page, items })
+}
+
+// ---- member ids ----
+
+/// Generates a member-id search: the target, the member type, the query and
+/// result models and the result item's shape.
+macro_rules! member_search {
+    ($(#[$doc:meta])* $name:ident, $target:ident, $ty:ident, $query:ident, $sort:ident, $result:ident, $item:ident { $field:ident }) => {
+        $(#[$doc])*
+        pub fn $name(
+            s: &IdentityState,
+            id: &str,
+            q: Option<&models::$query>,
+        ) -> Result<models::$result, IdentityProblem> {
+            require_target(s, MembershipTarget::$target, id)?;
+            let sort = sort_of(q.and_then(|q| q.sort.as_ref()), |r: &models::$sort| {
+                (r.field.clone(), r.order)
+            });
+            let ids = members(s, MembershipTarget::$target, id, EntityType::$ty);
+            let (items, page) = id_page(ids, &sort, q.and_then(|q| q.page.as_ref()), |$field| {
+                models::$item { $field }
+            });
+            Ok(models::$result { page, items })
+        }
+    };
+}
+
+member_search!(
+    /// `POST /groups/{groupId}/users/search`.
+    search_users_for_group, Group, User, GroupUserSearchQueryRequest,
+    GroupUserSearchQuerySortRequest, GroupUserSearchResult, GroupUserResult { username }
+);
+member_search!(
+    /// `POST /groups/{groupId}/clients/search`.
+    search_clients_for_group, Group, Client, GroupClientSearchQueryRequest,
+    GroupClientSearchQuerySortRequest, GroupClientSearchResult, GroupClientResult { client_id }
+);
+member_search!(
+    /// `POST /roles/{roleId}/clients/search`.
+    search_clients_for_role, Role, Client, RoleClientSearchQueryRequest,
+    RoleClientSearchQuerySortRequest, RoleClientSearchResult, RoleClientResult { client_id }
+);
+member_search!(
+    /// `POST /roles/{roleId}/groups/search`.
+    search_groups_for_role, Role, Group, RoleGroupSearchQueryRequest,
+    RoleGroupSearchQuerySortRequest, RoleGroupSearchResult, RoleGroupResult { group_id }
+);
+member_search!(
+    /// `POST /tenants/{tenantId}/users/search`.
+    search_users_for_tenant, Tenant, User, TenantUserSearchQueryRequest,
+    TenantUserSearchQuerySortRequest, TenantUserSearchResult, TenantUserResult { username }
+);
+member_search!(
+    /// `POST /tenants/{tenantId}/clients/search`.
+    search_clients_for_tenant, Tenant, Client, TenantClientSearchQueryRequest,
+    TenantClientSearchQuerySortRequest, TenantClientSearchResult, TenantClientResult { client_id }
+);
+member_search!(
+    /// `POST /tenants/{tenantId}/groups/search`.
+    search_group_ids_for_tenant, Tenant, Group, TenantGroupSearchQueryRequest,
+    TenantGroupSearchQuerySortRequest, TenantGroupSearchResult, TenantGroupResult { group_id }
+);
+
+/// `POST /roles/{roleId}/users/search` (the one member search with a filter).
+pub fn search_users_for_role(
+    s: &IdentityState,
+    id: &str,
+    q: Option<&models::RoleUserSearchQueryRequest>,
+) -> Result<models::RoleUserSearchResult, IdentityProblem> {
+    require_target(s, MembershipTarget::Role, id)?;
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::RoleUserSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let filter = q.and_then(|q| q.filter.as_ref());
+    let ids: Vec<String> = members(s, MembershipTarget::Role, id, EntityType::User)
+        .into_iter()
+        .filter(|u| filter.is_none_or(|f| query::match_string(&f.username, u)))
+        .collect();
+    let (items, page) = id_page(ids, &sort, q.and_then(|q| q.page.as_ref()), |username| {
+        models::RoleUserResult { username }
+    });
+    Ok(models::RoleUserSearchResult { page, items })
+}
+
+// ---- authorizations ----
+
+fn authorization_matches(a: &Authorization, f: &models::AuthorizationFilter) -> bool {
+    let (rid, prop) = resource_fields(&a.resource);
+    f.owner_id.as_ref().is_none_or(|v| *v == a.owner_id)
+        && f.owner_type
+            .is_none_or(|t| t == super::results::owner_type_enum(a.owner_type))
+        && f.resource_type
+            .is_none_or(|t| t.to_string() == a.resource_type.as_str())
+        && f.resource_ids
+            .as_ref()
+            .is_none_or(|ids| rid.is_some_and(|r| ids.iter().any(|i| i == r)))
+        && f.resource_property_names
+            .as_ref()
+            .is_none_or(|ps| prop.is_some_and(|p| ps.iter().any(|i| i == p)))
+}
+
+fn authorization_sort(a: &Authorization, field: &str) -> SortVal {
+    let (rid, prop) = resource_fields(&a.resource);
+    match field {
+        "ownerId" => str_val(&a.owner_id),
+        "ownerType" => str_val(a.owner_type.as_str()),
+        "resourceId" => query::opt_str_sort_val(rid),
+        "resourcePropertyName" => query::opt_str_sort_val(prop),
+        "resourceType" => str_val(a.resource_type.as_str()),
+        _ => SortVal::Null,
+    }
+}
+
+/// Searches the authorizations `keep` admits.
+pub fn authorizations_where<'a>(
+    rows: impl Iterator<Item = &'a Authorization>,
+    q: Option<&models::AuthorizationSearchQuery>,
+) -> (
+    Vec<models::AuthorizationResult>,
+    models::SearchQueryPageResponse,
+) {
+    let f = q.and_then(|q| q.filter.as_ref());
+    let sort = sort_of(
+        q.and_then(|q| q.sort.as_ref()),
+        |r: &models::AuthorizationSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    entity_page(
+        rows,
+        |a| a.key,
+        |a| f.is_none_or(|f| authorization_matches(a, f)),
+        &sort,
+        authorization_sort,
+        q.and_then(|q| q.page.as_ref()),
+        authorization_result,
+    )
+}
+
+/// `POST /authorizations/search`.
+pub fn search_authorizations(
+    s: &IdentityState,
+    q: Option<&models::AuthorizationSearchQuery>,
+) -> models::AuthorizationSearchResult {
+    let (items, page) = authorizations_where(s.authorizations.values(), q);
+    models::AuthorizationSearchResult { page, items }
+}
+
+#[cfg(test)]
+mod tests {
+    use nanobpmn_engine_core::{ProblemKind, identity::Membership};
+
+    use super::*;
+
+    fn named(key: u64, id: &str) -> NamedEntity {
+        NamedEntity {
+            key,
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+        }
+    }
+
+    fn user(key: u64, username: &str, name: &str) -> User {
+        User {
+            key,
+            username: username.to_string(),
+            name: name.to_string(),
+            email: String::new(),
+            password_hash: String::new(),
+        }
+    }
+
+    fn state(members: &[&str]) -> IdentityState {
+        let mut s = IdentityState::default();
+        s.groups.insert("g".into(), named(1, "g"));
+        s.roles.insert("r".into(), named(2, "r"));
+        s.tenants.insert("t".into(), named(3, "t"));
+        for m in members {
+            s.memberships.insert(Membership {
+                target: MembershipTarget::Group,
+                target_id: "g".into(),
+                entity_type: EntityType::User,
+                entity_id: m.to_string(),
+            });
+        }
+        s
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+        serde_json::from_value(v).expect("decodes")
+    }
+
+    fn usernames(r: &models::GroupUserSearchResult) -> Vec<&str> {
+        r.items.iter().map(|i| i.username.as_str()).collect()
+    }
+
+    fn after(cursor: &Nullable<String>, limit: u16) -> models::GroupUserSearchQueryRequest {
+        let Nullable::Present(c) = cursor else {
+            panic!("a cursor")
+        };
+        json(serde_json::json!({"page": {"after": c, "limit": limit}}))
+    }
+
+    /// A member-id cursor names the member, not its rank: removing an
+    /// earlier member between pages neither skips nor repeats one.
+    #[test]
+    fn member_cursor_survives_membership_changes() {
+        let first: models::GroupUserSearchQueryRequest =
+            json(serde_json::json!({"page": {"limit": 2}}));
+        let s = state(&["b", "c", "d"]);
+        let p1 = search_users_for_group(&s, "g", Some(&first)).expect("found");
+        assert_eq!(usernames(&p1), ["b", "c"]);
+        let p2 = search_users_for_group(
+            &state(&["c", "d"]),
+            "g",
+            Some(&after(&p1.page.end_cursor, 2)),
+        )
+        .expect("found");
+        assert_eq!(usernames(&p2), ["d"]);
+        let p2 = search_users_for_group(
+            &state(&["a", "b", "c", "d"]),
+            "g",
+            Some(&after(&p1.page.end_cursor, 2)),
+        )
+        .expect("found");
+        assert_eq!(usernames(&p2), ["d"]);
+        // The cursor's member itself gone: resume after where it was.
+        let p2 = search_users_for_group(
+            &state(&["b", "d"]),
+            "g",
+            Some(&after(&p1.page.end_cursor, 2)),
+        )
+        .expect("found");
+        assert_eq!(usernames(&p2), ["d"]);
+        // Descending order resumes the other way; backward pages precede.
+        let desc: models::GroupUserSearchQueryRequest = json(serde_json::json!({
+            "sort": [{"field": "username", "order": "DESC"}], "page": {"limit": 1}
+        }));
+        let d1 = search_users_for_group(&s, "g", Some(&desc)).expect("found");
+        assert_eq!(usernames(&d1), ["d"]);
+        let Nullable::Present(c) = &d1.page.end_cursor else {
+            panic!("a cursor")
+        };
+        let d2: models::GroupUserSearchQueryRequest = json(serde_json::json!({
+            "sort": [{"field": "username", "order": "DESC"}], "page": {"after": c, "limit": 5}
+        }));
+        assert_eq!(
+            usernames(&search_users_for_group(&s, "g", Some(&d2)).expect("found")),
+            ["c", "b"]
+        );
+        let back: models::GroupUserSearchQueryRequest =
+            json(serde_json::json!({"page": {"before": c, "limit": 5}}));
+        assert_eq!(
+            usernames(&search_users_for_group(&s, "g", Some(&back)).expect("found")),
+            ["b", "c"]
+        );
+    }
+
+    #[test]
+    fn member_cursor_round_trips_any_id() {
+        for id in ["", "a", "ab", "abc", "alice@example.com", "ünï"] {
+            let c = encode_id_cursor(id);
+            assert!(!c.contains('=') && c.len().is_multiple_of(4), "{c}");
+            assert_eq!(decode_id_cursor(&c).as_deref(), Some(id));
+        }
+        assert_eq!(decode_id_cursor("!!!!"), None);
+    }
+
+    /// Every member search answers 404 for a missing parent.
+    #[test]
+    fn member_searches_of_a_missing_parent_are_not_found() {
+        let s = state(&[]);
+        let nf = |r: Result<(), IdentityProblem>| {
+            assert_eq!(r.map_err(|p| p.kind), Err(ProblemKind::NotFound));
+        };
+        nf(search_users_for_group(&s, "x", None).map(drop));
+        nf(search_clients_for_group(&s, "x", None).map(drop));
+        nf(search_roles_for_group(&s, "x", None).map(drop));
+        nf(search_mapping_rules_for_group(&s, "x", None).map(drop));
+        nf(search_users_for_role(&s, "x", None).map(drop));
+        nf(search_clients_for_role(&s, "x", None).map(drop));
+        nf(search_groups_for_role(&s, "x", None).map(drop));
+        nf(search_mapping_rules_for_role(&s, "x", None).map(drop));
+        nf(search_users_for_tenant(&s, "x", None).map(drop));
+        nf(search_clients_for_tenant(&s, "x", None).map(drop));
+        nf(search_group_ids_for_tenant(&s, "x", None).map(drop));
+        nf(search_roles_for_tenant(&s, "x", None).map(drop));
+        nf(search_mapping_rules_for_tenant(&s, "x", None).map(drop));
+        assert!(search_users_for_group(&s, "g", None).is_ok());
+        assert!(search_users_for_role(&s, "r", None).is_ok());
+        assert!(search_users_for_tenant(&s, "t", None).is_ok());
+    }
+
+    /// An unset name or email is absent, as a get returns it (`null`).
+    #[test]
+    fn unset_user_fields_do_not_exist() {
+        let mut s = IdentityState::default();
+        s.users.insert("anon".into(), user(1, "anon", ""));
+        s.users.insert("named".into(), user(2, "named", "Named"));
+        let found = |filter: serde_json::Value| -> Vec<String> {
+            let q: models::UserSearchQueryRequest = json(serde_json::json!({"filter": filter}));
+            search_users(&s, Some(&q))
+                .items
+                .into_iter()
+                .map(|u| u.username)
+                .collect()
+        };
+        assert_eq!(
+            found(serde_json::json!({"name": {"$exists": false}})),
+            ["anon"]
+        );
+        assert_eq!(
+            found(serde_json::json!({"name": {"$exists": true}})),
+            ["named"]
+        );
+        assert_eq!(
+            found(serde_json::json!({"email": {"$exists": true}})),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            found(serde_json::json!({"email": {"$exists": false}})),
+            ["anon", "named"]
+        );
+    }
+}

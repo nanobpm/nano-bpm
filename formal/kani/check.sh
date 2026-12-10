@@ -69,6 +69,8 @@ ALL_HARNESSES=(
   step_guard_total_and_exact
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
+  fanout_capped_charge_matches_full_count
+  tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
@@ -88,6 +90,7 @@ ALL_HARNESSES=(
   start_admission_shed_never_starts_nor_loses_dispatch
   chain_decide_first_non_abstain
   authorizer_decide_sound_and_complete
+  engine_authz_decide_sound_and_complete
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total

@@ -42,6 +42,12 @@ impl ProblemKind {
         ProblemKind::Unavailable,
     ];
 
+    /// The class whose [`title`](Self::title) is `title`, derived from
+    /// [`ALL`](Self::ALL) (the inverse of `title`).
+    pub fn from_title(title: &str) -> Option<ProblemKind> {
+        Self::ALL.into_iter().find(|k| k.title() == title)
+    }
+
     /// HTTP status of this class.
     pub fn status(self) -> u16 {
         match self {
@@ -98,6 +104,16 @@ impl EngineError {
         use EngineError as E;
         use ProblemKind as K;
         match self {
+            // An identity rejection carries Camunda's class (#2701).
+            E::IdentityRejected { kind, .. } => match kind {
+                crate::identity::RejectionKind::InvalidArgument => ProblemKind::InvalidArgument,
+                crate::identity::RejectionKind::NotFound => ProblemKind::NotFound,
+                crate::identity::RejectionKind::AlreadyExists => ProblemKind::AlreadyExists,
+                crate::identity::RejectionKind::InvalidState => ProblemKind::InvalidState,
+                // Camunda's REST gateway rejects blank mapping-rule fields
+                // with 400 before the broker's `NULL_VAL` is reached.
+                crate::identity::RejectionKind::NullVal => ProblemKind::InvalidArgument,
+            },
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition
             // yet (#1954): retryable, but deterministic (not environmental).
@@ -298,7 +314,9 @@ mod tests {
             assert_eq!(kind.status(), status, "{kind:?}");
             assert_eq!(kind.title(), title, "{kind:?}");
             assert_eq!(kind.retryable(), retryable, "{kind:?}");
+            assert_eq!(ProblemKind::from_title(title), Some(kind), "{kind:?}");
         }
+        assert_eq!(ProblemKind::from_title("CONFLICT"), None);
     }
 
     /// Representative variants per class, including every retryability edge.

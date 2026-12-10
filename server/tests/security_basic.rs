@@ -163,3 +163,45 @@ fn malformed_users_file_refuses_startup_without_quoting_it() {
     assert!(all.contains("users.toml"), "{all}");
     assert!(!all.contains("plaintext-secret-password"), "{all}");
 }
+
+/// #2702: users are keyed by the bare username, as in Camunda
+/// (`BasicCamundaUserService` resolves `/me` by the authenticated username).
+/// A user created over REST as `alice` is the Basic caller `alice`: `/me`
+/// answers with her name and the roles she was given over REST.
+#[test]
+fn rest_created_user_is_the_basic_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let users = dir.path().join("users.toml");
+    write_users(&users, "alice-password");
+    let gw = Gateway::boot(&cfg(&users));
+    let admin = RequestCredentials::loopback();
+    let (status, body) = gw.request(
+        "POST",
+        "/v2/users",
+        &admin,
+        Some(r#"{"username":"alice","password":"s3cret","name":"Alice","email":"alice@example.com"}"#),
+    );
+    assert!(status < 300, "create user: {body}");
+    let (status, body) = gw.request(
+        "POST",
+        "/v2/roles",
+        &admin,
+        Some(r#"{"roleId":"auditor","name":"Auditor"}"#),
+    );
+    assert!(status < 300, "create role: {body}");
+    let (status, body) = gw.request("PUT", "/v2/roles/auditor/users/alice", &admin, None);
+    assert!(status < 300, "assign role: {body}");
+
+    let (status, body) = gw.request(
+        "GET",
+        "/v2/authentication/me",
+        &remote(&basic("alice", "alice-password")),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""username":"alice""#), "{body}");
+    assert!(body.contains(r#""displayName":"Alice""#), "{body}");
+    assert!(body.contains(r#""email":"alice@example.com""#), "{body}");
+    assert!(body.contains(r#""roles":["auditor"]"#), "{body}");
+    assert!(!body.contains("basic:alice"), "{body}");
+}

@@ -1,4 +1,4 @@
-use super::{plan_chunk, truncate, Chunk};
+use super::{plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -70,4 +70,115 @@ fn truncate_caps_and_never_stalls() {
     assert_eq!(truncate(2, 3), 2);
     assert_eq!(truncate(5, 0), 1);
     assert_eq!(truncate(0, 0), 0);
+}
+
+/// `probe_limit`/`charge` (#2663) against the obvious definition: a capped
+/// count of `probe_limit(r)` records exceeds `r` exactly when the uncapped
+/// count does, so the early-stopping check decides like a full count.
+#[test]
+fn capped_charge_decides_like_a_full_count() {
+    use super::{charge, probe_limit};
+    for remaining in 0usize..8 {
+        for full in 0usize..12 {
+            let capped = full.min(probe_limit(remaining));
+            let decided = charge(remaining, capped);
+            if full <= remaining {
+                assert_eq!(decided, Some(remaining - full));
+            } else {
+                assert_eq!(decided, None);
+            }
+        }
+    }
+    assert_eq!(probe_limit(usize::MAX), usize::MAX);
+}
+
+/// #2662: exhaustive over demands 0..=6 per source, caps 0..=9 and every
+/// rotation: grants never exceed demand, sum to exactly
+/// `min(max(cap,1), total demand)` (one shared budget, none wasted), are
+/// max-min fair (no source is held below another's grant while it still has
+/// demand, beyond the one indivisible unit), and give every hungry source at
+/// least one unit when the budget covers them all.
+#[test]
+fn share_tick_budget_is_bounded_work_conserving_and_fair() {
+    let mut demand = [0usize; TICK_SOURCES];
+    loop {
+        for cap in 0..=9usize {
+            for rotate in 0..TICK_SOURCES {
+                let g = share_tick_budget(demand, cap, rotate);
+                let budget = cap.max(TICK_SOURCES);
+                let total: usize = demand.iter().sum();
+                assert_eq!(
+                    g.iter().sum::<usize>(),
+                    budget.min(total),
+                    "{demand:?} {cap}"
+                );
+                let hungry = demand.iter().filter(|d| **d > 0).count();
+                for i in 0..TICK_SOURCES {
+                    assert!(g[i] <= demand[i]);
+                    if g[i] < demand[i] {
+                        for j in 0..TICK_SOURCES {
+                            assert!(g[j] <= g[i] + 1, "{demand:?} {cap} {g:?}");
+                        }
+                    }
+                    if demand[i] > 0 {
+                        assert!(budget >= hungry);
+                        assert!(g[i] >= 1, "starved: {demand:?} {cap} {g:?}");
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < TICK_SOURCES && demand[i] == 6 {
+            demand[i] = 0;
+            i += 1;
+        }
+        if i == TICK_SOURCES {
+            break;
+        }
+        demand[i] += 1;
+    }
+}
+
+/// #2662 review: a cap below `TICK_SOURCES` (0..=3) is clamped up, so every
+/// source with demand progresses on every tick, whatever the rotation:
+/// starvation is impossible by construction.
+#[test]
+fn share_tick_budget_clamps_small_caps_so_every_source_progresses() {
+    for cap in 0..TICK_SOURCES {
+        for rotate in 0..TICK_SOURCES {
+            assert_eq!(share_tick_budget([5, 5, 5, 5], cap, rotate), [1, 1, 1, 1]);
+            assert_eq!(
+                share_tick_budget([5, 0, 5, 5], cap, rotate)
+                    .iter()
+                    .filter(|g| **g >= 1)
+                    .count(),
+                3
+            );
+        }
+    }
+}
+
+/// #2662: above the clamp, the indivisible remainder goes round-robin from
+/// the rotation offset.
+#[test]
+fn share_tick_budget_rotates_the_remainder() {
+    let demand = [5, 5, 5, 5];
+    for rotate in 0..TICK_SOURCES {
+        let g = share_tick_budget(demand, 5, rotate);
+        let mut want = [1; TICK_SOURCES];
+        want[rotate] = 2;
+        assert_eq!(g, want);
+    }
+}
+
+/// #2662 review: the rotation is the source with the oldest due item, ties
+/// to the lower index, and `0` when nothing is due.
+#[test]
+fn oldest_source_picks_the_oldest_head() {
+    use super::oldest_source;
+    assert_eq!(oldest_source([None, None, None, None]), 0);
+    assert_eq!(oldest_source([Some(9), Some(3), Some(7), None]), 1);
+    assert_eq!(oldest_source([None, None, None, Some(u64::MAX)]), 3);
+    assert_eq!(oldest_source([Some(5), None, Some(5), Some(5)]), 0);
+    assert_eq!(oldest_source([None, Some(4), Some(2), Some(2)]), 2);
 }

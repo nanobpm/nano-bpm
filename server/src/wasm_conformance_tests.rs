@@ -128,6 +128,35 @@ const OP_TO_JS_METHOD: &[(&str, &[&str])] = &[
         "searchAgentInstanceHistory",
         &["searchAgentInstanceHistory"],
     ),
+    // #2702: identity management, served by the facade's REST gateway only.
+    ("createUser", &["handle"]),
+    ("getUser", &["handle"]),
+    ("updateUser", &["handle"]),
+    ("deleteUser", &["handle"]),
+    ("searchUsers", &["handle"]),
+    ("createGroup", &["handle"]),
+    ("getGroup", &["handle"]),
+    ("searchGroups", &["handle"]),
+    ("assignUserToGroup", &["handle"]),
+    ("unassignUserFromGroup", &["handle"]),
+    ("searchUsersForGroup", &["handle"]),
+    ("searchRolesForGroup", &["handle"]),
+    ("createRole", &["handle"]),
+    ("getRole", &["handle"]),
+    ("deleteRole", &["handle"]),
+    ("searchRoles", &["handle"]),
+    ("assignRoleToGroup", &["handle"]),
+    ("createTenant", &["handle"]),
+    ("getTenant", &["handle"]),
+    ("searchTenants", &["handle"]),
+    ("assignUserToTenant", &["handle"]),
+    ("createMappingRule", &["handle"]),
+    ("getMappingRule", &["handle"]),
+    ("searchMappingRule", &["handle"]),
+    ("createAuthorization", &["handle"]),
+    ("getAuthorization", &["handle"]),
+    ("searchAuthorizations", &["handle"]),
+    ("deleteAuthorization", &["handle"]),
 ];
 
 /// The `TestEngine` method a step drives: its `"js"` override, which must be
@@ -275,6 +304,68 @@ fn spec_operations() -> BTreeMap<String, (Method, String)> {
     ops
 }
 
+/// The spec path of a step's operation with its path parameters filled.
+fn fill_path(template: &str, step: &Step, vars: &BTreeMap<String, String>) -> String {
+    let mut path = template.to_string();
+    for (name, value) in &step.params {
+        let value = substitute(&J::String(value.clone()), vars);
+        path = path.replace(
+            &format!("{{{name}}}"),
+            value.as_str().expect("param is a string"),
+        );
+    }
+    assert!(
+        !path.contains('{'),
+        "step `{}`: unfilled path parameter in {path}",
+        step.id
+    );
+    path
+}
+
+/// [`spec_operations`], read once (the `handle()` adapter resolves every
+/// step's route through it).
+fn spec_operations_cached() -> &'static BTreeMap<String, (Method, String)> {
+    static OPS: std::sync::OnceLock<BTreeMap<String, (Method, String)>> =
+        std::sync::OnceLock::new();
+    OPS.get_or_init(spec_operations)
+}
+
+/// A step the facade serves only through its REST gateway, `handle()` (the
+/// identity operations, #2702): the same spec-shaped request the server gets.
+fn wasm_handle(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
+    let (method, template) = spec_operations_cached()
+        .get(&step.op)
+        .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
+        .clone();
+    let path = fill_path(&template, step, vars);
+    let body = step
+        .body
+        .as_ref()
+        .map(|b| substitute(b, vars).to_string())
+        .unwrap_or_default();
+    let res: J = serde_json::from_str(&eng.handle(
+        method.as_str(),
+        &path,
+        r#"{"content-type":"application/json"}"#,
+        &body,
+    ))
+    .expect("handle() answers JSON");
+    let status = res["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+    let text = res["body"].as_str().unwrap_or_default();
+    let json: J = if text.is_empty() {
+        J::Null
+    } else {
+        serde_json::from_str(text).unwrap_or_else(|_| J::String(text.to_string()))
+    };
+    match status {
+        Some(s) if (200..300).contains(&s) => Outcome::Accepted(json),
+        _ => Outcome::Rejected {
+            status,
+            title: json["title"].as_str().map(str::to_string),
+        },
+    }
+}
+
 // ---------------------------------------------------------------- outcomes --
 
 /// One surface's answer to a step.
@@ -353,6 +444,21 @@ struct ServerSide {
 
 impl ServerSide {
     async fn send(&self, method: Method, path: &str, content_type: &str, body: Body) -> Outcome {
+        self.send_op(None, method, path, content_type, body).await
+    }
+
+    /// Sends a request; for a spec operation, the success body must also
+    /// satisfy the operation's response contract (the server validates it on
+    /// the wire, `response_contract.rs`), so a scenario cannot pass on a
+    /// response the real gateway would turn into a 500.
+    async fn send_op(
+        &self,
+        operation_id: Option<&str>,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Body,
+    ) -> Outcome {
         let app = served_router(&self.server);
         let res = app
             .oneshot(
@@ -376,6 +482,17 @@ impl ServerSide {
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| J::String(String::from_utf8_lossy(&bytes).into()))
         };
+        if let Some(op) = operation_id
+            && status.is_success()
+            && crate::response_contract::is_implemented(op)
+        {
+            let violations =
+                crate::response_contract::validate_operation(op, status.as_u16(), &json);
+            assert!(
+                violations.is_empty(),
+                "{op} answered {status} outside its response contract: {violations:?}"
+            );
+        }
         if status.is_success() {
             Outcome::Accepted(json)
         } else {
@@ -448,24 +565,13 @@ impl ServerSide {
             .get(&step.op)
             .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
             .clone();
-        let mut path = template;
-        for (name, value) in &step.params {
-            let value = substitute(&J::String(value.clone()), vars);
-            path = path.replace(
-                &format!("{{{name}}}"),
-                value.as_str().expect("param is a string"),
-            );
-        }
-        assert!(
-            !path.contains('{'),
-            "step `{}`: unfilled path parameter in {path}",
-            step.id
-        );
+        let path = fill_path(&template, step, vars);
         let body = match &step.body {
             Some(b) => Body::from(substitute(b, vars).to_string()),
             None => Body::empty(),
         };
-        self.send(method, &path, "application/json", body).await
+        self.send_op(Some(&step.op), method, &path, "application/json", body)
+            .await
     }
 }
 
@@ -505,6 +611,9 @@ fn list_json(v: &J) -> String {
 /// ([`host_rejection`]); a bare-string one (a malformed positional argument)
 /// carries neither.
 fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
+    if js_method(step) == "handle" {
+        return wasm_handle(eng, step, vars);
+    }
     let body = step
         .body
         .as_ref()

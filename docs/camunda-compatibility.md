@@ -307,8 +307,10 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Batch operations** | `getBatchOperation`, `searchBatchOperations`, `searchBatchOperationItems`, `suspendBatchOperation`, `resumeBatchOperation`, `cancelBatchOperation`; process-instance batches (cancel, delete, resolve incidents, migrate, modify) | `*_batch_operation*_impl` handlers. |
 | **Resources** | `getResource`, `getResourceContent`, `getResourceContentBinary`, `searchResources`, `deleteResource` | `*_resource*_impl` handlers. |
 | **Signals** | `broadcastSignal` | `broadcast_signal_impl`. |
+| **Audit log** | `searchAuditLogs`, `getAuditLog`, `searchUserTaskAuditLogs` | `main.rs` `*_audit_log*_impl` over `nano-search/src/audit_log.rs` and the read-model `audit_logs` projection (#2705). See §5 *The user-operations audit log* for the deviations. |
 | **Conditionals** | `evaluateConditionals` | Fires conditional start events. |
 | **Agent instances** | `createAgentInstance`, `getAgentInstance`, `updateAgentInstance`, `searchAgentInstances`, `searchAgentInstanceHistory` | See §3. |
+| **Identity** (#2702) | Users, groups, roles, tenants, mapping rules, authorizations: create / get / update / delete / search; every membership assign / unassign (users, clients, groups, roles, mapping rules to groups, roles and tenants) and its search; `getAuthentication` (`GET /v2/authentication/me`) and `searchOwnAuthorizations` | `server/src/identity_api.rs` over `nano-search/src/identity/` (request → `Command::Identity`, state → response, searches with filter, sort and paging), shared with the in-browser engine's `handle()` gateway. Every operation of the identity tags is delegated by derivation (`IDENTITY_MODULES` in `scripts/gen-stub-server.py`) and contract-validated. See §5 *Identity REST deviations*. |
 | **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`). |
 | **Cluster variables** | create / update / get / delete / search (global and tenant-scoped), incl. the `SECRET_REFERENCE` kind | `main.rs` `*_cluster_variable_impl` (#1296). A `SECRET_REFERENCE` value is stored and returned as its `camunda.secrets.<name>` reference text — create/get/search never resolve it, and nothing resolved is ever written to the journal, a snapshot, events or instance variables. **Job activation (#1640):** trusted references are resolved into the activated-job payload only (`server/src/secrets.rs`, one choke point for REST, stream, Raft and peer activation). Trusted = a job element's `zeebe:input` mapping whose FEEL source is structurally a `camunda.secrets.<name>` literal path or a direct read of a `SECRET_REFERENCE` cluster variable (the same fail-closed attribution as `referencedSecrets`). Trust is captured **when the input mappings run** and journaled on `JobCreated` as `secret_provenance` (target path + secret names, never plaintext); activation never re-derives it from the live cluster variables. Resolution happens only at that exact target path. References from process/request variables, a process or parent-scope variable shadowing a `SECRET_REFERENCE` root, JSON-kind cluster variables (including a JSON-kind tenant variable shadowing a trusted global), static (non-`=`) mapping literals, the bare cluster-variable overlay, a sibling path holding equal text, or a target overwritten by a later untrusted mapping stay reference text. Jobs created on a deferred path (start execution listeners, incident re-drive, multi-instance / ad-hoc children) and jobs journaled before #1640 carry no provenance and resolve nothing (fail closed). Secret store: env-pointer (ADR 0027 §5) — secret `<name>` is env var `NANOBPMN_SECRET_<name>` (prefix overridable via `NANOBPMN_SECRET_ENV_PREFIX`), store id `default`. **Operator opt-in (#2303):** resolution is OFF by default while the API is unauthenticated — set `NANOBPMN_SECRET_RESOLUTION_ENABLED=true` to enable it; when off, activated jobs carry the unresolved reference text (no incident) and startup logs why. When enabled, a missing secret raises an incident on the element (job failed with no retries) with Zeebe's message: *Failed to resolve secret '<name>' from default. Ensure the secret exists and the store is available, then resolve the incident to retry.* |
 | **Expression** | `evaluateExpression` (`POST /v2/expression/evaluation`) | `main.rs` `evaluate_expression_impl` (#908, #1296). Stateless FEEL evaluation against the request-body variables layered over the cluster variables. **`referencedSecrets` semantics are deliberately conservative (fail-closed, PR #1636 round-8):** a secret is reported only when the expression's result is *structurally* a trusted reference — (1) a bare `camunda.secrets.<name>` literal path as the whole result, (2) a direct read (name, member path, or numeric index) of a `SECRET_REFERENCE`-kind cluster variable whose selected value carries the reference, or (3) a list/context literal composed of those. Anything else — a conditional, a call, an operator, a filter, a concatenation — reports nothing, even when its result happens to be a trusted reference's text. This chooses false negatives over false positives: an unreported reference stays unresolved (visible and safe), while an untrusted request-body value reported as trusted would let caller-side secret resolution be steered by attacker-controlled input (an exfiltration vector). A reference string arriving via a request-body or JSON-kind variable is never trusted, even when its text matches a trusted reference. |
@@ -319,8 +321,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 |---|---|---|
 | Process definitions | all statistics endpoints | **stubbed (501)** (not in `OVERRIDES`) |
 | User tasks | search user-task variables | **stubbed (501)** |
-| Authentication | `me` | **stubbed (501)** |
-| Identity — Authorizations, Roles, Groups, Tenants, Users | all | **stubbed (501)** (not in `OVERRIDES`) — see §6. |
+| Setup | `createAdminUser` | **stubbed (501)** — Nano bootstraps admins from `[security.initialization]` (§5). |
 
 ---
 
@@ -407,6 +408,50 @@ decodes it as absent (the legacy unreferenced behaviour) on older peers.
 
 ---
 
+### Identity entities are engine state (ADR 0071, #2701)
+
+Users, groups, roles, tenants, mapping rules, authorizations and their
+memberships are replicated engine state (`Command::Identity`,
+`Event::IdentityChanged`), written on partition 0 and distributed to every
+partition like a deployment. The commands, rejections (`INVALID_ARGUMENT`,
+`NOT_FOUND`, `ALREADY_EXISTS`, `INVALID_STATE`, and `NULL_VAL` for blank
+mapping-rule fields, answered 400 as Camunda's gateway does), their check
+order, default tenant `<default>` and default roles (`admin`,
+`readonly-admin`, `connectors`, `app-integrations`, `rpa`, `task-worker`)
+follow Camunda 8.9: the protected default roles (all but `readonly-admin`)
+cannot be updated or deleted nor their authorizations deleted
+(`INVALID_STATE`), and are members of `<default>`. Deviations:
+
+- **The default tenant cannot be deleted** (`INVALID_ARGUMENT`). Camunda's
+  `TenantDeleteProcessor` has no such guard; Nano keeps it because every
+  single-tenant resource belongs to `<default>`, so deleting it would orphan
+  them.
+- **Users are never required to exist in the engine** (Camunda's
+  `isCamundaUsersEnabled` is false): no Nano provider authenticates against
+  engine users, so, as with Camunda under OIDC, a user named as an
+  authorization owner or resource, or added as a member, may live in the
+  identity provider. The engine implements the check
+  (`Command::Identity.local_users_enabled`) for when one does.
+
+- **Initialization config** is `[security.initialization]` in the TOML file
+  (Camunda `camunda.security.initialization`), off by default. It also
+  migrates `[[security.authorizations.grants]]`, the basic users file and the
+  static token groups/tenants (table in `docs/security/authorizations.md`).
+- **`admins` is required.** Camunda creates a default `demo` admin when none
+  is configured; Nano refuses to initialize (fail closed, error logged, the
+  gateway grant checks stay in force).
+- **Password hashes are argon2id** (the basic provider's format), not
+  Camunda's bcrypt; they ride the replicated log and are stripped from every
+  export.
+- **Owner type `TENANT`** is accepted and stored on authorizations, so
+  migrated tenant-owned grants are preserved (and deleted with their
+  tenant), but, as in Camunda (`AuthorizationScopeStateAdapter` resolves only
+  `USER`/`CLIENT`/`GROUP`/`ROLE`/`MAPPING_RULE` owners), they never grant
+  access in the engine authorization check (`ResolvedCaller::owns`). Grant
+  tenant members access through a group or role instead.
+- **Mapping rules** are stored and joinable; claim evaluation lands with the
+  engine-side enforcement slice of ADR 0071.
+
 ### The command caller — a lead record, not a record-envelope field
 
 Camunda carries the caller's claims (`authorized_username`,
@@ -423,26 +468,146 @@ with these differences:
   consumer attributes exactly the next `records` records to the caller, so an
   unattributed command later in the same Raft batch is never misattributed. Engine- and cluster-generated work (timers, job timeouts, routing,
   distribution) has no lead record: it is internal, as in Camunda.
-- **Identity values.** The value is the provider-qualified id
-  (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`
+- **Identity values.** The value is the engine identity id: the bare
+  username for a basic user (`alice`), the provider-qualified id otherwise
+  (`oidc:<issuer>:<sub>`, `static:ci`). A `loopback`
   or `none`-provider (`anonymous`) caller is recorded as the client id
-  `loopback` / `anonymous`; Nano never sets `authorized_anonymous_user`
-  (in Camunda it bypasses authorization).
+  `loopback` / `anonymous`. Today Nano never sets `authorized_anonymous_user`
+  (in Camunda it bypasses authorization); this changes when
+  [ADR 0071](adr/0071-engine-identity-authorization-parity.md) lands (see the
+  planned deviations below).
 - **Token claims are allow-listed.** `user_token_claims` records only the
   verified OIDC claims named in `[security.caller-claims] token-claims`
   (default: none), each as its JSON text. The claims reach the replicated log,
   snapshots and every export, so nothing is persisted unless configured.
   `user_groups_claims` is the OIDC groups claim only.
-- **Tenants.** `authorized_tenants` is resolved from engine state when tenant
-  checks land, never from the principal; it is recorded empty today.
+- **Tenants.** `authorized_tenants` is not a gateway claim: as in Camunda, the
+  engine resolves the caller's tenants from engine state when tenant checks
+  land, never from the principal. It is recorded empty today.
 - **No behaviour change.** Recording the caller changes no status code, error
   body or authorization decision. With authorizations disabled (the zero-config
   default) the only difference is the extra lead record.
+- **One identity claim.** Exactly one of `authorized_username` /
+  `authorized_client_id` is set, matching the admitted principal's kind.
+  Camunda can set both on one command; Nano admits a request as exactly one
+  principal.
 - **Compatibility.** Journals, snapshots, Raft entries and peer frames written
   before #2700 decode with no caller; the new Raft envelope field and the
   peer-frame `caller` member are additive and ignored by older nodes. A
   client-supplied `caller` member on a Falcon frame is ignored: only the
   authenticated cluster channel carries a forwarded caller.
+
+### The user-operations audit log (#2705)
+
+Nano projects Camunda 8.9's user-operations audit log
+(`read-model/src/audit_log.rs`, `read-model/src/store/audit.rs`) from the
+`CallerAttributed` lead record each caller-carrying command journals (#2700).
+An entry follows `AuditLogResult`: `actorId`/`actorType` come from the caller
+(`USER`, `CLIENT`, `ANONYMOUS` or `UNKNOWN`), and `operationType`,
+`entityType`, `entityKey`, `category` and the related keys come from the
+command and the records it produced. A command the engine **rejects** is
+recorded as a `FAIL` entry. Where Nano differs:
+
+- **Only caller-carrying commands are audited.** Commands without a caller
+  (engine- and cluster-generated work, and requests that reach no security
+  gate) produce no entry. Auditing follows the caller, not the authorization
+  setting: with authorizations disabled, a request the security gate still
+  admits as a principal (for example the default loopback identity) is
+  attributed to it and audited.
+- **Timestamps are projection time.** The journal carries no per-command
+  timestamp, so a `SUCCESS` entry is dated when the read model projects it,
+  like the read model's other dates; a delayed export or a rebuild from the
+  journal dates historical entries at that time. `FAIL` entries are dated
+  when the engine rejects the command.
+- **Audited operations.** Process-instance create, cancel, modify, migrate,
+  suspend, resume and history delete; variable updates; incident resolve; job
+  updates; user-task assign, unassign, update and complete; decision evaluate
+  and decision-instance delete; deployments and resource delete. Identity
+  administration (users, groups, roles, tenants, authorizations, mapping rules)
+  and batch operations are not served by Nano, so the `ADMIN` category and the
+  `batchOperation*`, `formKey`, `agentElementId`, `relatedEntity*` and
+  `inboundChannel*` fields are always null. Filters on them match only
+  `$exists: false`.
+- **Retention.** Entries of a process instance are deleted with that
+  instance's history (history retention and explicit deletion). A shard also
+  keeps at most `AUDIT_LOG_MAX_ROWS` (100 000) entries, dropping the oldest
+  first; that bounds the entries that have no process instance, such as
+  deployments.
+- **Keys and scope.** A `SUCCESS` entry's key is its lead record's journal
+  position, composed with the partition id like every Nano key. A `FAIL` entry
+  is keyed in a separate range at or above `2^50` within its partition. It is
+  recorded only in the read model of the node that rejected the command and is
+  not journaled, so a read-model rebuild from the journal does not restore it.
+- **Tenant.** `tenantId` is always `<default>`.
+- **Permission.** `searchAuditLogs` and `getAuditLog` need `AUDIT_LOG:READ`.
+  `searchUserTaskAuditLogs` follows the spec's `x-required-permissions`
+  (`USER_TASK:READ` or `PROCESS_DEFINITION:READ_USER_TASK`), as Camunda does.
+- **No secrets.** An entry stores the caller's id, never a token, password or
+  variable value.
+
+### Identity REST deviations (#2702)
+
+The identity endpoints answer in Camunda's shapes, with these differences:
+
+- **Authorizations are not enforced by these endpoints yet** (ADR 0071's
+  engine-side slice). As in Camunda with authorizations disabled,
+  `GET /v2/authentication/me` reports `authorizedComponents: ["*"]` and
+  `POST /v2/authentication/me/authorizations/search` reports
+  `authorizationsEnabled: false`. Behaviour of every other endpoint is
+  unchanged whether or not `[security.authorizations]` is enabled.
+- **`canLogout` is always `false`**: Nano has no gateway login session;
+  credentials travel on every request. `salesPlanType` is `null` and
+  `c8Links` is empty.
+- **The caller is anonymous** (`isAnonymous: true`, `username: null`) when no
+  security provider is configured or the request is admitted as the
+  `anonymous` principal. Otherwise `username` is the provider-qualified id
+  (`static:ci`, `oidc:corp:alice`, …), except that a `basic` user is its bare
+  username (`alice`), as in Camunda: a user created over REST as `alice` is
+  the Basic caller `alice`, and memberships and authorizations of a `basic`
+  principal key on the bare username. Groups, roles and tenants are resolved
+  transitively from the engine memberships, the token's groups claim and the
+  mapping rules whose claim the token carries.
+- **Spec-only deviation: 409 on identity conflicts.** Camunda returns 409
+  at runtime for every `ALREADY_EXISTS` and `INVALID_STATE` rejection
+  (`GatewayErrorMapper`), but its published spec omits 409 on
+  `createAuthorization`, `updateAuthorization`, `deleteAuthorization`,
+  `updateRole`, `deleteRole`, `updateMappingRule` and the `assign*ToTenant`
+  operations. Nano declares it there (`spec-patches/patches.yaml`) and
+  answers 409, never 500, as Camunda does.
+- **Users are not required to exist** (`local_users_enabled` is false, see
+  *Identity entities are engine state*): memberships and authorization owners
+  may name identity-provider users. A user created through `POST /v2/users`
+  is stored with an argon2id hash of its password; the in-browser engine
+  (`handle()`) discards the password (empty hash), since nothing
+  authenticates there.
+- **The in-browser engine serves a subset**: users, groups, roles, tenants,
+  mapping rules and authorizations CRUD and search, and the group, role and
+  tenant memberships the REST conformance suite drives
+  (`engine-wasm/src/gateway.rs` `IdentityOp`); the rest are unrouted there
+  (`404`, or `405` where the path serves another method).
+
+### Identity and authorization deviations (ADR 0071)
+
+Planned behaviour of engine-level authorization
+([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) that differs from
+Camunda 8.8/8.9:
+
+- **Provider-qualified ids.** OIDC and static principals are
+  `oidc:<issuer>:<id>` / `static:ci`, not bare client ids. A basic user is its
+  bare username (`alice`) in engine identity, audit and `/me`; TOML grants and
+  `admins` still name it `basic:alice` and are mapped on migration.
+- **One identity claim per command** (see above). Internal only: clients cannot
+  observe it. (`none`-provider callers will get `authorized_anonymous_user` and
+  skip the check, as in Camunda; startup is refused when `none` is combined
+  with authorizations enabled unless `allow-unprotected-anonymous = true`, and
+  always while any grant names owner `anonymous`.)
+- **Tenant rejection types follow Camunda per command** (not a deviation, noted
+  for clients): `NOT_FOUND` where a lookup hides another tenant's record (user
+  tasks), `FORBIDDEN` for creation (deployment create), `403` for search
+  get-by-key.
+- **Identity changes are eventually visible across partitions**, as in Camunda;
+  a command racing a revocation on another partition may pass once. The owner
+  has accepted this window.
 
 ## 6. What is deliberately absent
 
@@ -457,10 +622,9 @@ Camunda 8 platform. The following are intentionally not present:
   development, not a production Operate/Tasklist substitute.
 - **Elasticsearch / an exporter data lake.** Nano keeps a built-in read model; there
   is no Elasticsearch dependency and no Camunda exporter protocol.
-- **Identity, authorization, multi-tenancy.** The C8 identity-management endpoints
-  (Authorizations, Roles, Groups, Tenants, Users) and `authentication/me` are
-  **stubbed (501)** (absent from the `OVERRIDES` map in
-  `scripts/gen-stub-server.py`). There is no tenancy
+- **Authorization enforcement, multi-tenancy.** The C8 identity-management
+  endpoints are served (§4) but grants are not yet enforced by the engine
+  (ADR 0071). There is no tenancy
   model for process execution or isolation; tenancy exists only as a scope for
   cluster variables (§4). Treat Nano as single-tenant.
 - **Zeebe gRPC.** Nano serves the **v2 REST** API (and a Falcon WebSocket command

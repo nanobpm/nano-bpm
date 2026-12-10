@@ -1631,6 +1631,24 @@ pub enum ClientFrame {
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
     },
+    /// **Intra-cluster only.** A gateway that does not lead the deploy
+    /// partition (partition 0) forwards an identity command (#2702) to its
+    /// leader, which applies it as the single identity write path and fans the
+    /// `IdentityChanged` records out. `caller` is the REST request's caller,
+    /// journaled with the command on the owner. Answered by a `CommandResult`:
+    /// 200 with the committed events (JSON array), or the rejection's status
+    /// with `{"detail", "title"}` (`title` the engine rejection class, when
+    /// there is one). Only sent while every peer advertises
+    /// `FEATURE_IDENTITY` (ADR 0071).
+    #[serde(rename_all = "camelCase")]
+    ApplyIdentityCommand {
+        corr: u64,
+        #[schemars(with = "serde_json::Value")]
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<serde_json::Value>")]
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    },
     /// **Intra-cluster only.** Applies the per-partition copy of a committed
     /// resource deletion (#1954, `Command::DeleteResource` with
     /// `distributed: Some(kind)`) on global partition `partition`, which the
@@ -1720,6 +1738,7 @@ impl ClientFrame {
             Self::Raft { corr, .. } => *corr,
             Self::PromoteSync { corr, .. } => *corr,
             Self::ApplyClusterVariable { corr, .. } => *corr,
+            Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,
             Self::Subscribe { .. }

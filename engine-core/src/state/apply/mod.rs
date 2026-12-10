@@ -48,6 +48,7 @@ pub fn apply(state: &mut State, event: &Event) {
             key, continuation, ..
         } => {
             state.pending_fanouts.insert(*key, continuation.clone());
+            state.fanout_continuations_latched = true;
         }
         Event::FanoutContinuationCleared { key, .. } => {
             state.pending_fanouts.remove(key);
@@ -87,6 +88,12 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
+        Event::IdentityChanged { record } => {
+            // Latch (#2701): a create-then-delete nets `identity` back to
+            // unused, but a snapshot retained in between still holds it.
+            state.staged_identity_ever_used = true;
+            state.identity.apply(record)
+        }
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}
@@ -108,6 +115,9 @@ pub fn apply(state: &mut State, event: &Event) {
             // A record completed from fragments (#2420) is staged here, so
             // its pending fragments are spent.
             state.staged_deployment_install_fragment.clear();
+            state.staged_identity_ever_used |= records
+                .iter()
+                .any(|r| matches!(r, Event::IdentityChanged { .. }));
             for record in records {
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
@@ -119,7 +129,13 @@ pub fn apply(state: &mut State, event: &Event) {
         }
         // A leading record fragment (#2420): only marker-published units
         // carry fragments.
-        Event::DeploymentInstallFragmentStaged { unit, seq, bytes } => {
+        Event::DeploymentInstallFragmentStaged {
+            unit,
+            seq,
+            bytes,
+            identity,
+        } => {
+            state.staged_identity_ever_used |= *identity;
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
             state.staged_deployment_install_marker_ever_used = true;

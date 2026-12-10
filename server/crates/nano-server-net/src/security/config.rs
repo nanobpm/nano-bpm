@@ -148,6 +148,8 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
+    pub initialization: InitializationSection,
+    #[serde(default)]
     pub caller_claims: CallerClaimsSection,
 }
 
@@ -245,6 +247,84 @@ pub struct GrantSection {
     #[serde(default)]
     pub resource_ids: Vec<String>,
     pub permissions: Vec<Action>,
+}
+
+/// `[security.initialization]` (ADR 0071, #2701): the equivalent of
+/// Camunda's `camunda.security.initialization`. On the first start of a
+/// cluster whose identity state is absent, partition 0 writes the default
+/// tenant, Camunda's default roles, the entries below, and a migration of
+/// `[[security.authorizations.grants]]`, the basic users file and the static
+/// token file's groups and tenants, as replicated engine state.
+///
+/// Off by default (`enabled = false`): the files and grants stay the
+/// management surface, as today, until the release that moves enforcement
+/// into the engine turns it on (ADR 0071 §3, slice F).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct InitializationSection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Provider-qualified principals (`basic:alice`, `static:ci`,
+    /// `oidc:<issuer>:<id>`) that join the built-in `admin` role. Required:
+    /// initialization fails closed when it is empty.
+    #[serde(default)]
+    pub admins: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<InitialUserSection>,
+    #[serde(default)]
+    pub mapping_rules: Vec<InitialMappingRuleSection>,
+    /// Extra role memberships (`admin` members come from `admins`).
+    #[serde(default)]
+    pub role_memberships: Vec<InitialRoleMembershipSection>,
+}
+
+/// One `[[security.initialization.users]]` entry. Exactly one of `password`
+/// (hashed with argon2id at startup, never stored) or `password-hash` (an
+/// argon2id PHC string) is required.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct InitialUserSection {
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub password_hash: Option<String>,
+}
+
+/// Never prints the password or its hash.
+impl std::fmt::Debug for InitialUserSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitialUserSection")
+            .field("username", &self.username)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One `[[security.initialization.mapping-rules]]` entry.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct InitialMappingRuleSection {
+    pub mapping_rule_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub claim_name: String,
+    pub claim_value: String,
+}
+
+/// One `[[security.initialization.role-memberships]]` entry: a
+/// provider-qualified principal, a group (`group:<id>`) or a mapping rule
+/// (`mapping-rule:<id>`) in role `role-id`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct InitialRoleMembershipSection {
+    pub role_id: String,
+    pub member: String,
 }
 
 /// `[security.metrics]`.

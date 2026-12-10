@@ -262,6 +262,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("settled_jobs", FieldRule::EntityMap),
     ("routed_deliveries", FieldRule::Exact),
     ("cluster_variables", FieldRule::Exact),
+    ("identity", FieldRule::Exact),
     ("user_tasks", FieldRule::EntityMap),
     ("incidents", FieldRule::EntityMap),
     ("timers", FieldRule::EntityMap),
@@ -280,6 +281,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
     ("pending_fanouts", FieldRule::Exact),
+    ("fanout_continuations_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -301,6 +303,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
         "staged_deployment_install_fragment_ever_used",
         FieldRule::Exact,
     ),
+    ("staged_identity_ever_used", FieldRule::Exact),
     (
         "staged_deployment_install_marker_ever_used",
         FieldRule::Exact,
@@ -1429,6 +1432,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/timers_catch.rs"),
     include_str!("../../src/cluster_vars.rs"),
+    include_str!("../../src/identity/mod.rs"),
+    include_str!("../../src/identity/permissions.rs"),
     include_str!("../../src/engine/call_activity.rs"),
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),

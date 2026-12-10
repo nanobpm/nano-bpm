@@ -24,7 +24,9 @@ export interface ChangelogVersion {
   version: string;
   /** ISO date (YYYY-MM-DD) the tag was created, or null for "Unreleased". */
   date: string | null;
-  /** Non-empty, user-facing groups in a stable display order. */
+  /** User-facing groups in a stable display order. Empty only for a
+   *  maintenance-only version kept because it is the release being built
+   *  (strict mode, #2807). */
   groups: ChangelogGroup[];
 }
 

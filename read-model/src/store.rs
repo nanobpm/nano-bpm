@@ -32,13 +32,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend;
 
+mod audit;
+pub use audit::AuditLogRow;
+
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
 /// **Bump this by one whenever [`SCHEMA`] changes** (the CI drift guard
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 32;
+const SCHEMA_VERSION: i64 = 33;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -131,7 +134,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 4759161338689319909;
+const SCHEMA_FINGERPRINT: i64 = -7352382843506394616;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -191,6 +194,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("message_correlation_definitions", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
+    ("audit_logs", "process_instance_key"),
     ("process_instances", "key"),
 ];
 
@@ -666,6 +670,41 @@ CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 CREATE INDEX idx_agent_history_process_instance ON agent_history(process_instance_key);
+-- The user-operations audit log (#2705, Camunda 8.9 AuditLogResult). One row
+-- per audited command: `key` is the journal position of its CallerAttributed
+-- lead record (SUCCESS) or a key from AUDIT_FAIL_KEY_BASE up (FAIL, written
+-- on rejection). `remaining` counts the command's records still to merge.
+CREATE TABLE audit_logs (
+    key                       INTEGER PRIMARY KEY,
+    operation_type            TEXT NOT NULL,
+    entity_type               TEXT NOT NULL,
+    category                  TEXT NOT NULL,
+    result                    TEXT NOT NULL,
+    actor_type                TEXT NOT NULL,
+    actor_id                  TEXT,
+    tenant_id                 TEXT NOT NULL,
+    timestamp_ms              INTEGER NOT NULL,
+    process_instance_key      INTEGER,
+    element_instance_key      INTEGER,
+    process_definition_key    INTEGER,
+    process_definition_id     TEXT,
+    job_key                   INTEGER,
+    user_task_key             INTEGER,
+    incident_key              INTEGER,
+    decision_requirements_key INTEGER,
+    decision_requirements_id  TEXT,
+    decision_definition_key   INTEGER,
+    decision_definition_id    TEXT,
+    decision_evaluation_key   INTEGER,
+    deployment_key            INTEGER,
+    resource_key              INTEGER,
+    entity_description        TEXT,
+    remaining                 INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_audit_logs_open ON audit_logs(remaining) WHERE remaining > 0;
+CREATE INDEX idx_audit_logs_process_instance ON audit_logs(process_instance_key);
+CREATE INDEX idx_audit_logs_user_task ON audit_logs(user_task_key);
+CREATE INDEX idx_audit_logs_time ON audit_logs(timestamp_ms, key);
 ";
 
 // --- read-model schema migration (issue #831) ---
@@ -1510,6 +1549,13 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
+        // #2705: the incompatible-schema fallback cannot copy rows across
+        // a column change, so only same-schema rebuilds keep the audit trail.
+        let keep_audit =
+            keep != RebuildKeep::CorrelationSnapshots && table_exists(conn, "audit_logs")?;
+        if keep_audit {
+            audit::stash_audit(conn, keep == RebuildKeep::ReseedState)?;
+        }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
@@ -1525,6 +1571,9 @@ fn rebuild_schema_preserving_retractions(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
                 params![key],
             )?;
+        }
+        if keep_audit {
+            audit::restore_audit(conn)?;
         }
         #[cfg(test)]
         if FAIL_SCHEMA_REBUILD.with(|f| f.get()) {
@@ -6997,6 +7046,11 @@ fn stage_install_records(
     records: &[Event],
 ) -> rusqlite::Result<()> {
     for (idx, record) in records.iter().enumerate() {
+        // Identity state has no read-model projection, and its records carry
+        // password hashes: never write them to SQLite, not even transiently.
+        if matches!(record, Event::IdentityChanged { .. }) {
+            continue;
+        }
         let json = serde_json::to_string(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.cexecute(
@@ -7951,6 +8005,20 @@ fn stamp_message_subscription_positions_to_cursor(conn: &Connection) -> rusqlite
 /// Projects one journal `event` whose durable identity is `position` — its
 /// absolute, 1-based index in this shard's journal (#1347).
 fn project(
+    tx: &rusqlite::Transaction,
+    event: &Event,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
+    let delta = project_state(tx, event, position, now_ms)?;
+    // After the state projection, so an audit entry naming an instance whose
+    // history this very record deletes survives that deletion (#2705).
+    audit::project_audit(tx, event, position, now_ms)?;
+    Ok(delta)
+}
+
+/// The state projection of one journal record (everything but the audit log).
+fn project_state(
     tx: &rusqlite::Transaction,
     event: &Event,
     position: u64,
@@ -10839,6 +10907,9 @@ fn project_event(
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. }
+        // Identity (#2701) is served from replicated engine state, like
+        // cluster variables; it is never projected (and carries secrets).
+        | Event::IdentityChanged { .. }
         | Event::ScopedCompensationCleared { .. }
         | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }
@@ -25415,6 +25486,7 @@ mod staged_install_marker_tests {
                     fragment: Some(nanobpmn_engine_core::InstallFragment {
                         bytes: bytes.to_string(),
                         last,
+                        identity: false,
                     }),
                 })
                 .unwrap(),
@@ -25491,6 +25563,69 @@ mod staged_install_marker_tests {
             .unwrap();
         assert!(!suspended(&baseline), "legacy ends resumed");
         assert!(!suspended(&store), "marker must end resumed too");
+    }
+
+    /// Identity records riding a marker-published staged unit (live copies
+    /// and the reseed path alike) carry password hashes: they have no
+    /// read-model projection and must never reach SQLite's staging buffer.
+    #[test]
+    fn staged_identity_records_never_reach_sqlite() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityInitialization, InitialUser,
+        };
+        const SECRET: &str = "$argon2id$v=19$m=19456,t=2,p=1$SECRETSALT$SECRETHASH";
+        let mut p0 = Engine::new();
+        let identity: Vec<Event> = p0
+            .apply_command(Command::Identity {
+                command: IdentityCommand::Initialize(IdentityInitialization {
+                    users: vec![InitialUser {
+                        username: "demo".into(),
+                        name: String::new(),
+                        email: String::new(),
+                        password_hash: SECRET.into(),
+                    }],
+                    ..Default::default()
+                }),
+                local_users_enabled: false,
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e, Event::IdentityChanged { .. }))
+            .collect();
+        assert!(
+            serde_json::to_string(&identity).unwrap().contains(SECRET),
+            "precondition: the staged records carry the hash"
+        );
+        let mut recs = records();
+        recs.extend(identity);
+        let mut p1 = Engine::with_partition(1);
+        let journal = stage(&mut p1, recs, InstallStage::MarkedBegin { unit: 6 });
+        // Live export path.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let rows = staged_rows(&store);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains("IdentityChanged") && !r.contains(SECRET))
+        );
+        // Snapshot reseed path.
+        let reseeded = ReadStore::open(None).unwrap();
+        reseeded.seed_from_engine_state(p1.state()).unwrap();
+        let rows = staged_rows(&reseeded);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains("IdentityChanged") && !r.contains(SECRET))
+        );
+        // The unit still projects once committed.
+        let committed = stage(
+            &mut p1,
+            Vec::new(),
+            InstallStage::MarkedCommit { unit: 6, seq: 1 },
+        );
+        store.export(&committed.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ids(&store), ["a", "b"]);
     }
 
     #[test]

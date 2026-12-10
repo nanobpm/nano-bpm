@@ -3186,6 +3186,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_deployment_install_fragment_ever_used: bool,
+    /// Whether this partition has EVER staged or applied an
+    /// `IdentityChanged` record (#2701), whole or as a fragment (the name
+    /// predates the direct-record latch). A direct record latches too, since
+    /// a create-then-delete nets `identity` back to unused while a snapshot
+    /// retained in between still holds identity data. One-way and snapshot-persisted: a
+    /// staged identity record sits in the buffer (and so in every snapshot)
+    /// before the unit commits and `identity` records it, so the
+    /// `identity-v1` peer requirement must cover it from the moment it is
+    /// staged, across restarts. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_identity_ever_used: bool,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3307,6 +3321,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
+    /// mapping rules, authorizations and memberships. Replicated engine
+    /// state, folded only from [`crate::Event::IdentityChanged`].
+    /// `serde(default)`: snapshots written before #2701 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::identity::IdentityState::is_unused"
+        )
+    )]
+    pub identity: crate::identity::IdentityState,
     /// User tasks created for `userTask` elements, keyed by user-task key. A
     /// completed task is retained (transitioned to [`UserTaskState::Completed`])
     /// as an audit trail.
@@ -3512,6 +3538,20 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub pending_fanouts: BTreeMap<Key, FanoutContinuation>,
+    /// Whether this partition has EVER recorded a chunked fan-out
+    /// continuation (#2660): set by applying
+    /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky
+    /// across `FanoutContinuationCleared`, compaction and restart), so journal
+    /// replay restores it too. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 7, which a pre-#2578 reader refuses
+    /// (`FormatMismatch`) instead of silently dropping
+    /// [`Self::pending_fanouts`]; the host also re-derives the
+    /// `fanout-bounds-v1` peer requirement from it after a restart. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_continuations_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
@@ -4462,6 +4502,19 @@ impl State {
     /// At most `cap` are returned (#2578): the oldest deadlines first, the
     /// rest left for the next sweep.
     pub fn expired_buffered_messages(&self, now: u64, cap: usize) -> Vec<Key> {
+        let mut expired: Vec<Key> = self
+            .expired_buffered_messages_by_deadline(now, cap)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        expired.sort_unstable();
+        expired
+    }
+
+    /// [`State::expired_buffered_messages`] as `(deadline, key)` pairs in
+    /// deadline order (the index order), so a caller can see the oldest
+    /// deadline (#2662: the tick budget's oldest-first rotation).
+    pub fn expired_buffered_messages_by_deadline(&self, now: u64, cap: usize) -> Vec<(u64, Key)> {
         // A message reserved by an in-flight remote delivery (#1949)
         // outlives its deadline until the ack settles it. Reserved keys are
         // skipped *inside* the capped walk, so the cap counts only messages
@@ -4481,15 +4534,21 @@ impl State {
             .values()
             .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
             .collect();
-        let mut expired: Vec<Key> = self
-            .buffered_by_deadline
+        self.buffered_by_deadline
             .range(..=(now, Key::MAX))
             .filter(|&&(_, key)| !reserved.contains(&key))
             .take(cap)
-            .map(|&(_, key)| key)
-            .collect();
-        expired.sort_unstable();
-        expired
+            .copied()
+            .collect()
+    }
+
+    /// The oldest deadline among deferred message starts past their TTL at
+    /// `now`, if any (#2662: the tick budget's oldest-first rotation).
+    pub fn oldest_expired_deferred_start_deadline(&self, now: u64) -> Option<u64> {
+        self.deferred_starts_by_deadline
+            .range(..=(now, Key::MAX))
+            .next()
+            .map(|(&(deadline, _), _)| deadline)
     }
 
     /// Deferred message starts past their TTL at `now` (`deadline <= now`),

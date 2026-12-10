@@ -28,15 +28,9 @@ impl Engine {
     /// ascending key order (the pre-#2578 emission order), so a backlog
     /// larger than the cap drains over successive ticks without starvation
     /// and every replica picks the same subset.
-    pub(super) fn earliest_first_within_cap(&self, mut items: Vec<(u64, Key)>) -> Vec<Key> {
+    pub(super) fn earliest_first_within_cap(&self, items: Vec<(u64, Key)>) -> Vec<Key> {
         let take = fanout_budget::truncate(items.len(), self.fanout_cap);
-        if take < items.len() {
-            items.sort_unstable();
-            items.truncate(take);
-        }
-        let mut keys: Vec<Key> = items.into_iter().map(|(_, key)| key).collect();
-        keys.sort_unstable();
-        keys
+        earliest_first_within(items, take)
     }
 
     /// The prefix of a planned `ActivateJobsByKey` batch the engine applies
@@ -50,7 +44,36 @@ impl Engine {
 
     /// Whether `instance_key` is under a chunked cancel (#2578). Signal
     /// chunks skip such recipients, so hosts must not page them in either.
+    ///
+    /// A call-activity descendant of an instance under a chunked cancel is
+    /// under it too (#2661): the whole tree halts from the first chunk, and
+    /// the chunks tear the descendants down within the shared budget.
     pub fn cancel_is_pending(&self, instance_key: Key) -> bool {
+        if self.state.pending_fanouts.is_empty() {
+            return false;
+        }
+        // Walk the ancestor chain; the hop bound guards a (corrupt) cycle.
+        let mut current = Some(instance_key);
+        let mut hops = 0usize;
+        while let Some(key) = current {
+            if self.cancels_own_continuation(key) {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.state.instances.len() {
+                return false;
+            }
+            current = self
+                .state
+                .instances
+                .get(&key)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        false
+    }
+
+    /// Whether `instance_key` itself carries a chunked-cancel continuation.
+    fn cancels_own_continuation(&self, instance_key: Key) -> bool {
         matches!(
             self.state.pending_fanouts.get(&instance_key),
             Some(state::FanoutContinuation::CancelInstance { .. })
@@ -329,10 +352,39 @@ impl Engine {
                         && instance.state == ProcessInstanceState::Suspended) => {}
             _ => return Err(EngineError::InstanceNotFound { instance_key }),
         }
-        let total = (0..CANCEL_PHASES)
-            .map(|phase| self.cancel_phase_len(instance_key, phase))
-            .fold(0usize, usize::saturating_add);
-        if total <= self.fanout_cap {
+        // The budget covers the whole tree (#2661): the root's records, every
+        // live call-activity descendant's teardown (its records plus its
+        // terminal record) and every `canceling` listener chain to start.
+        // Each collector counts only up to the budget still unspent plus one
+        // (#2663): the check stops at the first record past the cap instead
+        // of materializing the backlog.
+        let mut remaining = Some(fanout_budget::truncate(usize::MAX, self.fanout_cap));
+        let mut phase = 0;
+        while phase < CANCEL_PHASES {
+            remaining = remaining.and_then(|left| {
+                let count = self.cancel_phase_count_capped(
+                    instance_key,
+                    phase,
+                    fanout_budget::probe_limit(left),
+                );
+                fanout_budget::charge(left, count)
+            });
+            phase += 1;
+        }
+        for child in self.cancel_descendants(instance_key) {
+            remaining = remaining.and_then(|left| {
+                let records =
+                    self.descendant_teardown_count_capped(child, fanout_budget::probe_limit(left));
+                fanout_budget::charge(left, records)
+            });
+        }
+        remaining = remaining.and_then(|left| {
+            let starts = self
+                .cancel_listener_starts(instance_key, fanout_budget::probe_limit(left))
+                .len();
+            fanout_budget::charge(left, starts)
+        });
+        if remaining.is_some() {
             self.cancel_instance_at_once(log, instance_key);
             return Ok(());
         }
@@ -342,52 +394,182 @@ impl Engine {
         Ok(())
     }
 
-    /// One chunk of a chunked cancel: cancels at most the fan-out cap of the
-    /// instance's live records, phase by phase (each phase re-read after the
-    /// previous one's events applied), then finishes the termination when
-    /// nothing is left, else records the continuation.
+    /// One chunk of a chunked cancel: spends at most the fan-out cap on, in
+    /// order, the live call-activity descendants' teardown (deepest first, so
+    /// a child terminates only after its own descendants), the root's records
+    /// phase by phase (each re-read after the previous one's events applied)
+    /// and the `canceling` listener chain starts (one unit each; chains
+    /// started by an earlier chunk keep running). Records the continuation
+    /// while work remains; otherwise finishes the termination, or leaves it
+    /// to the last running listener chain to drain (#2661).
     fn cancel_instance_chunk(&mut self, log: &mut Vec<Event>, instance_key: Key) {
         let mut budget = fanout_budget::truncate(usize::MAX, self.fanout_cap);
+        for child in self.cancel_descendants(instance_key) {
+            let records =
+                self.descendant_teardown_events(child, fanout_budget::probe_limit(budget));
+            if !self.spend_cancel_budget(log, &mut budget, records) {
+                return self.record_cancel_continuation(log, instance_key);
+            }
+        }
         let mut phase = 0;
         while phase < CANCEL_PHASES {
-            let events = self.cancel_phase_events(instance_key, phase);
-            let take = fanout_budget::truncate(events.len(), budget);
-            let more = events.len() > take;
-            for event in events.into_iter().take(take) {
-                self.emit(log, event);
-            }
-            budget = budget.saturating_sub(take);
-            if more || (budget == 0 && self.cancel_remaining(instance_key, phase + 1)) {
-                self.emit(
-                    log,
-                    Event::FanoutContinuationRecorded {
-                        partition: self.partition_id,
-                        key: instance_key,
-                        continuation: state::FanoutContinuation::CancelInstance {
-                            instance_key,
-                            operation_reference: self.operation_reference,
-                        },
-                    },
-                );
-                return;
+            let events = self.chunked_cancel_phase_events(
+                instance_key,
+                phase,
+                fanout_budget::probe_limit(budget),
+            );
+            if !self.spend_cancel_budget(log, &mut budget, events) {
+                return self.record_cancel_continuation(log, instance_key);
             }
             phase += 1;
         }
+        let starts = self.cancel_listener_starts(instance_key, fanout_budget::probe_limit(budget));
+        for (key, eik, element_id, first) in starts {
+            if budget == 0 {
+                return self.record_cancel_continuation(log, instance_key);
+            }
+            self.start_canceling_chains(log, instance_key, vec![(key, eik, element_id, first)]);
+            budget = budget.saturating_sub(1);
+        }
         self.clear_fanout(log, instance_key);
-        // Nothing left but the user tasks with `canceling` listeners: run
-        // their chains (the last to drain terminates the instance), or
-        // terminate now.
-        let starts = self.cancel_listener_starts(instance_key);
-        if starts.is_empty() {
+        // Every chain is started: terminate now, or let the last running
+        // chain to drain terminate the instance.
+        if !self.canceling_chain_running(instance_key) {
             self.emit(log, Event::ProcessInstanceTerminated { instance_key });
-        } else {
-            self.start_canceling_chains(log, instance_key, starts);
         }
     }
 
-    /// Whether any phase from `from` on still has records to cancel.
-    fn cancel_remaining(&self, instance_key: Key, from: usize) -> bool {
-        (from..CANCEL_PHASES).any(|phase| self.cancel_phase_len(instance_key, phase) > 0)
+    /// Emits as many of `events` as `budget` allows and charges them.
+    /// Returns whether all of them fit.
+    fn spend_cancel_budget(
+        &mut self,
+        log: &mut Vec<Event>,
+        budget: &mut usize,
+        events: Vec<Event>,
+    ) -> bool {
+        let len = events.len();
+        let take = fanout_budget::truncate(len, *budget);
+        // `truncate` treats a zero budget as one; a spent budget takes none.
+        let take = if *budget == 0 { 0 } else { take };
+        for event in events.into_iter().take(take) {
+            self.emit(log, event);
+        }
+        *budget = budget.saturating_sub(take);
+        take == len
+    }
+
+    fn record_cancel_continuation(&mut self, log: &mut Vec<Event>, instance_key: Key) {
+        self.emit(
+            log,
+            Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key: instance_key,
+                continuation: state::FanoutContinuation::CancelInstance {
+                    instance_key,
+                    operation_reference: self.operation_reference,
+                },
+            },
+        );
+    }
+
+    /// Whether a user task of `instance_key` is running a `canceling`
+    /// listener chain.
+    pub(super) fn canceling_chain_running(&self, instance_key: Key) -> bool {
+        self.state.user_tasks.values().any(|t| {
+            t.instance_key == instance_key
+                && t.state == state::UserTaskState::Created
+                && Self::defers_canceling(t)
+        })
+    }
+
+    fn defers_canceling(t: &state::UserTask) -> bool {
+        matches!(
+            t.pending.as_ref().map(|p| p.event_type),
+            Some(crate::model::TaskListenerEventType::Canceling)
+        )
+    }
+
+    /// The live call-activity descendants of `instance_key`, deepest first
+    /// (every descendant of an instance precedes it).
+    fn cancel_descendants(&self, instance_key: Key) -> Vec<Key> {
+        let mut order: Vec<Key> = Vec::new();
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        seen.insert(instance_key);
+        let mut frontier = vec![instance_key];
+        while !frontier.is_empty() {
+            let mut next: Vec<Key> = Vec::new();
+            for parent in &frontier {
+                for child in self
+                    .state
+                    .children_by_parent
+                    .get(parent)
+                    .into_iter()
+                    .flatten()
+                {
+                    let live = self.state.instances.get(child).is_some_and(|i| {
+                        Self::is_live_child(i) && i.parent_process_instance_key == Some(*parent)
+                    });
+                    if live && seen.insert(*child) {
+                        next.push(*child);
+                    }
+                }
+            }
+            order.extend(next.iter().copied());
+            frontier = next;
+        }
+        order.reverse();
+        order
+    }
+
+    /// [`Self::cancel_phase_events`] for a chunk: a user task already running
+    /// a `canceling` chain (started by an earlier chunk) keeps its listener
+    /// job and is not cancelled outright; the chain's drain cancels it.
+    /// At most `limit` records (#2663), counted after that filter.
+    fn chunked_cancel_phase_events(
+        &self,
+        instance_key: Key,
+        phase: usize,
+        limit: usize,
+    ) -> Vec<Event> {
+        let events = self.cancel_phase_iter(instance_key, phase);
+        let kept = |user_task_key: &Key| {
+            self.state.user_tasks.get(user_task_key).is_some_and(|t| {
+                t.state == state::UserTaskState::Created && Self::defers_canceling(t)
+            })
+        };
+        events
+            .into_iter()
+            .filter(|e| match e {
+                Event::JobCanceled { job_key, .. } => {
+                    !self.state.jobs.get(job_key).is_some_and(|j| match &j.kind {
+                        state::JobKind::TaskListener {
+                            event_type: crate::model::TaskListenerEventType::Canceling,
+                            user_task_key,
+                            ..
+                        } => kept(user_task_key),
+                        _ => false,
+                    })
+                }
+                Event::UserTaskCanceled { user_task_key, .. } => !kept(user_task_key),
+                // An incident raised by a retained chain (a failing listener
+                // expression, or its job's retries running out) is that
+                // chain's recovery path: resolving it would leave the task
+                // pending forever. Earlier incidents on the element were
+                // resolved by the chunk that ran this phase before starting
+                // the chain, so every one still open here is the chain's.
+                Event::IncidentResolved { incident_key, .. } => {
+                    !self.state.incidents.get(incident_key).is_some_and(|i| {
+                        self.state.user_tasks.values().any(|t| {
+                            t.instance_key == instance_key
+                                && t.element_instance_key == i.element_instance_key
+                                && kept(&t.key)
+                        })
+                    })
+                }
+                _ => true,
+            })
+            .take(limit)
+            .collect()
     }
 
     /// The next chunk of a continuation (`Command::ContinueFanout`). An
@@ -521,22 +703,125 @@ impl Engine {
 
     // ---- cancel phases (collectors) --------------------------------------
 
-    fn cancel_phase_len(&self, instance_key: Key, phase: usize) -> usize {
-        self.cancel_phase_events(instance_key, phase).len()
+    /// How many records `phase` cancels, counted up to `limit` (#2663): a
+    /// remaining-work check that stops at the first record past the budget
+    /// and allocates nothing backlog-sized.
+    pub(super) fn cancel_phase_count_capped(
+        &self,
+        instance_key: Key,
+        phase: usize,
+        limit: usize,
+    ) -> usize {
+        self.cancel_phase_iter(instance_key, phase)
+            .take(limit)
+            .count()
     }
 
-    /// The cancel records of one phase, ordered by key: 0 jobs, 1 timers,
-    /// 2 message subscriptions, 3 signal subscriptions, 4 conditional
-    /// subscriptions, 5 user tasks without a `canceling` listener, 6 open
-    /// incidents.
-    fn cancel_phase_events(&self, instance_key: Key, phase: usize) -> Vec<Event> {
+    /// The cancel records of one phase, at most `limit` of them (#2663).
+    pub(super) fn cancel_phase_events(
+        &self,
+        instance_key: Key,
+        phase: usize,
+        limit: usize,
+    ) -> Vec<Event> {
+        self.cancel_phase_iter(instance_key, phase)
+            .take(limit)
+            .collect()
+    }
+
+    /// How many records a call-activity descendant's teardown emits (its
+    /// in-play tokens plus its `ProcessInstanceTerminated`), counted up to
+    /// `limit` (#2663): stops at the first record past the budget instead of
+    /// materializing the child's backlog.
+    pub(super) fn descendant_teardown_count_capped(&self, child: Key, limit: usize) -> usize {
+        self.descendant_teardown_iter(child).take(limit).count()
+    }
+
+    /// The first `limit` records of a descendant's teardown (#2663).
+    pub(super) fn descendant_teardown_events(&self, child: Key, limit: usize) -> Vec<Event> {
+        self.descendant_teardown_iter(child).take(limit).collect()
+    }
+
+    /// A descendant's teardown, lazily: exactly
+    /// [`Self::discard_instance_token_events`] followed by its
+    /// `ProcessInstanceTerminated`, in the same order (each source is a
+    /// key-ordered map; jobs through `jobs_by_instance`). Pinned to the
+    /// eager path by `descendant_teardown_iter_matches_discard_events`.
+    fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
+        use super::boundary::{
+            conditional_cancel_event, conditional_sub_open, job_cancel_event, job_in_play,
+            message_sub_open, signal_cancel_event, signal_sub_open, timer_cancel_event, timer_live,
+            user_task_cancel_event, user_task_live,
+        };
+        // Same predicates and constructors as the eager path (one source of
+        // truth in `boundary`); only the iteration is lazy here.
+        let now = self.now;
+        let st = &self.state;
+        let jobs = st
+            .jobs_by_instance
+            .get(&child)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| st.jobs.get(key))
+            .filter(move |j| j.instance_key == child && job_in_play(j))
+            .map(move |j| job_cancel_event(j, child, now));
+        let timers = st
+            .timers
+            .values()
+            .filter(move |t| t.instance_key == child && timer_live(t))
+            .map(move |t| timer_cancel_event(t, child));
+        let messages = st
+            .message_subscriptions
+            .values()
+            .filter(move |s| s.instance_key == child && message_sub_open(s))
+            .map(Self::disarm_subscription_event);
+        let signals = st
+            .signal_subscriptions
+            .values()
+            .filter(move |s| s.instance_key == child && signal_sub_open(s))
+            .map(move |s| signal_cancel_event(s, child));
+        let conditionals = st
+            .conditional_subscriptions
+            .values()
+            .filter(move |s| s.instance_key == child && conditional_sub_open(s))
+            .map(move |s| conditional_cancel_event(s, child));
+        let user_tasks = st
+            .user_tasks
+            .values()
+            .filter(move |t| t.instance_key == child && user_task_live(t))
+            .map(move |t| user_task_cancel_event(t, child));
+        jobs.chain(timers)
+            .chain(messages)
+            .chain(signals)
+            .chain(conditionals)
+            .chain(user_tasks)
+            .chain(std::iter::once(Event::ProcessInstanceTerminated {
+                instance_key: child,
+            }))
+    }
+
+    /// The cancel records of one phase, lazily and ordered by key: 0 jobs, 1
+    /// timers, 2 message subscriptions, 3 signal subscriptions, 4
+    /// conditional subscriptions, 5 user tasks without a `canceling`
+    /// listener, 6 open incidents. Each source is a key-ordered map (jobs
+    /// through the per-instance `jobs_by_instance` index), so callers cap
+    /// the walk with `take` instead of materializing and sorting the
+    /// partition's records (#2663).
+    fn cancel_phase_iter(
+        &self,
+        instance_key: Key,
+        phase: usize,
+    ) -> Box<dyn Iterator<Item = Event> + '_> {
+        let now = self.now;
         match phase {
-            0 => {
-                let mut jobs: Vec<&state::Job> = self
-                    .state
-                    .jobs
-                    .values()
-                    .filter(|j| {
+            0 => Box::new(
+                self.state
+                    .jobs_by_instance
+                    .get(&instance_key)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|key| self.state.jobs.get(key))
+                    .filter(move |j| {
                         j.instance_key == instance_key
                             && matches!(
                                 j.state,
@@ -545,43 +830,32 @@ impl Engine {
                                     | state::JobState::Failed
                             )
                     })
-                    .collect();
-                jobs.sort_unstable_by_key(|j| j.key);
-                jobs.iter()
-                    .map(|j| Event::JobCanceled {
+                    .map(move |j| Event::JobCanceled {
                         job_key: j.key,
                         instance_key,
-                        canceled_at: self.now,
+                        canceled_at: now,
                         deadline: None, // stamped centrally in `emit` (#1440)
-                    })
-                    .collect()
-            }
-            1 => {
-                let mut timers: Vec<&state::Timer> = self
-                    .state
+                    }),
+            ),
+            1 => Box::new(
+                self.state
                     .timers
                     .values()
-                    .filter(|t| {
+                    .filter(move |t| {
                         t.instance_key == instance_key && t.state == state::TimerState::Created
                     })
-                    .collect();
-                timers.sort_unstable_by_key(|t| t.key);
-                timers
-                    .iter()
-                    .map(|t| Event::TimerCanceled {
+                    .map(move |t| Event::TimerCanceled {
                         timer_key: t.key,
                         instance_key,
                         element_instance_key: t.element_instance_key,
                         element_id: t.element_id.clone(),
-                    })
-                    .collect()
-            }
-            2 => {
-                let mut subs: Vec<&state::MessageSubscription> = self
-                    .state
+                    }),
+            ),
+            2 => Box::new(
+                self.state
                     .message_subscriptions
                     .values()
-                    .filter(|s| {
+                    .filter(move |s| {
                         s.instance_key == instance_key
                             && matches!(
                                 s.state,
@@ -589,90 +863,67 @@ impl Engine {
                                     | state::MessageSubscriptionState::Opening
                             )
                     })
-                    .collect();
-                subs.sort_unstable_by_key(|s| s.key);
-                subs.iter()
-                    .map(|s| Self::disarm_subscription_event(s))
-                    .collect()
-            }
-            3 => {
-                let mut sig_subs: Vec<&state::SignalSubscription> = self
-                    .state
+                    .map(Self::disarm_subscription_event),
+            ),
+            3 => Box::new(
+                self.state
                     .signal_subscriptions
                     .values()
-                    .filter(|s| {
+                    .filter(move |s| {
                         s.instance_key == instance_key
                             && s.state == state::MessageSubscriptionState::Open
                     })
-                    .collect();
-                sig_subs.sort_unstable_by_key(|s| s.key);
-                sig_subs
-                    .iter()
-                    .map(|s| Event::SignalSubscriptionCanceled {
+                    .map(move |s| Event::SignalSubscriptionCanceled {
                         subscription_key: s.key,
                         instance_key,
                         element_instance_key: s.element_instance_key,
                         element_id: s.element_id.clone(),
-                    })
-                    .collect()
-            }
-            4 => {
-                let mut cond_subs: Vec<&state::ConditionalSubscription> = self
-                    .state
+                    }),
+            ),
+            4 => Box::new(
+                self.state
                     .conditional_subscriptions
                     .values()
-                    .filter(|s| {
+                    .filter(move |s| {
                         s.instance_key == instance_key
                             && s.state == state::MessageSubscriptionState::Open
                     })
-                    .collect();
-                cond_subs.sort_unstable_by_key(|s| s.key);
-                cond_subs
-                    .iter()
-                    .map(|s| Event::ConditionalSubscriptionCanceled {
+                    .map(move |s| Event::ConditionalSubscriptionCanceled {
                         subscription_key: s.key,
                         instance_key,
                         element_instance_key: s.element_instance_key,
                         element_id: s.element_id.clone(),
-                    })
-                    .collect()
-            }
-            5 => self
-                .cancel_user_task_infos(instance_key)
-                .into_iter()
-                .filter(|(_, _, _, listener)| listener.is_none())
-                .map(|(key, _, _, _)| Event::UserTaskCanceled {
-                    user_task_key: key,
-                    instance_key,
-                })
-                .collect(),
-            6 => {
-                // Terminating the instance terminates every element carrying
-                // an open incident, and Zeebe resolves those incidents with
-                // their element (`JobWorkerElementIncidentTest#
-                // shouldResolveIncidentIfTaskIsTerminated`) — none may linger
-                // on a terminated instance.
-                let mut open_incidents: Vec<&state::Incident> = self
-                    .state
+                    }),
+            ),
+            5 => Box::new(
+                self.cancel_user_task_iter(instance_key)
+                    .filter(|(_, _, _, listener)| listener.is_none())
+                    .map(move |(key, _, _, _)| Event::UserTaskCanceled {
+                        user_task_key: key,
+                        instance_key,
+                    }),
+            ),
+            // Terminating the instance terminates every element carrying an
+            // open incident, and Zeebe resolves those incidents with their
+            // element (`JobWorkerElementIncidentTest#
+            // shouldResolveIncidentIfTaskIsTerminated`) — none may linger on
+            // a terminated instance.
+            6 => Box::new(
+                self.state
                     .incidents
                     .values()
-                    .filter(|i| {
+                    .filter(move |i| {
                         i.instance_key == instance_key && i.state == state::IncidentState::Active
                     })
-                    .collect();
-                open_incidents.sort_unstable_by_key(|i| i.key);
-                open_incidents
-                    .into_iter()
-                    .map(|i| Event::IncidentResolved {
+                    .map(move |i| Event::IncidentResolved {
                         incident_key: i.key,
                         instance_key,
                         job_key: i.job_key,
-                        resolved_at: self.now,
+                        resolved_at: now,
                         operation_reference: None,
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
+                    }),
+            ),
+            _ => Box::new(std::iter::empty()),
         }
     }
 
@@ -681,20 +932,17 @@ impl Engine {
     /// §6), if any. A task already deferring another transition is
     /// cancelled immediately (its in-flight listener job is cancelled with
     /// the other jobs).
-    fn cancel_user_task_infos(
+    fn cancel_user_task_iter(
         &self,
         instance_key: Key,
-    ) -> Vec<(Key, Key, ElementId, Option<crate::model::TaskListener>)> {
-        let mut user_tasks: Vec<&state::UserTask> = self
-            .state
+    ) -> impl Iterator<Item = (Key, Key, ElementId, Option<crate::model::TaskListener>)> + '_ {
+        self.state
             .user_tasks
             .values()
-            .filter(|t| t.instance_key == instance_key && t.state == state::UserTaskState::Created)
-            .collect();
-        user_tasks.sort_unstable_by_key(|t| t.key);
-        user_tasks
-            .into_iter()
-            .map(|t| {
+            .filter(move |t| {
+                t.instance_key == instance_key && t.state == state::UserTaskState::Created
+            })
+            .map(move |t| {
                 let listener = if t.pending.is_none() {
                     self.task_listeners_of(
                         instance_key,
@@ -713,18 +961,20 @@ impl Engine {
                     listener,
                 )
             })
-            .collect()
     }
 
+    /// The `canceling` listener chains to start, by user-task key, at most
+    /// `limit` of them (#2663).
     fn cancel_listener_starts(
         &self,
         instance_key: Key,
+        limit: usize,
     ) -> Vec<(Key, Key, ElementId, crate::model::TaskListener)> {
-        self.cancel_user_task_infos(instance_key)
-            .into_iter()
+        self.cancel_user_task_iter(instance_key)
             .filter_map(|(key, eik, element_id, listener)| {
                 listener.map(|first| (key, eik, element_id, first))
             })
+            .take(limit)
             .collect()
     }
 
@@ -765,13 +1015,13 @@ impl Engine {
     fn cancel_instance_at_once(&mut self, log: &mut Vec<Event>, instance_key: Key) {
         let mut events: Vec<Event> = Vec::new();
         for phase in 0..6 {
-            events.extend(self.cancel_phase_events(instance_key, phase));
+            events.extend(self.cancel_phase_events(instance_key, phase, usize::MAX));
         }
-        let canceling_starts = self.cancel_listener_starts(instance_key);
+        let canceling_starts = self.cancel_listener_starts(instance_key, usize::MAX);
         for event in events {
             self.emit(log, event);
         }
-        for event in self.cancel_phase_events(instance_key, 6) {
+        for event in self.cancel_phase_events(instance_key, 6, usize::MAX) {
             self.emit(log, event);
         }
         if canceling_starts.is_empty() {
@@ -783,4 +1033,18 @@ impl Engine {
             self.start_canceling_chains(log, instance_key, canceling_starts);
         }
     }
+}
+
+/// Selects at most `limit` of `items` (`(deadline, key)`), oldest deadline
+/// first with ties broken by key, and returns their keys in ascending key
+/// order. `limit` is used as given (zero selects nothing): callers pass a
+/// cap already normalised by [`fanout_budget`].
+pub(super) fn earliest_first_within(mut items: Vec<(u64, Key)>, limit: usize) -> Vec<Key> {
+    if limit < items.len() {
+        items.sort_unstable();
+        items.truncate(limit);
+    }
+    let mut keys: Vec<Key> = items.into_iter().map(|(_, key)| key).collect();
+    keys.sort_unstable();
+    keys
 }

@@ -97,8 +97,8 @@ pub use limits::{
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
-    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
@@ -833,6 +833,14 @@ pub enum EngineError {
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
+    /// An identity command (ADR 0071, #2701) was rejected, as Camunda's
+    /// identity processor rejects it: `kind` is the rejection class
+    /// (`InvalidArgument`, `NotFound` or `AlreadyExists`) and `message`
+    /// Camunda's reason.
+    IdentityRejected {
+        kind: crate::identity::RejectionKind,
+        message: String,
+    },
     /// `CreateClusterVariable` named a `(tenant, name)` that already exists
     /// (#1657). `tenant_id` `None` is the global scope.
     ClusterVariableAlreadyExists {
@@ -1478,6 +1486,7 @@ impl std::fmt::Display for EngineError {
                 f,
                 "{MESSAGE_RETRY_MISMATCH_MARKER}a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_RETRY_MISMATCH_FIELD}{field}"
             ),
+            EngineError::IdentityRejected { message, .. } => write!(f, "{message}"),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),
                 Some(t) => write!(
@@ -1935,6 +1944,8 @@ impl EngineError {
             EngineError::InstanceUnavailable { .. } => true,
             // A fenced journal (#2447) is local to THIS replica's storage.
             EngineError::PartitionFenced { .. } => true,
+            // A rejected identity command is decided from replicated state.
+            EngineError::IdentityRejected { .. } => false,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is

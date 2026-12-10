@@ -316,7 +316,11 @@ impl Engine {
                     .get(&instance_key)
                     .map(|i| i.state == ProcessInstanceState::Terminating)
                     .unwrap_or(false);
-                if terminating {
+                // Under a chunked cancel (#2661) a later chunk may still start
+                // chains: the final chunk terminates the instance, or leaves it
+                // to the last chain to drain after it.
+                if terminating && self.cancel_is_pending(instance_key) {
+                } else if terminating {
                     let others_canceling = self.state.user_tasks.values().any(|t| {
                         t.instance_key == instance_key
                             && t.key != user_task_key

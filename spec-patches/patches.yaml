@@ -440,3 +440,112 @@
 
       Populated when `deleteHistory` is `true` and the resource is a process definition or a
       decision requirements definition. It is `null` otherwise.
+
+# --- identity: upstream runtime 409 responses (#2702) ----------------------
+#
+# Camunda returns 409 here at runtime (GatewayErrorMapper); its published spec
+# omits it. GatewayErrorMapper maps every ALREADY_EXISTS and INVALID_STATE
+# rejection to 409 CONFLICT whatever the operation declares, and these identity
+# operations can produce one (a duplicate permission or claim, a protected
+# default role, an existing tenant membership). Without the status the
+# generated response mapping would turn the rejection into a 500
+# (docs/camunda-compatibility.md, *Identity REST deviations*).
+- file: authorizations.yaml
+  target: paths./authorizations.post.responses
+  merge:
+    "409":
+      description: An authorization for this owner and resource already holds one of the permissions.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.put.responses
+  merge:
+    "409":
+      description: An authorization for this owner and resource already holds one of the permissions.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: authorizations.yaml
+  target: paths./authorizations/{authorizationKey}.delete.responses
+  merge:
+    "409":
+      description: The authorization belongs to a default role and cannot be deleted.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}.put.responses
+  merge:
+    "409":
+      description: The role is a default role and cannot be modified.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: roles.yaml
+  target: paths./roles/{roleId}.delete.responses
+  merge:
+    "409":
+      description: The role is a default role and cannot be deleted.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: mapping-rules.yaml
+  target: paths./mapping-rules/{mappingRuleId}.put.responses
+  merge:
+    "409":
+      description: Another mapping rule already uses this claim.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/users/{username}.put.responses
+  merge:
+    "409":
+      description: The user is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/clients/{clientId}.put.responses
+  merge:
+    "409":
+      description: The client is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/groups/{groupId}.put.responses
+  merge:
+    "409":
+      description: The group is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/roles/{roleId}.put.responses
+  merge:
+    "409":
+      description: The role is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+- file: tenants.yaml
+  target: paths./tenants/{tenantId}/mapping-rules/{mappingRuleId}.put.responses
+  merge:
+    "409":
+      description: The mapping rule is already assigned to the tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'

@@ -542,11 +542,21 @@ pub fn match_cluster_variable_metadata(
 /// Matches a `BasicStringFilterProperty` (bare string or basic filter — no
 /// `$like`) against a value.
 pub fn match_basic_string(filter: &Option<models::BasicStringFilterProperty>, value: &str) -> bool {
+    match_basic_string_opt(filter, Some(value))
+}
+
+/// Matches a `BasicStringFilterProperty` against a possibly-absent value,
+/// applying every operator conjunctively with [`Ops::matches`]' absence
+/// semantics (`{}` matches, `$exists: false` with a value operator does not).
+pub fn match_basic_string_opt(
+    filter: &Option<models::BasicStringFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
-        Some(models::BasicStringFilterProperty::String(s)) => s == value,
+        Some(models::BasicStringFilterProperty::String(s)) => value == Some(s.as_str()),
         Some(models::BasicStringFilterProperty::BasicStringFilter(a)) => {
-            ops!(a, |s: &String| s.clone()).matches(Some(value))
+            ops!(a, |s: &String| s.clone()).matches(value)
         }
     }
 }
@@ -1024,10 +1034,19 @@ pub fn match_batch_operation_type(
     filter: &Option<models::BatchOperationTypeFilterProperty>,
     value: &str,
 ) -> bool {
+    match_batch_operation_type_opt(filter, Some(value))
+}
+
+/// [`match_batch_operation_type`] over a possibly-absent value, with
+/// [`Ops::matches`]' conjunctive absence semantics.
+pub fn match_batch_operation_type_opt(
+    filter: &Option<models::BatchOperationTypeFilterProperty>,
+    value: Option<&str>,
+) -> bool {
     match filter {
         None => true,
         Some(models::BatchOperationTypeFilterProperty::BatchOperationTypeEnum(e)) => {
-            e.to_string() == value
+            value == Some(e.to_string().as_str())
         }
         Some(models::BatchOperationTypeFilterProperty::AdvancedBatchOperationTypeFilter(a)) => {
             ops!(
@@ -1035,7 +1054,7 @@ pub fn match_batch_operation_type(
                 |e: &models::BatchOperationTypeEnum| e.to_string(),
                 like_no_notin
             )
-            .matches(Some(value))
+            .matches(value)
         }
     }
 }
@@ -1462,7 +1481,7 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard base64 without padding. Inputs are always nine bytes, so the output
 /// is a clean multiple of four characters.
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as usize;
@@ -1483,7 +1502,7 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Standard base64 decode (no padding expected), returning `None` on any invalid
 /// character or length.
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -1516,10 +1535,171 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+/// Defines a key-filter matcher over a possibly-absent key's decimal string
+/// (the `*KeyFilterProperty` shape: a bare key or an advanced filter).
+macro_rules! key_filter_opt {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $key:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(k)) => value == Some(k.0.as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |k: &models::$key| k.0.clone()).matches(value)
+                }
+            }
+        }
+    };
+}
+
+/// Defines an enum-filter matcher over an enum's wire spelling (a bare enum
+/// value or an advanced filter carrying `$like` but no `$notIn`).
+macro_rules! enum_filter {
+    ($(#[$doc:meta])* $name:ident, $prop:ident, $bare:ident, $adv:ident, $enum:ident) => {
+        $(#[$doc])*
+        pub fn $name(filter: &Option<models::$prop>, value: Option<&str>) -> bool {
+            match filter {
+                None => true,
+                Some(models::$prop::$bare(e)) => value == Some(e.to_string().as_str()),
+                Some(models::$prop::$adv(a)) => {
+                    ops!(a, |e: &models::$enum| e.to_string(), like_no_notin).matches(value)
+                }
+            }
+        }
+    };
+}
+
+key_filter_opt!(
+    /// Matches an `AuditLogKeyFilterProperty` (#2705).
+    match_audit_log_key, AuditLogKeyFilterProperty, AuditLogKey, AdvancedAuditLogKeyFilter,
+    AuditLogKey
+);
+key_filter_opt!(
+    /// Matches a `DeploymentKeyFilterProperty` against a possibly-absent key.
+    match_deployment_key_opt, DeploymentKeyFilterProperty, DeploymentKey,
+    AdvancedDeploymentKeyFilter, DeploymentKey
+);
+key_filter_opt!(
+    /// Matches a `FormKeyFilterProperty` against a possibly-absent key.
+    match_form_key_opt, FormKeyFilterProperty, FormKey, AdvancedFormKeyFilter, FormKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionEvaluationKeyFilterProperty` against a possibly-absent key.
+    match_decision_evaluation_key_opt, DecisionEvaluationKeyFilterProperty,
+    DecisionEvaluationKey, AdvancedDecisionEvaluationKeyFilter, DecisionEvaluationKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_decision_definition_key_opt, DecisionDefinitionKeyFilterProperty,
+    DecisionDefinitionKey, AdvancedDecisionDefinitionKeyFilter, DecisionDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `DecisionRequirementsKeyFilterProperty` against a possibly-absent key.
+    match_decision_requirements_key_opt, DecisionRequirementsKeyFilterProperty,
+    DecisionRequirementsKey, AdvancedDecisionRequirementsKeyFilter, DecisionRequirementsKey
+);
+key_filter_opt!(
+    /// Matches a `ProcessDefinitionKeyFilterProperty` against a possibly-absent key.
+    match_process_definition_key_opt, ProcessDefinitionKeyFilterProperty,
+    ProcessDefinitionKey, AdvancedProcessDefinitionKeyFilter, ProcessDefinitionKey
+);
+key_filter_opt!(
+    /// Matches a `ResourceKeyFilterProperty` against a possibly-absent key.
+    match_resource_key_opt, ResourceKeyFilterProperty, ResourceKey, AdvancedResourceKeyFilter,
+    ResourceKey
+);
+enum_filter!(
+    /// Matches an audit-log `operationType` filter (#2705).
+    match_audit_operation_type, OperationTypeFilterProperty, AuditLogOperationTypeEnum,
+    AdvancedOperationTypeFilter, AuditLogOperationTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `entityType` filter (#2705).
+    match_audit_entity_type, EntityTypeFilterProperty, AuditLogEntityTypeEnum,
+    AdvancedEntityTypeFilter, AuditLogEntityTypeEnum
+);
+enum_filter!(
+    /// Matches an audit-log `category` filter (#2705).
+    match_audit_category, CategoryFilterProperty, AuditLogCategoryEnum, AdvancedCategoryFilter,
+    AuditLogCategoryEnum
+);
+enum_filter!(
+    /// Matches an audit-log `result` filter (#2705).
+    match_audit_result, AuditLogResultFilterProperty, AuditLogResultEnum, AdvancedResultFilter,
+    AuditLogResultEnum
+);
+enum_filter!(
+    /// Matches an audit-log `actorType` filter (#2705).
+    match_audit_actor_type, AuditLogActorTypeFilterProperty, AuditLogActorTypeEnum,
+    AdvancedActorTypeFilter, AuditLogActorTypeEnum
+);
+
+/// Matches an `AuditLogEntityKeyFilterProperty` against a possibly-absent
+/// entity key (#2705).
+pub fn match_audit_entity_key(
+    filter: &Option<models::AuditLogEntityKeyFilterProperty>,
+    value: Option<&str>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(models::AuditLogEntityKeyFilterProperty::String(k)) => value == Some(k.as_str()),
+        Some(models::AuditLogEntityKeyFilterProperty::AdvancedAuditLogEntityKeyFilter(a)) => Ops {
+            eq: a.dollar_eq.clone(),
+            neq: a.dollar_neq.clone(),
+            exists: a.dollar_exists,
+            in_: a
+                .dollar_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            not_in: a
+                .dollar_not_in
+                .as_ref()
+                .map(|v| v.iter().map(|k| k.0.clone()).collect()),
+            like: None,
+        }
+        .matches(value),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2705 defect-class guard: an absent value is matched by every
+    /// operator conjunctively, exactly as [`Ops::matches`] does.
+    #[test]
+    fn absent_value_applies_every_operator_conjunctively() {
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (serde_json::json!({"$exists": true}), false),
+            (serde_json::json!({"$exists": false, "$eq": "42"}), false),
+            (serde_json::json!({"$eq": "42"}), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BasicStringFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(match_basic_string_opt(&f, None), want, "basic {json}");
+        }
+        let cases = [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"$exists": false}), true),
+            (
+                serde_json::json!({"$exists": false, "$eq": "RESOLVE_INCIDENT"}),
+                false,
+            ),
+            (serde_json::json!("RESOLVE_INCIDENT"), false),
+        ];
+        for (json, want) in cases {
+            let f: Option<models::BatchOperationTypeFilterProperty> =
+                Some(serde_json::from_value(json.clone()).unwrap());
+            assert_eq!(
+                match_batch_operation_type_opt(&f, None),
+                want,
+                "batch {json}"
+            );
+        }
+    }
 
     /// #1886 defect-class guard: the equality pushdown must never narrow a
     /// search below its true result. For every filter shape, any value the

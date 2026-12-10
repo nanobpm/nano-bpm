@@ -74,6 +74,7 @@ const MODULES: &[&str] = &[
     "feel",
     "dmn",
     "cluster_vars",
+    "identity",
     "state",
     "event",
     "command",
@@ -91,7 +92,7 @@ const MODULES: &[&str] = &[
 fn module_level(module: &str) -> Option<u32> {
     Some(match module {
         "model" | "xml" | "json" | "read_query" | "temporal" | "caller" => 0,
-        "feel" | "dmn" | "cluster_vars" => 1,
+        "feel" | "dmn" | "cluster_vars" | "identity" => 1,
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,

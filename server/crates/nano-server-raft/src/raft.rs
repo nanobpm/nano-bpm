@@ -1156,6 +1156,12 @@ pub struct ReplicatedItem {
     pub events: Vec<Event>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
+    /// The rejection class of `error` (its ProblemDetail title, e.g.
+    /// `ALREADY_EXISTS`), so a caller never has to re-derive it from the
+    /// status, which 409 shares between `ALREADY_EXISTS` and `INVALID_STATE`
+    /// (#2702). `None` on success and from older nodes.
+    #[serde(default)]
+    pub error_title: Option<String>,
     /// For a successfully applied `DeployBundle`: the requested resources'
     /// metadata, resolved in the SAME engine turn as the apply (#2244), so a
     /// concurrent redeploy can never interleave between the apply and the
@@ -1246,6 +1252,19 @@ pub fn engine_error_status_for(kind: &str, e: &nanobpmn_engine_core::EngineError
     // (`EngineError::problem_for`, #1981), not here.
     let p = e.problem_for(kind);
     (p.status, p.detail)
+}
+
+/// The [`ReplicatedItem`] of a command the engine rejected: its mapped
+/// status and message plus the rejection class, all from one
+/// [`EngineError::problem_for`](nanobpmn_engine_core::EngineError::problem_for).
+pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> ReplicatedItem {
+    let p = e.problem_for(kind);
+    ReplicatedItem {
+        events: Vec::new(),
+        error: Some((p.status, p.detail)),
+        error_title: Some(p.kind.title().to_string()),
+        deployment: None,
+    }
 }
 
 /// In-memory Raft log store (v2 `RaftLogStorage`). Holds the log entries, the
@@ -3113,14 +3132,15 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // synchronous — no nested engine round-trip.
         let write_path = path.clone();
         let write_result = tokio::task::spawn_blocking(move || {
-            // A post-latch snapshot is written at the current format, which
-            // a pre-#2404 member refuses; before the latch an old member of
-            // the mixed cluster can still install it (#2404).
+            // A post-latch snapshot is written at the format its state
+            // requires, which a member predating the latch refuses; before
+            // the latch an old member of the mixed cluster can still install
+            // it (#2404, #2660).
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
-                capture.control.state.start_dispatch_ack_latched,
+                capture.control.state.snapshot_format_version(),
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -3559,6 +3579,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(ReplicatedItem {
                                     events: events.to_vec(),
                                     error: None,
+                                    error_title: None,
                                     deployment,
                                 });
                             }
@@ -3568,11 +3589,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                             // keyed on the command kind so each endpoint keeps its
                             // HTTP status contract across both deployment modes. #1308.
                             (kind, Err(e)) => {
-                                items.push(ReplicatedItem {
-                                    events: Vec::new(),
-                                    error: Some(engine_error_status_for(kind, &e)),
-                                    deployment: None,
-                                });
+                                items.push(rejected_item(kind, &e));
                             }
                         }
                     }
@@ -4573,6 +4590,7 @@ fn install_fragments(
 ) -> Option<Vec<nanobpmn_engine_core::InstallFragment>> {
     use nanobpmn_engine_core::{InstallFragment, InstallStage};
     let json = serde_json::to_string(event).ok()?;
+    let identity = matches!(event, nanobpmn_engine_core::Event::IdentityChanged { .. });
     let empty = ReplicatedCommand::new(
         Command::InstallDeployment {
             events: Vec::new(),
@@ -4583,6 +4601,7 @@ fn install_fragments(
             fragment: Some(InstallFragment {
                 bytes: String::new(),
                 last: true,
+                identity: true,
             }),
         },
         u64::MAX,
@@ -4604,6 +4623,7 @@ fn install_fragments(
             pieces.push(InstallFragment {
                 bytes: json.get(start..i)?.to_string(),
                 last: false,
+                identity,
             });
             start = i;
             (exact, raw) = (0, 0);
@@ -4617,6 +4637,7 @@ fn install_fragments(
     pieces.push(InstallFragment {
         bytes: json.get(start..)?.to_string(),
         last: true,
+        identity,
     });
     Some(pieces)
 }
@@ -5468,11 +5489,7 @@ fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
     let e = nanobpmn_engine_core::EngineError::ValueTooDeep {
         max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
     };
-    Some(ReplicatedItem {
-        events: Vec::new(),
-        error: Some(engine_error_status_for(item.command.kind(), &e)),
-        deployment: None,
-    })
+    Some(rejected_item(item.command.kind(), &e))
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -9367,7 +9384,7 @@ mod tests {
         {
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 &journal_dir,
-                capture.control.state.start_dispatch_ack_latched,
+                capture.control.state.snapshot_format_version(),
             )
             .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
@@ -16932,5 +16949,40 @@ mod tests {
             shutdown_engine(e).await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod install_fragment_identity_tests {
+    use super::install_fragments;
+
+    /// #2701 review: the fragmenter stamps the typed identity flag on EVERY
+    /// slice of an `IdentityChanged` record and on none of any other record,
+    /// so the transport never classifies a fragment from its bytes.
+    #[test]
+    fn every_slice_carries_the_records_typed_identity_flag() {
+        use nanobpmn_engine_core::Event;
+        use nanobpmn_engine_core::identity::IdentityRecord;
+        let id = Event::IdentityChanged {
+            record: IdentityRecord::Initialized,
+        };
+        let other = Event::DeploymentInstallFragmentStaged {
+            unit: 1,
+            seq: 0,
+            bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
+            identity: false,
+        };
+        for (event, want) in [(id, true), (other, false)] {
+            let mut pieces = None;
+            for limit in 300..4096u64 {
+                if let Some(p) = install_fragments(&event, limit) {
+                    pieces = Some(p);
+                    break;
+                }
+            }
+            let pieces = pieces.expect("some limit fragments the record");
+            assert!(!pieces.is_empty());
+            assert!(pieces.iter().all(|p| p.identity == want), "{event:?}");
+        }
     }
 }
