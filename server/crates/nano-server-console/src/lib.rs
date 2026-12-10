@@ -1825,74 +1825,108 @@ async fn app_view_ws_bridge(
     upstream: AppViewUpstream,
     session: Option<nano_server_net::security::session::SessionHandle>,
 ) {
-    let (mut browser_tx, mut browser_rx) = browser.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
-    let session_ended = nano_server_net::security::session::ended(session);
-    tokio::pin!(session_ended);
+    let (browser_tx, browser_rx) = browser.split();
+    let (upstream_tx, upstream_rx) = upstream.split();
+    ws_bridge_halves(
+        browser_tx,
+        browser_rx,
+        upstream_tx,
+        upstream_rx,
+        nano_server_net::security::session::ended(session),
+    )
+    .await;
+}
 
-    loop {
-        tokio::select! {
-            () = &mut session_ended => {
-                let _ = browser_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1008,
-                        reason: Utf8Bytes::from_static("console session ended"),
-                    })))
-                    .await;
-                break;
-            }
-            from_browser = browser_rx.next() => {
-                match from_browser {
-                    Some(Ok(msg)) => {
-                        let closing = matches!(msg, Message::Close(_));
-                        if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+/// Upper bound on every teardown write (the revocation close frame and the
+/// final socket closes): a peer that has stopped reading must never keep a
+/// revoked tunnel alive (#2706).
+const WS_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// The tunnel body, generic over the four socket halves so it is testable
+/// with a peer that stops reading. The whole forwarding loop is raced against
+/// `session_ended`, so a forwarding `send` blocked on a stalled peer cannot
+/// delay revocation; every teardown write is bounded by [`WS_CLOSE_GRACE`].
+async fn ws_bridge_halves<BTx, BRx, BErr, UTx, URx, UErr>(
+    mut browser_tx: BTx,
+    mut browser_rx: BRx,
+    mut upstream_tx: UTx,
+    mut upstream_rx: URx,
+    session_ended: impl std::future::Future<Output = ()>,
+) where
+    BTx: futures_util::Sink<Message> + Unpin,
+    BRx: Stream<Item = Result<Message, BErr>> + Unpin,
+    UTx: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+    URx: Stream<Item = Result<tokio_tungstenite::tungstenite::Message, UErr>> + Unpin,
+{
+    let relay = async {
+        loop {
+            tokio::select! {
+                from_browser = browser_rx.next() => {
+                    match from_browser {
+                        Some(Ok(msg)) => {
+                            let closing = matches!(msg, Message::Close(_));
+                            if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // Browser closed or errored: signal the app and stop.
+                        _ => {
+                            let _ = upstream_tx
+                                .send(tokio_tungstenite::tungstenite::Message::Close(None))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // Browser closed or errored: signal the app and stop.
-                    _ => {
-                        let _ = upstream_tx
-                            .send(tokio_tungstenite::tungstenite::Message::Close(None))
-                            .await;
-                        break;
                     }
                 }
-            }
-            from_upstream = upstream_rx.next() => {
-                match from_upstream {
-                    Some(Ok(msg)) => {
-                        let closing =
-                            matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
-                        if let Some(msg) = tungstenite_to_axum(msg)
-                            && browser_tx.send(msg).await.is_err()
-                        {
+                from_upstream = upstream_rx.next() => {
+                    match from_upstream {
+                        Some(Ok(msg)) => {
+                            let closing =
+                                matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
+                            if let Some(msg) = tungstenite_to_axum(msg)
+                                && browser_tx.send(msg).await.is_err()
+                            {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // App gone (EOF or transport error) mid-session: close the
+                        // browser socket cleanly with a "going away" frame.
+                        _ => {
+                            let _ = browser_tx
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1001,
+                                    reason: Utf8Bytes::from_static("upstream app closed"),
+                                })))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // App gone (EOF or transport error) mid-session: close the
-                    // browser socket cleanly with a "going away" frame.
-                    _ => {
-                        let _ = browser_tx
-                            .send(Message::Close(Some(CloseFrame {
-                                code: 1001,
-                                reason: Utf8Bytes::from_static("upstream app closed"),
-                            })))
-                            .await;
-                        break;
                     }
                 }
             }
         }
+    };
+    let revoked = tokio::select! {
+        () = relay => false,
+        () = session_ended => true,
+    };
+    if revoked {
+        let _ = tokio::time::timeout(
+            WS_CLOSE_GRACE,
+            browser_tx.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: Utf8Bytes::from_static("console session ended"),
+            }))),
+        )
+        .await;
     }
-
-    let _ = upstream_tx.close().await;
-    let _ = browser_tx.close().await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, upstream_tx.close()).await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, browser_tx.close()).await;
 }
 
 /// Convert a browser (axum) frame into its upstream (tungstenite) equivalent.
@@ -8152,6 +8186,59 @@ mod session_bound_sse_tests {
         })
         .await;
         assert!(ended.is_ok(), "stream must end after logout");
+    }
+
+    /// A sink whose peer has stopped reading: never ready.
+    struct Stalled;
+    impl<T> futures_util::Sink<T> for Stalled {
+        type Error = ();
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: T) -> Result<(), ()> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// #2706: revocation tears a WS tunnel down even when both peers have
+    /// stopped reading (forwarding sends, the close frame and the final
+    /// closes all block).
+    #[tokio::test]
+    async fn ws_tunnel_revocation_is_bounded_when_peers_stop_reading() {
+        type T = tokio_tungstenite::tungstenite::Message;
+        let browser_rx =
+            futures_util::stream::repeat_with(|| Ok::<_, ()>(Message::Text("b".into())));
+        let upstream_rx = futures_util::stream::repeat_with(|| Ok::<_, ()>(T::Text("u".into())));
+        let done = tokio::time::timeout(
+            WS_CLOSE_GRACE * 5,
+            ws_bridge_halves(
+                Stalled,
+                browser_rx,
+                Stalled,
+                upstream_rx,
+                tokio::time::sleep(Duration::from_millis(20)),
+            ),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "revoked tunnel must shut down despite stalled peers"
+        );
     }
 
     /// A stream admitted without a session is not cut off.
