@@ -235,7 +235,10 @@ Each command processor asks a single check before it changes state:
    replicas of one partition switch at the distributed copy's position in that partition's log, and
    different partitions switch at different times. Until the policy is installed on every partition,
    the gateway check stays in force (section 3), so no partition runs unchecked meanwhile. The policy
-   command is delivered by slice B and seeded by slice F. Re-applying a command evaluates it against the policy in force at its log
+   command is delivered by slice B and seeded by slice F. Identity commands, and enforcement, are
+   also gated on the `CLUSTER_VERSION` capability event (see Risks, rolling upgrade): each partition
+   switches on at that event's distributed copy in its own log, so every partition switches at the
+   same logical point (the same event), even though wall-clock times differ. Re-applying a command evaluates it against the policy in force at its log
    position, never against node config.
 5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`. The tenant rejection
    type is **per command**, as in Camunda, not one global rule: lookups that must hide records owned
@@ -351,7 +354,7 @@ rejection-audit test (test 3 below) lands with K, after E.
 ### Required tests (acceptance gates)
 
 The design is backed by tests that each slice must land with. Slice E (switching enforcement into
-the engine) is blocked until tests 1 and 2 pass, and must itself land the rejection records that
+the engine) is blocked until tests 1, 2 and 4 pass, and must itself land the rejection records that
 test 3 reads. Test 3 gates slice K, which builds the audit log on those records, so no gate waits on
 a slice that comes after it:
 
@@ -418,6 +421,10 @@ a slice that comes after it:
    principal, command, rejection type and reason. The test restarts the node (and, in a cluster test,
    fails over the leader) and asserts that both rejections are still in `/v2/audit-logs` and rebuild
    identically from replay.
+4. **Mixed-version cluster cuts over at one log position** (slice B, extended by E). In a cluster with
+   old- and new-version nodes, identity commands are refused before the `CLUSTER_VERSION` event is
+   committed; after it they are accepted and enforced on every partition from the event's log position,
+   including after replay; and a node downgraded to the previous version refuses to start on that log.
 
 ## Consequences
 
@@ -439,8 +446,19 @@ a slice that comes after it:
   and new identity commands travel in peer and Raft frames. In a rolling upgrade an old node may
   receive them. Mitigation: additive `#[serde(default)]` fields, new variants only, the golden
   serde-drift guard, and the rule that a node rejects an unknown variant explicitly
-  (`decode_event_json`'s `UnknownVariant`), never drops it. Identity commands are refused until every
-  node reports a version that knows them.
+  (`decode_event_json`'s `UnknownVariant`), never drops it. Identity commands are gated by the
+  cluster-version cutover below.
+- **Rolling upgrade: one cluster-version cutover, roll forward only (decided,
+  https://github.com/nanobpm/nano-bpm/issues/2788#issuecomment-7570199801 and
+  https://github.com/nanobpm/nano-bpm/issues/2810 item 7).** Once every node runs a version that knows
+  identity commands, a single capability event (`CLUSTER_VERSION`) is committed on partition 0 and
+  distributed to every partition the same way identity changes are (section 2). Identity commands and
+  engine enforcement (section 4, slice E) switch on at that event's log position on every partition,
+  so all partitions switch at the same point in their logs and replay reaches the same decision.
+  Before the event, identity commands are refused. After it the cluster can only roll forward: a node
+  of an older version refuses to start on a log that contains the event (downgrade is refused). Slice B
+  lands the event, its distribution and the command gate; slice E keys enforcement on it. Required
+  test 4 covers it.
 - **Secrets in the replicated log and exports.** Password hashes and raw token claims would be copied
   to every replica, snapshot, cold archive and exporter. Mitigation: only a slow salted hash
   (argon2id/bcrypt, as the users file uses today) enters the log, never a plaintext password; read
@@ -452,4 +470,3 @@ a slice that comes after it:
 
 - Whether the read-model filtering (J) can share the engine kernel unchanged, or needs a batched
   variant for search results.
-- The exact version handshake that gates identity commands during a rolling upgrade.
