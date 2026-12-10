@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout_budget,
-    gate_activated, install_stage, limit_error_message, message_start_lock, migration,
-    opens_start_chain, publication_decision, resource_deletion, start_admission, start_dispatch,
-    start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
-    StepDriver,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout,
+    fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
+    migration, opens_start_chain, publication_decision, resource_deletion, start_admission,
+    start_dispatch, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
+    RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -1344,15 +1344,11 @@ impl Engine {
                     })
                     .map(|t| (t.due_at, t.key))
                     .collect();
-                // #2578: at most the fan-out cap fire per tick, oldest due
-                // first (ties by key); the rest stays due for the next tick.
-                let due = self.earliest_first_within_cap(due);
                 // Process-level start timers fire after the in-instance timers
                 // (deterministic by key), each creating a new instance.
                 // Under disk-pressure start shedding (#2277) a due start
                 // timer is held: it stays armed and fires on the first tick
-                // after pressure clears. Admitted starts are capped per tick
-                // too (#2578), oldest due first; the rest stays due.
+                // after pressure clears.
                 let start_decision = start_admission::decide(
                     self.start_admission_shed,
                     start_admission::StartTrigger::Timer,
@@ -1368,15 +1364,54 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                let due_starts = self.earliest_first_within_cap(due_starts);
+                // Expiry candidates, each read at most the fan-out cap deep
+                // (the deadline indexes, #2204), oldest deadline first.
+                // Messages reserved by an in-flight remote delivery (#1949)
+                // are skipped by the collector itself (#2578).
+                let cap = fanout_budget::tick_budget(self.fanout_cap);
+                let expired = self.state.expired_buffered_messages_by_deadline(now, cap);
+                let expired_starts = self.state.expired_deferred_starts(now, cap);
+                // Rotation: the source holding the oldest due item takes the
+                // indivisible remainder (#2662 review). Starvation is ruled
+                // out by the kernel clamping the budget to >= one per source.
+                let rotate = fanout_budget::oldest_source([
+                    due.iter().map(|&(at, _)| at).min(),
+                    due_starts.iter().map(|&(at, _)| at).min(),
+                    expired.first().map(|&(at, _)| at),
+                    self.state.oldest_expired_deferred_start_deadline(now),
+                ]);
+                // #2662: the four sources share ONE fan-out budget per tick
+                // (not a full cap each), split by the pure kernel so no
+                // source starves another; each takes its oldest due items
+                // first and the rest stays due for a later tick.
+                let grant = fanout_budget::share_tick_budget(
+                    [
+                        due.len(),
+                        due_starts.len(),
+                        expired.len(),
+                        expired_starts.len(),
+                    ],
+                    self.fanout_cap,
+                    rotate,
+                );
+                let due = fanout::earliest_first_within(due, grant[0]);
+                let due_starts = fanout::earliest_first_within(due_starts, grant[1]);
+                let mut expired: Vec<Key> = expired
+                    .into_iter()
+                    .take(grant[2])
+                    .map(|(_, key)| key)
+                    .collect();
+                expired.sort_unstable();
+                let expired_starts = if grant[3] < expired_starts.len() {
+                    self.state.expired_deferred_starts(now, grant[3])
+                } else {
+                    expired_starts
+                };
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
                 // deterministic by message key.
                 // Read from the deadline index (#2204): O(expired × log n),
                 // not a scan of the whole buffer per sweep.
-                let expired: Vec<Key> = self.state.expired_buffered_messages(now, self.fanout_cap);
-                // Messages reserved by an in-flight remote delivery (#1949)
-                // are skipped by the collector itself (#2578).
                 for message_key in expired {
                     self.emit(
                         &mut log,
@@ -1390,10 +1425,6 @@ impl Engine {
                 // while the lock's holder is still running: otherwise every
                 // TTL publish against a long-lived holder would stay queued
                 // (heap and snapshot growth) until the lock is released.
-                // Read from the deadline index (#2204).
-                // #2578: both sweeps take at most the fan-out cap, oldest
-                // deadline first; the rest expires on a later tick.
-                let expired_starts = self.state.expired_deferred_starts(now, self.fanout_cap);
                 for (process_id, correlation_key, message_key) in expired_starts {
                     self.emit(
                         &mut log,

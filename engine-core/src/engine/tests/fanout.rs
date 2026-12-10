@@ -61,14 +61,17 @@ fn timer_backlog_drains_cap_per_tick_oldest_first() {
         if keys.is_empty() {
             break;
         }
-        assert!(keys.len() <= CAP, "a tick fires at most the cap");
+        assert!(
+            keys.len() <= fanout_budget::tick_budget(CAP),
+            "a tick fires at most the (clamped) tick budget"
+        );
         for key in keys {
             assert!(fired.insert(key), "a timer fires exactly once");
         }
         ticks += 1;
     }
     assert_eq!(fired.len(), 10, "every due timer eventually fires");
-    assert_eq!(ticks, 4);
+    assert_eq!(ticks, 10usize.div_ceil(fanout_budget::tick_budget(CAP)));
 }
 
 #[test]
@@ -1747,4 +1750,194 @@ fn descendant_teardown_iter_matches_discard_events() {
             limit.min(full.len())
         );
     }
+}
+
+/// #2662: one `TriggerTimers` shares ONE fan-out budget across in-instance
+/// timers, start timers, message expiry and deferred-start expiry. Before,
+/// each source got a full cap, so a mixed backlog fanned out up to several
+/// times the cap in one tick. Every source with due work still progresses in
+/// every tick, and the partially granted deferred-start source removes its
+/// OLDEST deadlines first (deadlines here run opposite to publish order).
+#[test]
+fn mixed_timer_backlog_shares_one_budget_per_tick() {
+    const MIXED_CAP: usize = 6;
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(MIXED_CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    for i in 0..4 {
+        engine
+            .apply_command(Command::DeployProcess(
+                ProcessBuilder::new(format!("delayed-{i}"))
+                    .timer_start_event_once("start", 10_000)
+                    .end_event("end")
+                    .connect("start", "end")
+                    .build()
+                    .unwrap(),
+            ))
+            .unwrap();
+    }
+    engine
+        .apply_command(Command::DeployProcess(
+            ProcessBuilder::new("gated")
+                .message_start_event("ms", "go")
+                .service_task("work", "w")
+                .end_event("end")
+                .connect("ms", "work")
+                .connect("work", "end")
+                .build()
+                .unwrap(),
+        ))
+        .unwrap();
+    let publish_go = |ttl: u64| Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: "g".into(),
+        variables: BTreeMap::new(),
+        business_id: None,
+        message_key: None,
+        time_to_live: Some(ttl),
+        message_id: None,
+        deadline: None,
+    };
+    // The first publish starts the lock holder; the rest defer behind it,
+    // later publishes with EARLIER deadlines.
+    engine.apply_command(publish_go(0)).unwrap();
+    for i in 0..8u64 {
+        engine.apply_command(publish_go(5_000 - 500 * i)).unwrap();
+    }
+    for _ in 0..8 {
+        engine
+            .apply_command(Command::create_instance("ship"))
+            .unwrap();
+    }
+    for i in 0..8 {
+        engine
+            .apply_command(Command::CorrelateMessage {
+                message_name: "nobody-listens".into(),
+                correlation_key: format!("k{i}"),
+                variables: BTreeMap::new(),
+                business_id: None,
+                message_key: None,
+                time_to_live: Some(1_000),
+                message_id: None,
+                deadline: None,
+            })
+            .unwrap();
+    }
+    let now = engine.now + 120_000;
+    let (mut timers, mut starts, mut expired) = (0, 0, 0);
+    let mut removed_ticks: Vec<Vec<Key>> = Vec::new();
+    let mut first = true;
+    loop {
+        let events = engine
+            .apply_command(Command::TriggerTimers { now })
+            .unwrap();
+        let t = count(&events, |e| matches!(e, Event::TimerTriggered { .. }));
+        let s = count(&events, |e| {
+            matches!(e, Event::ProcessStartTimerFired { .. })
+        });
+        let m = count(&events, |e| matches!(e, Event::MessageExpired { .. }));
+        let removed: Vec<Key> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MessageStartDeferredRemoved { message_key, .. } => Some(*message_key),
+                _ => None,
+            })
+            .collect();
+        let d = removed.len();
+        if t + s + m + d == 0 {
+            break;
+        }
+        assert!(
+            t + s + m + d <= MIXED_CAP,
+            "one budget per tick: {t}+{s}+{m}+{d}"
+        );
+        if first {
+            assert!(
+                t > 0 && s > 0 && m > 0 && d > 0,
+                "no source starves another: {t}+{s}+{m}+{d}"
+            );
+            assert!(d < 8, "deferred starts are only partially granted");
+            first = false;
+        }
+        timers += t;
+        starts += s;
+        expired += m;
+        removed_ticks.push(removed);
+    }
+    // The 8 deferred start messages are also buffered with their TTL, so
+    // they expire as messages too (8 + 8).
+    assert_eq!((timers, starts, expired), (8, 4, 16), "everything drains");
+    // Oldest deadline first: later publishes (higher keys) carry earlier
+    // deadlines, so every tick removes keys above all later ticks' keys.
+    let flat: Vec<Key> = removed_ticks.concat();
+    assert_eq!(flat.len(), 8, "every deferred start drains");
+    for (i, tick) in removed_ticks.iter().enumerate() {
+        for later in &removed_ticks[i + 1..] {
+            for k in later {
+                assert!(tick.iter().all(|x| x > k), "oldest deadlines first");
+            }
+        }
+    }
+}
+
+/// #2662 review: a cap below the source count is clamped up to it, so a
+/// backlogged source can never be starved by another that stays supplied
+/// (e.g. newly armed past-date timers, or a repeated `now`): every tick at
+/// the SAME `now` serves BOTH the timer and the message source.
+#[test]
+fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    let base = engine.now;
+    for i in 0..3u64 {
+        engine.now = base + 10 * i;
+        engine
+            .apply_command(Command::CorrelateMessage {
+                message_name: "nobody-listens".into(),
+                correlation_key: format!("k{i}"),
+                variables: BTreeMap::new(),
+                business_id: None,
+                message_key: None,
+                time_to_live: Some(5_000),
+                message_id: None,
+                deadline: None,
+            })
+            .unwrap();
+        engine.now = base + 10 * i + 5;
+        engine
+            .apply_command(Command::create_instance("ship"))
+            .unwrap();
+    }
+    let now = base + 100_000;
+    let (mut timers_left, mut messages_left) = (3usize, 3usize);
+    for _ in 0..4 {
+        let events = engine
+            .apply_command(Command::TriggerTimers { now })
+            .unwrap();
+        let t = count(&events, |e| matches!(e, Event::TimerTriggered { .. }));
+        let m = count(&events, |e| matches!(e, Event::MessageExpired { .. }));
+        if t + m == 0 {
+            break;
+        }
+        assert!(
+            t + m <= fanout_budget::tick_budget(1),
+            "bounded by the tick budget"
+        );
+        assert!(
+            t >= 1 || timers_left == 0,
+            "the timer source progresses every tick it has demand"
+        );
+        assert!(
+            m >= 1 || messages_left == 0,
+            "the message source progresses every tick it has demand"
+        );
+        timers_left -= t;
+        messages_left -= m;
+    }
+    assert_eq!((timers_left, messages_left), (0, 0), "everything drains");
 }

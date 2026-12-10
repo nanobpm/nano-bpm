@@ -70,6 +70,7 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_capped_charge_matches_full_count
+  tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
   event_gateway_trigger_first_wins
   mi_start_total_and_sound

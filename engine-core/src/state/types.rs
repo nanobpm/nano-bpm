@@ -4476,6 +4476,19 @@ impl State {
     /// At most `cap` are returned (#2578): the oldest deadlines first, the
     /// rest left for the next sweep.
     pub fn expired_buffered_messages(&self, now: u64, cap: usize) -> Vec<Key> {
+        let mut expired: Vec<Key> = self
+            .expired_buffered_messages_by_deadline(now, cap)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        expired.sort_unstable();
+        expired
+    }
+
+    /// [`State::expired_buffered_messages`] as `(deadline, key)` pairs in
+    /// deadline order (the index order), so a caller can see the oldest
+    /// deadline (#2662: the tick budget's oldest-first rotation).
+    pub fn expired_buffered_messages_by_deadline(&self, now: u64, cap: usize) -> Vec<(u64, Key)> {
         // A message reserved by an in-flight remote delivery (#1949)
         // outlives its deadline until the ack settles it. Reserved keys are
         // skipped *inside* the capped walk, so the cap counts only messages
@@ -4495,15 +4508,21 @@ impl State {
             .values()
             .filter_map(|s| s.awaiting_ack.map(|a| a.message_key))
             .collect();
-        let mut expired: Vec<Key> = self
-            .buffered_by_deadline
+        self.buffered_by_deadline
             .range(..=(now, Key::MAX))
             .filter(|&&(_, key)| !reserved.contains(&key))
             .take(cap)
-            .map(|&(_, key)| key)
-            .collect();
-        expired.sort_unstable();
-        expired
+            .copied()
+            .collect()
+    }
+
+    /// The oldest deadline among deferred message starts past their TTL at
+    /// `now`, if any (#2662: the tick budget's oldest-first rotation).
+    pub fn oldest_expired_deferred_start_deadline(&self, now: u64) -> Option<u64> {
+        self.deferred_starts_by_deadline
+            .range(..=(now, Key::MAX))
+            .next()
+            .map(|(&(deadline, _), _)| deadline)
     }
 
     /// Deferred message starts past their TTL at `now` (`deadline <= now`),

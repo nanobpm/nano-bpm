@@ -101,6 +101,115 @@ pub fn charge(remaining: usize, count: usize) -> Option<usize> {
     remaining.checked_sub(count)
 }
 
+/// How many sources one `TriggerTimers` tick shares its fan-out budget
+/// across (#2662): in-instance timers, start timers, buffered-message expiry
+/// and deferred-start expiry, in that order.
+pub const TICK_SOURCES: usize = 4;
+
+/// The effective per-tick budget for a configured fan-out `cap` (#2662):
+/// `max(cap, TICK_SOURCES)`, so one tick can always give every source with
+/// demand at least one grant and no source can starve another. Total.
+pub fn tick_budget(cap: usize) -> usize {
+    if cap < TICK_SOURCES {
+        TICK_SOURCES
+    } else {
+        cap
+    }
+}
+
+/// Splits one fan-out budget across the
+/// [`TICK_SOURCES`] sources of a tick, given how many items each has due
+/// (`demand`, each already capped by the collector). Deterministic
+/// water-filling (#2662):
+///
+/// - the effective budget is [`tick_budget`]`(cap)` = `max(cap, TICK_SOURCES)`: a configured cap
+///   below [`TICK_SOURCES`] (including zero) is raised to it, so the tick
+///   can always give every source with demand at least one grant.
+///   Starvation is impossible by construction, with no replicated cursor;
+///   the tick fans out at most `max(cap, TICK_SOURCES)` items;
+/// - grants never exceed a source's demand, and every unit of budget a
+///   source cannot use passes to the others, so the grants sum to
+///   `min(max(cap, TICK_SOURCES), total demand)`;
+/// - each source with demand gets an equal share first (at least one); the
+///   indivisible remainder goes round-robin starting at source
+///   `rotate % TICK_SOURCES`. The caller passes [`oldest_source`] (the source
+///   holding the oldest due item), derived from replicated state, never from
+///   the clock or the target's word size.
+///
+/// Total: no panic, no overflow, no unchecked indexing. Each round either
+/// fully satisfies at least one source or exhausts the budget, so at most
+/// `TICK_SOURCES + 1` rounds run.
+pub fn share_tick_budget(
+    demand: [usize; TICK_SOURCES],
+    cap: usize,
+    rotate: usize,
+) -> [usize; TICK_SOURCES] {
+    let mut grant = [0usize; TICK_SOURCES];
+    let mut remaining = tick_budget(cap);
+    let mut round = 0;
+    while round <= TICK_SOURCES && remaining > 0 {
+        let mut active = 0usize;
+        let mut i = 0;
+        while i < TICK_SOURCES {
+            if grant[i] < demand[i] {
+                active += 1;
+            }
+            i += 1;
+        }
+        if active == 0 {
+            break;
+        }
+        let share = remaining / active;
+        if share == 0 {
+            // Fewer units than hungry sources: one each, round-robin from
+            // the rotation offset.
+            let mut step = 0;
+            while step < TICK_SOURCES && remaining > 0 {
+                let j = (rotate % TICK_SOURCES + step) % TICK_SOURCES;
+                if grant[j] < demand[j] {
+                    grant[j] += 1;
+                    remaining -= 1;
+                }
+                step += 1;
+            }
+            break;
+        }
+        let mut k = 0;
+        while k < TICK_SOURCES {
+            let want = demand[k].saturating_sub(grant[k]);
+            let give = if want < share { want } else { share };
+            grant[k] = grant[k].saturating_add(give);
+            remaining = remaining.saturating_sub(give);
+            k += 1;
+        }
+        round += 1;
+    }
+    grant
+}
+
+/// The source whose oldest due item is the oldest overall (#2662), given
+/// each source's oldest due timestamp (`None` = nothing due). Ties go to the
+/// lower source index; no source due gives `0`. Total.
+pub fn oldest_source(heads: [Option<u64>; TICK_SOURCES]) -> usize {
+    let mut best = 0usize;
+    let mut best_at: Option<u64> = None;
+    let mut i = 0;
+    while i < TICK_SOURCES {
+        if let Some(at) = heads[i] {
+            let older = match best_at {
+                Some(b) => at < b,
+                None => true,
+            };
+            if older {
+                best = i;
+                best_at = Some(at);
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests;
 
