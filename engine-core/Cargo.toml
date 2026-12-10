@@ -41,6 +41,8 @@ libm = "=0.2.16"
 # can name `serde_json` regardless. This does NOT affect the dependency-free
 # default build of the library itself.
 serde_json = "1.0.157"
+# Equivalence proptest of the engine authorization kernel (#2703).
+proptest = "1"
 
 [features]
 serde = ["dep:serde", "dep:serde_json"]
