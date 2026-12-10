@@ -697,16 +697,33 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
       ? fail(`code scanning started analysing ${added.join(", ")} while the alerts of ${sha.slice(0, 12)} were being read, and ${sha.slice(0, 12)} has not been analysed by it. Re-run this release.`)
       : null;
   };
+  // Out of order (#2684): for each category whose newest analysis is of an
+  // ancestor, the ref's alerts describe that ancestor, so add the commit's own
+  // results read from its analysis. Fails closed when they cannot be read.
+  // Shared by the complete recheck and the outage (partial) recheck.
+  const readBehind = (behind) => {
+    for (const { key, own } of behind) {
+      if (!own?.id) return fail(`the latest analysis of ${ref} for ${key} is of an ancestor of ${sha.slice(0, 12)}, and ${sha.slice(0, 12)}'s own analysis could not be identified, so its alerts cannot be checked.`);
+      const sarif = overBudget() ? budgetExhausted() : api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${own.id}`]);
+      if (!sarif.ok) return apiError(sarif, `reading analysis ${own.id} (${key}) of ${sha.slice(0, 12)} failed: ${sarif.message}`);
+      alerts.push(...sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`));
+      const text = `code scanning analysed ${key} out of order (an ancestor's analysis finished after ${sha.slice(0, 12)}'s), so its results were read from analysis ${own.id} of ${sha.slice(0, 12)}.`;
+      message = message ? `${message} ${text}` : text;
+    }
+    return null;
+  };
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
   if (!after.ok) {
     // What the pages read before the error prove still counts.
     const seen = failedIn(after.data);
     if (seen.length) return fail(failedMessage(seen));
     const partial = analysisCoverage(after.data ?? [], sha, ancestorShas);
-    const { moved } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
+    const { moved, behind } = movedPast(after.data ?? [], sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
     if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     const stale = staleAlerts(after.data);
     if (stale) return stale;
+    const ownResults = readBehind(behind);
+    if (ownResults) return ownResults;
     // Only an outage fails open; a permission or validation error
     // (401/403/404/422) is a misconfiguration and fails closed.
     if (!isOutage(after)) return apiError(after, `re-reading analyses to confirm the alerts describe ${sha.slice(0, 12)} failed: ${after.message}`);
@@ -731,14 +748,8 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     // Out of order (#2684): an ancestor's analysis finished after the commit's,
     // so the ref's alerts for these categories describe the ancestor. Add the
     // commit's own results for them, read from its analysis.
-    for (const { key, own } of behind) {
-      if (!own?.id) return fail(`the latest analysis of ${ref} for ${key} is of an ancestor of ${sha.slice(0, 12)}, and ${sha.slice(0, 12)}'s own analysis could not be identified, so its alerts cannot be checked.`);
-      const sarif = overBudget() ? budgetExhausted() : api(["-H", "Accept: application/sarif+json", `repos/${repo}/code-scanning/analyses/${own.id}`]);
-      if (!sarif.ok) return apiError(sarif, `reading analysis ${own.id} (${key}) of ${sha.slice(0, 12)} failed: ${sarif.message}`);
-      alerts.push(...sarifAlerts(sarif.data, `https://github.com/${repo}/security/code-scanning`, `analysis-${own.id}`));
-      const text = `code scanning analysed ${key} out of order (an ancestor's analysis finished after ${sha.slice(0, 12)}'s), so its results were read from analysis ${own.id} of ${sha.slice(0, 12)}.`;
-      message = message ? `${message} ${text}` : text;
-    }
+    const own = readBehind(behind);
+    if (own) return own;
     if (moved) {
       const text = movedText(moved);
       if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);

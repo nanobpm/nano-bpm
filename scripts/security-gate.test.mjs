@@ -618,6 +618,38 @@ describe("collectCodeScanning", () => {
     assert.match(r.message, /new analysis of/);
   });
 
+  // The outage branch must not fail open on an out-of-order category: the
+  // partial recheck page shows PREV's analysis newer than SHA's, so the ref's
+  // alerts describe PREV and SHA's own results must still be read.
+  const outOfOrderOutage = (sarifResponse) => {
+    let poll = 0;
+    const page1 = [analysis(PREV, "js", 35), { ...analysis(SHA, "js", 30), id: 42 }, ...Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "other", 29 - i * 0.1))];
+    return (args) => {
+      const path = args.at(-1);
+      if (path.endsWith("/analyses/42")) return sarifResponse;
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: [[]] };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: [{ ...analysis(SHA, "js", 30), id: 42 }, analysis(PREV, "js", 20), analysis(OLDER, "js", -100)] };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+  };
+
+  it("reads the commit's own analysis when the recheck hits an outage after showing an out-of-order category (#2684)", async () => {
+    const sarif = { runs: [{ tool: { driver: { rules: [{ id: "js/new", properties: { "security-severity": "8" } }] } }, results: [{ ruleId: "js/new" }] }] };
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: outOfOrderOutage({ ok: true, data: sarif }) });
+    assert.equal(r.status, "ok", r.message);
+    assert.match(r.message, /out of order.*analysis 42/);
+    assert.deepEqual(r.alerts.map((a) => [a.rule, a.severity]), [["js/new", "high"]]);
+  });
+
+  it("fails closed when the recheck hits an outage and the out-of-order analysis cannot be read", async () => {
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api: outOfOrderOutage({ ok: false, status: 403, message: "HTTP 403" }) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /reading analysis 42/);
+  });
+
   it("fails closed when an ancestor's first analysis in a new category lands during the recheck", async () => {
     // The wait saw only JavaScript; Rust analysed PREV after the alerts were listed.
     const { api } = fakeApi([done, [analysis(PREV, "rust", 35), ...done]]);
