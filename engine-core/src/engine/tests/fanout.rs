@@ -1818,3 +1818,49 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     }
     assert_eq!((timers, starts, expired), (8, 4, 8), "everything drains");
 }
+
+/// #2662 review: with a cap below the source count, the indivisible budget
+/// must not follow the clock (repeated or periodic `now` would pin it to one
+/// source and starve the others while that source stays supplied). It goes
+/// to the source holding the oldest due item, so repeated ticks at the SAME
+/// `now` interleave the sources oldest-first.
+#[test]
+fn cap_one_ticks_at_a_repeated_now_serve_sources_oldest_first() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    let base = engine.now;
+    for i in 0..3u64 {
+        engine.now = base + 10 * i;
+        engine
+            .apply_command(Command::CorrelateMessage {
+                message_name: "nobody-listens".into(),
+                correlation_key: format!("k{i}"),
+                variables: BTreeMap::new(),
+                business_id: None,
+                message_key: None,
+                time_to_live: Some(5_000),
+                message_id: None,
+                deadline: None,
+            })
+            .unwrap();
+        engine.now = base + 10 * i + 5;
+        engine
+            .apply_command(Command::create_instance("ship"))
+            .unwrap();
+    }
+    let now = base + 100_000;
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let events = engine
+            .apply_command(Command::TriggerTimers { now })
+            .unwrap();
+        let t = count(&events, |e| matches!(e, Event::TimerTriggered { .. }));
+        let m = count(&events, |e| matches!(e, Event::MessageExpired { .. }));
+        assert_eq!(t + m, 1, "cap 1: one item per tick");
+        order.push(if t == 1 { 't' } else { 'm' });
+    }
+    assert_eq!(order, vec!['m', 't', 'm', 't', 'm', 't'], "oldest first");
+}

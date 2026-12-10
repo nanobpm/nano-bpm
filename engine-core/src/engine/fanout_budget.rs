@@ -117,8 +117,12 @@ pub const TICK_SOURCES: usize = 4;
 ///   grants sum to `min(cap, total demand)`;
 /// - each source with demand gets an equal share first, so no source starves
 ///   another when `cap >= TICK_SOURCES`. Below that, the indivisible
-///   remainder goes round-robin starting at source `rotate % TICK_SOURCES`;
-///   rotating with the tick's `now` lets every source progress over ticks.
+///   remainder goes round-robin starting at source `rotate % TICK_SOURCES`.
+///   The caller passes [`oldest_source`] (the source holding the oldest due
+///   item), so every backlogged source progresses: a source's head only
+///   gets older relative to newly due work, so it becomes the oldest and is
+///   served. Derived from replicated state, never from the clock or the
+///   target's word size.
 ///
 /// Total: no panic, no overflow, no unchecked indexing. Each round either
 /// fully satisfies at least one source or exhausts the budget, so at most
@@ -169,6 +173,29 @@ pub fn share_tick_budget(
         round += 1;
     }
     grant
+}
+
+/// The source whose oldest due item is the oldest overall (#2662), given
+/// each source's oldest due timestamp (`None` = nothing due). Ties go to the
+/// lower source index; no source due gives `0`. Total.
+pub fn oldest_source(heads: [Option<u64>; TICK_SOURCES]) -> usize {
+    let mut best = 0usize;
+    let mut best_at: Option<u64> = None;
+    let mut i = 0;
+    while i < TICK_SOURCES {
+        if let Some(at) = heads[i] {
+            let older = match best_at {
+                Some(b) => at < b,
+                None => true,
+            };
+            if older {
+                best = i;
+                best_at = Some(at);
+            }
+        }
+        i += 1;
+    }
+    best
 }
 
 #[cfg(test)]

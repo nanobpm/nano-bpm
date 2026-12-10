@@ -150,3 +150,15 @@ fn share_tick_budget_rotates_the_remainder() {
         assert_eq!(g, want);
     }
 }
+
+/// #2662 review: the rotation is the source with the oldest due item, ties
+/// to the lower index, and `0` when nothing is due.
+#[test]
+fn oldest_source_picks_the_oldest_head() {
+    use super::oldest_source;
+    assert_eq!(oldest_source([None, None, None, None]), 0);
+    assert_eq!(oldest_source([Some(9), Some(3), Some(7), None]), 1);
+    assert_eq!(oldest_source([None, None, None, Some(u64::MAX)]), 3);
+    assert_eq!(oldest_source([Some(5), None, Some(5), Some(5)]), 0);
+    assert_eq!(oldest_source([None, Some(4), Some(2), Some(2)]), 2);
+}

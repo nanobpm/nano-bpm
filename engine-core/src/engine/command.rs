@@ -1369,8 +1369,17 @@ impl Engine {
                 // Messages reserved by an in-flight remote delivery (#1949)
                 // are skipped by the collector itself (#2578).
                 let cap = fanout_budget::truncate(usize::MAX, self.fanout_cap);
-                let expired = self.state.expired_buffered_messages(now, cap);
+                let expired = self.state.expired_buffered_messages_by_deadline(now, cap);
                 let expired_starts = self.state.expired_deferred_starts(now, cap);
+                // Rotation: the source holding the oldest due item takes the
+                // indivisible remainder (#2662 review), so a cap below the
+                // source count cannot starve a backlogged source.
+                let rotate = fanout_budget::oldest_source([
+                    due.iter().map(|&(at, _)| at).min(),
+                    due_starts.iter().map(|&(at, _)| at).min(),
+                    expired.first().map(|&(at, _)| at),
+                    self.state.oldest_expired_deferred_start_deadline(now),
+                ]);
                 // #2662: the four sources share ONE fan-out budget per tick
                 // (not a full cap each), split by the pure kernel so no
                 // source starves another; each takes its oldest due items
@@ -1383,15 +1392,16 @@ impl Engine {
                         expired_starts.len(),
                     ],
                     self.fanout_cap,
-                    usize::try_from(now).unwrap_or(usize::MAX),
+                    rotate,
                 );
                 let due = fanout::earliest_first_within(due, grant[0]);
                 let due_starts = fanout::earliest_first_within(due_starts, grant[1]);
-                let expired = if grant[2] < expired.len() {
-                    self.state.expired_buffered_messages(now, grant[2])
-                } else {
-                    expired
-                };
+                let mut expired: Vec<Key> = expired
+                    .into_iter()
+                    .take(grant[2])
+                    .map(|(_, key)| key)
+                    .collect();
+                expired.sort_unstable();
                 let expired_starts = if grant[3] < expired_starts.len() {
                     self.state.expired_deferred_starts(now, grant[3])
                 } else {
