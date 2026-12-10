@@ -1555,6 +1555,7 @@ fn fanout_latch_is_sticky_and_fences_the_snapshot_format() {
 /// #2660 review: a #2647 snapshot carries `pending_fanouts` but no latch
 /// field; snapshot-only recovery must latch the fence from the pending
 /// fan-outs so it survives the continuation clearing.
+#[cfg(feature = "serde")]
 #[test]
 fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
     let mut engine = Engine::new();
