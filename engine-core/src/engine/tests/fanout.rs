@@ -1477,3 +1477,138 @@ fn started_chains_cannot_drain_before_later_cancel_chunks() {
         ProcessInstanceState::Terminated
     );
 }
+
+/// #2660: the fan-out latch is recorded by the first continuation, survives
+/// the continuation clearing (sticky), a snapshot round-trip and journal
+/// replay, and selects the snapshot format a pre-#2578 reader refuses. A
+/// broadcast that never chunks leaves the latch, and the written format,
+/// untouched.
+#[cfg(feature = "serde")]
+#[test]
+fn fanout_latch_is_sticky_and_fences_the_snapshot_format() {
+    let broadcast = |engine: &mut Engine, instances: usize| -> Vec<Event> {
+        let mut log = engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        for _ in 0..instances {
+            log.extend(
+                engine
+                    .apply_command(Command::create_instance("await-signal"))
+                    .unwrap(),
+            );
+        }
+        log.extend(
+            engine
+                .apply_command(Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                })
+                .unwrap(),
+        );
+        log
+    };
+
+    // Within the cap: no continuation, no latch, pre-#2660 format.
+    let mut small = Engine::new();
+    small.set_fanout_cap(CAP);
+    broadcast(&mut small, CAP);
+    assert!(!small.fanout_continuations_required());
+    assert_eq!(
+        small.state().snapshot_format_version(),
+        crate::PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
+    );
+    let json = serde_json::to_string(&small.snapshot()).unwrap();
+    assert!(!json.contains("fanout_continuations_latched"), "additive");
+
+    // Above the cap: the first chunk records a continuation and the latch.
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let mut log = broadcast(&mut engine, 7);
+    assert!(engine.fanout_continuations_required());
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        log.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+    }
+    assert!(engine.state().pending_fanouts.is_empty());
+    assert_eq!(cleared(&log), 1);
+    // Sticky: an older retained snapshot may still hold the continuation.
+    assert!(engine.fanout_continuations_required(), "one-way");
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    // Snapshot-only restart and journal replay both restore it.
+    let json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let restored = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+    assert!(restored.fanout_continuations_required());
+    assert!(Engine::replay(log.iter().cloned()).fanout_continuations_required());
+}
+
+/// #2660 review: a #2647 snapshot carries `pending_fanouts` but no latch
+/// field; snapshot-only recovery must latch the fence from the pending
+/// fan-outs so it survives the continuation clearing.
+#[cfg(feature = "serde")]
+#[test]
+fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..7 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    assert!(!engine.state().pending_fanouts.is_empty());
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_continuations_latched");
+    assert!(removed.is_some(), "field present before stripping");
+    let mut restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    restored.set_fanout_cap(CAP);
+    assert!(restored.fanout_continuations_required());
+    while let Some(key) = restored.pending_fanout_keys().first().copied() {
+        restored
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+    }
+    assert!(restored.state().pending_fanouts.is_empty());
+    assert!(restored.fanout_continuations_required(), "sticky");
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// #2660: the format selection is total over the latches and monotonic in
+/// them; the fan-out latch alone reaches the current format.
+#[test]
+fn snapshot_format_version_orders_the_latches() {
+    use crate::{
+        snapshot_format_version as v, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V7,
+    };
+    assert_eq!(v(false, false), V5);
+    assert_eq!(v(true, false), V6);
+    assert_eq!(v(false, true), V7);
+    assert_eq!(v(true, true), V7);
+    const { assert!(V5 < V6 && V6 < V7) };
+}

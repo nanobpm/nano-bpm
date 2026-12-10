@@ -3512,6 +3512,20 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub pending_fanouts: BTreeMap<Key, FanoutContinuation>,
+    /// Whether this partition has EVER recorded a chunked fan-out
+    /// continuation (#2660): set by applying
+    /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky
+    /// across `FanoutContinuationCleared`, compaction and restart), so journal
+    /// replay restores it too. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 7, which a pre-#2578 reader refuses
+    /// (`FormatMismatch`) instead of silently dropping
+    /// [`Self::pending_fanouts`]; the host also re-derives the
+    /// `fanout-bounds-v1` peer requirement from it after a restart. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_continuations_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a

@@ -87,9 +87,9 @@ pub(crate) struct InstanceChunk {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlFrame {
     covered_events: u64,
-    /// Written as [`LATCHED_CONTROL_KEY`] once the engine has recorded the
-    /// `start-dispatch-ack-v1` latch (#2404), see [`LatchedControlFrame`].
-    #[serde(alias = "latched_control")]
+    /// Written under the key [`control_frame_key`] derives from the state's
+    /// one-way latches (#2404, #2660), see [`KeyedControlFrame`].
+    #[serde(alias = "latched_control", alias = "fanout_control")]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
     /// `seglog::PersistedSnapshot::base_id`. Additive: absent decodes as `None`.
@@ -97,20 +97,50 @@ pub(crate) struct ControlFrame {
     base_id: Option<u64>,
 }
 
-/// The post-latch control frame shape (#2404). Identical to [`ControlFrame`]
-/// except that the engine skeleton is keyed `latched_control` instead of
-/// `control`. A pre-#2404 reader requires the `control` key, so it REFUSES a
-/// post-latch snapshot (missing field) instead of silently dropping the latch,
-/// the pending dispatches and the dedup pins. This is the rollback fence for
-/// the Raft snapshot path, whose readers (`restore_from_current_snapshot`,
-/// `install_snapshot_inner`) skip the envelope header without checking its
-/// version; the seglog path is fenced by the header version as well.
-#[derive(serde::Serialize)]
-struct LatchedControlFrame<'a> {
+/// The control frame as WRITTEN (#2404, #2660). Identical to
+/// [`ControlFrame`] except that the engine skeleton is keyed by
+/// [`control_frame_key`]: `control` before any latch, `latched_control` once
+/// the `start-dispatch-ack-v1` latch is recorded, `fanout_control` once a
+/// fan-out continuation ever was. A reader predating a latch requires one of
+/// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
+/// instead of silently dropping the latched state (pending dispatches and
+/// dedup pins for #2404, `pending_fanouts` for #2660). This is the rollback
+/// and mixed-version fence for the Raft snapshot path, whose readers
+/// (`restore_from_current_snapshot`, `install_snapshot_inner`) skip the
+/// envelope header without checking its version; the seglog path is fenced
+/// by the header version as well.
+struct KeyedControlFrame<'a> {
     covered_events: u64,
-    latched_control: &'a EngineSnapshot,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    control: &'a EngineSnapshot,
     base_id: Option<u64>,
+}
+
+impl serde::Serialize for KeyedControlFrame<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("covered_events", &self.covered_events)?;
+        map.serialize_entry(control_frame_key(&self.control.state), self.control)?;
+        if let Some(base_id) = self.base_id {
+            map.serialize_entry("base_id", &base_id)?;
+        }
+        map.end()
+    }
+}
+
+/// The control-frame key a snapshot of `state` is written under (#2404,
+/// #2660): the single mapping from the snapshot format the state requires
+/// ([`nanobpmn_engine_core::State::snapshot_format_version`]), so the frame
+/// fence cannot drift from the header version.
+fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
+    let version = state.snapshot_format_version();
+    if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "fanout_control"
+    } else if version >= nanobpmn_engine_core::PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION {
+        "latched_control"
+    } else {
+        "control"
+    }
 }
 
 /// The decomposed halves of a streaming capture, produced on the engine thread
@@ -276,25 +306,14 @@ where
     // Header (always-parseable envelope line) then the control frame.
     w.write_all(header_line.as_bytes())?;
     w.write_all(b"\n")?;
-    if control.state.start_dispatch_ack_latched {
-        serde_json::to_writer(
-            &mut w,
-            &LatchedControlFrame {
-                covered_events,
-                latched_control: &control,
-                base_id,
-            },
-        )
-    } else {
-        serde_json::to_writer(
-            &mut w,
-            &ControlFrame {
-                covered_events,
-                control,
-                base_id,
-            },
-        )
-    }
+    serde_json::to_writer(
+        &mut w,
+        &KeyedControlFrame {
+            covered_events,
+            control: &control,
+            base_id,
+        },
+    )
     .map_err(into_invalid_data)?;
     w.write_all(b"\n")?;
 
@@ -1243,11 +1262,15 @@ mod tests {
         }
     }
 
-    /// #2404 rollback fence for the Raft snapshot path: a post-latch snapshot
-    /// keys its control skeleton `latched_control`, which a pre-#2404 reader
-    /// (whose `ControlFrame` requires `control` and whose Raft readers skip the
-    /// header version) refuses, while this build still reads it. An unlatched
-    /// snapshot keeps the `control` key so an old member installs it mid-roll.
+    /// #2404 / #2660 rollback and mixed-version fence for the Raft snapshot
+    /// path, whose readers skip the header version: the control skeleton is
+    /// keyed by the newest latch the state carries, so a reader predating
+    /// that latch refuses it (missing field) while this build reads all of
+    /// them. A pre-#2404 reader requires `control`; a pre-#2578 reader (the
+    /// #2404 one) accepts `control` or `latched_control` but must refuse a
+    /// snapshot that may carry `pending_fanouts`, which it would drop. An
+    /// unlatched snapshot keeps the `control` key so an old member installs
+    /// it mid-roll.
     #[test]
     fn latched_control_frame_is_refused_by_the_pre_latch_reader() {
         /// Byte-for-byte the pre-#2404 control frame shape.
@@ -1257,13 +1280,22 @@ mod tests {
             covered_events: u64,
             control: EngineSnapshot,
         }
-        for latched in [false, true] {
+        /// Byte-for-byte the pre-#2578 (#2404) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreFanoutControlFrame {
+            covered_events: u64,
+            #[serde(alias = "latched_control")]
+            control: EngineSnapshot,
+        }
+        for (start_ack, fanout) in [(false, false), (true, false), (false, true), (true, true)] {
             let engine = engine_with_instances(3);
             let (control, instances) =
                 Engine::decompose_state_for_streaming(engine.state().clone());
             let mut snap = control_snapshot(&control, &engine);
-            snap.state.start_dispatch_ack_latched = latched;
-            let path = tmp_path(if latched { "latched" } else { "unlatched" });
+            snap.state.start_dispatch_ack_latched = start_ack;
+            snap.state.fanout_continuations_latched = fanout;
+            let path = tmp_path(&format!("latched-{start_ack}-{fanout}"));
             write_streaming_snapshot(StreamWrite {
                 path: &path,
                 header_line: &header_line(),
@@ -1279,10 +1311,21 @@ mod tests {
             .expect("streaming write");
             let text = std::fs::read_to_string(&path).expect("read back");
             let control_line = text.lines().nth(1).expect("control frame line");
-            let old = serde_json::from_str::<PreLatchControlFrame>(control_line);
-            assert_eq!(old.is_err(), latched, "old reader must refuse iff latched");
+            let pre_latch = serde_json::from_str::<PreLatchControlFrame>(control_line);
+            assert_eq!(
+                pre_latch.is_err(),
+                start_ack || fanout,
+                "a pre-#2404 reader must refuse iff any latch is set"
+            );
+            let pre_fanout = serde_json::from_str::<PreFanoutControlFrame>(control_line);
+            assert_eq!(
+                pre_fanout.is_err(),
+                fanout,
+                "a pre-#2578 reader must refuse iff the fan-out latch is set"
+            );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
-            assert_eq!(restored.state.start_dispatch_ack_latched, latched);
+            assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
+            assert_eq!(restored.state.fanout_continuations_latched, fanout);
             assert_eq!(restored.state.instances.len(), 3);
             let _ = std::fs::remove_file(&path);
         }

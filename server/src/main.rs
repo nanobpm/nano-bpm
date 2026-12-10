@@ -29005,8 +29005,8 @@ impl ServerImpl {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
-            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
@@ -29019,8 +29019,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 13] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF,
+        const FEATURES: [&str; 14] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, FB,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29061,6 +29061,11 @@ impl ServerImpl {
                         engine.deployment_install_commit_marker_ever_used(),
                         // #2420: likewise a half-staged record fragment.
                         engine.deployment_install_fragment_ever_used(),
+                        // #2660: a (possibly retained) snapshot holding
+                        // `pending_fanouts` is dropped by a pre-#2578 peer;
+                        // sticky, so it survives the continuation clearing,
+                        // compaction and restart.
+                        engine.fanout_continuations_required(),
                     ]
                 }),
             )
@@ -44942,6 +44947,56 @@ mod clustered_startup_tests {
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
 
+    /// #2660: a node whose recovered state ever recorded a chunked fan-out
+    /// continuation re-establishes the sticky `fanout-bounds-v1` requirement
+    /// before Raft start / peer admission, even after the continuation
+    /// cleared, so a pre-#2578 peer is never admitted and handed a snapshot
+    /// whose `pending_fanouts` it would silently drop.
+    #[tokio::test]
+    async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
+        use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS as F;
+        let continuation = nanobpmn_engine_core::FanoutContinuation::CancelInstance {
+            instance_key: 7,
+            operation_reference: None,
+        };
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![
+                Event::FanoutContinuationRecorded {
+                    partition: 0,
+                    key: 7,
+                    continuation,
+                },
+                Event::FanoutContinuationCleared {
+                    partition: 0,
+                    key: 7,
+                },
+            ],
+        );
+        assert!(journal.engine().state().pending_fanouts.is_empty());
+        // Snapshot-only restart: compaction covered the cleared continuation.
+        let mut restarted = Journal::in_memory();
+        restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+        assert!(
+            restarted.engine().fanout_continuations_required(),
+            "precondition: the latch survives the snapshot"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![restarted], topology);
+        assert!(!server.peers.requires_feature(F), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
     /// #1661 review finding: the requirement probe runs on the partition-recovery
     /// path BEFORE a failed actor is replaced, so a DEAD engine actor must yield
     /// `None` (unknown — join admission fails closed) instead of panicking the
@@ -59676,8 +59731,9 @@ mod clustered_startup_tests {
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
         // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
-        // staged deployment install and the #2404 start-dispatch
-        // acknowledgement protocol, so all are required too.
+        // staged deployment install, the #2404 start-dispatch
+        // acknowledgement protocol and the #2660 sticky fan-out bounds
+        // latch, so all are required too.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -59687,6 +59743,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
                 nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
                 nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+                nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             ])
         );
         assert!(

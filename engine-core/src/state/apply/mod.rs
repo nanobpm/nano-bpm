@@ -48,6 +48,7 @@ pub fn apply(state: &mut State, event: &Event) {
             key, continuation, ..
         } => {
             state.pending_fanouts.insert(*key, continuation.clone());
+            state.fanout_continuations_latched = true;
         }
         Event::FanoutContinuationCleared { key, .. } => {
             state.pending_fanouts.remove(key);

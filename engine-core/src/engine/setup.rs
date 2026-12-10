@@ -448,6 +448,14 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `fanout-bounds-v1` (#2660): a chunked fan-out continuation was ever
+    /// recorded, so a snapshot may carry `pending_fanouts` a pre-#2578 peer
+    /// would drop. One-way (sticky after the continuation clears).
+    pub fn fanout_continuations_required(&self) -> bool {
+        self.state.fanout_continuations_latched
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched
