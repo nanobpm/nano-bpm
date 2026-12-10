@@ -6032,6 +6032,14 @@ where
 /// class when the engine rejected it (`None` for a cluster-side refusal such
 /// as a lost leadership or a timeout). 409 is shared by `ALREADY_EXISTS` and
 /// `INVALID_STATE`, so only the class tells them apart (#2702).
+/// The status of an identity command whose outcome is unknown on the
+/// partition-0 owner (its proposal timed out or its write did not become
+/// durable; it may still commit). Not 503: the forwarding probe and the
+/// client must not retry it on another replica, where it could apply again
+/// over an intervening change (#2702 review). A late commit still reaches
+/// every partition through the reconcile seed's `IdentityRecord::Synced`.
+pub(crate) const IDENTITY_AMBIGUOUS_STATUS: u16 = 500;
+
 pub(crate) type Refusal = (u16, String, Option<nanobpmn_engine_core::ProblemKind>);
 
 /// One idempotent per-partition step of a resource deletion, proposed on
@@ -23972,17 +23980,22 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> Result<Vec<Event>, (u16, String)> {
-        self.apply_on_deploy_partition_kinded(command, operation_reference)
+        self.apply_on_deploy_partition_kinded(command, operation_reference, 503)
             .await
             .map_err(|(status, message, _)| (status, message))
     }
 
     /// [`apply_on_deploy_partition`](Self::apply_on_deploy_partition),
     /// keeping the engine's rejection class of a refused command (#2702).
+    /// `ambiguous_status` is the status of an unknown outcome (the proposal
+    /// timed out, or the journal write did not become durable): 503 where a
+    /// late commit is safe to repeat, 500 where a retry on another replica
+    /// could apply the command twice (an identity command, #2702 review).
     async fn apply_on_deploy_partition_kinded(
         &self,
         command: Command,
         operation_reference: Option<i64>,
+        ambiguous_status: u16,
     ) -> Result<Vec<Event>, Refusal> {
         let apply = async move {
             if self.deploys_through_raft() {
@@ -24008,15 +24021,15 @@ impl ServerImpl {
             // the abort's caller then releases other partitions' fences.
             if !commit.wait_durable().await {
                 return Err((
-                    503,
+                    ambiguous_status,
                     "the deployment partition journal write did not become durable".to_string(),
                     None,
                 ));
             }
             Ok(evs)
         };
-        bounded_deletion_copy_with(0, self.resource_deletion_proposal_limit, apply, |(s, m)| {
-            (s, m, None)
+        bounded_deletion_copy_with(0, self.resource_deletion_proposal_limit, apply, |(_, m)| {
+            (ambiguous_status, m, None)
         })
         .await
     }
@@ -24112,6 +24125,7 @@ impl ServerImpl {
                             local_users_enabled: false,
                         },
                         None,
+                        IDENTITY_AMBIGUOUS_STATUS,
                     ),
                 )
                 .await?,

@@ -361,12 +361,20 @@ fn build_with_users(
     let mut groups = BTreeSet::new();
     let mut tenants = BTreeSet::new();
     let mut memberships = BTreeSet::new();
-    let mut member = |target, target_id: &str, entity_type, entity_id: &str| {
+    // Only user principals carry the `basic:` provider prefix; group,
+    // mapping-rule and client ids are kept verbatim (`group:basic:ops` is the
+    // group `basic:ops`).
+    let mut member = |target, target_id: &str, entity_type: EntityType, entity_id: &str| {
+        let entity_id = if matches!(entity_type, EntityType::User) {
+            engine_identity_id(entity_id)
+        } else {
+            entity_id
+        };
         memberships.insert(Membership {
             target,
             target_id: target_id.to_string(),
             entity_type,
-            entity_id: engine_identity_id(entity_id).to_string(),
+            entity_id: entity_id.to_string(),
         });
     };
 
@@ -926,6 +934,42 @@ permissions = ["CREATE_PROCESS_INSTANCE"]
             build(&cfg, None, &[], fake_hash).unwrap_err(),
             InitError::MissingAdmins
         );
+    }
+
+    /// Only user principals lose the `basic:` prefix: a `group:basic:ops`
+    /// or `mapping-rule:basic:eng` member keeps its id verbatim.
+    #[test]
+    fn basic_prefix_mapping_applies_only_to_users() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:root"]
+
+[[security.initialization.mapping-rules]]
+mapping-rule-id = "basic:eng"
+claim-name = "groups"
+claim-value = "eng"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "group:basic:ops"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "mapping-rule:basic:eng"
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let ms = &m.init.memberships;
+        let has = |t: EntityType, id: &str| {
+            ms.iter()
+                .any(|x| matches!((&x.entity_type, &t), (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b)) && x.entity_id == id)
+        };
+        assert!(has(EntityType::Group, "basic:ops"), "{ms:?}");
+        assert!(has(EntityType::MappingRule, "basic:eng"), "{ms:?}");
+        assert!(has(EntityType::User, "root"), "{ms:?}");
+        assert!(!has(EntityType::Group, "ops"), "{ms:?}");
     }
 
     #[test]

@@ -85,6 +85,36 @@ mod tests {
         );
     }
 
+    /// An owner-side unknown outcome (proposal timeout, non-durable write)
+    /// ends the probe on that owner: retrying on another replica after a
+    /// failover could apply the command again over an intervening change.
+    /// A pre-submission refusal (classless 503) still moves on.
+    #[tokio::test]
+    async fn owner_timeout_is_not_retried_on_another_replica() {
+        let mut hops = Vec::new();
+        let out = crate::deploy_leader_probe::probe_forward(&[0, 1, 2], |n| {
+            hops.push(n);
+            async move {
+                let status = if n == 0 {
+                    503
+                } else {
+                    crate::IDENTITY_AMBIGUOUS_STATUS
+                };
+                let body = refusal_body(&(status, "proposal exceeded 5s".to_string(), None));
+                decode_reply(status, Some(body))
+            }
+        })
+        .await;
+        assert_eq!(hops, vec![0, 1]);
+        assert_eq!(
+            out,
+            Err((
+                crate::IDENTITY_AMBIGUOUS_STATUS,
+                "proposal exceeded 5s".to_string()
+            ))
+        );
+    }
+
     #[test]
     fn committed_events_round_trip() {
         let events = vec![Event::IdentityChanged {
