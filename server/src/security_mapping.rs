@@ -259,7 +259,6 @@ fn is_admin_console_get(path: &str) -> bool {
     })
 }
 
-/// Maps one REST request. `None` = a path this gateway does not register.
 /// The routes the spec declares with `x-required-permissions: []`: any
 /// authenticated caller may use them, whatever its grants (Camunda lets
 /// every caller read who it is and its own authorizations). Kept in sync
@@ -282,6 +281,7 @@ pub fn grant_free(method: &Method, path: &str) -> bool {
         .any(|(m, p)| *p == rest && method.as_str() == *m)
 }
 
+/// Maps one REST request. `None` = a path this gateway does not register.
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
     if let Some(rest) = path.strip_prefix("/v2/") {
