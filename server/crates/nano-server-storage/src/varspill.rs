@@ -2915,6 +2915,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// #2842: every foreground read path records activity on its own, so a
+    /// regression in any single path (cold-only or pinned workloads) is caught
+    /// independently of the others.
+    #[test]
+    fn each_read_path_records_activity_independently() {
+        let store = Arc::new(VarSpillStore::open_with_params(None, u64::MAX, 60_000).unwrap());
+        store.put(1, &vars("a")).unwrap();
+        let count = |s: &VarSpillStore| s.activity.load(Ordering::Relaxed);
+
+        let before = count(&store);
+        let _ = store.try_get(1).unwrap();
+        assert!(count(&store) > before, "try_get must record activity");
+
+        let before = count(&store);
+        let _ = store.try_get_cold(1).unwrap();
+        assert!(count(&store) > before, "try_get_cold must record activity");
+
+        // Pinned miss path (no preserved copy: falls through to the live row).
+        let pin = store.pin_rows([1]);
+        let before = count(&store);
+        assert!(pin.try_get(1).unwrap().is_some());
+        assert!(
+            count(&store) > before,
+            "RowPin::try_get miss must record activity"
+        );
+
+        let before = count(&store);
+        let _ = pin.try_get_cold(1).unwrap();
+        assert!(
+            count(&store) > before,
+            "RowPin::try_get_cold miss must record activity"
+        );
+    }
+
     #[test]
     fn forget_then_idle_reclaims_file_space_to_the_os() {
         // A file-backed store so we can observe the on-disk high-water shrink. The
