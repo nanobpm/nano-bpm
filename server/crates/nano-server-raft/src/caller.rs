@@ -33,7 +33,9 @@ const CLUSTER_PROVIDER: &str = nano_server_net::secret::CLUSTER_PROVIDER_NAME;
 
 /// Converts the principal the gateway admitted into the engine's claims map
 /// (ADR 0071 section 1). Exactly one identity claim is set, from the
-/// principal's kind, and its value is the provider-qualified id:
+/// principal's kind, and its value is the principal's engine identity id
+/// ([`Principal::engine_id`]: the bare username for `basic`, else the
+/// provider-qualified id):
 ///
 /// * a `User` gets `authorized_username`;
 /// * a `Client` and the `loopback` principal get `authorized_client_id`;
@@ -54,7 +56,7 @@ pub fn claims_of(principal: &Principal, allow: &TokenClaimAllowList) -> Option<C
     {
         return None;
     }
-    let id = principal.qualified_id();
+    let id = principal.engine_id();
     let mut claims = match principal.kind {
         PrincipalKind::User => CallerClaims::user(id),
         PrincipalKind::Client | PrincipalKind::Loopback => CallerClaims::client(id),
@@ -101,6 +103,15 @@ mod tests {
         assert_eq!(c.user_groups_claims, vec!["ops".to_string()]);
         // Tenants come from engine state, never the principal (ADR 0071).
         assert!(c.authorized_tenants.is_empty());
+    }
+
+    /// #2702: a Basic user is its bare username, as in Camunda, so a user
+    /// created over REST as `alice` is the Basic caller `alice`.
+    #[test]
+    fn a_basic_user_is_its_bare_username() {
+        let p = Principal::new("alice", PrincipalKind::User, "basic");
+        let c = claims_of(&p, &TokenClaimAllowList::default()).unwrap();
+        assert_eq!(c.authorized_username.as_deref(), Some("alice"));
     }
 
     #[test]

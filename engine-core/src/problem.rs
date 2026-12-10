@@ -42,6 +42,12 @@ impl ProblemKind {
         ProblemKind::Unavailable,
     ];
 
+    /// The class whose [`title`](Self::title) is `title`, derived from
+    /// [`ALL`](Self::ALL) (the inverse of `title`).
+    pub fn from_title(title: &str) -> Option<ProblemKind> {
+        Self::ALL.into_iter().find(|k| k.title() == title)
+    }
+
     /// HTTP status of this class.
     pub fn status(self) -> u16 {
         match self {
@@ -308,7 +314,9 @@ mod tests {
             assert_eq!(kind.status(), status, "{kind:?}");
             assert_eq!(kind.title(), title, "{kind:?}");
             assert_eq!(kind.retryable(), retryable, "{kind:?}");
+            assert_eq!(ProblemKind::from_title(title), Some(kind), "{kind:?}");
         }
+        assert_eq!(ProblemKind::from_title("CONFLICT"), None);
     }
 
     /// Representative variants per class, including every retryability edge.

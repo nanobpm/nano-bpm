@@ -1239,6 +1239,7 @@ async fn handle_client_frame(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
         ClientFrame::SetVariables { .. } => "set_variables",
@@ -2367,6 +2368,34 @@ async fn handle_client_frame(
                     .await
             })
             .await;
+        }
+        ClientFrame::ApplyIdentityCommand {
+            corr,
+            command,
+            caller,
+        } => {
+            // A non-leader gateway forwarded this to the deploy-partition
+            // leader (#2702). Apply it locally only, as the caller: a node
+            // that no longer leads partition 0 answers 503 and never forwards
+            // again.
+            let reply = match nano_server_storage::caller_scope::scope(
+                caller,
+                server.apply_identity_command_local(command),
+            )
+            .await
+            {
+                Ok(events) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(serde_json::to_value(&*events).unwrap_or(Value::Null)),
+                },
+                Err(refusal) => ServerFrame::CommandResult {
+                    corr,
+                    status: refusal.0,
+                    body: Some(crate::identity_forward::refusal_body(&refusal)),
+                },
+            };
+            conn.send(reply);
         }
         ClientFrame::ApplyClusterVariable {
             corr,
@@ -5619,6 +5648,9 @@ mod asyncapi_spec_guard {
             "applyClusterVariable" => json!({
                 "type": tag, "corr": 1, "partition": 1,
                 "command": {"DeleteProcessInstanceHistory": {"instance_key": 1}}
+            }),
+            "applyIdentityCommand" => json!({
+                "type": tag, "corr": 1, "command": {"DeleteGroup": {"group_id": "g"}}
             }),
             "applyResourceDeletion" => json!({
                 "type": tag, "corr": 1, "partition": 1, "resourceKey": 1, "kind": "Process"

@@ -200,6 +200,12 @@ impl Principal {
         }
     }
 
+    /// The id this principal has in the engine's identity store and its
+    /// authorization lookups: [`engine_identity_id`] of [`Self::qualified_id`].
+    pub fn engine_id(&self) -> String {
+        engine_identity_id(&self.qualified_id()).to_string()
+    }
+
     /// An external principal whose id collides with a reserved built-in id.
     pub fn claims_reserved_id(&self) -> bool {
         self.namespace.is_some() && RESERVED_PRINCIPAL_IDS.contains(&self.id.as_str())
@@ -318,5 +324,38 @@ pub trait AuthProvider: Send + Sync {
     /// signatures or hashes must override it with its routing decision alone.
     fn claims(&self, req: &RequestParts<'_>) -> bool {
         self.authenticate(req).is_some()
+    }
+}
+
+/// The namespace prefix of a `basic` provider principal's qualified id.
+const BASIC_PREFIX: &str = "basic:";
+
+/// Maps a provider-qualified principal id to its engine identity id, the one
+/// canonical mapping (ADR 0071). Camunda keys users by the bare username
+/// (`BasicCamundaUserService` resolves `/me` by the authenticated username),
+/// so a `basic:<name>` principal is the user `<name>`: a user created over
+/// REST as `alice` is the Basic caller `alice`. Every other id (OIDC, static
+/// tokens, built-ins) stays provider-qualified; `basic:` with an empty name
+/// is returned unchanged (it never names a user).
+pub fn engine_identity_id(qualified: &str) -> &str {
+    match qualified.strip_prefix(BASIC_PREFIX) {
+        Some(name) if !name.is_empty() => name,
+        _ => qualified,
+    }
+}
+
+#[cfg(test)]
+mod engine_identity_id_tests {
+    use super::*;
+
+    #[test]
+    fn only_basic_principals_are_unqualified() {
+        assert_eq!(engine_identity_id("basic:alice"), "alice");
+        assert_eq!(engine_identity_id("basic:"), "basic:");
+        assert_eq!(engine_identity_id("oidc:corp:alice"), "oidc:corp:alice");
+        assert_eq!(engine_identity_id("static:ci"), "static:ci");
+        assert_eq!(engine_identity_id("anonymous"), "anonymous");
+        let p = Principal::new("alice", PrincipalKind::User, basic::NAME).with_namespace("basic");
+        assert_eq!(p.engine_id(), "alice");
     }
 }

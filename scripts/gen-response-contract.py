@@ -78,7 +78,23 @@ def _load_overrides(script_dir: Path) -> set[str]:
         raise RuntimeError(f"cannot import {src}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return {method for (_module, method) in module.OVERRIDES}
+    wired = {method for (_module, method) in module.OVERRIDES}
+    # #2702: every operation of an identity tag is wired by derivation
+    # (`identity_override`), keyed by its generated module name.
+    return wired | {f"module:{m}" for m in module.IDENTITY_MODULES}
+
+
+def _is_implemented(operation_id: str, op: dict[str, Any], overrides: set[str]) -> bool:
+    """Wired either explicitly (OVERRIDES) or by its tag's generated module
+    (the identity modules; the generator names a module after the snake-cased
+    first tag)."""
+    if _snake(operation_id) in overrides:
+        return True
+    tags = op.get("tags")
+    if isinstance(tags, list) and tags and isinstance(tags[0], str):
+        module = re.sub(r"[^a-z0-9]+", "_", tags[0].lower()).strip("_")
+        return f"module:{module}" in overrides
+    return False
 
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -333,7 +349,7 @@ def build(spec_dir: Path, entrypoint: str, overrides: set[str]) -> dict[str, Any
                         "operationId": operation_id,
                         "method": method.upper(),
                         "path": _normalize_path("/v2" + raw_path),
-                        "implemented": _snake(operation_id) in overrides,
+                        "implemented": _is_implemented(operation_id, op, overrides),
                         "longKeyPathParams": _long_key_path_params(
                             resolver, raw_path, path_item, op, src
                         ),

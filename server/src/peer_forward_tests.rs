@@ -1501,3 +1501,67 @@ async fn forwarded_definition_suspension_at_a_non_owner_is_not_reforwarded() {
         "nothing was forwarded"
     );
 }
+
+/// #2702 review: an identity write reaching a node that does not own
+/// partition 0 is forwarded to the owner over the peer link, with its
+/// caller, instead of failing on the non-owner; the owner's rejection class
+/// survives the hop.
+#[tokio::test]
+async fn identity_write_on_a_non_owner_is_forwarded_to_partition_0() {
+    use nanobpm_gateway_rest::models;
+    use nanobpmn_engine_core::{CallerClaims, Event, identity::IdentityCommand};
+    let (owner_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    // The gateway (node 1) is not served: the owner knows it as capable.
+    owner
+        .peers
+        .seed_link_with_features(1, &[nano_falcon_protocol::cluster_join::FEATURE_IDENTITY])
+        .await;
+    let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let create = IdentityCommand::CreateGroup {
+        group_id: "auditors".to_string(),
+        name: "Auditors".to_string(),
+        description: String::new(),
+    };
+    let alice = CallerClaims::user("alice");
+    let events = nano_server_storage::caller_scope::scope(
+        Some(alice.clone()),
+        gateway.apply_identity_command(create.clone()),
+    )
+    .await
+    .expect("forwarded to the owner");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::CallerAttributed { caller, .. } if *caller == alice)),
+        "the owner journals the forwarded caller: {events:?}"
+    );
+    let owned = owner
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().state().identity.groups.contains_key("auditors")))
+        .await
+        .unwrap();
+    assert!(owned, "the owner's partition 0 holds the group");
+
+    // A REST write on the non-owner answers like the owner, class included.
+    let caller: crate::RestCaller = None;
+    let body: Option<models::GroupCreateRequest> = Some(
+        serde_json::from_value(serde_json::json!({"groupId": "auditors", "name": "Again"}))
+            .expect("create body"),
+    );
+    let err = gateway
+        .create_group_impl(&caller, &body)
+        .await
+        .expect_err("already exists on the owner");
+    assert_eq!(
+        serde_json::to_value(err).expect("problem")["title"],
+        serde_json::json!("ALREADY_EXISTS")
+    );
+}

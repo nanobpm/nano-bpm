@@ -21,6 +21,7 @@ use nano_server_net::security::basic::{UsersFile, is_complete_argon2id};
 use nano_server_net::security::config::{
     InitializationSection, OwnerType as LegacyOwner, SecurityConfig,
 };
+use nano_server_net::security::engine_identity_id;
 use nano_server_net::security::static_tokens::NamedToken;
 use nanobpmn_engine_core::identity::{
     ADMIN_ROLE_ID, AuthorizationResourceType as R, AuthorizationSpec, DEFAULT_TENANT_ID,
@@ -328,11 +329,11 @@ fn initial_users(
             password_hash,
         });
     }
-    // The basic users file: the same provider-qualified id the gateway
-    // authenticates (`basic:<name>`) and the stored hash.
+    // The basic users file: keyed by the bare username, the engine id of the
+    // `basic:<name>` principal the gateway authenticates, and the stored hash.
     for u in users_file.map(|f| f.user.as_slice()).unwrap_or_default() {
         users.push(InitialUser {
-            username: format!("basic:{}", u.username),
+            username: u.username.clone(),
             name: u.username.clone(),
             email: String::new(),
             password_hash: u.hash.clone(),
@@ -360,7 +361,15 @@ fn build_with_users(
     let mut groups = BTreeSet::new();
     let mut tenants = BTreeSet::new();
     let mut memberships = BTreeSet::new();
-    let mut member = |target, target_id: &str, entity_type, entity_id: &str| {
+    // Only user principals carry the `basic:` provider prefix; group,
+    // mapping-rule and client ids are kept verbatim (`group:basic:ops` is the
+    // group `basic:ops`).
+    let mut member = |target, target_id: &str, entity_type: EntityType, entity_id: &str| {
+        let entity_id = if matches!(entity_type, EntityType::User) {
+            engine_identity_id(entity_id)
+        } else {
+            entity_id
+        };
         memberships.insert(Membership {
             target,
             target_id: target_id.to_string(),
@@ -371,14 +380,14 @@ fn build_with_users(
 
     // The basic users file's groups and tenants (its users are in `users`).
     for u in users_file.map(|f| f.user.as_slice()).unwrap_or_default() {
-        let id = format!("basic:{}", u.username);
+        let id = &u.username;
         for g in &u.groups {
             groups.insert(g.clone());
-            member(MembershipTarget::Group, g, EntityType::User, &id);
+            member(MembershipTarget::Group, g, EntityType::User, id);
         }
         for t in &u.tenants {
             tenants.insert(t.clone());
-            member(MembershipTarget::Tenant, t, EntityType::User, &id);
+            member(MembershipTarget::Tenant, t, EntityType::User, id);
         }
     }
     // Static tokens: their file groups and tenants as CLIENT memberships, so
@@ -470,8 +479,12 @@ fn build_with_users(
             };
             for (rt, perms) in targets {
                 for owner in &owners {
+                    let owner_id = match g.owner_type {
+                        LegacyOwner::Principal => engine_identity_id(&g.owner_id).to_string(),
+                        LegacyOwner::Group | LegacyOwner::Tenant => g.owner_id.clone(),
+                    };
                     grants
-                        .entry((g.owner_id.clone(), owner.as_str(), rt.as_str().to_string()))
+                        .entry((owner_id, owner.as_str(), rt.as_str().to_string()))
                         .or_insert_with(|| (*owner, *rt, BTreeSet::new()))
                         .2
                         .extend(perms.iter().copied());
@@ -605,7 +618,7 @@ mod tests {
             };
             assert_eq!(
                 build(&parse(base), Some(&file), &[], fake_hash).unwrap_err(),
-                InitError::Hash("basic:alice".into()),
+                InitError::Hash("alice".into()),
                 "users file {bad:?}"
             );
         }
@@ -923,6 +936,42 @@ permissions = ["CREATE_PROCESS_INSTANCE"]
         );
     }
 
+    /// Only user principals lose the `basic:` prefix: a `group:basic:ops`
+    /// or `mapping-rule:basic:eng` member keeps its id verbatim.
+    #[test]
+    fn basic_prefix_mapping_applies_only_to_users() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:root"]
+
+[[security.initialization.mapping-rules]]
+mapping-rule-id = "basic:eng"
+claim-name = "groups"
+claim-value = "eng"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "group:basic:ops"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "mapping-rule:basic:eng"
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let ms = &m.init.memberships;
+        let has = |t: EntityType, id: &str| {
+            ms.iter()
+                .any(|x| matches!((&x.entity_type, &t), (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b)) && x.entity_id == id)
+        };
+        assert!(has(EntityType::Group, "basic:ops"), "{ms:?}");
+        assert!(has(EntityType::MappingRule, "basic:eng"), "{ms:?}");
+        assert!(has(EntityType::User, "root"), "{ms:?}");
+        assert!(!has(EntityType::Group, "ops"), "{ms:?}");
+    }
+
     #[test]
     fn grants_users_and_tokens_migrate() {
         let cfg = parse(
@@ -983,7 +1032,7 @@ tenants = ["acme"]
         let m = build(&cfg, Some(&users), &[], fake_hash).unwrap();
         let init = &m.init;
         assert_eq!(init.users[0].password_hash, VALID_HASH);
-        assert_eq!(init.users[1].username, "basic:alice");
+        assert_eq!(init.users[1].username, "alice");
         assert!(init.users[1].password_hash.starts_with("$argon2id$v=19"));
         assert_eq!(init.groups, vec!["workers".to_string()]);
         assert_eq!(init.tenants, vec!["acme".to_string()]);
@@ -1005,7 +1054,7 @@ tenants = ["acme"]
         let a = &init.authorizations[0];
         assert_eq!(
             (a.owner_type, a.owner_id.as_str(), a.resource_type),
-            (OwnerType::User, "basic:alice", R::ProcessDefinition)
+            (OwnerType::User, "alice", R::ProcessDefinition)
         );
         assert_eq!(
             a.permissions,
@@ -1076,7 +1125,7 @@ permissions = ["READ", "EVALUATE"]
             .init
             .authorizations
             .iter()
-            .filter(|a| a.owner_id == "basic:alice")
+            .filter(|a| a.owner_id == "alice")
             .map(|a| (a.resource_type, a.permissions.clone()))
             .collect();
         let want: BTreeSet<_> = [
