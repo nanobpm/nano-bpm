@@ -53,6 +53,7 @@ on:
       - Kani (engine-core proofs, nightly)
       - Parity (bounded-exhaustive, nightly)
       - Parity (differential fuzz, nightly)
+      - Parity (identity vs live Camunda, daily)
       - Parity (live Camunda 8, daily)
       - Parity (mutation, nightly)
       - Publish c8ctl binaries

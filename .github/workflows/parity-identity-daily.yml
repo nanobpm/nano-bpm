@@ -1,0 +1,103 @@
+# Differential identity and authorization tests against a real Camunda 8.9+
+# (https://github.com/nanobpm/nano-bpm/issues/2707). See
+# formal/parity/identity/README.md.
+#
+# Plays the identity/authorization scenarios against Nano (Basic auth,
+# authorizations on) and a throwaway Camunda (same config), comparing status
+# codes and normalised bodies. Scenarios whose Nano side has not landed are
+# `pending` (Camunda-only) and turned on as their issues land. Also checks the
+# recorded camunda-security-library defaults against the running Camunda.
+#
+# Not a PR gate (opt-in, outside the unit tests): the differential runs on a
+# schedule and on dispatch. A pull request touching the harness only runs its
+# unit tests. A red run is a parity defect (or a harness defect) to root-cause.
+# No retries.
+
+name: Parity (identity vs live Camunda, daily)
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/parity-identity-daily.yml'
+      - 'formal/parity/identity/**'
+      - 'formal/parity/runtime/camunda-image.mjs'
+      - 'docs/camunda-compatibility.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parity-identity-daily-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  unit:
+    name: parity-identity (harness unit tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Harness unit tests (normaliser, runner, scenario registry, docs sync)
+        run: node --test formal/parity/identity/identity.test.mjs
+
+  differential:
+    name: parity-identity (nano vs live Camunda)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv)
+        uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate codegen and stub the console
+        run: |
+          make generate
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - name: Build the Nano server
+        working-directory: server
+        run: cargo build --bin nanobpm-gateway-rest-server
+      - name: Start Camunda (Basic auth, authorizations on)
+        run: formal/parity/identity/start-camunda.sh "" 8080 9600
+      - name: Start Nano (Basic auth, authorizations on)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          . scripts/lib-cargo-target-dir.sh
+          target="$(cargo_target_dir server/Cargo.toml)"
+          formal/parity/identity/start-nano.sh "$target/debug/nanobpm-gateway-rest-server" 8090
+      - name: Identity differential
+        env:
+          CAMUNDA_REST_ADDRESS: http://localhost:8080
+          NANO_REST_ADDRESS: http://localhost:8090
+        run: node formal/parity/identity/run.mjs --backend both --require --include-pending --out "$RUNNER_TEMP/identity-report.json"
+      - name: Camunda security defaults (camunda-security-library) match the record
+        run: node formal/parity/identity/observe-defaults.mjs --management http://localhost:9600
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-identity-report
+          path: ${{ runner.temp }}/identity-report.json
+          if-no-files-found: ignore
+      - name: Logs
+        if: failure()
+        run: |
+          docker logs identity-camunda 2>&1 | tail -300
+          tail -300 "${RUNNER_TEMP}/identity-nano/nano.log" || true
