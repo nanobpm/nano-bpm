@@ -297,6 +297,12 @@ pub struct DrainGuard {
     /// drain-demand signal (#2839): no activations and no completions means no
     /// consumer, not a wedge.
     activations: AtomicU64,
+    /// Drain-side work in flight right now: activations and job settlements
+    /// (complete / fail / throw) that entered but have not yet returned (e.g.
+    /// blocked on Raft commit or fsync). Non-zero counts as drain demand, so a
+    /// consumer stuck on a saturated log longer than the demand hold is never
+    /// mistaken for "no consumer" and the brakes stay on.
+    in_flight: AtomicU64,
     /// Monotonic count of create admissions the guard held back (a metered credit
     /// grant cut short, or a grant withheld by the hard valve). Exported as
     /// `nanobpm_drain_guard_paced_total` so pacing is never a silent stall.
@@ -333,6 +339,7 @@ impl DrainGuard {
         Self {
             completions: AtomicU64::new(0),
             activations: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
             paced: AtomicU64::new(0),
             budget: AtomicI64::new(cfg.burst),
             mint_permille: AtomicI64::new(1000),
@@ -420,6 +427,21 @@ impl DrainGuard {
     #[inline]
     pub fn note_activation_demand(&self) {
         self.activations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks one unit of drain-side work (an activation or a job settlement) as in
+    /// flight until the returned token drops. While any token is alive the window
+    /// reports drain demand (see [`DrainWindowDelta::demand`]).
+    #[inline]
+    pub fn begin_drain_work(&self) -> DrainWork<'_> {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        DrainWork { guard: self }
+    }
+
+    /// Drain-side work currently in flight.
+    #[inline]
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     /// Current monotonic activation-attempt count (sampled each monitor tick).
@@ -542,6 +564,18 @@ pub struct DrainSample {
     pub drain_demand: bool,
 }
 
+/// RAII token for in-flight drain work ([`DrainGuard::begin_drain_work`]).
+#[must_use = "drain work is only in flight while the token is alive"]
+pub struct DrainWork<'a> {
+    guard: &'a DrainGuard,
+}
+
+impl Drop for DrainWork<'_> {
+    fn drop(&mut self) {
+        self.guard.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Per-tick deltas of the guard's monotonic counters — the one place the monitor
 /// derives a window's completions, activation attempts and held-back creates, so
 /// the demand signal and the paced metric cannot drift between call sites.
@@ -558,12 +592,15 @@ pub struct DrainWindowDelta {
     pub completed: u64,
     pub activated: u64,
     pub paced: u64,
+    /// Drain work (activations / settlements) still in flight at the window close.
+    pub in_flight: u64,
 }
 
 impl DrainWindowDelta {
-    /// Drain demand this window: any activation attempt or completion.
+    /// Drain demand this window: any activation attempt or completion, or drain
+    /// work still in flight (a consumer waiting on a stalled log is demand).
     pub fn demand(&self) -> bool {
-        self.activated > 0 || self.completed > 0
+        self.activated > 0 || self.completed > 0 || self.in_flight > 0
     }
 }
 
@@ -584,6 +621,7 @@ impl DrainWindow {
             completed: next.completions.saturating_sub(self.completions),
             activated: next.activations.saturating_sub(self.activations),
             paced: next.paced.saturating_sub(self.paced),
+            in_flight: g.in_flight(),
         };
         *self = next;
         d
@@ -1274,6 +1312,23 @@ mod demand_tests {
             actor_alive: true,
             drain_demand: demand,
         }
+    }
+
+    /// Review on #2841: a consumer whose activation / completion is blocked on a
+    /// saturated log for longer than the hold window is still demand, so the
+    /// brakes stay on instead of re-admitting creates into the stalled log.
+    #[test]
+    fn in_flight_drain_work_keeps_demand_past_the_hold() {
+        let cfg = DrainGuardCfg::default();
+        let g = DrainGuard::new(cfg);
+        let mut w = DrainWindow::new(&g);
+        let work = g.begin_drain_work();
+        for _ in 0..(cfg.demand_hold_ticks.saturating_mul(3).max(3)) {
+            assert!(w.advance(&g).demand(), "in-flight work is demand");
+        }
+        drop(work);
+        assert_eq!(g.in_flight(), 0);
+        assert!(!w.advance(&g).demand(), "nothing in flight, no activity");
     }
 
     #[test]

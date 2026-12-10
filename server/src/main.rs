@@ -30879,9 +30879,15 @@ impl ServerImpl {
         fetch_variable: Option<&[String]>,
         with_lease: bool,
     ) -> Vec<models::ActivatedJobResult> {
-        // Drain demand for the drain-stall guard (#2839): any activation attempt,
-        // even one that returns no job, means a consumer is present.
-        self.drain_guard.note_activation_demand();
+        // Drain demand for the drain-stall guard (#2839): any activation attempt
+        // with capacity, even one that returns no job, means a consumer is
+        // present. A zero-capacity poll can drain nothing, so it is not demand.
+        // Demand stays asserted while the activation is in flight (e.g. waiting
+        // on a saturated Raft log past the demand hold).
+        let _drain_work = (max_jobs > 0).then(|| {
+            self.drain_guard.note_activation_demand();
+            self.drain_guard.begin_drain_work()
+        });
         let handles = self.engine.all();
         let n = handles.len();
         // Raft path: activation is a state mutation (it locks jobs), so when this
@@ -32718,6 +32724,9 @@ impl ServerImpl {
                 None,
             ));
         }
+        // A job settlement waiting on the log is drain demand (#2839 review): hold
+        // it in flight so a long commit stall never reads as "no consumer".
+        let _drain_work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work());
         let response = part
             .propose_result_ref(command, now_millis(), operation_reference)
             .await
@@ -36023,6 +36032,19 @@ fn backoff_wake_delay(retries: i32, retry_back_off: i64) -> Option<Duration> {
     let ms = u64::try_from(retry_back_off).ok().filter(|&ms| ms > 0)?;
     // A millisecond of slack so the woken poll's clock is past the deadline.
     (retries > 0).then(|| Duration::from_millis(ms.saturating_add(1)))
+}
+
+/// Whether `command` is drain-side work (activation or a job settlement) for the
+/// drain-stall guard's in-flight demand signal.
+fn is_drain_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::ActivateJobs { .. }
+            | Command::ActivateJobsByKey { .. }
+    )
 }
 
 fn job_command_with_lease(command: Command, lease_token: Option<String>) -> Command {
@@ -57358,6 +57380,31 @@ mod clustered_startup_tests {
             metered,
             "with a consumer present the servo engages over the cap band"
         );
+    }
+
+    /// Review on #2841: a zero-capacity activation poll can drain nothing, so it
+    /// must not register drain demand (else repeated `maxJobsToActivate <= 0`
+    /// polls would arm the guard and pace a no-worker pre-load to zero). A
+    /// positive-capacity poll is demand even when it returns no job, and leaves
+    /// nothing in flight once it returns.
+    #[tokio::test]
+    async fn zero_capacity_activation_is_not_drain_demand() {
+        let server = ServerImpl::default();
+        let guard = server.drain_guard().clone();
+        let before = guard.activations();
+        let _ = server
+            .activate_for_stream("nobody", "w", 0, 60_000, None)
+            .await;
+        assert_eq!(
+            guard.activations(),
+            before,
+            "zero-capacity poll is not demand"
+        );
+        let _ = server
+            .activate_for_stream("nobody", "w", 1, 60_000, None)
+            .await;
+        assert_eq!(guard.activations(), before + 1, "a capacity poll is demand");
+        assert_eq!(guard.in_flight(), 0, "no drain work left in flight");
     }
 
     #[tokio::test]
