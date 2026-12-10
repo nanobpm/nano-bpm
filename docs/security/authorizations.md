@@ -98,9 +98,9 @@ If `admins` is empty, initialization is refused: nothing is committed, the
 error names the missing binding, and the gateway grants above stay in force.
 
 The same pass migrates today's surfaces: basic users become users
-(`basic:<name>`, same argon2id hash) with their group and tenant
+keyed by the bare `<name>` (TOML `basic:<name>` maps to it; same argon2id hash) with their group and tenant
 memberships; static tokens' groups and tenants become `CLIENT` memberships of
-`static:<name>`; `principal` owners map to `USER` (`basic:`), `CLIENT`
+`static:<name>`; `principal` owners map to `USER` (`basic:<name>` becomes `<name>`), `CLIENT`
 (`static:`) or both (`oidc:`). Grants with specific `resource-ids` (inert
 today) are not migrated as effective authorizations. Actions map as follows
 (the single table is `server/src/identity_init.rs::translate`):

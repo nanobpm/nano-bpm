@@ -464,8 +464,9 @@ with these differences:
   consumer attributes exactly the next `records` records to the caller, so an
   unattributed command later in the same Raft batch is never misattributed. Engine- and cluster-generated work (timers, job timeouts, routing,
   distribution) has no lead record: it is internal, as in Camunda.
-- **Identity values.** The value is the provider-qualified id
-  (`basic:alice`, `oidc:<issuer>:<sub>`), the same id grants name. A `loopback`
+- **Identity values.** The value is the engine identity id: the bare
+  username for a basic user (`alice`), the provider-qualified id otherwise
+  (`oidc:<issuer>:<sub>`, `static:ci`). A `loopback`
   or `none`-provider (`anonymous`) caller is recorded as the client id
   `loopback` / `anonymous`. Today Nano never sets `authorized_anonymous_user`
   (in Camunda it bypasses authorization); this changes when
@@ -587,8 +588,10 @@ Planned behaviour of engine-level authorization
 ([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) that differs from
 Camunda 8.8/8.9:
 
-- **Provider-qualified ids.** Principals are `basic:alice`, `oidc:<issuer>:<id>`,
-  `static:ci`, not bare usernames / client ids.
+- **Provider-qualified ids.** OIDC and static principals are
+  `oidc:<issuer>:<id>` / `static:ci`, not bare client ids. A basic user is its
+  bare username (`alice`) in engine identity, audit and `/me`; TOML grants and
+  `admins` still name it `basic:alice` and are mapped on migration.
 - **One identity claim per command** (see above). Internal only: clients cannot
   observe it. (`none`-provider callers will get `authorized_anonymous_user` and
   skip the check, as in Camunda; startup is refused when `none` is combined
