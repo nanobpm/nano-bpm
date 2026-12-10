@@ -81,15 +81,20 @@ static PASSWORD_HASHING: tokio::sync::Semaphore =
 /// semaphore, like the security gate's password checks.
 async fn hash_password(password: &str) -> Answer<String> {
     let invalid = |detail: String| rejection(ProblemKind::InvalidArgument, detail);
-    let _permit = PASSWORD_HASHING
+    let permit = PASSWORD_HASHING
         .acquire()
         .await
         .map_err(|e| crate::problem("Password hashing failed", 500, e.to_string()))?;
     let password = password.to_string();
-    tokio::task::spawn_blocking(move || hash_secret(&password).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| crate::problem("Password hashing failed", 500, e.to_string()))?
-        .map_err(invalid)
+    // The permit moves into the blocking job: a cancelled request must not
+    // free its slot while argon2 is still running.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hash_secret(&password).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| crate::problem("Password hashing failed", 500, e.to_string()))?
+    .map_err(invalid)
 }
 
 /// A required JSON body the generated extractor admits as absent.
@@ -288,7 +293,8 @@ impl ServerImpl {
         _claims: &RestCaller,
         body: &models::UserRequest,
     ) -> Answer<models::UserCreateResult> {
-        let cmd = commands::create_user(body, hash_password(&body.password).await?);
+        let password = shared(commands::create_password(body))?;
+        let cmd = commands::create_user(body, hash_password(password).await?);
         let events = self.identity_write(cmd).await?;
         shared(results::committed_user(&events).map(results::user_create_result))
     }

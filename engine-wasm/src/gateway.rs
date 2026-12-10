@@ -1487,6 +1487,7 @@ impl TestEngine {
         match op {
             I::CreateUser => {
                 let req = required_body::<models::UserRequest>(raw)?;
+                commands::create_password(&req).map_err(shared)?;
                 let cmd = commands::create_user(&req, no_password_store());
                 let events = self.identity_exec(cmd)?;
                 ok_json(

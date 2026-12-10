@@ -24065,12 +24065,18 @@ impl ServerImpl {
                 format!("deploy-partition owner (node {owner}) unreachable: {e}"),
             )
         })?;
-        // An unknown outcome is not retried blindly: the caller sees 503 and
-        // a repeated create is a deterministic ALREADY_EXISTS.
+        // An unknown outcome (sent, reply lost) is never retried on another
+        // replica: `write_http_status(false)` maps it to 500, which stops the
+        // probe, while a provably-unsent failure stays a retryable 503.
         let res = link
             .apply_identity_command(command, caller)
             .await
-            .map_err(|e| (503, format!("identity command forward failed: {e}")))?;
+            .map_err(|e| {
+                (
+                    e.write_http_status(false),
+                    format!("identity command forward failed: {e}"),
+                )
+            })?;
         crate::identity_forward::decode_reply(res.status, res.body)
     }
 

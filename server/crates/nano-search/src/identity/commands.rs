@@ -23,6 +23,16 @@ pub fn create_user(req: &models::UserRequest, password_hash: String) -> Identity
     }
 }
 
+/// The password of a `POST /users`, validated before either transport
+/// hashes or discards it: an empty or whitespace-only password is rejected
+/// (`INVALID_ARGUMENT`), so the server and the browser engine agree.
+pub fn create_password(req: &models::UserRequest) -> Result<&str, IdentityProblem> {
+    if req.password.trim().is_empty() {
+        return Err(IdentityProblem::invalid("password must not be empty"));
+    }
+    Ok(&req.password)
+}
+
 /// The new password of a `PUT /users/{username}`: a blank password (empty
 /// or whitespace only) leaves the stored one unchanged, like an absent one
 /// (`spec/users.yaml`).
@@ -264,6 +274,22 @@ pub fn membership(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create(password: &str) -> models::UserRequest {
+        serde_json::from_value(serde_json::json!({ "username": "u", "password": password }))
+            .expect("decodes")
+    }
+
+    /// A blank create password is rejected by the shared layer, so neither
+    /// transport can accept it (the wasm engine stores no hash at all).
+    #[test]
+    fn blank_create_password_is_rejected() {
+        for blank in ["", " ", "\t\n"] {
+            let p = create_password(&create(blank)).expect_err(blank);
+            assert_eq!(p.kind, nanobpmn_engine_core::ProblemKind::InvalidArgument);
+        }
+        assert_eq!(create_password(&create(" s3cret ")).ok(), Some(" s3cret "));
+    }
 
     fn update(password: Option<&str>) -> models::UserUpdateRequest {
         serde_json::from_value(serde_json::json!({ "password": password })).expect("decodes")
