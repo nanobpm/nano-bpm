@@ -1646,3 +1646,71 @@ fn capped_cancel_collectors_are_the_key_ordered_prefix() {
         "ascending key order"
     );
 }
+
+/// #2663: a called child's teardown is counted and collected lazily, capped,
+/// and is exactly the eager `discard_instance_token_events` plus the child's
+/// `ProcessInstanceTerminated`, in the same order, at every limit.
+#[test]
+fn descendant_teardown_iter_matches_discard_events() {
+    let leaf = ProcessBuilder::new("leaf")
+        .start_event("ls")
+        .service_task("leaf_work", "leaf-job")
+        .with_multi_instance(
+            "leaf_work",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("le")
+        .connect("ls", "leaf_work")
+        .connect("leaf_work", "le")
+        .build()
+        .unwrap();
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .call_activity("c", "leaf")
+        .end_event("done")
+        .connect("start", "c")
+        .connect("c", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(leaf)).unwrap();
+    engine.apply_command(Command::DeployProcess(orch)).unwrap();
+    let items = Value::List((0..7).map(Value::Int).collect());
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "orch",
+            vars(&[("items", items)]),
+        ))
+        .unwrap();
+    let root = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let child = engine
+        .state()
+        .instances
+        .values()
+        .find(|i| i.parent_process_instance_key == Some(root))
+        .map(|i| i.key)
+        .unwrap();
+    let mut full = engine.discard_instance_token_events(child);
+    full.push(Event::ProcessInstanceTerminated {
+        instance_key: child,
+    });
+    assert_eq!(full.len(), 8, "seven jobs plus the terminal record");
+    for limit in 0..=full.len() + 1 {
+        assert_eq!(
+            engine.descendant_teardown_events(child, limit).as_slice(),
+            &full[..limit.min(full.len())]
+        );
+        assert_eq!(
+            engine.descendant_teardown_count_capped(child, limit),
+            limit.min(full.len())
+        );
+    }
+}

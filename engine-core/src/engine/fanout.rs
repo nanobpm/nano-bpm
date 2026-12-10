@@ -379,8 +379,9 @@ impl Engine {
         }
         for child in self.cancel_descendants(instance_key) {
             remaining = remaining.and_then(|left| {
-                let records = self.discard_instance_token_events(child).len();
-                fanout_budget::charge(left, records.saturating_add(1))
+                let records =
+                    self.descendant_teardown_count_capped(child, fanout_budget::probe_limit(left));
+                fanout_budget::charge(left, records)
             });
         }
         remaining = remaining.and_then(|left| {
@@ -410,16 +411,9 @@ impl Engine {
     fn cancel_instance_chunk(&mut self, log: &mut Vec<Event>, instance_key: Key) {
         let mut budget = fanout_budget::truncate(usize::MAX, self.fanout_cap);
         for child in self.cancel_descendants(instance_key) {
-            let records = self.discard_instance_token_events(child);
-            if !self.spend_cancel_budget(log, &mut budget, records)
-                || !self.spend_cancel_budget(
-                    log,
-                    &mut budget,
-                    vec![Event::ProcessInstanceTerminated {
-                        instance_key: child,
-                    }],
-                )
-            {
+            let records =
+                self.descendant_teardown_events(child, fanout_budget::probe_limit(budget));
+            if !self.spend_cancel_budget(log, &mut budget, records) {
                 return self.record_cancel_continuation(log, instance_key);
             }
         }
@@ -739,6 +733,112 @@ impl Engine {
         self.cancel_phase_iter(instance_key, phase)
             .take(limit)
             .collect()
+    }
+
+    /// How many records a call-activity descendant's teardown emits (its
+    /// in-play tokens plus its `ProcessInstanceTerminated`), counted up to
+    /// `limit` (#2663): stops at the first record past the budget instead of
+    /// materializing the child's backlog.
+    pub(super) fn descendant_teardown_count_capped(&self, child: Key, limit: usize) -> usize {
+        self.descendant_teardown_iter(child).take(limit).count()
+    }
+
+    /// The first `limit` records of a descendant's teardown (#2663).
+    pub(super) fn descendant_teardown_events(&self, child: Key, limit: usize) -> Vec<Event> {
+        self.descendant_teardown_iter(child).take(limit).collect()
+    }
+
+    /// A descendant's teardown, lazily: exactly
+    /// [`Self::discard_instance_token_events`] followed by its
+    /// `ProcessInstanceTerminated`, in the same order (each source is a
+    /// key-ordered map; jobs through `jobs_by_instance`). Pinned to the
+    /// eager path by `descendant_teardown_iter_matches_discard_events`.
+    fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
+        let now = self.now;
+        let st = &self.state;
+        let jobs = st
+            .jobs_by_instance
+            .get(&child)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| st.jobs.get(key))
+            .filter(move |j| {
+                j.instance_key == child
+                    && !matches!(
+                        j.state,
+                        state::JobState::Completed
+                            | state::JobState::Errored
+                            | state::JobState::Canceled
+                    )
+            })
+            .map(move |j| Event::JobCanceled {
+                job_key: j.key,
+                instance_key: child,
+                canceled_at: now,
+                deadline: None, // stamped centrally in `emit` (#1440)
+            });
+        let timers = st
+            .timers
+            .values()
+            .filter(move |t| t.instance_key == child && t.state == state::TimerState::Created)
+            .map(move |t| Event::TimerCanceled {
+                timer_key: t.key,
+                instance_key: child,
+                element_instance_key: t.element_instance_key,
+                element_id: t.element_id.clone(),
+            });
+        let messages = st
+            .message_subscriptions
+            .values()
+            .filter(move |s| {
+                s.instance_key == child
+                    && matches!(
+                        s.state,
+                        state::MessageSubscriptionState::Open
+                            | state::MessageSubscriptionState::Opening
+                    )
+            })
+            .map(Self::disarm_subscription_event);
+        let signals = st
+            .signal_subscriptions
+            .values()
+            .filter(move |s| {
+                s.instance_key == child && s.state == state::MessageSubscriptionState::Open
+            })
+            .map(move |s| Event::SignalSubscriptionCanceled {
+                subscription_key: s.key,
+                instance_key: child,
+                element_instance_key: s.element_instance_key,
+                element_id: s.element_id.clone(),
+            });
+        let conditionals = st
+            .conditional_subscriptions
+            .values()
+            .filter(move |s| {
+                s.instance_key == child && s.state == state::MessageSubscriptionState::Open
+            })
+            .map(move |s| Event::ConditionalSubscriptionCanceled {
+                subscription_key: s.key,
+                instance_key: child,
+                element_instance_key: s.element_instance_key,
+                element_id: s.element_id.clone(),
+            });
+        let user_tasks = st
+            .user_tasks
+            .values()
+            .filter(move |t| t.instance_key == child && t.state == state::UserTaskState::Created)
+            .map(move |t| Event::UserTaskCanceled {
+                user_task_key: t.key,
+                instance_key: child,
+            });
+        jobs.chain(timers)
+            .chain(messages)
+            .chain(signals)
+            .chain(conditionals)
+            .chain(user_tasks)
+            .chain(std::iter::once(Event::ProcessInstanceTerminated {
+                instance_key: child,
+            }))
     }
 
     /// The cancel records of one phase, lazily and ordered by key: 0 jobs, 1
