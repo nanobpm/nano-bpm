@@ -107,6 +107,9 @@ pub fn apply(state: &mut State, event: &Event) {
             // A record completed from fragments (#2420) is staged here, so
             // its pending fragments are spent.
             state.staged_deployment_install_fragment.clear();
+            state.staged_identity_ever_used |= records
+                .iter()
+                .any(|r| matches!(r, Event::IdentityChanged { .. }));
             for record in records {
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
@@ -119,8 +122,12 @@ pub fn apply(state: &mut State, event: &Event) {
         // A leading record fragment (#2420): only marker-published units
         // carry fragments.
         Event::DeploymentInstallFragmentStaged {
-            unit, seq, bytes, ..
+            unit,
+            seq,
+            bytes,
+            identity,
         } => {
+            state.staged_identity_ever_used |= *identity;
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
             state.staged_deployment_install_marker_ever_used = true;

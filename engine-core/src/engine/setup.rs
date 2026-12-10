@@ -528,6 +528,16 @@ impl Engine {
         self.state.staged_deployment_install_fragment_ever_used
     }
 
+    /// Whether this partition's retained state may hold identity records
+    /// (#2701): identity was initialized here, or an `IdentityChanged`
+    /// record was EVER staged (whole or as a fragment), even if its unit has
+    /// not committed yet. One-way and snapshot-persisted, so a node
+    /// restarted mid-install keeps the `identity-v1` peer requirement and
+    /// never ships such a snapshot to an identity-less peer.
+    pub fn identity_ever_used(&self) -> bool {
+        self.state.staged_identity_ever_used || !self.state.identity.is_unused()
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the

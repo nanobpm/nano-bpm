@@ -3186,6 +3186,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_deployment_install_fragment_ever_used: bool,
+    /// Whether this partition has EVER staged an `IdentityChanged` record
+    /// (#2701), whole or as a fragment. One-way and snapshot-persisted: a
+    /// staged identity record sits in the buffer (and so in every snapshot)
+    /// before the unit commits and `identity` records it, so the
+    /// `identity-v1` peer requirement must cover it from the moment it is
+    /// staged, across restarts. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_identity_ever_used: bool,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never

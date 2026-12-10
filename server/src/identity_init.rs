@@ -45,17 +45,28 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> 
     use ResourceType as T;
     Some(match (rt, action) {
         (T::ProcessDefinition, A::Read) => (R::ProcessDefinition, &[P::ReadProcessDefinition]),
-        (T::ProcessDefinition | T::ProcessInstance, A::CreateProcessInstance)
-        | (T::ProcessInstance, A::Create) => (R::ProcessDefinition, &[P::CreateProcessInstance]),
-        (T::ProcessDefinition | T::ProcessInstance, A::UpdateProcessInstance)
-        | (T::ProcessInstance, A::Update) => (R::ProcessDefinition, &[P::UpdateProcessInstance]),
-        (T::ProcessDefinition | T::ProcessInstance, A::DeleteProcessInstance)
-        | (T::ProcessInstance, A::Delete) => (R::ProcessDefinition, &[P::DeleteProcessInstance]),
-        (T::ProcessDefinition | T::ProcessInstance, A::CancelProcessInstance) => {
+        // Only the exact pairs the gateway checks (`security_mapping.rs`
+        // `rest_action` / `falcon`) are migrated: its authorizer matches
+        // `(type, action)` exactly, so an alias such as
+        // `PROCESS_DEFINITION/CREATE_PROCESS_INSTANCE` or
+        // `PROCESS_INSTANCE/CREATE` authorizes nothing today and must not
+        // become an effective permission at enforcement cutover. Likewise
+        // `PROCESS_DEFINITION/DELETE`, `DECISION/DELETE` (no such route:
+        // deletion is `RESOURCE/DELETE`) and `MESSAGE/CREATE` (publication
+        // and correlation check `CORRELATE`) are inert, so not migrated.
+        (T::ProcessInstance, A::CreateProcessInstance) => {
+            (R::ProcessDefinition, &[P::CreateProcessInstance])
+        }
+        (T::ProcessInstance, A::UpdateProcessInstance) => {
+            (R::ProcessDefinition, &[P::UpdateProcessInstance])
+        }
+        (T::ProcessInstance, A::DeleteProcessInstance) => {
+            (R::ProcessDefinition, &[P::DeleteProcessInstance])
+        }
+        (T::ProcessInstance, A::CancelProcessInstance) => {
             (R::ProcessDefinition, &[P::CancelProcessInstance])
         }
         (T::ProcessInstance, A::Read) => (R::ProcessDefinition, &[P::ReadProcessInstance]),
-        (T::ProcessDefinition, A::Delete) => (R::Resource, &[P::DeleteProcess]),
         (T::UserTask, A::Read) => (R::UserTask, &[P::Read]),
         // Not `(T::UserTask, A::Update)`: Camunda's USER_TASK/UPDATE also
         // allows assignment, unassignment and completion, which today need
@@ -64,8 +75,7 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> 
         // not migrated and stays a gateway check (fail closed).
         (T::Decision, A::Read) => (R::DecisionDefinition, &[P::ReadDecisionDefinition]),
         (T::Decision, A::Evaluate) => (R::DecisionDefinition, &[P::CreateDecisionInstance]),
-        (T::Decision, A::Delete) => (R::Resource, &[P::DeleteDrd]),
-        (T::Message, A::Correlate | A::Create) => (R::Message, &[P::Create]),
+        (T::Message, A::Correlate) => (R::Message, &[P::Create]),
         (T::Message, A::Read) => (R::Message, &[P::Read]),
         (T::Deployment | T::Resource, A::Create) => (R::Resource, &[P::Create]),
         (T::Deployment | T::Resource, A::Read) => (R::Resource, &[P::Read]),
@@ -383,8 +393,9 @@ fn build_with_users(
         for action in &g.permissions {
             let Some((rt, perms)) = translate(g.resource_type, *action) else {
                 warnings.push(format!(
-                    "grant #{i} (owner `{}`): {:?} on {:?} has no Camunda equivalent and \
-                     stays a gateway check",
+                    "grant #{i} (owner `{}`): {:?} on {:?} is not migrated (no Camunda \
+                     equivalent, or inert: no gateway route checks it); it stays a \
+                     gateway check",
                     g.owner_id, action, g.resource_type
                 ));
                 continue;
@@ -607,6 +618,80 @@ permissions = ["READ"]
         );
     }
 
+    /// The gateway authorizer matches `(type, action)` exactly, so a legacy
+    /// pair no route or frame checks is inert today. Migrating it would
+    /// grant at cutover what the gateway denies: every such alias stays
+    /// unmigrated (and so is warned about), across create, update, delete,
+    /// cancel and the definition/decision deletion and message aliases.
+    #[test]
+    fn inert_legacy_aliases_are_not_widened() {
+        use Action as A;
+        use ResourceType as T;
+        for (rt, a) in [
+            (T::ProcessDefinition, A::CreateProcessInstance),
+            (T::ProcessDefinition, A::UpdateProcessInstance),
+            (T::ProcessDefinition, A::DeleteProcessInstance),
+            (T::ProcessDefinition, A::CancelProcessInstance),
+            (T::ProcessInstance, A::Create),
+            (T::ProcessInstance, A::Update),
+            (T::ProcessInstance, A::Delete),
+            (T::ProcessDefinition, A::Delete),
+            (T::Decision, A::Delete),
+            (T::Message, A::Create),
+        ] {
+            assert_eq!(translate(rt, a), None, "{rt:?}/{a:?} is inert today");
+        }
+        // The pairs the gateway does check still migrate.
+        for (rt, a, p) in [
+            (
+                T::ProcessInstance,
+                A::CreateProcessInstance,
+                P::CreateProcessInstance,
+            ),
+            (
+                T::ProcessInstance,
+                A::UpdateProcessInstance,
+                P::UpdateProcessInstance,
+            ),
+            (
+                T::ProcessInstance,
+                A::DeleteProcessInstance,
+                P::DeleteProcessInstance,
+            ),
+            (
+                T::ProcessInstance,
+                A::CancelProcessInstance,
+                P::CancelProcessInstance,
+            ),
+        ] {
+            assert_eq!(translate(rt, a), Some((R::ProcessDefinition, &[p][..])));
+        }
+        assert_eq!(
+            translate(T::Message, A::Correlate),
+            Some((R::Message, &[P::Create][..]))
+        );
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:a"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "PROCESS_DEFINITION"
+permissions = ["CREATE_PROCESS_INSTANCE"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        assert!(m.init.authorizations.is_empty());
+        assert!(
+            m.warnings.iter().any(|w| w.contains("not migrated")),
+            "{:?}",
+            m.warnings
+        );
+    }
+
     #[test]
     fn malformed_members_fail_closed() {
         for bad in [
@@ -684,7 +769,13 @@ permissions = ["WORK"]
 owner-type = "principal"
 owner-id = "basic:alice"
 resource-type = "PROCESS_DEFINITION"
-permissions = ["READ", "CREATE_PROCESS_INSTANCE"]
+permissions = ["READ"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "PROCESS_INSTANCE"
+permissions = ["CREATE_PROCESS_INSTANCE"]
 
 [[security.authorizations.grants]]
 owner-type = "principal"

@@ -29124,10 +29124,11 @@ impl ServerImpl {
                         engine.deployment_install_commit_marker_ever_used(),
                         // #2420: likewise a half-staged record fragment.
                         engine.deployment_install_fragment_ever_used(),
-                        // #2701: identity, once initialized, is in the log,
+                        // #2701: identity, once initialized OR staged (even
+                        // in an uncommitted install unit), is in the log,
                         // the snapshot and every reconcile seed; an
                         // identity-less binary decodes none of them.
-                        !engine.state().identity.is_unused(),
+                        engine.identity_ever_used(),
                     ]
                 }),
             )
