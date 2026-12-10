@@ -767,6 +767,42 @@ impl ReadModel {
             .collect()
     }
 
+    /// The read-model shard of partition `pid`, if this node holds it.
+    pub fn shard_for_partition(&self, pid: u64) -> Option<Arc<ReadStore>> {
+        self.slot_by_partition
+            .get(&pid)
+            .map(|&slot| Arc::clone(&self.shards[slot]))
+    }
+
+    /// Every audit-log entry (#2705) across all shards, keyed globally: a
+    /// shard-local key is composed with the shard's partition, so keys never
+    /// collide across shards and [`audit_log`](Self::audit_log) can route.
+    pub fn audit_logs(&self) -> Vec<nanobpmn_read_model::AuditLogRow> {
+        self.shards()
+            .into_iter()
+            .flat_map(|(pid, s)| globalise(pid, s.audit_logs()))
+            .collect()
+    }
+
+    /// The audit entries of one user task, across all shards.
+    pub fn audit_logs_for_user_task(
+        &self,
+        user_task_key: Key,
+    ) -> Vec<nanobpmn_read_model::AuditLogRow> {
+        self.shards()
+            .into_iter()
+            .flat_map(|(pid, s)| globalise(pid, s.audit_logs_for_user_task(user_task_key)))
+            .collect()
+    }
+
+    /// One audit entry by its global key.
+    pub fn audit_log(&self, key: Key) -> Option<nanobpmn_read_model::AuditLogRow> {
+        let pid = nanobpmn_engine_core::partition_of(key);
+        let shard = self.shard_for_partition(pid)?;
+        let row = shard.audit_log(nanobpmn_engine_core::local_of(key))?;
+        globalise(pid, vec![row]).into_iter().next()
+    }
+
     /// Every decision-instance row across all shards. Decision instances live in
     /// the shard of their owning process instance (routed by `max_key`), so a
     /// full listing must concatenate across shards.
@@ -996,6 +1032,19 @@ fn latest_per_id<S, T>(
         }
     }
     out
+}
+
+/// Composes each shard-local audit key with its shard's partition (#2705).
+fn globalise(
+    pid: u64,
+    rows: Vec<nanobpmn_read_model::AuditLogRow>,
+) -> Vec<nanobpmn_read_model::AuditLogRow> {
+    rows.into_iter()
+        .map(|mut r| {
+            r.key = nanobpmn_engine_core::compose_key(pid, r.key);
+            r
+        })
+        .collect()
 }
 
 #[cfg(test)]

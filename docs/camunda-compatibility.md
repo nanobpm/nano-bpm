@@ -307,6 +307,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Batch operations** | `getBatchOperation`, `searchBatchOperations`, `searchBatchOperationItems`, `suspendBatchOperation`, `resumeBatchOperation`, `cancelBatchOperation`; process-instance batches (cancel, delete, resolve incidents, migrate, modify) | `*_batch_operation*_impl` handlers. |
 | **Resources** | `getResource`, `getResourceContent`, `getResourceContentBinary`, `searchResources`, `deleteResource` | `*_resource*_impl` handlers. |
 | **Signals** | `broadcastSignal` | `broadcast_signal_impl`. |
+| **Audit log** | `searchAuditLogs`, `getAuditLog`, `searchUserTaskAuditLogs` | `main.rs` `*_audit_log*_impl` over `nano-search/src/audit_log.rs` and the read-model `audit_logs` projection (#2705). See §5 *The user-operations audit log* for the deviations. |
 | **Conditionals** | `evaluateConditionals` | Fires conditional start events. |
 | **Agent instances** | `createAgentInstance`, `getAgentInstance`, `updateAgentInstance`, `searchAgentInstances`, `searchAgentInstanceHistory` | See §3. |
 | **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`). |
@@ -443,6 +444,54 @@ with these differences:
   peer-frame `caller` member are additive and ignored by older nodes. A
   client-supplied `caller` member on a Falcon frame is ignored: only the
   authenticated cluster channel carries a forwarded caller.
+
+### The user-operations audit log (#2705)
+
+Nano projects Camunda 8.9's user-operations audit log
+(`read-model/src/audit_log.rs`, `read-model/src/store/audit.rs`) from the
+`CallerAttributed` lead record each caller-carrying command journals (#2700).
+An entry follows `AuditLogResult`: `actorId`/`actorType` come from the caller
+(`USER`, `CLIENT`, `ANONYMOUS` or `UNKNOWN`), and `operationType`,
+`entityType`, `entityKey`, `category` and the related keys come from the
+command and the records it produced. A command the engine **rejects** is
+recorded as a `FAIL` entry. Where Nano differs:
+
+- **Only caller-carrying commands are audited.** Commands without a caller
+  (engine- and cluster-generated work, and requests that reach no security
+  gate) produce no entry. Auditing follows the caller, not the authorization
+  setting: with authorizations disabled, a request the security gate still
+  admits as a principal (for example the default loopback identity) is
+  attributed to it and audited.
+- **Timestamps are projection time.** The journal carries no per-command
+  timestamp, so a `SUCCESS` entry is dated when the read model projects it,
+  like the read model's other dates; a delayed export or a rebuild from the
+  journal dates historical entries at that time. `FAIL` entries are dated
+  when the engine rejects the command.
+- **Audited operations.** Process-instance create, cancel, modify, migrate,
+  suspend, resume and history delete; variable updates; incident resolve; job
+  updates; user-task assign, unassign, update and complete; decision evaluate
+  and decision-instance delete; deployments and resource delete. Identity
+  administration (users, groups, roles, tenants, authorizations, mapping rules)
+  and batch operations are not served by Nano, so the `ADMIN` category and the
+  `batchOperation*`, `formKey`, `agentElementId`, `relatedEntity*` and
+  `inboundChannel*` fields are always null. Filters on them match only
+  `$exists: false`.
+- **Retention.** Entries of a process instance are deleted with that
+  instance's history (history retention and explicit deletion). A shard also
+  keeps at most `AUDIT_LOG_MAX_ROWS` (100 000) entries, dropping the oldest
+  first; that bounds the entries that have no process instance, such as
+  deployments.
+- **Keys and scope.** A `SUCCESS` entry's key is its lead record's journal
+  position, composed with the partition id like every Nano key. A `FAIL` entry
+  is keyed in a separate range at or above `2^50` within its partition. It is
+  recorded only in the read model of the node that rejected the command and is
+  not journaled, so a read-model rebuild from the journal does not restore it.
+- **Tenant.** `tenantId` is always `<default>`.
+- **Permission.** `searchAuditLogs` and `getAuditLog` need `AUDIT_LOG:READ`.
+  `searchUserTaskAuditLogs` follows the spec's `x-required-permissions`
+  (`USER_TASK:READ` or `PROCESS_DEFINITION:READ_USER_TASK`), as Camunda does.
+- **No secrets.** An entry stores the caller's id, never a token, password or
+  variable value.
 
 ## 6. What is deliberately absent
 
