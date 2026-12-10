@@ -32745,11 +32745,13 @@ impl ServerImpl {
         // A job settlement waiting on the log is drain demand (#2839 review): hold
         // it in flight so a long commit stall never reads as "no consumer".
         // The proposal runs in its own task that owns the token, so a cancelled
-        // request cannot release it while the proposal is still in the log.
+        // request cannot release it while the proposal is still in the log. The
+        // caller-preserving spawn keeps the request's caller on the proposal
+        // (ADR 0071): a plain `tokio::spawn` would drop its audit attribution.
         let drain_work =
             is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
         let proposing = Arc::clone(&part);
-        let response = tokio::spawn(async move {
+        let response = nano_server_storage::caller_scope::spawn(async move {
             let response = proposing
                 .propose_result_ref(command, now_millis(), operation_reference)
                 .await;
