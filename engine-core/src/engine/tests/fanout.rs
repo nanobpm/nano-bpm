@@ -1226,3 +1226,254 @@ fn pending_cancel_descendants_are_pinned_against_cold_spill() {
         assert!(engine.snapshot_instance(child).is_none());
     }
 }
+
+/// #2661 review: a chunked cancel leaves embedded sub-processes parked on
+/// end listeners `Active` between chunks. The drained-sub-process sweep
+/// must not re-drive their completion (recreating the end-listener jobs a
+/// chunk just canceled), or the cancel never finishes.
+#[test]
+fn chunked_cancel_does_not_recreate_subprocess_end_listener_jobs() {
+    let n = 4;
+    let mut b = ProcessBuilder::new("subs")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .connect("start", "fork");
+    for i in 0..n {
+        let sub = format!("sub{i}");
+        let s = format!("sub{i}_start");
+        let e = format!("sub{i}_end");
+        b = b
+            .sub_process(sub.clone(), s.clone())
+            .with_listeners(
+                sub.clone(),
+                Vec::new(),
+                vec![el(ListenerEventType::End, "onEnd")],
+            )
+            .start_event(s.clone())
+            .contained_in(s.clone(), sub.clone())
+            .end_event(e.clone())
+            .contained_in(e.clone(), sub.clone())
+            .connect(s, e)
+            .connect("fork", sub);
+    }
+    let def = b.build().unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = match engine
+        .apply_command(Command::create_instance("subs"))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        }) {
+        Some(k) => k,
+        None => panic!("instance created"),
+    };
+    let live = |engine: &Engine| {
+        engine
+            .state()
+            .jobs
+            .values()
+            .filter(|j| j.job_type == "onEnd" && j.state == state::JobState::Created)
+            .count()
+    };
+    assert_eq!(
+        live(&engine),
+        n,
+        "each sub-process parks on its end listener"
+    );
+    let mut events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::JobCreated { .. } | Event::ExecutionListenerJobCreated { .. }
+            )),
+            "a cancel chunk recreated a listener job: {events:?}"
+        );
+        chunks += 1;
+        assert!(chunks <= n, "cancel never finishes");
+        events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+    }
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::JobCreated { .. } | Event::ExecutionListenerJobCreated { .. }
+    )));
+    assert!(chunks >= 1, "the cancel must chunk");
+    assert_eq!(live(&engine), 0);
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminated
+    );
+}
+
+/// #2661 review: as above, but the sub-processes live in a call-activity
+/// child, which stays `Active` while its parent's cancel chunks. The drained-sub-process sweep
+/// must not re-drive their completion (recreating the end-listener jobs a
+/// chunk just canceled), or the cancel never finishes.
+#[test]
+fn chunked_cancel_does_not_recreate_end_listener_jobs_in_a_called_child() {
+    let n = 4;
+    let mut b = ProcessBuilder::new("subs")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .connect("start", "fork");
+    for i in 0..n {
+        let sub = format!("sub{i}");
+        let s = format!("sub{i}_start");
+        let e = format!("sub{i}_end");
+        b = b
+            .sub_process(sub.clone(), s.clone())
+            .with_listeners(
+                sub.clone(),
+                Vec::new(),
+                vec![el(ListenerEventType::End, "onEnd")],
+            )
+            .start_event(s.clone())
+            .contained_in(s.clone(), sub.clone())
+            .end_event(e.clone())
+            .contained_in(e.clone(), sub.clone())
+            .connect(s, e)
+            .connect("fork", sub);
+    }
+    let def = b.build().unwrap();
+    let parent = ProcessBuilder::new("caller")
+        .start_event("start")
+        .call_activity("call", "subs")
+        .end_event("end")
+        .connect("start", "call")
+        .connect("call", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent))
+        .unwrap();
+    let inst = match engine
+        .apply_command(Command::create_instance("caller"))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        }) {
+        Some(k) => k,
+        None => panic!("instance created"),
+    };
+    let live = |engine: &Engine| {
+        engine
+            .state()
+            .jobs
+            .values()
+            .filter(|j| j.job_type == "onEnd" && j.state == state::JobState::Created)
+            .count()
+    };
+    assert_eq!(
+        live(&engine),
+        n,
+        "each sub-process parks on its end listener"
+    );
+    let mut events = engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::JobCreated { .. } | Event::ExecutionListenerJobCreated { .. }
+            )),
+            "a cancel chunk recreated a listener job: {events:?}"
+        );
+        chunks += 1;
+        assert!(chunks <= n, "cancel never finishes");
+        events = engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+    }
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::JobCreated { .. } | Event::ExecutionListenerJobCreated { .. }
+    )));
+    assert!(chunks >= 1, "the cancel must chunk");
+    assert_eq!(live(&engine), 0);
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminated
+    );
+}
+
+/// #2661 review: a chain started by an early chunk cannot drain while later
+/// chunks remain. Its job is NOT_FOUND to every command until the cancel's
+/// last chunk (`pending_cancel_rejection`), so the instance can't terminate
+/// before every chain has started. After the last chunk, it terminates once,
+/// when the last chain drains.
+#[test]
+fn started_chains_cannot_drain_before_later_cancel_chunks() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    let n = 7;
+    let inst = canceling_listener_tasks(&mut engine, n);
+    engine
+        .apply_command(Command::cancel_instance(inst))
+        .unwrap();
+    let live = |engine: &Engine| -> Vec<Key> {
+        engine
+            .state()
+            .jobs
+            .values()
+            .filter(|j| j.job_type == "onCancel" && j.state == state::JobState::Created)
+            .map(|j| j.key)
+            .collect()
+    };
+    let mut chunks = 0;
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        let started = live(&engine);
+        assert!(!started.is_empty());
+        for job_key in &started {
+            let err = engine
+                .apply_command(Command::complete_job(*job_key))
+                .unwrap_err();
+            assert_eq!(err, EngineError::JobNotFound { job_key: *job_key });
+        }
+        assert!(engine
+            .activate_jobs("onCancel", "W", 100, 1_000, 0)
+            .is_empty());
+        engine
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+        chunks += 1;
+    }
+    assert!(chunks >= 2, "the cancel spans several chunks");
+    let mut jobs = Vec::new();
+    while jobs.len() < n {
+        let batch = engine.activate_jobs("onCancel", "W", 100, 1_000, 0);
+        assert!(!batch.is_empty());
+        jobs.extend(batch);
+    }
+    let mut terminations = 0;
+    for (i, job) in jobs.iter().enumerate() {
+        let events = engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+        let t = count(&events, |e| {
+            matches!(e, Event::ProcessInstanceTerminated { .. })
+        });
+        assert_eq!(t, usize::from(i + 1 == n), "only the last chain terminates");
+        terminations += t;
+    }
+    assert_eq!(terminations, 1);
+    assert_eq!(
+        engine.state().instances[&inst].state,
+        ProcessInstanceState::Terminated
+    );
+}
