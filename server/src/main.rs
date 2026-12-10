@@ -6028,10 +6028,6 @@ where
     }
 }
 
-/// A refused write: its HTTP status and message, and the engine's rejection
-/// class when the engine rejected it (`None` for a cluster-side refusal such
-/// as a lost leadership or a timeout). 409 is shared by `ALREADY_EXISTS` and
-/// `INVALID_STATE`, so only the class tells them apart (#2702).
 /// The status of an identity command whose outcome is unknown on the
 /// partition-0 owner (its proposal timed out or its write did not become
 /// durable; it may still commit). Not 503: the forwarding probe and the
@@ -6040,6 +6036,10 @@ where
 /// every partition through the reconcile seed's `IdentityRecord::Synced`.
 pub(crate) const IDENTITY_AMBIGUOUS_STATUS: u16 = 500;
 
+/// A refused write: its HTTP status and message, and the engine's rejection
+/// class when the engine rejected it (`None` for a cluster-side refusal such
+/// as a lost leadership or a timeout). 409 is shared by `ALREADY_EXISTS` and
+/// `INVALID_STATE`, so only the class tells them apart (#2702).
 pub(crate) type Refusal = (u16, String, Option<nanobpmn_engine_core::ProblemKind>);
 
 /// One idempotent per-partition step of a resource deletion, proposed on
@@ -24028,8 +24028,21 @@ impl ServerImpl {
             }
             Ok(evs)
         };
-        bounded_deletion_copy_with(0, self.resource_deletion_proposal_limit, apply, |(_, m)| {
-            (ambiguous_status, m, None)
+        let limit = self.resource_deletion_proposal_limit;
+        bounded_deletion_copy_with(0, limit, apply, |(_, m)| {
+            if ambiguous_status == IDENTITY_AMBIGUOUS_STATUS {
+                // Not "retry": the command may still commit (#2702 review).
+                (
+                    ambiguous_status,
+                    format!(
+                        "identity command outcome unknown (partition 0 proposal exceeded \
+                         {limit:?}); check state before retrying"
+                    ),
+                    None,
+                )
+            } else {
+                (ambiguous_status, m, None)
+            }
         })
         .await
     }
@@ -44645,6 +44658,34 @@ mod clustered_startup_tests {
             crate::identity_api::respond::<role::DeleteRoleResponse>(Err(err)),
             Ok(role::DeleteRoleResponse::Status409_TheRoleIsADefaultRoleAndCannotBeDeleted(_))
         ));
+    }
+
+    /// #2702 review: an identity command whose partition-0 proposal times
+    /// out has an unknown outcome, so it is refused 500 (not the retryable
+    /// 503) with a message that does not invite a blind retry.
+    #[tokio::test]
+    async fn identity_owner_timeout_is_ambiguous_not_retryable() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 1,
+            replication_factor: 1,
+        };
+        let mut server = build_server_in_memory(vec![Journal::in_memory()], topology);
+        // The engine actor always answers asynchronously, so a zero deadline
+        // elapses before the reply.
+        server.resource_deletion_proposal_limit = std::time::Duration::ZERO;
+        let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+        match server.apply_identity_command(init).await {
+            Err((status, detail, kind)) => {
+                assert_eq!(status, IDENTITY_AMBIGUOUS_STATUS, "{detail}");
+                assert_eq!(status, 500);
+                assert!(kind.is_none());
+                assert!(!detail.contains("; retry"), "{detail}");
+                assert!(detail.contains("outcome unknown"), "{detail}");
+            }
+            Ok(_) => panic!("a zero deadline must time out"),
+        }
     }
 
     /// #2701 rolling upgrade: an identity command (initialization included)
