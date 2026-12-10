@@ -1,0 +1,261 @@
+use axum::body::Body;
+use axum::http::Request;
+use tower::ServiceExt as _;
+
+use super::*;
+use crate::security::basic::UsersFile;
+
+const PW: &str = "correct horse battery staple";
+
+fn login_with_basic() -> Arc<ConsoleLogin> {
+    let hash = super::super::basic::hash_secret(PW).unwrap();
+    let users = format!("[[user]]\nusername = \"alice\"\nhash = \"{hash}\"\n");
+    let store = Arc::new(UsersFile::parse(users.as_bytes()).unwrap());
+    let basic = Arc::new(BasicProvider::new(store).unwrap());
+    ConsoleLogin::from_config(&SecurityConfig::default(), Some(basic), None, &[])
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn nothing_to_sign_in_with_means_no_login() {
+    assert!(
+        ConsoleLogin::from_config(&SecurityConfig::default(), None, None, &[])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn return_targets_stay_on_the_console() {
+    for ok in ["/console", "/console/", "/console/instances/1?tab=vars#x"] {
+        assert_eq!(sanitize_return(Some(ok)), ok);
+    }
+    for bad in [
+        "https://evil.example/console/",
+        "//evil.example/console",
+        "/console//evil.example",
+        "/console\\..\\x",
+        "/consolex",
+        "/v2/topology",
+        "/console/auth/logout",
+        "/console/\nx",
+        "",
+    ] {
+        assert_eq!(sanitize_return(Some(bad)), DEFAULT_RETURN, "{bad:?}");
+    }
+    assert_eq!(sanitize_return(None), DEFAULT_RETURN);
+}
+
+#[test]
+fn pkce_matches_rfc_7636_appendix_b() {
+    assert_eq!(
+        pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+}
+
+#[test]
+fn redirect_uri_follows_the_host() {
+    let h = |host: &str| {
+        let mut m = HeaderMap::new();
+        m.insert(header::HOST, host.parse().unwrap());
+        default_redirect_uri(&m)
+    };
+    assert_eq!(
+        h("localhost:8080").as_deref(),
+        Some("http://localhost:8080/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("[::1]:8080").as_deref(),
+        Some("http://[::1]:8080/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("nano.example.com").as_deref(),
+        Some("https://nano.example.com/console/auth/oidc/callback")
+    );
+    assert_eq!(h("user@evil.example"), None);
+    assert_eq!(default_redirect_uri(&HeaderMap::new()), None);
+}
+
+#[test]
+fn login_page_escapes_its_inputs() {
+    let login = login_with_basic();
+    let page = login_page_html(&login, "/console/\"><script>", Some("<b>"));
+    assert!(!page.contains("<script>") && !page.contains("<b>"), "{page}");
+    assert!(page.contains("name=\"password\""));
+    assert!(!page.contains("oidc/start"), "no OIDC issuer: no OIDC button");
+}
+
+async fn send(app: &axum::Router, req: Request<Body>) -> Response {
+    app.clone().oneshot(req).await.unwrap()
+}
+
+fn form(body: &str, site: &str) -> Request<Body> {
+    Request::post(LOGIN_PATH)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", site)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn set_cookie(resp: &Response) -> Option<String> {
+    resp.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with(SESSION_COOKIE))
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn basic_form_login_and_logout() {
+    let login = login_with_basic();
+    let app = router(Arc::clone(&login));
+
+    let r = send(
+        &app,
+        form("username=alice&password=wrong&return=%2Fconsole%2F", "same-origin"),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&r).is_none());
+    assert!(login.sessions.is_empty());
+
+    let body = format!(
+        "username=alice&password={}&return=%2Fconsole%2Finstances",
+        query_encode(PW)
+    );
+    let r = send(&app, form(&body, "cross-site")).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "login CSRF refused");
+    assert!(login.sessions.is_empty());
+
+    let r = send(&app, form(&body, "same-origin")).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::LOCATION], "/console/instances");
+    let cookie = set_cookie(&r).unwrap();
+    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"] {
+        assert!(cookie.contains(attr), "{cookie}");
+    }
+    let id = cookie
+        .split(';')
+        .next()
+        .and_then(|kv| kv.split_once('='))
+        .map(|(_, v)| v.to_string())
+        .unwrap();
+    let p = login.sessions.lookup(&id).unwrap();
+    assert_eq!(p.qualified_id(), "basic:alice");
+
+    // Signed in: the login page sends the browser on.
+    let r = send(
+        &app,
+        Request::get("/console/auth/login?return=%2Fconsole%2Fx")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("url=/console/x"));
+
+    let r = send(
+        &app,
+        Request::post("/console/auth/logout")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={id}"))
+            .header(header::ACCEPT, "application/json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).unwrap().contains("Max-Age=0"));
+    assert!(login.sessions.lookup(&id).is_none(), "session ended");
+}
+
+#[tokio::test]
+async fn config_reports_the_sign_in_methods() {
+    let app = router(login_with_basic());
+    let r = send(
+        &app,
+        Request::get("/console/auth/config")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["basic"], true);
+    assert_eq!(v["oidc"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn oidc_routes_without_an_issuer_are_not_found() {
+    let app = router(login_with_basic());
+    for uri in ["/console/auth/oidc/start", "/console/auth/oidc/callback?code=x&state=y"] {
+        let r = send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn signed_out_browser_is_sent_to_the_login_page() {
+    async fn deny() -> Response {
+        let mut r = StatusCode::UNAUTHORIZED.into_response();
+        r.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"nano\""),
+        );
+        r
+    }
+    let app = apply_login_redirect(
+        axum::Router::new()
+            .route("/console/{*rest}", axum::routing::get(deny))
+            .route("/v2/topology", axum::routing::get(deny)),
+    );
+    let nav = |uri: &str| {
+        Request::get(uri)
+            .header("sec-fetch-mode", "navigate")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = send(&app, nav("/console/instances?x=1")).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r.headers()[header::LOCATION],
+        "/console/auth/login?return=/console/instances%3Fx%3D1"
+    );
+    // A browser fetch to the API: a 401 without the Basic prompt.
+    let r = send(
+        &app,
+        Request::get("/console/api/x")
+            .header("sec-fetch-mode", "cors")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get(header::WWW_AUTHENTICATE).is_none());
+    // A native client keeps the challenge.
+    let r = send(&app, Request::get("/v2/topology").body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get(header::WWW_AUTHENTICATE).is_some());
+}
+
+#[test]
+fn pending_logins_are_single_use_and_expire() {
+    let login = login_with_basic();
+    let p = |created| Pending {
+        verifier: "v".into(),
+        nonce: "n".into(),
+        binding: binding_digest("b"),
+        redirect_uri: "http://localhost/cb".into(),
+        return_to: DEFAULT_RETURN.into(),
+        created,
+    };
+    let now = now_secs();
+    login.put_pending("s1".into(), p(now));
+    assert!(login.take_pending("s1", now).is_some());
+    assert!(login.take_pending("s1", now).is_none(), "single use");
+    login.put_pending("s2".into(), p(now));
+    assert!(login.take_pending("s2", now + PENDING_TTL_SECS).is_none(), "expired");
+}

@@ -206,7 +206,7 @@ fn check_nbf(claims: &Claims, now: u64) -> Result<(), AuthFailureReason> {
 /// `url` for diagnostics: scheme, host, port and path only. Userinfo, query
 /// and fragment may carry credentials and are dropped, so fetch errors (which
 /// are logged) never leak them. Every URL in an error goes through here.
-fn redact_url(url: &str) -> String {
+pub(crate) fn redact_url(url: &str) -> String {
     let Ok(mut u) = reqwest::Url::parse(url) else {
         return "<invalid url>".to_string();
     };
@@ -226,7 +226,7 @@ fn fetch_err(what: &str, url: &str, e: reqwest::Error) -> String {
 
 /// `true` for an `https` URL, or an `http` URL on a loopback host (local test
 /// IdPs only). Anything else could let a network attacker swap the keys.
-fn url_is_secure(url: &str) -> bool {
+pub(crate) fn url_is_secure(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
         return false;
     };
@@ -397,15 +397,15 @@ impl Issuer {
     /// The library-level validation every token of this issuer goes through.
     /// The registered-claim checks here are the first line; `check_nbf` and
     /// `audience_ok` re-check the raw claims after decoding.
-    fn validation(&self, alg: Algorithm) -> Validation {
+    fn validation(&self, alg: Algorithm, audiences: &[String]) -> Validation {
         let mut v = Validation::new(alg);
         v.leeway = LEEWAY_SECS;
         v.validate_nbf = true;
         v.set_issuer(&[&self.issuer]);
-        if self.audiences.is_empty() {
+        if audiences.is_empty() {
             v.validate_aud = false;
         } else {
-            v.set_audience(&self.audiences);
+            v.set_audience(audiences);
             // jsonwebtoken does not require `aud` by itself: a missing or null
             // audience must not pass when audiences are configured.
             v.required_spec_claims.insert("aud".to_string());
@@ -414,6 +414,18 @@ impl Issuer {
     }
 
     fn validate(&self, token: &str, header: &jsonwebtoken::Header) -> Result<Principal, AuthError> {
+        let claims = self.verify(token, header, &self.audiences)?;
+        self.map_principal(claims)
+    }
+
+    /// Signature, time, issuer and audience (`audiences`) checks: the verified
+    /// claims, or why the token is rejected.
+    fn verify(
+        &self,
+        token: &str,
+        header: &jsonwebtoken::Header,
+        audiences: &[String],
+    ) -> Result<Claims, AuthError> {
         let reject = |reason| Err(AuthError::new(NAME, reason));
         if !is_asymmetric(header.alg) {
             return reject(AuthFailureReason::InvalidCredential);
@@ -441,7 +453,7 @@ impl Issuer {
         if keys.is_empty() {
             return reject(AuthFailureReason::UnknownKey);
         }
-        let v = self.validation(header.alg);
+        let v = self.validation(header.alg, audiences);
         // Try every usable candidate: the first whose signature verifies
         // decides. Signature failures and key-family mismatches (an EC key
         // sharing the kid with an RSA key from another source) move on.
@@ -472,29 +484,46 @@ impl Issuer {
             return reject(AuthFailureReason::UnknownKey);
         };
         match result {
-            Ok(d) if !self.audience_ok(&d.claims) => reject(AuthFailureReason::WrongAudience),
+            Ok(d) if !audience_ok(audiences, &d.claims) => {
+                reject(AuthFailureReason::WrongAudience)
+            }
             Ok(d) => match check_nbf(&d.claims, jsonwebtoken::get_current_timestamp()) {
                 Err(r) => reject(r),
-                Ok(()) => self.map_principal(d.claims),
+                Ok(()) => Ok(d.claims),
             },
             Err(e) => reject(reason_for(e.kind())),
         }
     }
 
-    /// Belt and braces over the library check: with audiences configured,
-    /// `aud` must be a string or array naming one of them.
-    fn audience_ok(&self, claims: &Claims) -> bool {
-        if self.audiences.is_empty() {
-            return true;
-        }
-        let ok = |v: &serde_json::Value| {
-            v.as_str()
-                .is_some_and(|a| self.audiences.iter().any(|x| x == a))
+    /// The principal of a console login's ID token (#2706): always a user
+    /// (an interactive sign-in), named by `username-claim` (default `sub`),
+    /// in the same `oidc:<name>` namespace as this issuer's bearer users.
+    fn map_login_user(&self, claims: Claims) -> Result<Principal, AuthError> {
+        let id = claims
+            .get(&self.username_claim)
+            .or_else(|| claims.get(DEFAULT_USERNAME_CLAIM))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| AuthError::new(NAME, AuthFailureReason::InvalidCredential))?;
+        let mut p = Principal::new(id, PrincipalKind::User, NAME)
+            .with_namespace(format!("oidc:{}", self.name));
+        p.groups = self.groups_of(&claims);
+        p.claims = claims;
+        Ok(p)
+    }
+
+    fn groups_of(&self, claims: &Claims) -> Vec<String> {
+        let Some(g) = &self.groups_claim else {
+            return Vec::new();
         };
-        match claims.get("aud") {
-            Some(v @ serde_json::Value::String(_)) => ok(v),
-            Some(serde_json::Value::Array(a)) => a.iter().any(ok),
-            _ => false,
+        match claims.get(g) {
+            Some(serde_json::Value::String(s)) => vec![s.clone()],
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -517,18 +546,23 @@ impl Issuer {
             }
         };
         let mut p = Principal::new(id, kind, NAME).with_namespace(format!("oidc:{}", self.name));
-        if let Some(g) = &self.groups_claim {
-            p.groups = match claims.get(g) {
-                Some(serde_json::Value::String(s)) => vec![s.clone()],
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            };
-        }
+        p.groups = self.groups_of(&claims);
         p.claims = claims;
         Ok(p)
+    }
+}
+
+/// Belt and braces over the library check: with audiences configured, `aud`
+/// must be a string or array naming one of them.
+fn audience_ok(audiences: &[String], claims: &Claims) -> bool {
+    if audiences.is_empty() {
+        return true;
+    }
+    let ok = |v: &serde_json::Value| v.as_str().is_some_and(|a| audiences.iter().any(|x| x == a));
+    match claims.get("aud") {
+        Some(v @ serde_json::Value::String(_)) => ok(v),
+        Some(serde_json::Value::Array(a)) => a.iter().any(ok),
+        _ => false,
     }
 }
 
@@ -642,7 +676,58 @@ impl OidcProvider {
     }
 }
 
+/// A verified console-login ID token (#2706).
+#[derive(Debug, Clone)]
+pub struct LoginIdentity {
+    /// The signed-in user.
+    pub principal: Principal,
+    /// The token's `exp` (seconds since the epoch): the session ends then.
+    pub expires_at: u64,
+}
+
 impl OidcProvider {
+    /// Verifies the ID token of a console login against the issuer named
+    /// `issuer_name`: signature, `iss`, `exp`/`nbf`, `aud` containing
+    /// `client_id`, and `nonce` equal to the one the login sent. May block on
+    /// a JWKS fetch.
+    pub fn verify_login_id_token(
+        &self,
+        issuer_name: &str,
+        token: &str,
+        client_id: &str,
+        nonce: &str,
+    ) -> Result<LoginIdentity, AuthError> {
+        let reject = |reason| Err(AuthError::new(NAME, reason));
+        let Some(issuer) = self.issuers.iter().find(|i| i.name == issuer_name) else {
+            return reject(AuthFailureReason::UnknownIssuer);
+        };
+        if self.issuer_for(token).map(|i| i.name.as_str()) != Some(issuer_name) {
+            return reject(AuthFailureReason::UnknownIssuer);
+        }
+        let Ok(header) = jsonwebtoken::decode_header(token) else {
+            return reject(AuthFailureReason::InvalidCredential);
+        };
+        let claims = issuer.verify(token, &header, &[client_id.to_string()])?;
+        let nonce_ok = claims
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| {
+                use subtle::ConstantTimeEq as _;
+                bool::from(n.as_bytes().ct_eq(nonce.as_bytes()))
+            });
+        if !nonce_ok {
+            return reject(AuthFailureReason::InvalidCredential);
+        }
+        let Some(expires_at) = claims.get("exp").and_then(serde_json::Value::as_u64) else {
+            return reject(AuthFailureReason::Malformed);
+        };
+        let principal = issuer.map_login_user(claims)?;
+        Ok(LoginIdentity {
+            principal,
+            expires_at,
+        })
+    }
+
     /// The configured issuer that owns `token`, decided from its unverified
     /// `iss` alone: the single routing rule shared by [`Self::authenticate_token`]
     /// and [`AuthProvider::claims`], so the cost preflight never verifies.

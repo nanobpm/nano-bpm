@@ -32,6 +32,7 @@ pub mod authz;
 pub mod basic;
 pub mod chain;
 pub mod config;
+pub mod console_login;
 pub mod gate;
 pub mod loopback;
 pub mod metrics;
@@ -39,6 +40,7 @@ pub mod none;
 pub mod oidc;
 pub mod registry;
 pub mod reload;
+pub mod session;
 pub mod static_tokens;
 
 use std::net::IpAddr;

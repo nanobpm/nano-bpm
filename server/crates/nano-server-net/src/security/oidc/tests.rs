@@ -95,6 +95,7 @@ fn section(name: &str, issuer: &str) -> OidcIssuerSection {
         prefer_username_claim: None,
         jwks_uri: None,
         additional_jwks_uris: vec![],
+        console_login: None,
     }
 }
 
@@ -1140,7 +1141,7 @@ fn library_validation_rejects_registered_claims_of_the_wrong_json_type() {
     let (p, _) = one_issuer(&key);
     let issuer = &p.issuers[0];
     let decoding = DecodingKey::from_jwk(&key.jwk).unwrap();
-    let v = issuer.validation(Algorithm::ES256);
+    let v = issuer.validation(Algorithm::ES256, &issuer.audiences);
     let future = now() + LEEWAY_SECS + 600;
     for (claim, bad) in [
         ("nbf", json!(future.to_string())),

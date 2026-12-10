@@ -24,7 +24,8 @@ use nano_server_net::security::config::{AuthorizationsSection, FileConfig};
 use nano_server_net::security::gate::GateVerdictOr;
 use nano_server_net::security::gate::{GateVerdict, RequestGate, authenticate_and_record};
 use nano_server_net::security::loopback::{EXEMPT_NAME, ExemptPaths, LoopbackProvider};
-use nano_server_net::security::registry::{RegistryInputs, build_providers};
+use nano_server_net::security::console_login::{self, ConsoleLogin};
+use nano_server_net::security::registry::{RegistryInputs, build_chain};
 use nano_server_net::security::{
     AuthProvider, ConfigError, Principal, PrincipalKind, ProviderChain, RequestParts,
     WatchedFileFactory, authorizer,
@@ -68,6 +69,10 @@ pub struct SecurityGate {
     pub chain: ProviderChain,
     pub authorizer: Arc<dyn Authorizer>,
     pub metrics_exempt: bool,
+    /// The console login (#2706), when `basic` or an `oidc` issuer with
+    /// `console-login` can sign a browser in. Its routes are mounted by the
+    /// console listener and exempt from the chain.
+    pub console_login: Option<Arc<ConsoleLogin>>,
 }
 
 impl std::fmt::Debug for SecurityGate {
@@ -87,7 +92,7 @@ impl SecurityGate {
         files: &WatchedFileFactory,
         inputs: GateInputs,
     ) -> Result<Self, ConfigError> {
-        let registry = build_providers(
+        let built = build_chain(
             &file.security,
             files,
             &RegistryInputs {
@@ -96,8 +101,11 @@ impl SecurityGate {
             },
         )?;
         let exempt = inputs.exempt;
+        let login = built.console_login.is_some();
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
-            exempt: Box::new(exempt),
+            exempt: Box::new(move |path: &str| {
+                exempt(path) || (login && console_login::is_auth_path(path))
+            }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
             providers.push(Arc::new(ClusterSecretProvider {
@@ -106,11 +114,12 @@ impl SecurityGate {
                 secrets,
             }));
         }
-        providers.extend(registry);
+        providers.extend(built.providers);
         Ok(Self {
             chain: ProviderChain::new(providers),
             authorizer: build_authorizer(&file.security.authorizations, files)?,
             metrics_exempt: file.security.metrics.exempt,
+            console_login: built.console_login,
         })
     }
 

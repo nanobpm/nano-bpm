@@ -1,0 +1,907 @@
+//! Console login (#2706): the sign-in pages and the session cookie.
+//!
+//! Routes, all under [`AUTH_PREFIX`] (exempt from the security gate, so a
+//! signed-out browser can reach them):
+//!
+//! | route | what it does |
+//! |---|---|
+//! | `GET  /console/auth/login` | the login page: a username/password form (when `basic` is active) and a link to the OIDC login (when an issuer has `console-login`) |
+//! | `POST /console/auth/login` | checks the form against the `basic` users and starts a session |
+//! | `GET  /console/auth/oidc/start` | starts the authorization-code flow with PKCE (S256), `state` and `nonce` |
+//! | `GET  /console/auth/oidc/callback` | exchanges the code, verifies the ID token and starts a session |
+//! | `POST /console/auth/logout` | ends the session and clears the cookie |
+//! | `GET  /console/auth/config` | what the console needs to know: which sign-in methods exist |
+//!
+//! Sessions are server-side ([`super::session`]); an OIDC session ends at the
+//! ID token's `exp`. [`login_redirect`] turns a signed-out browser's `401` on
+//! a console page into a redirect to the login page, and drops the `Basic`
+//! challenge from browser `401`s, so the browser's own Basic prompt never
+//! shows.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::basic::BasicProvider;
+use super::config::{ConsoleLoginSection, SecurityConfig};
+use super::oidc::{OidcProvider, redact_url, url_is_secure};
+use super::session::{
+    DEFAULT_SESSION_TTL, SESSION_COOKIE, SessionStore, clear_session_cookie, cookie_value,
+    now_secs, random_token, session_cookie,
+};
+use super::{ConfigError, RequestParts};
+
+/// Every console-login route lives under this prefix.
+pub const AUTH_PREFIX: &str = "/console/auth/";
+/// The login page.
+pub const LOGIN_PATH: &str = "/console/auth/login";
+/// The OIDC redirect URI path.
+pub const CALLBACK_PATH: &str = "/console/auth/oidc/callback";
+/// Binds an OIDC login to the browser that started it (login CSRF).
+pub const LOGIN_BINDING_COOKIE: &str = "__Host-nano_login";
+/// How long an OIDC login may take, start to callback.
+pub const PENDING_TTL_SECS: u64 = 600;
+/// At most this many OIDC logins in flight; the oldest is dropped.
+pub const MAX_PENDING: usize = 1024;
+/// Bound on each request to the IdP.
+pub const IDP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Where a login lands by default.
+pub const DEFAULT_RETURN: &str = "/console/";
+
+/// `true` for a path the gate must let through unauthenticated.
+pub fn is_auth_path(path: &str) -> bool {
+    path.starts_with(AUTH_PREFIX)
+}
+
+#[derive(Debug, Clone)]
+struct Endpoints {
+    authorization: String,
+    token: String,
+}
+
+#[derive(Debug)]
+struct OidcLogin {
+    provider: Arc<OidcProvider>,
+    name: String,
+    issuer: String,
+    section: ConsoleLoginSection,
+    endpoints: Mutex<Option<Endpoints>>,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    verifier: String,
+    nonce: String,
+    binding: [u8; 32],
+    redirect_uri: String,
+    return_to: String,
+    created: u64,
+}
+
+/// The console login: the session store plus the configured sign-in methods.
+#[derive(Debug)]
+pub struct ConsoleLogin {
+    sessions: Arc<SessionStore>,
+    basic: Option<Arc<BasicProvider>>,
+    oidc: Option<OidcLogin>,
+    allowed_origins: Vec<String>,
+    pending: Mutex<HashMap<String, Pending>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl ConsoleLogin {
+    /// The console login for the active `basic` / `oidc` providers, or `None`
+    /// when neither can sign a browser in (loopback stays as it is).
+    pub fn from_config(
+        cfg: &SecurityConfig,
+        basic: Option<Arc<BasicProvider>>,
+        oidc: Option<Arc<OidcProvider>>,
+        allowed_origins: &[String],
+    ) -> Result<Option<Arc<Self>>, ConfigError> {
+        let login_issuer = cfg
+            .oidc
+            .iter()
+            .find_map(|o| o.console_login.as_ref().map(|l| (o, l)));
+        let oidc = match (oidc, login_issuer) {
+            (Some(provider), Some((o, l))) => {
+                let urls = l
+                    .redirect_uri
+                    .iter()
+                    .chain(l.authorization_endpoint.iter())
+                    .chain(l.token_endpoint.iter());
+                for u in urls {
+                    if !url_is_secure(u) {
+                        return Err(ConfigError::Invalid(format!(
+                            "security.oidc `{}`: console-login URL `{}` must be https \
+                             (http only for loopback)",
+                            o.name,
+                            redact_url(u)
+                        )));
+                    }
+                }
+                Some(OidcLogin {
+                    provider,
+                    name: o.name.clone(),
+                    issuer: o.issuer.clone(),
+                    section: l.clone(),
+                    endpoints: Mutex::new(None),
+                })
+            }
+            (None, Some((o, _))) => {
+                tracing::warn!(
+                    issuer = %o.name,
+                    "security.oidc console-login is configured but the `oidc` provider is not \
+                     active; the console has no OIDC login"
+                );
+                None
+            }
+            _ => None,
+        };
+        if basic.is_none() && oidc.is_none() {
+            return Ok(None);
+        }
+        let ttl = cfg
+            .console
+            .session_ttl_secs
+            .map_or(DEFAULT_SESSION_TTL, Duration::from_secs);
+        let n = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        Ok(Some(Arc::new(Self {
+            sessions: Arc::new(SessionStore::new(ttl)),
+            basic,
+            oidc,
+            allowed_origins: allowed_origins.to_vec(),
+            pending: Mutex::new(HashMap::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(n.max(1))),
+        })))
+    }
+
+    /// The session table (shared with the [`super::session::SessionProvider`]).
+    pub fn sessions(&self) -> Arc<SessionStore> {
+        Arc::clone(&self.sessions)
+    }
+
+    /// The chain provider admitting this login's sessions.
+    pub fn provider(&self) -> super::session::SessionProvider {
+        super::session::SessionProvider {
+            store: self.sessions(),
+            allowed_origins: self.allowed_origins.clone(),
+        }
+    }
+
+    /// The name of the OIDC login issuer, if any.
+    pub fn oidc_name(&self) -> Option<&str> {
+        self.oidc.as_ref().map(|o| o.name.as_str())
+    }
+
+    /// Whether the username/password form is offered.
+    pub fn has_basic(&self) -> bool {
+        self.basic.is_some()
+    }
+}
+
+/// The console-login routes.
+pub fn router(login: Arc<ConsoleLogin>) -> axum::Router {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route(LOGIN_PATH, get(login_page).post(login_form))
+        .route("/console/auth/oidc/start", get(oidc_start))
+        .route(CALLBACK_PATH, get(oidc_callback))
+        .route("/console/auth/logout", post(logout))
+        .route("/console/auth/config", get(config))
+        .with_state(login)
+}
+
+/// A safe post-login target: a path under `/console`, never the login routes,
+/// never another origin (`//host`, `\`), never control characters. Anything
+/// else is [`DEFAULT_RETURN`].
+pub fn sanitize_return(raw: Option<&str>) -> String {
+    let Some(r) = raw else {
+        return DEFAULT_RETURN.to_string();
+    };
+    let path = r.split(['?', '#']).next().unwrap_or("");
+    let under_console = path == "/console" || path.starts_with("/console/");
+    let ok = under_console
+        && !is_auth_path(path)
+        && !r.contains("//")
+        && !r.contains('\\')
+        && !r.chars().any(char::is_control)
+        && r.len() <= 2048;
+    if ok {
+        r.to_string()
+    } else {
+        DEFAULT_RETURN.to_string()
+    }
+}
+
+/// Percent-encodes `s` for a URL query value (RFC 3986 unreserved kept).
+pub fn query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Escapes `s` for HTML text and attribute values.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The PKCE S256 challenge of `verifier` (RFC 7636 §4.2).
+pub fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn binding_digest(v: &str) -> [u8; 32] {
+    Sha256::digest(v.as_bytes()).into()
+}
+
+/// The redirect URI of a login reached through `Host`: `http` for a loopback
+/// host, else `https` (the session cookie is `Secure`).
+fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?.trim();
+    let authority: axum::http::uri::Authority = host.parse().ok()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let bare = authority.host().trim_start_matches('[').trim_end_matches(']');
+    let loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let scheme = if loopback { "http" } else { "https" };
+    Some(format!("{scheme}://{authority}{CALLBACK_PATH}"))
+}
+
+const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+                        frame-ancestors 'none'; base-uri 'none'";
+
+fn html(status: StatusCode, body: String) -> Response {
+    let mut resp = (status, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PAGE_CSP),
+    );
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    resp
+}
+
+fn page(title: &str, inner: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title}</title><style>\
+         body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e6e6e6;display:flex;\
+         min-height:100vh;align-items:center;justify-content:center;margin:0}}\
+         main{{background:#181b22;padding:2rem;border-radius:12px;width:min(22rem,90vw)}}\
+         h1{{font-size:1.25rem;margin:0 0 1rem}}label{{display:block;margin:.75rem 0 .25rem}}\
+         input{{width:100%;box-sizing:border-box;padding:.5rem;border-radius:6px;border:1px solid #333;\
+         background:#0f1115;color:inherit}}button,a.btn{{display:block;width:100%;box-sizing:border-box;\
+         margin-top:1rem;padding:.6rem;border:0;border-radius:6px;background:#5b6cff;color:#fff;\
+         font-size:1rem;text-align:center;text-decoration:none;cursor:pointer}}\
+         .err{{color:#ff7b7b}}hr{{border:0;border-top:1px solid #333;margin:1.25rem 0}}\
+         </style></head><body><main>{inner}</main></body></html>"
+    )
+}
+
+/// A page that sends the browser on to `to` as a same-origin navigation (so
+/// the session cookie's provenance check sees `same-origin`).
+fn continue_page(to: &str) -> Response {
+    let to = html_escape(to);
+    html(
+        StatusCode::OK,
+        page(
+            "Signed in",
+            &format!(
+                "<meta http-equiv=\"refresh\" content=\"0;url={to}\">\
+                 <h1>Signed in</h1><a class=\"btn\" href=\"{to}\">Continue to the console</a>"
+            ),
+        ),
+    )
+}
+
+fn login_page_html(login: &ConsoleLogin, return_to: &str, error: Option<&str>) -> String {
+    let rt = html_escape(return_to);
+    let mut inner = String::from("<h1>Sign in to Nano BPM</h1>");
+    if let Some(e) = error {
+        inner.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", html_escape(e)));
+    }
+    if login.has_basic() {
+        inner.push_str(&format!(
+            "<form method=\"post\" action=\"{LOGIN_PATH}\">\
+             <input type=\"hidden\" name=\"return\" value=\"{rt}\">\
+             <label for=\"username\">Username</label>\
+             <input id=\"username\" name=\"username\" autocomplete=\"username\" required autofocus>\
+             <label for=\"password\">Password</label>\
+             <input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>\
+             <button type=\"submit\">Sign in</button></form>"
+        ));
+    }
+    if let Some(name) = login.oidc_name() {
+        if login.has_basic() {
+            inner.push_str("<hr>");
+        }
+        inner.push_str(&format!(
+            "<a class=\"btn\" href=\"/console/auth/oidc/start?return={}\">Sign in with {}</a>",
+            html_escape(&query_encode(return_to)),
+            html_escape(name)
+        ));
+    }
+    page("Sign in · Nano BPM", &inner)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReturnQuery {
+    #[serde(default, rename = "return")]
+    return_to: Option<String>,
+}
+
+fn live_session(login: &ConsoleLogin, headers: &HeaderMap) -> bool {
+    cookie_value(headers, SESSION_COOKIE).is_some_and(|id| login.sessions.lookup(id).is_some())
+}
+
+/// Same-origin (or operator-allowed) browser provenance, as for Basic.
+fn provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, path: &str) -> bool {
+    let parts = RequestParts::new(headers, None, path, None);
+    super::basic::browser_origin_permitted(&parts, &login.allowed_origins)
+}
+
+async fn login_page(
+    State(login): State<Arc<ConsoleLogin>>,
+    headers: HeaderMap,
+    Query(q): Query<ReturnQuery>,
+) -> Response {
+    let return_to = sanitize_return(q.return_to.as_deref());
+    if live_session(&login, &headers) {
+        return continue_page(&return_to);
+    }
+    html(StatusCode::OK, login_page_html(&login, &return_to, None))
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
+    #[serde(default, rename = "return")]
+    return_to: Option<String>,
+}
+
+fn with_cookie(mut resp: Response, cookie: &str) -> Response {
+    if let Ok(v) = HeaderValue::from_str(cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+fn see_other(to: &str) -> Response {
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    if let Ok(v) = HeaderValue::from_str(to) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn unavailable_page(login: &ConsoleLogin, return_to: &str) -> Response {
+    let mut resp = html(
+        StatusCode::SERVICE_UNAVAILABLE,
+        login_page_html(login, return_to, Some("Sign-in is busy. Try again shortly.")),
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+async fn login_form(
+    State(login): State<Arc<ConsoleLogin>>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let return_to = sanitize_return(form.return_to.as_deref());
+    let Some(basic) = login.basic.clone() else {
+        return html(
+            StatusCode::NOT_FOUND,
+            login_page_html(&login, &return_to, Some("Password sign-in is not enabled.")),
+        );
+    };
+    if !provenance_ok(&login, &headers, LOGIN_PATH) {
+        return html(
+            StatusCode::FORBIDDEN,
+            login_page_html(&login, &return_to, Some("Sign in from the console's own page.")),
+        );
+    }
+    let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
+        return unavailable_page(&login, &return_to);
+    };
+    let (user, password) = (form.username, form.password.into_bytes());
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        basic.verify_credentials(&user, &password)
+    })
+    .await;
+    let principal = match verified {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            super::metrics::record_failure(super::session::NAME, e.reason);
+            tracing::info!(reason = e.reason.as_str(), "console login rejected (basic)");
+            return html(
+                StatusCode::UNAUTHORIZED,
+                login_page_html(&login, &return_to, Some("Invalid username or password.")),
+            );
+        }
+        Err(_) => return unavailable_page(&login, &return_to),
+    };
+    start_session(&login, principal, None, |cookie| {
+        with_cookie(see_other(&return_to), cookie)
+    })
+}
+
+/// Creates the session and answers with `respond(Set-Cookie value)`.
+fn start_session(
+    login: &ConsoleLogin,
+    principal: super::Principal,
+    token_exp: Option<u64>,
+    respond: impl FnOnce(&str) -> Response,
+) -> Response {
+    let who = principal.qualified_id();
+    let now = now_secs();
+    match login.sessions.create_at(principal, token_exp, now) {
+        Some(s) => {
+            tracing::info!(principal = %who, expires_at = s.expires_at, "console session started");
+            respond(&session_cookie(&s.id, s.expires_at, now))
+        }
+        None => html(
+            StatusCode::UNAUTHORIZED,
+            login_page_html(login, DEFAULT_RETURN, Some("The sign-in has already expired.")),
+        ),
+    }
+}
+
+async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
+    if !provenance_ok(&login, &headers, "/console/auth/logout") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(id) = cookie_value(&headers, SESSION_COOKIE) {
+        if login.sessions.remove(id) {
+            tracing::info!("console session ended (logout)");
+        }
+    }
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    let resp = if wants_json {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        see_other(LOGIN_PATH)
+    };
+    with_cookie(resp, &clear_session_cookie())
+}
+
+async fn config(State(login): State<Arc<ConsoleLogin>>) -> Response {
+    let mut resp = axum::Json(serde_json::json!({
+        "loginEnabled": true,
+        "basic": login.has_basic(),
+        "oidc": login.oidc_name(),
+        "loginPath": LOGIN_PATH,
+        "logoutPath": "/console/auth/logout",
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn idp_client() -> Result<reqwest::Client, String> {
+    nano_tls::reqwest_client_builder()
+        .timeout(IDP_TIMEOUT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+impl OidcLogin {
+    /// The authorization and token endpoints: configured, else discovered
+    /// (and cached once both are known).
+    async fn endpoints(&self) -> Result<Endpoints, String> {
+        if let Some(e) = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(e);
+        }
+        let (auth, token) = (
+            self.section.authorization_endpoint.clone(),
+            self.section.token_endpoint.clone(),
+        );
+        let e = match (auth, token) {
+            (Some(authorization), Some(token)) => Endpoints {
+                authorization,
+                token,
+            },
+            (auth, token) => {
+                let url = format!(
+                    "{}/.well-known/openid-configuration",
+                    self.issuer.trim_end_matches('/')
+                );
+                let doc: serde_json::Value = idp_client()?
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| format!("discovery {}: {}", redact_url(&url), e.without_url()))?
+                    .json()
+                    .await
+                    .map_err(|e| format!("discovery {}: {}", redact_url(&url), e.without_url()))?;
+                if doc.get("issuer").and_then(|v| v.as_str()) != Some(self.issuer.as_str()) {
+                    return Err(format!("discovery {}: issuer mismatch", redact_url(&url)));
+                }
+                let field = |k: &str| {
+                    doc.get(k)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("discovery {}: no {k}", redact_url(&url)))
+                };
+                Endpoints {
+                    authorization: match auth {
+                        Some(a) => a,
+                        None => field("authorization_endpoint")?,
+                    },
+                    token: match token {
+                        Some(t) => t,
+                        None => field("token_endpoint")?,
+                    },
+                }
+            }
+        };
+        for u in [&e.authorization, &e.token] {
+            if !url_is_secure(u) {
+                return Err(format!("endpoint {} is not https", redact_url(u)));
+            }
+        }
+        *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+        Ok(e)
+    }
+
+    fn scopes(&self) -> String {
+        let mut scopes: Vec<&str> = if self.section.scopes.is_empty() {
+            vec!["openid", "profile", "email"]
+        } else {
+            self.section.scopes.iter().map(String::as_str).collect()
+        };
+        if !scopes.contains(&"openid") {
+            scopes.insert(0, "openid");
+        }
+        scopes.join(" ")
+    }
+}
+
+impl ConsoleLogin {
+    fn put_pending(&self, state: String, p: Pending) {
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let now = p.created;
+        map.retain(|_, v| now.saturating_sub(v.created) < PENDING_TTL_SECS);
+        while map.len() >= MAX_PENDING {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        map.insert(state, p);
+    }
+
+    /// Consumes the pending login `state` (one use only), if still fresh.
+    fn take_pending(&self, state: &str, now: u64) -> Option<Pending> {
+        let p = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(state)?;
+        (now.saturating_sub(p.created) < PENDING_TTL_SECS).then_some(p)
+    }
+}
+
+fn login_error(login: &ConsoleLogin, status: StatusCode, msg: &str) -> Response {
+    html(status, login_page_html(login, DEFAULT_RETURN, Some(msg)))
+}
+
+async fn oidc_start(
+    State(login): State<Arc<ConsoleLogin>>,
+    headers: HeaderMap,
+    Query(q): Query<ReturnQuery>,
+) -> Response {
+    let Some(oidc) = login.oidc.as_ref() else {
+        return login_error(&login, StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.");
+    };
+    let return_to = sanitize_return(q.return_to.as_deref());
+    let endpoints = match oidc.endpoints().await {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(issuer = %oidc.name, error = %e, "console login: IdP unavailable");
+            return login_error(
+                &login,
+                StatusCode::BAD_GATEWAY,
+                "The identity provider is unavailable. Try again shortly.",
+            );
+        }
+    };
+    let redirect_uri = match oidc.section.redirect_uri.clone() {
+        Some(u) => Some(u),
+        None => default_redirect_uri(&headers),
+    };
+    let (Some(redirect_uri), Some(state), Some(verifier), Some(nonce), Some(binding)) = (
+        redirect_uri,
+        random_token(32),
+        random_token(48),
+        random_token(32),
+        random_token(32),
+    ) else {
+        return login_error(&login, StatusCode::BAD_REQUEST, "Cannot start the sign-in.");
+    };
+    let challenge = pkce_challenge(&verifier);
+    let mut url = match reqwest::Url::parse(&endpoints.authorization) {
+        Ok(u) => u,
+        Err(_) => {
+            return login_error(&login, StatusCode::BAD_GATEWAY, "Bad authorization endpoint.");
+        }
+    };
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &oidc.section.client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", &oidc.scopes())
+        .append_pair("state", &state)
+        .append_pair("nonce", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    login.put_pending(
+        state,
+        Pending {
+            verifier,
+            nonce,
+            binding: binding_digest(&binding),
+            redirect_uri,
+            return_to,
+            created: now_secs(),
+        },
+    );
+    let mut resp = StatusCode::FOUND.into_response();
+    if let Ok(v) = HeaderValue::from_str(url.as_str()) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    with_cookie(
+        resp,
+        &format!(
+            "{LOGIN_BINDING_COOKIE}={binding}; Path=/; Max-Age={PENDING_TTL_SECS}; HttpOnly; \
+             Secure; SameSite=Lax"
+        ),
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn clear_binding_cookie() -> String {
+    format!("{LOGIN_BINDING_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
+}
+
+async fn oidc_callback(
+    State(login): State<Arc<ConsoleLogin>>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let fail = |status, msg: &str| with_cookie(login_error(&login, status, msg), &clear_binding_cookie());
+    let Some(oidc) = login.oidc.as_ref() else {
+        return fail(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.");
+    };
+    if let Some(e) = q.error.as_deref() {
+        tracing::info!(issuer = %oidc.name, error = %e.chars().take(64).collect::<String>(), "console login: the IdP returned an error");
+        return fail(StatusCode::UNAUTHORIZED, "The identity provider refused the sign-in.");
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return fail(StatusCode::BAD_REQUEST, "The sign-in response is incomplete.");
+    };
+    let Some(pending) = login.take_pending(&state, now_secs()) else {
+        return fail(StatusCode::BAD_REQUEST, "The sign-in expired or was already used. Sign in again.");
+    };
+    let bound = cookie_value(&headers, LOGIN_BINDING_COOKIE).is_some_and(|b| {
+        use subtle::ConstantTimeEq as _;
+        bool::from(binding_digest(b).ct_eq(&pending.binding))
+    });
+    if !bound {
+        tracing::info!(issuer = %oidc.name, "console login rejected: not the browser that started it");
+        return fail(StatusCode::BAD_REQUEST, "The sign-in was started in another browser. Sign in again.");
+    }
+    let id_token = match exchange_code(oidc, &code, &pending).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(issuer = %oidc.name, error = %e, "console login: code exchange failed");
+            return fail(StatusCode::BAD_GATEWAY, "The identity provider did not complete the sign-in.");
+        }
+    };
+    let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is busy. Try again shortly.");
+    };
+    let (provider, name, client_id, nonce) = (
+        Arc::clone(&oidc.provider),
+        oidc.name.clone(),
+        oidc.section.client_id.clone(),
+        pending.nonce.clone(),
+    );
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        provider.verify_login_id_token(&name, &id_token, &client_id, &nonce)
+    })
+    .await;
+    let identity = match verified {
+        Ok(Ok(i)) => i,
+        Ok(Err(e)) => {
+            super::metrics::record_failure(super::session::NAME, e.reason);
+            tracing::info!(issuer = %oidc.name, reason = e.reason.as_str(), "console login rejected: ID token");
+            return fail(StatusCode::UNAUTHORIZED, "The identity provider's answer could not be verified.");
+        }
+        Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is busy. Try again shortly."),
+    };
+    let return_to = pending.return_to;
+    start_session(&login, identity.principal, Some(identity.expires_at), |cookie| {
+        with_cookie(with_cookie(continue_page(&return_to), cookie), &clear_binding_cookie())
+    })
+}
+
+/// The authorization-code grant with the PKCE verifier: the `id_token`.
+async fn exchange_code(oidc: &OidcLogin, code: &str, pending: &Pending) -> Result<String, String> {
+    let endpoints = oidc.endpoints().await?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", pending.redirect_uri.as_str()),
+        ("client_id", oidc.section.client_id.as_str()),
+        ("code_verifier", pending.verifier.as_str()),
+    ];
+    if let Some(secret) = oidc.section.client_secret.as_deref() {
+        form.push(("client_secret", secret));
+    }
+    let url = &endpoints.token;
+    let resp = idp_client()?
+        .post(url)
+        .header(header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("token {}: {}", redact_url(url), e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("token {}: HTTP {status}", redact_url(url)));
+    }
+    let doc: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("token {}: {}", redact_url(url), e.without_url()))?;
+    doc.get("id_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("token {}: no id_token", redact_url(url)))
+}
+
+/// A console page (the SPA shell and its routes), not the API, the app-view
+/// proxy or the login routes.
+fn is_console_page(path: &str) -> bool {
+    (path == "/console" || path.starts_with("/console/"))
+        && !path.starts_with("/console/api")
+        && !path.starts_with("/console/app-view")
+        && !is_auth_path(path)
+}
+
+/// Layer, outside the security gate, used when console login is configured:
+///
+/// - a signed-out browser navigating to a console page gets a `303` to the
+///   login page (with the page as `return`) instead of a bare `401`;
+/// - every other `401` to a browser (`Sec-Fetch-Mode` present) loses its
+///   `Basic` challenge, so the browser never shows its own Basic prompt. A
+///   native client (no `Sec-Fetch-*`) keeps the challenge.
+pub async fn login_redirect(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let fetch_mode = req
+        .headers()
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let accepts_html = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    let is_get = req.method() == axum::http::Method::GET;
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| req.uri().path().to_string(), |p| p.as_str().to_string());
+    let page = is_console_page(req.uri().path());
+    let mut resp = next.run(req).await;
+    if resp.status() != StatusCode::UNAUTHORIZED {
+        return resp;
+    }
+    let navigation = match fetch_mode.as_deref() {
+        Some(m) => m == "navigate",
+        None => accepts_html,
+    };
+    if is_get && page && navigation {
+        let to = format!(
+            "{LOGIN_PATH}?return={}",
+            query_encode(&sanitize_return(Some(&path_and_query)))
+        );
+        return see_other(&to);
+    }
+    if fetch_mode.is_some() {
+        let kept: Vec<HeaderValue> = resp
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .filter(|v| {
+                !v.to_str()
+                    .is_ok_and(|s| s.trim_start().to_ascii_lowercase().starts_with("basic"))
+            })
+            .cloned()
+            .collect();
+        let h = resp.headers_mut();
+        h.remove(header::WWW_AUTHENTICATE);
+        for v in kept {
+            h.append(header::WWW_AUTHENTICATE, v);
+        }
+    }
+    resp
+}
+
+/// Applies [`login_redirect`] over `router`.
+pub fn apply_login_redirect<S>(router: axum::Router<S>) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn(login_redirect))
+}
+
+#[cfg(test)]
+mod tests;

@@ -310,19 +310,32 @@ impl AuthProvider for BasicProvider {
         if !browser_origin_permitted(req, &self.allowed_origins) {
             return Self::reject(AuthFailureReason::InvalidCredential);
         }
-        let user = self.store.find(&username);
-        // Always exactly one argon2 verification, known user or not.
+        Some(self.verify_credentials(&username, &password))
+    }
+}
+
+impl BasicProvider {
+    /// Checks a username and password (the Basic header's, or the console
+    /// login form's, #2706): always exactly one argon2 verification, known
+    /// user or not. Blocking (argon2).
+    pub fn verify_credentials(&self, username: &str, password: &[u8]) -> Result<Principal, AuthError> {
+        let user = self.store.find(username);
         let hash = user.as_ref().map_or(self.dummy_hash.as_str(), |u| &u.hash);
-        let ok = (self.verifier)(hash, &password);
+        let ok = (self.verifier)(hash, password);
         match user {
             Some(u) if ok => {
                 let mut p = Principal::new(u.username, PrincipalKind::User, NAME);
                 p.groups = u.groups;
                 p.tenants = u.tenants;
-                Some(Ok(p))
+                Ok(p)
             }
-            _ => Self::reject(AuthFailureReason::InvalidCredential),
+            _ => Err(AuthError::new(NAME, AuthFailureReason::InvalidCredential)),
         }
+    }
+
+    /// The operator-allowed cross-origin browser origins.
+    pub fn allowed_origins(&self) -> &[String] {
+        &self.allowed_origins
     }
 }
 
@@ -349,7 +362,7 @@ impl AuthProvider for BasicProvider {
 ///
 /// Native clients send neither header and are unaffected; anything
 /// unreadable fails closed.
-fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: &[String]) -> bool {
+pub(crate) fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: &[String]) -> bool {
     use axum::http::header;
     if let Some(origin) = req.headers.get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
