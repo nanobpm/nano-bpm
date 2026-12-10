@@ -1089,14 +1089,14 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
 /// Whether `command` carries identity content an identity-less binary
 /// cannot decode (#2701): an identity command, or an install whose records
 /// (nested staged ones included) or fragment hold an `IdentityChanged`.
-/// A fragment is an arbitrary slice of one record's JSON: the record's
-/// externally-tagged variant name opens its FIRST fragment, so only a slice
-/// that STARTS with the `IdentityChanged` tag (the record's typed shape)
-/// counts. Any other record that merely mentions the text in its data
-/// (a BPMN named `IdentityChanged`) is not identity traffic and must not
-/// make `identity-v1` a sticky requirement. A later fragment may not name
-/// the tag, but Raft ships entries in log order, so a peer refused the
-/// first fragment never receives the rest.
+/// A command's [`InstallFragment`](nanobpmn_engine_core::InstallFragment)
+/// is an arbitrary slice of one record's JSON, so its classification is
+/// never inferred from the bytes (a continuation slice of any record can
+/// start with `{"IdentityChanged":`): it is the typed `identity` flag the
+/// fragmenter stamps on every slice of an `IdentityChanged` record. Only a
+/// journaled `DeploymentInstallFragmentStaged` event nested in the batch,
+/// which has no such flag, falls back to whether it opens the record's
+/// externally-tagged `IdentityChanged` shape.
 pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool {
     use nanobpmn_engine_core::{Command, Event};
     fn event_carries(e: &Event) -> bool {
@@ -1111,12 +1111,7 @@ pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool
         Command::Identity { .. } => true,
         Command::InstallDeployment {
             events, fragment, ..
-        } => {
-            events.iter().any(event_carries)
-                || fragment
-                    .as_ref()
-                    .is_some_and(|f| opens_identity_record(&f.bytes))
-        }
+        } => events.iter().any(event_carries) || fragment.as_ref().is_some_and(|f| f.identity),
         _ => false,
     }
 }
@@ -1669,6 +1664,7 @@ mod codec_tests {
                 fragment: Some(nanobpmn_engine_core::InstallFragment {
                     bytes: "{".to_string(),
                     last: false,
+                    identity: false,
                 }),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
@@ -1780,6 +1776,7 @@ mod codec_tests {
                 Some(nanobpmn_engine_core::InstallFragment {
                     bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                     last: false,
+                    identity: true,
                 }),
             );
             assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
@@ -1796,6 +1793,21 @@ mod codec_tests {
                     Some(nanobpmn_engine_core::InstallFragment {
                         bytes: decoy.to_string(),
                         last: false,
+                        identity: false,
+                    }),
+                ))]))
+                .contains(&ID)
+            );
+            // A CONTINUATION slice of a non-identity record can begin with
+            // the identity tag (inside a `ProcessDeployed`'s data): the
+            // typed flag, not the bytes, decides.
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
+                        last: false,
+                        identity: false,
                     }),
                 ))]))
                 .contains(&ID)

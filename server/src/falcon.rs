@@ -5994,6 +5994,7 @@ mod asyncapi_spec_guard {
         let fragment = nanobpmn_engine_core::InstallFragment {
             bytes: "{".to_string(),
             last: false,
+            identity: false,
         };
         let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
         assert_eq!(

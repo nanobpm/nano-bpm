@@ -20,6 +20,8 @@ pub enum PermissionType {
     CreateBatchOperationDeleteDecisionInstance,
     CreateBatchOperationDeleteDecisionDefinition,
     CreateBatchOperationDeleteProcessDefinition,
+    CreateBatchOperationSuspendProcessInstance,
+    CreateBatchOperationUpdateJob,
     CreateProcessInstance,
     CreateDecisionInstance,
     Read,
@@ -47,11 +49,13 @@ pub enum PermissionType {
     DeleteProcessInstance,
     DeleteDecisionInstance,
     Evaluate,
+    SuspendProcessDefinition,
+    SuspendProcessInstance,
 }
 
 impl PermissionType {
     /// Every permission, in declaration order.
-    pub const ALL: [PermissionType; 37] = {
+    pub const ALL: [PermissionType; 41] = {
         use PermissionType as P;
         [
             P::Access,
@@ -64,6 +68,8 @@ impl PermissionType {
             P::CreateBatchOperationDeleteDecisionInstance,
             P::CreateBatchOperationDeleteDecisionDefinition,
             P::CreateBatchOperationDeleteProcessDefinition,
+            P::CreateBatchOperationSuspendProcessInstance,
+            P::CreateBatchOperationUpdateJob,
             P::CreateProcessInstance,
             P::CreateDecisionInstance,
             P::Read,
@@ -91,6 +97,8 @@ impl PermissionType {
             P::DeleteProcessInstance,
             P::DeleteDecisionInstance,
             P::Evaluate,
+            P::SuspendProcessDefinition,
+            P::SuspendProcessInstance,
         ]
     };
 
@@ -122,6 +130,10 @@ impl PermissionType {
             P::CreateBatchOperationDeleteProcessDefinition => {
                 "CREATE_BATCH_OPERATION_DELETE_PROCESS_DEFINITION"
             }
+            P::CreateBatchOperationSuspendProcessInstance => {
+                "CREATE_BATCH_OPERATION_SUSPEND_PROCESS_INSTANCE"
+            }
+            P::CreateBatchOperationUpdateJob => "CREATE_BATCH_OPERATION_UPDATE_JOB",
             P::CreateProcessInstance => "CREATE_PROCESS_INSTANCE",
             P::CreateDecisionInstance => "CREATE_DECISION_INSTANCE",
             P::Read => "READ",
@@ -149,6 +161,8 @@ impl PermissionType {
             P::DeleteProcessInstance => "DELETE_PROCESS_INSTANCE",
             P::DeleteDecisionInstance => "DELETE_DECISION_INSTANCE",
             P::Evaluate => "EVALUATE",
+            P::SuspendProcessDefinition => "SUSPEND_PROCESS_DEFINITION",
+            P::SuspendProcessInstance => "SUSPEND_PROCESS_INSTANCE",
         }
     }
 
@@ -273,6 +287,8 @@ impl AuthorizationResourceType {
                 P::CreateBatchOperationDeleteDecisionInstance,
                 P::CreateBatchOperationDeleteDecisionDefinition,
                 P::CreateBatchOperationDeleteProcessDefinition,
+                P::CreateBatchOperationSuspendProcessInstance,
+                P::CreateBatchOperationUpdateJob,
                 P::Read,
                 P::Update,
             ],
@@ -299,6 +315,8 @@ impl AuthorizationResourceType {
                 P::CancelProcessInstance,
                 P::ModifyProcessInstance,
                 P::DeleteProcessInstance,
+                P::SuspendProcessDefinition,
+                P::SuspendProcessInstance,
             ],
             R::Resource => &[
                 P::Create,
@@ -420,4 +438,31 @@ pub(super) fn default_roles() -> Vec<DefaultRole> {
         ),
         (super::TASK_WORKER_ROLE_ID, "Task Worker", task_worker),
     ]
+}
+
+#[cfg(test)]
+mod registry_parity {
+    use super::*;
+
+    /// #2701 review: the table must equal `spec/resource-permissions.json`
+    /// (Camunda's enum-derived registry) on every resource type Nano models,
+    /// so a pair the API accepts can always be represented and seeded.
+    #[test]
+    fn supported_matches_spec_registry() {
+        let spec = include_str!("../../../spec/resource-permissions.json");
+        let json: serde_json::Value = serde_json::from_str(spec).unwrap();
+        let map = json["resourcePermissions"].as_object().unwrap();
+        for r in AuthorizationResourceType::ALL {
+            let mut want: Vec<&str> = map[r.as_str()]
+                .as_array()
+                .unwrap_or_else(|| panic!("{} missing from spec", r.as_str()))
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let mut got: Vec<&str> = r.supported().iter().map(|p| p.as_str()).collect();
+            want.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, want, "{}", r.as_str());
+        }
+    }
 }

@@ -851,6 +851,7 @@ fn fragmented(
             fragment: Some(crate::InstallFragment {
                 bytes: bytes.to_string(),
                 last,
+                identity: false,
             }),
         })
         .expect("an install is never rejected")

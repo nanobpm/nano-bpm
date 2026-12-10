@@ -929,6 +929,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         fragment: Some(nanobpmn_engine_core::InstallFragment {
             bytes: head.to_string(),
             last: false,
+            identity: false,
         }),
     });
     g.push(Command::InstallDeployment {
@@ -937,6 +938,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         fragment: Some(nanobpmn_engine_core::InstallFragment {
             bytes: tail.to_string(),
             last: true,
+            identity: false,
         }),
     });
     g.push(Command::InstallDeployment {
