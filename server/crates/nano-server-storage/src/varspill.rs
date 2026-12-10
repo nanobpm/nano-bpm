@@ -702,6 +702,7 @@ impl RowPin {
             Some(row) => row,
             None => {
                 let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
+                self.store.note_activity();
                 VarSpillStore::try_select(&conn, table.select_row_sql(), key)?
             }
         };
@@ -950,8 +951,11 @@ impl VarSpillStore {
         }
     }
 
-    /// Records a mutation so the background reclaimer holds off while the store is
-    /// active. Cheap (a relaxed increment).
+    /// Records foreground access (a mutation OR a read) so the background
+    /// reclaimer holds off while the store is active. Cheap (a relaxed increment).
+    /// Reads count (#2842): a post-spike drain only rehydrates (reads) here, and a
+    /// reclaimer that ignored reads ran copy-back passes back to back under the
+    /// connection lock, stalling every rehydrate and capping the drain at ~150/s.
     #[inline]
     fn note_activity(&self) {
         self.activity.fetch_add(1, Ordering::Relaxed);
@@ -1385,6 +1389,8 @@ impl VarSpillStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let json = Self::try_select(&conn, GcTable::Spill.select_row_sql(), key)?;
         drop(conn);
+        // A read is foreground load too (#2842): see `note_activity`.
+        self.note_activity();
         json.map(|j| decode(&j)).transpose()
     }
 
@@ -1431,6 +1437,8 @@ impl VarSpillStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let json = Self::try_select(&conn, GcTable::Cold.select_row_sql(), key)?;
         drop(conn);
+        // A read is foreground load too (#2842): see `note_activity`.
+        self.note_activity();
         json.map(|j| decode(&j)).transpose()
     }
 
@@ -2849,6 +2857,96 @@ mod tests {
 
         // Empty slice is a cheap no-op.
         store.forget(&[]).unwrap();
+    }
+
+    /// #2842: a post-spike drain is READ-heavy (every activation rehydrates a
+    /// spilled payload) while mutating nothing on this store, so a reclaimer that
+    /// only watched mutations saw the store as "idle" and ran fsync-heavy
+    /// copy-back passes back to back under the connection lock (half the
+    /// server's CPU, every rehydrate stalled behind it: drain at ~150/s).
+    /// Foreground reads must hold the reclaimer off exactly like writes do.
+    #[test]
+    fn foreground_reads_hold_off_background_reclaim() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "varspill-reclaim-reads-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // 1-byte gate, 300 ms idle window.
+        let store = VarSpillStore::open_with_params(Some(&path), 1, 300).unwrap();
+        let big = "x".repeat(8 * 1024);
+        let keys: Vec<Key> = (0..4000).collect();
+        for &k in &keys {
+            store.put(k, &vars(&big)).unwrap();
+        }
+        let live: Key = 1_000_000;
+        store.put(live, &vars("live")).unwrap();
+        let (file_peak, _) = store.db_page_stats();
+        store.forget(&keys).unwrap();
+
+        // Read continuously for well over the idle window, on every read path.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(1500) {
+            assert!(store.try_get(live).unwrap().is_some());
+            let _ = store.try_get_cold(live).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let file_during = store.db_page_stats().0;
+        assert!(
+            file_during >= file_peak,
+            "reclaim must not run while foreground reads are active (peak={file_peak}, during={file_during})"
+        );
+
+        // Once reads stop too, the reclaimer drains as before.
+        let mut file_after = file_during;
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            file_after = store.db_page_stats().0;
+            if file_after < file_peak / 2 {
+                break;
+            }
+        }
+        assert!(
+            file_after < file_peak / 2,
+            "reclaim should run once the store is genuinely idle (peak={file_peak}, after={file_after})"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2842: every foreground read path records activity on its own, so a
+    /// regression in any single path (cold-only or pinned workloads) is caught
+    /// independently of the others.
+    #[test]
+    fn each_read_path_records_activity_independently() {
+        let store = Arc::new(VarSpillStore::open_with_params(None, u64::MAX, 60_000).unwrap());
+        store.put(1, &vars("a")).unwrap();
+        let count = |s: &VarSpillStore| s.activity.load(Ordering::Relaxed);
+
+        let before = count(&store);
+        let _ = store.try_get(1).unwrap();
+        assert!(count(&store) > before, "try_get must record activity");
+
+        let before = count(&store);
+        let _ = store.try_get_cold(1).unwrap();
+        assert!(count(&store) > before, "try_get_cold must record activity");
+
+        // Pinned miss path (no preserved copy: falls through to the live row).
+        let pin = store.pin_rows([1]);
+        let before = count(&store);
+        assert!(pin.try_get(1).unwrap().is_some());
+        assert!(
+            count(&store) > before,
+            "RowPin::try_get miss must record activity"
+        );
+
+        let before = count(&store);
+        let _ = pin.try_get_cold(1).unwrap();
+        assert!(
+            count(&store) > before,
+            "RowPin::try_get_cold miss must record activity"
+        );
     }
 
     #[test]
