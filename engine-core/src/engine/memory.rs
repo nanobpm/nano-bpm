@@ -1150,7 +1150,11 @@ impl Engine {
     pub fn decompose_state_for_streaming(
         mut state: State,
     ) -> (State, Vec<state::InstanceSnapshot>) {
-        let keys: Vec<Key> = state.instances.keys().copied().collect();
+        // Every instance is moved out, so take the map wholesale instead of
+        // removing key by key (#2840: per-key B-tree removal was ~half of the
+        // actor-side capture at a 300k backlog).
+        let instances = std::mem::take(&mut state.instances);
+        let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
@@ -1162,7 +1166,7 @@ impl Engine {
         let mut ut_by = group_owned(&mut state.user_tasks, &owners);
         let mut inc_by = group_owned(&mut state.incidents, &owners);
         let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
+        for (key, instance) in instances {
             // Every job this instance owns, gathered without disturbing the
             // control half's `jobs` map membership for other instances. Each job
             // is also removed from the derived activatable/activated indices, and
@@ -1187,18 +1191,19 @@ impl Engine {
             let conditional_subscriptions = cond_by.remove(&key).unwrap_or_default();
             let user_tasks = ut_by.remove(&key).unwrap_or_default();
             let incidents = inc_by.remove(&key).unwrap_or_default();
-            if let Some(instance) = state.remove_instance(key) {
-                out.push(state::InstanceSnapshot {
-                    instance,
-                    jobs,
-                    timers,
-                    message_subscriptions,
-                    signal_subscriptions,
-                    conditional_subscriptions,
-                    user_tasks,
-                    incidents,
-                });
+            if let Some(parent) = instance.parent_process_instance_key {
+                state.unlink_child(parent, key);
             }
+            out.push(state::InstanceSnapshot {
+                instance,
+                jobs,
+                timers,
+                message_subscriptions,
+                signal_subscriptions,
+                conditional_subscriptions,
+                user_tasks,
+                incidents,
+            });
         }
         (state, out)
     }
