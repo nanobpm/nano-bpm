@@ -5846,7 +5846,12 @@ impl Engine {
             let Some(instance) = self.state.instances.get(instance_key) else {
                 continue;
             };
-            if instance.state != ProcessInstanceState::Active {
+            // A descendant halted by a chunked cancel (#2661) stays `Active`
+            // until its chunk tears it down; completing its drained scopes would
+            // recreate end-listener jobs a chunk just canceled.
+            if instance.state != ProcessInstanceState::Active
+                || self.cancel_is_pending(*instance_key)
+            {
                 continue;
             }
             let Some(process) = self.state.definition_for(instance) else {
