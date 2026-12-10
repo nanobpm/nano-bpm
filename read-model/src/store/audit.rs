@@ -193,6 +193,70 @@ fn note_insert(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Fills an entry's instance-scoped metadata from the owning `user_tasks`
+/// row when the entry names a user task: an ordinary assignment, unassignment
+/// or update journals only records that carry no definition metadata, so
+/// without this the entry would drop out of definition-filtered queries.
+/// Only fills absent values (`COALESCE`), never overwrites recorded ones.
+fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_instance_key = COALESCE(process_instance_key, \
+           (SELECT instance_key FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)), \
+         element_instance_key = COALESCE(element_instance_key, \
+           (SELECT element_instance_key FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)), \
+         process_definition_key = COALESCE(process_definition_key, \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM user_tasks \
+            WHERE user_tasks.key = audit_logs.user_task_key)), \
+         process_definition_id = COALESCE(process_definition_id, \
+           (SELECT process_definition_id FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)) \
+         WHERE key = ?1 AND user_task_key IS NOT NULL",
+        params![key],
+    )?;
+    Ok(())
+}
+
+/// Stashes the audit trail before a destructive schema rebuild (#2705):
+/// audit entries are facts no engine snapshot carries, so a rebuild that is
+/// not followed by a full journal replay (`keep_success`) keeps every entry,
+/// and any rebuild keeps the `FAIL` entries, which no journal records. The
+/// insert / FAIL-key counters ride along so a FAIL key is never reused.
+/// Copied into a TEMP table, which the user-table drop does not touch.
+pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.audit_keep; DROP TABLE IF EXISTS temp.audit_meta_keep;",
+    )?;
+    let filter = if keep_success { "" } else { " WHERE key >= ?1" };
+    conn.execute(
+        &format!("CREATE TEMP TABLE audit_keep AS SELECT * FROM main.audit_logs{filter}"),
+        if keep_success {
+            params![]
+        } else {
+            params![AUDIT_FAIL_KEY_BASE as i64]
+        },
+    )?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE audit_meta_keep AS SELECT k, v FROM main.meta \
+         WHERE k IN ('audit_inserts', 'audit_fail_seq')",
+    )?;
+    Ok(())
+}
+
+/// Restores what [`stash_audit`] kept into the rebuilt schema, minus the
+/// entries of instances whose history was deleted (their tombstones are
+/// restored first). An entry still collecting records is closed.
+pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO main.audit_logs SELECT * FROM temp.audit_keep \
+         WHERE process_instance_key IS NULL OR process_instance_key NOT IN \
+           (SELECT key FROM main.deleted_process_instances); \
+         UPDATE main.audit_logs SET remaining = 0 WHERE remaining > 0; \
+         INSERT INTO main.meta (k, v) SELECT k, v FROM temp.audit_meta_keep WHERE true \
+           ON CONFLICT(k) DO UPDATE SET v = excluded.v; \
+         DROP TABLE temp.audit_keep; DROP TABLE temp.audit_meta_keep;",
+    )
+}
+
 /// The audit-log projection of one journal record at `position`.
 pub(super) fn project_audit(
     tx: &rusqlite::Transaction,
@@ -287,6 +351,7 @@ pub(super) fn project_audit(
             owning,
         ],
     )?;
+    enrich_from_user_task(tx, key)?;
     Ok(())
 }
 
@@ -325,6 +390,7 @@ impl ReadStore {
             let seq = bump_counter(&conn, "audit_fail_seq")?;
             let next = AUDIT_FAIL_KEY_BASE.saturating_add((seq - 1) as u64);
             insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
+            enrich_from_user_task(&conn, next as i64)?;
             note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
@@ -661,5 +727,109 @@ mod tests {
         let rows = store.audit_logs();
         assert_eq!(rows[0].facts.process_instance_key, Some(pik));
         assert_eq!(rows[0].facts.user_task_key, Some(utk));
+    }
+
+    #[test]
+    fn user_task_entries_carry_the_owning_task_definition() {
+        let def = ProcessBuilder::new("ut")
+            .start_event("s")
+            .user_task("t")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let created = engine
+            .apply_command(Command::create_instance("ut"))
+            .unwrap();
+        let utk = created
+            .iter()
+            .find_map(|e| match e {
+                Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        let u = CallerClaims::user("u");
+        for cmd in [
+            Command::assign_user_task(utk, "amy"),
+            Command::unassign_user_task(utk),
+        ] {
+            log.extend(engine.apply_command_attributed(cmd, Some(&u)).unwrap());
+        }
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        // A FAIL entry on the same task is enriched the same way.
+        let cmd = Command::assign_user_task(utk, "zed");
+        let owner = engine.command_target_instance(&cmd);
+        assert!(store.record_audit_rejection(&cmd, &u, owner, 9));
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 3);
+        for r in &rows {
+            assert_eq!(r.facts.user_task_key, Some(utk), "{r:?}");
+            assert_eq!(
+                r.facts.process_definition_id.as_deref(),
+                Some("ut"),
+                "{r:?}"
+            );
+            assert!(r.facts.process_definition_key.is_some(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_reseed_keeps_the_audit_trail_minus_deleted_history() {
+        let (mut engine, mut log) = engine_with_task();
+        let alice = CallerClaims::user("alice");
+        let mut piks = Vec::new();
+        for _ in 0..2 {
+            let created = engine
+                .apply_command_attributed(Command::create_instance("p"), Some(&alice))
+                .unwrap();
+            piks.push(created.iter().find_map(|e| e.instance_key()).unwrap());
+            log.extend(created);
+        }
+        log.extend(
+            engine
+                .apply_command_attributed(Command::cancel_instance(piks[1]), Some(&alice))
+                .unwrap(),
+        );
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::cancel_instance(999_999);
+        assert!(store.record_audit_rejection(&cmd, &alice, None, 3));
+        let fail_key = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap()
+            .key;
+        let del = engine
+            .apply_command(Command::DeleteProcessInstanceHistory {
+                instance_key: piks[1],
+            })
+            .unwrap();
+        export(&store, &del);
+        let before = store.audit_logs();
+        assert!(
+            before
+                .iter()
+                .all(|r| r.facts.process_instance_key != Some(piks[1])
+                    || r.operation_type == "DELETE")
+        );
+
+        store.reset_for_reseed().unwrap();
+        let after = store.audit_logs();
+        assert_eq!(after, before, "the reseed dropped audit entries");
+
+        // A full journal reset keeps only the FAIL entries (the journal
+        // re-derives the rest) and never reuses a FAIL key.
+        store.reset().unwrap();
+        let fails = store.audit_logs();
+        assert_eq!(fails.len(), 1, "{fails:?}");
+        assert_eq!(fails[0].key, fail_key);
+        assert!(store.record_audit_rejection(&cmd, &alice, None, 4));
+        assert!(store.audit_logs().iter().any(|r| r.key > fail_key));
     }
 }

@@ -23781,6 +23781,11 @@ impl ServerImpl {
             ));
         };
         let owner = self.clone();
+        // #2705: the detached task does not inherit the request's caller
+        // scope, so capture it here. Only the authoritative deciding
+        // `DeleteResource` runs as the caller (its SUCCESS or FAIL audit
+        // entry); the attempt, fences and partition copies stay unattributed.
+        let caller = nano_server_storage::caller_scope::current();
         let task = tokio::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
@@ -23874,9 +23879,11 @@ impl ServerImpl {
                 attempt: attempt.unwrap_or(0),
                 delete_history,
             };
-            let events = match owner
-                .apply_on_deploy_partition(command, operation_reference)
-                .await
+            let events = match nano_server_storage::caller_scope::scope(
+                caller,
+                owner.apply_on_deploy_partition(command, operation_reference),
+            )
+            .await
             {
                 Ok(events) => events,
                 Err(e) => {

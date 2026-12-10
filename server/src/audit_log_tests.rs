@@ -303,3 +303,72 @@ async fn user_task_audit_log_search_rejects_a_malformed_key() {
         "{resp:?}"
     );
 }
+
+/// A REST resource deletion runs on a detached owner task: the caller is
+/// carried onto its deciding `DeleteResource`, so the deletion is a SUCCESS
+/// entry and a deletion the engine rejects (already deleted) a FAIL entry.
+#[tokio::test]
+async fn rest_resource_deletion_keeps_its_caller() {
+    let server = ServerImpl::default();
+    caller_scope::scope(
+        alice(),
+        server.deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        ),
+    )
+    .await
+    .expect("deploy");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let def = loop {
+        if let Some(d) = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "audit-review")
+        {
+            break d.key;
+        }
+        assert!(std::time::Instant::now() < deadline, "definition projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    for _ in 0..2 {
+        let _ = caller_scope::scope(
+            alice(),
+            server.delete_resource_impl(
+                &models::DeleteResourcePathParams {
+                    resource_key: def.to_string(),
+                },
+                &None,
+            ),
+        )
+        .await;
+    }
+    let is_delete = |r: &models::AuditLogResult| {
+        r.operation_type == models::AuditLogOperationTypeEnum::Delete
+            && r.actor_id == types::Nullable::Present("basic:alice".to_string())
+    };
+    let items = search_until(&server, |items| {
+        items
+            .iter()
+            .any(|r| is_delete(r) && r.result == models::AuditLogResultEnum::Success)
+            && items
+                .iter()
+                .any(|r| is_delete(r) && r.result == models::AuditLogResultEnum::Fail)
+    })
+    .await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    for result in [
+        models::AuditLogResultEnum::Success,
+        models::AuditLogResultEnum::Fail,
+    ] {
+        assert_eq!(
+            items
+                .iter()
+                .filter(|r| is_delete(r) && r.result == result)
+                .count(),
+            1,
+            "one attributed {result:?} DELETE: {ops:?}"
+        );
+    }
+}

@@ -1549,6 +1549,13 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
+        // #2705: the incompatible-schema fallback cannot copy rows across
+        // a column change, so only same-schema rebuilds keep the audit trail.
+        let keep_audit =
+            keep != RebuildKeep::CorrelationSnapshots && table_exists(conn, "audit_logs")?;
+        if keep_audit {
+            audit::stash_audit(conn, keep == RebuildKeep::ReseedState)?;
+        }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
@@ -1564,6 +1571,9 @@ fn rebuild_schema_preserving_retractions(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
                 params![key],
             )?;
+        }
+        if keep_audit {
+            audit::restore_audit(conn)?;
         }
         #[cfg(test)]
         if FAIL_SCHEMA_REBUILD.with(|f| f.get()) {
