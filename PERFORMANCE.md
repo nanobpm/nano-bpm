@@ -2177,3 +2177,27 @@ Create/complete/timer durability is fully quorum-committed in every mode; only t
 activation lease is leader-local (covered by the digest on failover). The strict
 replicated lease remains available via `=1`/`quorum` for parity/testing, not recommended
 at scale. See ADR 0002 Part C.
+
+## Drain-stall guard tuning (`NANOBPMN_DRAIN_GUARD*`)
+
+The drain-stall guard (`server/crates/nano-server-runtime/src/drain_guard.rs`)
+protects against the create-flood wedge by pacing create admission to the
+completion rate once the active backlog enters a pressure band, and by halting
+creates when the drain stalls with a large backlog held. It acts **only while
+there is drain demand** — a job activation attempt or a completion within the
+last `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` monitor ticks (default 30, ~30 s).
+A pre-load with no workers connected is therefore bounded only by
+`NANOBPMN_ADMISSION_MAX_BACKLOG`, never paced to 0 (#2839).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NANOBPMN_DRAIN_GUARD` | on | `off` disables the guard entirely (pacing and hard valve). |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_PCT` | `75` | Servo engages at this % of the live backlog cap (1–100). |
+| `NANOBPMN_DRAIN_GUARD_RELEASE_PCT` | `50` | Servo releases below this % of the cap; forced strictly below the engage %. |
+| `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` | `30` | Ticks a demand observation stays valid. |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_BACKLOG`, `_BURST`, `_MINT_FLOOR_PERMILLE`, `_HALT_FLOOR`, `_RECOVER_RATE` | see `DrainGuardCfg` | Absolute band, token burst and hard-valve thresholds. |
+
+Every create the guard holds back (a metered credit grant cut short, or one
+withheld by the hard valve) increments `nanobpm_drain_guard_paced_total`; the
+hard valve also sheds REST creates with a `drain_halt` reason. A stall with every
+shed counter at 0 but this counter rising is the guard pacing intake.
