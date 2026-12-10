@@ -54,7 +54,12 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<&'static [Target]> 
     use Action as A;
     use ResourceType as T;
     Some(match (rt, action) {
-        (T::ProcessDefinition, A::Read) => &[(R::ProcessDefinition, &[P::ReadProcessDefinition])],
+        // Not `(T::ProcessDefinition, A::Read)`: the gateway also routes form
+        // reads and definition statistics/variable-name queries under that
+        // pair, which Camunda gates on `RESOURCE/READ` or
+        // `READ_PROCESS_INSTANCE`. Migrating only `READ_PROCESS_DEFINITION`
+        // would lose access; adding those unrestricted would widen it. Until
+        // operation restrictions exist it stays a gateway check (fail closed).
         // Only the exact pairs the gateway checks (`security_mapping.rs`
         // `rest_action` / `falcon`) are migrated: its authorizer matches
         // `(type, action)` exactly, so an alias such as
@@ -107,7 +112,17 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<&'static [Target]> 
         (T::Message, A::Read) => &[(R::Message, &[P::Read])],
         (T::Deployment, A::Create) => &[(R::Resource, &[P::Create])],
         (T::Resource, A::Read) => &[(R::Resource, &[P::Read])],
-        (T::Resource, A::Delete) => &[(R::Resource, &[P::DeleteResource])],
+        // Legacy RESOURCE/DELETE deletes every deployed resource kind;
+        // Camunda splits it per kind (`spec/deployments.yaml`).
+        (T::Resource, A::Delete) => &[(
+            R::Resource,
+            &[
+                P::DeleteResource,
+                P::DeleteProcess,
+                P::DeleteDrd,
+                P::DeleteForm,
+            ],
+        )],
         (T::Document, A::Create) => &[(R::Document, &[P::Create])],
         (T::Document, A::Read) => &[(R::Document, &[P::Read])],
         (T::Document, A::Delete) => &[(R::Document, &[P::Delete])],
@@ -595,7 +610,7 @@ mod tests {
         for owner in ["loopback", "anonymous", "metrics"] {
             toml.push_str(&format!(
                 "[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
-                 owner-id = \"{owner}\"\nresource-type = \"PROCESS_DEFINITION\"\n\
+                 owner-id = \"{owner}\"\nresource-type = \"PROCESS_INSTANCE\"\n\
                  permissions = [\"READ\"]\n"
             ));
         }
@@ -649,6 +664,32 @@ permissions = ["READ"]
         let m = build(&cfg, None, &[], fake_hash).unwrap();
         assert!(m.init.authorizations.is_empty());
         assert!(m.warnings.iter().any(|w| w.contains("not migrated")));
+    }
+
+    /// Legacy PROCESS_DEFINITION/READ also gates form reads and definition
+    /// statistics, which Camunda gates elsewhere: never migrated (no
+    /// narrowing or widening). Legacy RESOURCE/DELETE covers every resource
+    /// kind, so every per-kind Camunda delete permission is seeded.
+    #[test]
+    fn process_definition_read_and_resource_delete_preserve_scope() {
+        assert_eq!(
+            translate(ResourceType::ProcessDefinition, Action::Read),
+            None
+        );
+        assert_eq!(
+            translate(ResourceType::Resource, Action::Delete),
+            Some(
+                &[(
+                    R::Resource,
+                    &[
+                        P::DeleteResource,
+                        P::DeleteProcess,
+                        P::DeleteDrd,
+                        P::DeleteForm,
+                    ][..]
+                )][..]
+            )
+        );
     }
 
     /// Camunda USER_TASK/UPDATE would also allow assignment/completion,
@@ -818,7 +859,7 @@ permissions = ["WORK"]
 [[security.authorizations.grants]]
 owner-type = "principal"
 owner-id = "basic:alice"
-resource-type = "PROCESS_DEFINITION"
+resource-type = "PROCESS_INSTANCE"
 permissions = ["READ"]
 
 [[security.authorizations.grants]]
@@ -874,7 +915,7 @@ tenants = ["acme"]
         );
         assert_eq!(
             a.permissions,
-            [P::ReadProcessDefinition, P::CreateProcessInstance]
+            [P::ReadProcessInstance, P::CreateProcessInstance]
                 .into_iter()
                 .collect()
         );
