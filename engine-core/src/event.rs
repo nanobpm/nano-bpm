@@ -567,6 +567,15 @@ pub enum Event {
         tombstone: bool,
     },
 
+    /// An identity state change (ADR 0071, #2701), written on partition 0
+    /// by [`crate::Command::Identity`] and installed on every other partition
+    /// through [`crate::Command::InstallDeployment`]. Keyed by the entity key
+    /// it carries (0 for memberships and the initialization marker), so it
+    /// belongs to partition 0. Additive, replay-safe new variant.
+    IdentityChanged {
+        record: crate::identity::IdentityRecord,
+    },
+
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
     /// — or, for a distributed fan-out copy, upserted (an existing variable keeps
     /// its id). `tenant_id` `None` is the global scope. Partition-agnostic
@@ -1534,7 +1543,20 @@ pub enum Event {
     /// partial record. Only a marker-published unit (#2423) carries
     /// fragments. Partition-level; names no key. Additive, replay-safe new
     /// variant.
-    DeploymentInstallFragmentStaged { unit: u64, seq: u64, bytes: String },
+    DeploymentInstallFragmentStaged {
+        unit: u64,
+        seq: u64,
+        bytes: String,
+        /// Whether `bytes` is a slice of an `IdentityChanged` record
+        /// (#2701), copied from [`crate::InstallFragment::identity`]. A
+        /// slice is arbitrary JSON, so its classification is never inferred
+        /// from the bytes. Additive: older records decode as `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        identity: bool,
+    },
 
     /// The deployment partition recorded that this cluster crossed the
     /// staged-deployment-install upgrade boundary (#2387, proposed by
@@ -2972,7 +2994,66 @@ impl Event {
             Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
             Event::FormDeployed { schema, .. } => schema.len() as u64,
             Event::GenericResourceDeployed { content, .. } => content.len() as u64,
+            Event::IdentityChanged { record } => record.approx_bytes(),
             _ => 64,
+        }
+    }
+
+    /// This event as it may leave the replicated log (exporters, the read
+    /// model, debug and audit surfaces): secrets removed. Today that is an
+    /// identity user record's password hash (#2701), which the log keeps so
+    /// every partition can authenticate against it but which no export ever
+    /// carries. Every other event is returned unchanged.
+    ///
+    /// Nested records are redacted too: a staged install batch
+    /// ([`Event::DeploymentInstallStaged`]) carries identity records inside
+    /// `records`, and a staged fragment
+    /// ([`Event::DeploymentInstallFragmentStaged`]) carries an arbitrary slice
+    /// of one record's JSON, which cannot be parsed to redact, so its `bytes`
+    /// are blanked. Nothing is lost: the record a fragment belongs to is
+    /// exported whole (and redacted) in the `DeploymentInstallStaged` its
+    /// last fragment emits. The result is always exactly one event for one
+    /// event, so export positions and counts are unchanged.
+    pub fn redacted_for_export(&self) -> std::borrow::Cow<'_, Event> {
+        use std::borrow::Cow;
+        match self {
+            Event::IdentityChanged { record } => Cow::Owned(Event::IdentityChanged {
+                record: record.redacted(),
+            }),
+            Event::DeploymentInstallStaged {
+                records,
+                unit,
+                seq,
+                marked,
+            } => {
+                let mut owned: Option<Vec<Event>> = None;
+                for (i, record) in records.iter().enumerate() {
+                    if let Cow::Owned(r) = record.redacted_for_export() {
+                        owned.get_or_insert_with(|| records.clone())[i] = r;
+                    }
+                }
+                match owned {
+                    Some(records) => Cow::Owned(Event::DeploymentInstallStaged {
+                        records,
+                        unit: *unit,
+                        seq: *seq,
+                        marked: *marked,
+                    }),
+                    None => Cow::Borrowed(self),
+                }
+            }
+            Event::DeploymentInstallFragmentStaged {
+                unit,
+                seq,
+                bytes,
+                identity,
+            } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
+                unit: *unit,
+                seq: *seq,
+                bytes: String::new(),
+                identity: *identity,
+            }),
+            _ => Cow::Borrowed(self),
         }
     }
 
@@ -3164,6 +3245,7 @@ impl Event {
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
+            | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::DeploymentInstallStaged { .. }
@@ -3348,6 +3430,7 @@ impl Event {
                 | Event::GenericResourceDeployed { .. }
                 | Event::ProcessDefinitionSuspensionChanged { .. }
                 | Event::ResourceDeleted { .. }
+                | Event::IdentityChanged { .. }
         )
     }
 
@@ -3514,6 +3597,7 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            Event::IdentityChanged { record } => m = m.max(record.key()),
             // Staged install records (#2387) carry the keys of the records
             // they stage, exactly as the published records will.
             Event::DeploymentInstallStaged { records, .. } => {

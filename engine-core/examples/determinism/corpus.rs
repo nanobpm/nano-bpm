@@ -929,6 +929,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         fragment: Some(nanobpmn_engine_core::InstallFragment {
             bytes: head.to_string(),
             last: false,
+            identity: false,
         }),
     });
     g.push(Command::InstallDeployment {
@@ -937,6 +938,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         fragment: Some(nanobpmn_engine_core::InstallFragment {
             bytes: tail.to_string(),
             last: true,
+            identity: false,
         }),
     });
     g.push(Command::InstallDeployment {
@@ -1427,6 +1429,26 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // behaviour) is rejected and leaves it SUSPENDED; the capability-gated
     // `terminate_suspended` cancel (every member advertises
     // `cancel-suspended-instance-v1`) terminates it.
+    // #2701: identity as replicated state — the first-start initialization
+    // (default roles and grants), then an entity and a rejected duplicate.
+    g.push(Command::Identity {
+        command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default()),
+        local_users_enabled: false,
+    });
+    let alice = || nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+        username: "alice".into(),
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        password_hash: "$argon2id$det".into(),
+    };
+    g.push(Command::Identity {
+        command: alice(),
+        local_users_enabled: false,
+    });
+    g.push(Command::Identity {
+        command: alice(),
+        local_users_enabled: false,
+    });
     g.scenario("suspend-then-cancel");
     let sc = g.push(create(
         "messaging",

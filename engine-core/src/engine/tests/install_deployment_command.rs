@@ -851,6 +851,7 @@ fn fragmented(
             fragment: Some(crate::InstallFragment {
                 bytes: bytes.to_string(),
                 last,
+                identity: false,
             }),
         })
         .expect("an install is never rejected")
@@ -1029,4 +1030,83 @@ fn a_half_staged_record_never_publishes() {
     );
     assert_eq!(began[0], Event::DeploymentInstallStagingCleared {});
     assert!(p1.state().staged_deployment_install_fragment.is_empty());
+}
+
+/// #2701: an `IdentityChanged` record staged in an uncommitted install unit
+/// (whole or as a fragment) already sits in the buffer, so in every snapshot:
+/// the `identity-v1` requirement must cover it before the unit commits and
+/// across a restart (snapshot -> serde round trip -> recovery), even though
+/// `identity` itself is still unused.
+#[cfg(feature = "serde")]
+#[test]
+fn staged_identity_latches_identity_ever_used_across_snapshot() {
+    use crate::identity::IdentityRecord;
+    let whole = Event::DeploymentInstallStaged {
+        records: vec![Event::IdentityChanged {
+            record: IdentityRecord::Initialized,
+        }],
+        unit: 7,
+        seq: 0,
+        marked: true,
+    };
+    let fragment = Event::DeploymentInstallFragmentStaged {
+        unit: 7,
+        seq: 0,
+        bytes: "{\"Ident".into(),
+        identity: true,
+    };
+    let other_fragment = Event::DeploymentInstallFragmentStaged {
+        unit: 7,
+        seq: 0,
+        bytes: "{\"IdentityChanged\":".into(),
+        identity: false,
+    };
+    // A non-identity fragment never latches, whatever its bytes look like.
+    let mut engine = Engine::new();
+    engine.apply_replayed_events([other_fragment]);
+    assert!(!engine.identity_ever_used());
+    for staged in [whole, fragment] {
+        let mut engine = Engine::new();
+        assert!(!engine.identity_ever_used());
+        engine.apply_replayed_events([staged]);
+        assert!(engine.state().identity.is_unused(), "not committed yet");
+        assert!(engine.identity_ever_used());
+        let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
+        let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+        assert!(recovered.identity_ever_used());
+    }
+}
+
+/// #2701: a DIRECT `IdentityChanged` record latches too. Creating then
+/// deleting the only user returns `identity` to unused, but a snapshot
+/// retained from between those records holds identity data, so the
+/// `identity-v1` requirement must survive the delete and a restart.
+#[cfg(feature = "serde")]
+#[test]
+fn direct_identity_records_latch_identity_ever_used_across_snapshot() {
+    use crate::identity::{IdentityRecord, User};
+    let user = User {
+        key: 1,
+        username: "u".into(),
+        name: String::new(),
+        email: String::new(),
+        password_hash: String::new(),
+    };
+    let mut engine = Engine::new();
+    engine.apply_replayed_events([
+        Event::IdentityChanged {
+            record: IdentityRecord::UserCreated(user.clone()),
+        },
+        Event::IdentityChanged {
+            record: IdentityRecord::UserDeleted(user),
+        },
+    ]);
+    assert!(
+        engine.state().identity.is_unused(),
+        "create+delete nets out"
+    );
+    assert!(engine.identity_ever_used());
+    let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
+    let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+    assert!(recovered.identity_ever_used());
 }

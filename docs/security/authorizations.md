@@ -64,3 +64,60 @@ A `principal` grant names the provider that authenticated the caller, so the sam
 ## Implementation
 
 `authorizer.rs` is the collector: it resolves the principal and resource strings into dense inputs. `authorizer_kernel.rs` holds the pure, total decision `decide`, which has unit tests, an equivalence proptest against a string-level reference, and the Kani harness `authorizer_decide_sound_and_complete` (`formal/kani/check.sh authorizer_decide_sound_and_complete`).
+
+## Identity initialization (`[security.initialization]`, ADR 0071, #2701)
+
+Identity entities (users, groups, roles, tenants, mapping rules,
+authorizations, memberships) are replicated engine state. On the first start
+of a cluster whose identity is empty, the node that writes partition 0
+commits Camunda's defaults (tenant `<default>`, roles `admin`,
+`readonly-admin`, `connectors`, `app-integrations`, `rpa`, `task-worker`)
+plus this section, and distributes them to every partition like a
+deployment. Off by default; while off, nothing changes.
+
+```toml
+[security.initialization]
+enabled = true
+admins = ["basic:alice", "oidc:corp:ops"]   # required: else fail closed
+
+[[security.initialization.users]]
+username = "demo"
+password = "…"            # hashed with argon2id at startup; or password-hash = "$argon2id$…"
+
+[[security.initialization.mapping-rules]]
+mapping-rule-id = "eng"
+claim-name = "groups"
+claim-value = "eng"
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "mapping-rule:eng"   # or group:<id>, or a provider-qualified principal
+```
+
+If `admins` is empty, initialization is refused: nothing is committed, the
+error names the missing binding, and the gateway grants above stay in force.
+
+The same pass migrates today's surfaces: basic users become users
+(`basic:<name>`, same argon2id hash) with their group and tenant
+memberships; static tokens' groups and tenants become `CLIENT` memberships of
+`static:<name>`; `principal` owners map to `USER` (`basic:`), `CLIENT`
+(`static:`) or both (`oidc:`). Grants with specific `resource-ids` (inert
+today) are not migrated as effective authorizations. Actions map as follows
+(the single table is `server/src/identity_init.rs::translate`):
+
+| Legacy grant | Camunda authorization |
+|---|---|
+| `PROCESS_INSTANCE` `CREATE_PROCESS_INSTANCE` / `DELETE_PROCESS_INSTANCE` / `CANCEL_PROCESS_INSTANCE` | `PROCESS_DEFINITION` same |
+| `USER_TASK` `READ` | `USER_TASK` `READ` |
+| `DECISION` `READ` | `DECISION_DEFINITION` `READ_DECISION_DEFINITION`, `READ_DECISION_INSTANCE`; `DECISION_REQUIREMENTS_DEFINITION` `READ` |
+| `DECISION` `EVALUATE` | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE`; `EXPRESSION` `EVALUATE` |
+| `MESSAGE` `CORRELATE` / `READ` | `MESSAGE` `CREATE` / `READ` |
+| `DEPLOYMENT` `CREATE` | `RESOURCE` `CREATE` |
+| `RESOURCE` `READ` | `RESOURCE` `READ` |
+| `RESOURCE` `DELETE` | `RESOURCE` `DELETE_RESOURCE`, `DELETE_PROCESS`, `DELETE_DRD`, `DELETE_FORM` |
+| `DOCUMENT` `CREATE` / `READ` / `DELETE` | `DOCUMENT` same |
+| `AUDIT_LOG` `READ` | same |
+| `SYSTEM` `READ` | `SYSTEM` `READ` + `READ_USAGE_METRIC`, `BACKUP` `READ`, `GLOBAL_LISTENER` `READ_TASK_LISTENER` (every read the gateway routes under `SYSTEM`) |
+| `TENANT`, `USER`, `GROUP`, `AUTHORIZATION`, `CLUSTER_VARIABLE` CRUD | same |
+| `ROLE` CRUD | `ROLE` and `MAPPING_RULE` same (the gateway routes mapping rules under `ROLE`) |
+| anything else (`WORK`, `ADMIN`, `CLUSTER_PEER`, `USER_TASK` `UPDATE`, `PROCESS_INSTANCE` `UPDATE_PROCESS_INSTANCE` / `READ` (Camunda's equivalents also permit job, incident and variable operations that need separate grants today), `PROCESS_DEFINITION` `READ` (it also gates form reads and definition statistics, which Camunda gates elsewhere), and aliases no route checks such as `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE`, `PROCESS_INSTANCE` `CREATE`, `PROCESS_DEFINITION`/`DECISION` `DELETE`, `MESSAGE` `CREATE`, `DEPLOYMENT` `READ`/`DELETE`, `RESOURCE` `CREATE`) | not migrated: stays a gateway check (logged) |

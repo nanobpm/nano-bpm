@@ -12,6 +12,7 @@
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod identity_init;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
@@ -5970,6 +5971,20 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // the entries its log committed before that copy.
     let mut seeded = state.definition_suspension_seed();
     seeded.extend(events);
+    // Identity (#2701, ADR 0071): the whole state as one replacing record, so
+    // a partition that missed a live copy (or a new replica) converges to
+    // partition 0's. Omitted while identity was never initialized, so the
+    // seed stays decodable by an OLD-binary peer in a rolling upgrade. Keyed
+    // on the persisted ever-used latch, not current emptiness: a create then
+    // delete leaves the state looking unused, yet a partition that missed the
+    // delete still needs the empty-state sync to drop its stale entity.
+    if state.staged_identity_ever_used || !state.identity.is_unused() {
+        seeded.push(Event::IdentityChanged {
+            record: nanobpmn_engine_core::identity::IdentityRecord::Synced(Box::new(
+                state.identity.clone(),
+            )),
+        });
+    }
     seeded
 }
 
@@ -23965,7 +23980,136 @@ impl ServerImpl {
         bounded_deletion_copy(0, self.resource_deletion_proposal_limit, apply).await
     }
 
-    /// Installs the cross-partition start fence of deletion `attempt`
+    /// The single write path for identity commands (#2701, ADR 0071):
+    /// applied on partition 0 (through its Raft log when replicated) and then
+    /// distributed to every other partition exactly like a deployment, in
+    /// one detached owner serialized on `deploy_pipeline`, so a cancelled
+    /// caller never leaves a partition without a committed change and live
+    /// copies reach every partition in partition 0's commit order. A
+    /// partition that still misses one converges from the reconcile seed's
+    /// whole-state `IdentityRecord::Synced`.
+    pub(crate) async fn apply_identity_command(
+        &self,
+        command: nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        self.identity_cluster_ready().await?;
+        let owner = self.clone();
+        let task = tokio::spawn(async move {
+            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            let events = Arc::new(
+                owner
+                    .apply_on_deploy_partition(
+                        Command::Identity {
+                            command,
+                            // Camunda's `isCamundaUsersEnabled`: false, because no
+                            // Nano provider authenticates against engine users
+                            // (`basic` reads its own file), so a user named in an
+                            // authorization or membership may live elsewhere, as
+                            // with Camunda under OIDC.
+                            local_users_enabled: false,
+                        },
+                        None,
+                    )
+                    .await?,
+            );
+            if events.is_empty() {
+                return Ok(events);
+            }
+            if owner.deploys_through_raft() {
+                owner.install_through_partition_logs(&events).await;
+            } else {
+                owner.replicate_deployment(&events).await;
+                owner.install_into_raft_replicas(&events).await;
+                owner.broadcast_deployment(&events, None).await;
+            }
+            Ok(events)
+        });
+        task.await
+            .map_err(|e| (500, format!("identity owner task failed: {e}")))?
+    }
+
+    /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
+    /// command is refused 503 (retryable, before any proposal) while a peer
+    /// does not advertise
+    /// [`FEATURE_IDENTITY`](nano_falcon_protocol::cluster_join::FEATURE_IDENTITY),
+    /// because an older binary cannot deserialize `Command::Identity` in the
+    /// log nor `IdentityChanged` in an install, and would diverge. Trivially
+    /// ready on a single node.
+    pub(crate) async fn identity_cluster_ready(&self) -> Result<(), (u16, String)> {
+        if self
+            .peers
+            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY)
+            .await
+        {
+            return Ok(());
+        }
+        Err((
+            503,
+            "identity unavailable: a peer does not support it yet (rolling upgrade in \
+             progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
+    /// Whether this node is where partition 0 accepts writes: its Raft
+    /// leader, or (without Raft) its local owner.
+    fn writes_partition0(&self) -> bool {
+        if self.deploys_through_raft() {
+            self.partition0_leader_term().is_some()
+        } else {
+            self.engine.topology().is_local(0)
+        }
+    }
+
+    /// Identity initialization on first start (#2701, ADR 0071 slice F):
+    /// when `[security.initialization] enabled`, the node that writes
+    /// partition 0 submits `Initialize` until it commits. The engine applies
+    /// it exactly once per cluster (a later one, from any node or restart,
+    /// is a no-op), so racing nodes or a leader change are harmless.
+    fn spawn_identity_bootstrap(
+        &self,
+        init: nanobpmn_engine_core::identity::IdentityInitialization,
+    ) {
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut warned = false;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !server.writes_partition0() {
+                    continue;
+                }
+                let command =
+                    nanobpmn_engine_core::identity::IdentityCommand::Initialize(init.clone());
+                match server.apply_identity_command(command).await {
+                    Ok(events) => {
+                        if !events.is_empty() {
+                            tracing::info!(
+                                records = events.len(),
+                                "identity initialized on partition 0 and distributed"
+                            );
+                        }
+                        return;
+                    }
+                    Err((status, detail)) if !identity_init::bootstrap_retryable(status) => {
+                        tracing::error!(
+                            status,
+                            %detail,
+                            "identity initialization rejected by the engine; nothing committed \
+                             (fail closed): fix `[security.initialization]` and restart"
+                        );
+                        return;
+                    }
+                    Err((status, detail)) => {
+                        if !warned {
+                            tracing::warn!(status, %detail, "identity initialization not committed yet; retrying");
+                            warned = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// (#2279, #2447) on every partition other than the deployment
     /// partition, through each partition's own replicated funnel.
     /// Fail-fast: the first partition that rejects (409 while instances of
@@ -29005,7 +29149,7 @@ impl ServerImpl {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
@@ -29019,8 +29163,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 14] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, FB,
+        const FEATURES: [&str; 15] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29061,6 +29205,11 @@ impl ServerImpl {
                         engine.deployment_install_commit_marker_ever_used(),
                         // #2420: likewise a half-staged record fragment.
                         engine.deployment_install_fragment_ever_used(),
+                        // #2701: identity, once initialized OR staged (even
+                        // in an uncommitted install unit), is in the log,
+                        // the snapshot and every reconcile seed; an
+                        // identity-less binary decodes none of them.
+                        engine.identity_ever_used(),
                         // #2660: a (possibly retained) snapshot holding
                         // `pending_fanouts` is dropped by a pre-#2578 peer;
                         // sticky, so it survives the continuation clearing,
@@ -40700,6 +40849,19 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_deployment_log_reconciler();
+    if security_config.file.security.initialization.enabled {
+        match identity_init::from_loaded(&security_config) {
+            Ok(m) => {
+                for w in &m.warnings {
+                    tracing::warn!("identity initialization: {w}");
+                }
+                server.spawn_identity_bootstrap(m.init);
+            }
+            // Fail closed (ADR 0071): nothing is committed and today's
+            // gateway checks stay in force.
+            Err(e) => tracing::error!("{e}"),
+        }
+    }
 
     // Create-load gossip (ADR 0014): in `balanced` placement mode, periodically
     // broadcast this node's composite create-load index to peers so their
@@ -43462,6 +43624,24 @@ mod clustered_startup_tests {
         );
     }
 
+    /// #2701: identity that was used and then emptied again (create then
+    /// delete) still rides the seed, so a partition that missed the delete
+    /// converges; never-used identity stays out of the seed.
+    #[test]
+    fn deployment_seed_syncs_identity_emptied_after_use() {
+        let has_identity = |state: &nanobpmn_engine_core::State| {
+            deployment_replication_events_from_state(state)
+                .iter()
+                .any(|e| matches!(e, Event::IdentityChanged { .. }))
+        };
+        let mut state = nanobpmn_engine_core::State::default();
+        assert!(state.identity.is_unused());
+        assert!(!has_identity(&state), "never-used identity is omitted");
+        state.staged_identity_ever_used = true;
+        assert!(state.identity.is_unused(), "emptied again");
+        assert!(has_identity(&state), "used-then-emptied identity is synced");
+    }
+
     /// #1954: a deleted version keeps riding the deployment seed (from the
     /// engine's deletion archive), without its tombstone, so a replica rebuilt
     /// empty can still replay a `CreateInstance` its partition log committed
@@ -44240,6 +44420,56 @@ mod clustered_startup_tests {
             server.peers.seed_link_with_features(node, &[F]).await;
         }
         assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
+    }
+
+    /// #2701 rolling upgrade: an identity command (initialization included)
+    /// is refused 503 before any proposal while a peer lacks identity; a
+    /// fully upgraded cluster accepts it.
+    #[tokio::test]
+    async fn identity_gates_on_peer_capability() {
+        use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY as F;
+        let topology = || cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[]).await;
+        }
+        let err = server
+            .identity_cluster_ready()
+            .await
+            .expect_err("legacy peers must refuse identity");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(
+            identity_init::bootstrap_retryable(err.0),
+            "the bootstrap waits"
+        );
+        let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+        match server.apply_identity_command(init).await {
+            Err((status, detail)) => assert_eq!(status, 503, "{detail}"),
+            Ok(_) => panic!("the identity write path is gated"),
+        }
+        assert!(
+            server
+                .engine_handle_for(0)
+                .expect("hosted")
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+                .await
+                .unwrap(),
+            "nothing was applied"
+        );
+
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[F]).await;
+        }
+        assert!(server.identity_cluster_ready().await.is_ok());
     }
 
     /// Applies `command` on this server's partition `p`.

@@ -280,6 +280,16 @@ pub struct InstallFragment {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub last: bool,
+    /// The record this slice belongs to is an `Event::IdentityChanged`
+    /// (#2701), stamped from the typed record when it is cut, on EVERY
+    /// slice. A fragment is an arbitrary slice of JSON, so the transport
+    /// must never infer this from its bytes: a continuation slice of any
+    /// record can start with text that looks like an identity record.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub identity: bool,
 }
 
 impl InstallFragment {

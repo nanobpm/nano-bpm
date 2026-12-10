@@ -1,0 +1,852 @@
+//! **Identity** — users, groups, roles, tenants, mapping rules, authorizations
+//! and memberships as replicated engine state (ADR 0071 §2,
+//! https://github.com/nanobpm/nano-bpm/issues/2701).
+//!
+//! Identity is engine state (`State::identity`), changed only by the
+//! replicated [`crate::Command::Identity`] command and recorded as
+//! [`crate::Event::IdentityChanged`] records. Like deployments, identity is
+//! written on partition 0 (one writer, one total order, one key space) and
+//! every resulting record is installed in every other partition's own log by
+//! the existing deployment install path ([`crate::Command::InstallDeployment`]
+//! takes every [`crate::Event::is_deployment`] record, and identity records
+//! are among them). Each partition therefore folds identity from its own log
+//! and every replica of every partition holds the same identity state at the
+//! same log position.
+//!
+//! The validation mirrors Camunda's processors (`UserCreateProcessor`,
+//! `RoleCreateProcessor`, `AuthorizationCreateProcessor`, …), in their check
+//! order: duplicate ids are `ALREADY_EXISTS`, unknown entities `NOT_FOUND`,
+//! permissions the resource type does not support `INVALID_ARGUMENT`, blank
+//! mapping-rule fields `NULL_VAL`, and changes to a protected default role
+//! `INVALID_STATE`, using the [`AuthorizationResourceType`] table.
+//!
+//! **Passwords** arrive already hashed (argon2id, hashed at the gateway like
+//! the basic provider's users file). The hash is part of the replicated user
+//! record so every gateway can authenticate basic users against engine
+//! state, but it is never exported: [`IdentityRecord::redacted`] blanks it
+//! and the read model does not project identity records.
+//!
+//! Nothing here enforces authorizations yet: enforcement is a separate slice
+//! (ADR 0071 slice E). With authorizations disabled behaviour is unchanged.
+
+mod permissions;
+mod validate;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use permissions::{AuthorizationResourceType, PermissionType};
+pub use validate::{IdentityRejection, RejectionKind};
+
+/// An engine key (the same `u64` as `crate::Key`; restated here so this
+/// leaf module stays below `state` in the module layering).
+pub type Key = u64;
+
+/// The id of the tenant every single-tenant resource belongs to (Camunda's
+/// `<default>`), created at initialization.
+pub const DEFAULT_TENANT_ID: &str = crate::cluster_vars::DEFAULT_TENANT;
+/// The default tenant's display name.
+pub const DEFAULT_TENANT_NAME: &str = "Default";
+/// The `*` resource id wildcard.
+pub const WILDCARD: &str = "*";
+
+/// The id of Camunda's built-in `admin` role.
+pub const ADMIN_ROLE_ID: &str = "admin";
+/// The id of Camunda's built-in `readonly-admin` role.
+pub const READONLY_ADMIN_ROLE_ID: &str = "readonly-admin";
+/// The id of Camunda's built-in `connectors` role.
+pub const CONNECTORS_ROLE_ID: &str = "connectors";
+/// The id of Camunda's built-in `app-integrations` role.
+pub const APP_INTEGRATIONS_ROLE_ID: &str = "app-integrations";
+/// The id of Camunda's built-in `rpa` role.
+pub const RPA_ROLE_ID: &str = "rpa";
+/// The id of Camunda's built-in `task-worker` role.
+pub const TASK_WORKER_ROLE_ID: &str = "task-worker";
+
+/// Camunda's protected default roles (`DefaultRole`): they cannot be updated
+/// or deleted, nor their authorizations deleted (`INVALID_STATE`), and each
+/// is a member of the default tenant. `readonly-admin` is not among them.
+pub const DEFAULT_ROLE_IDS: [&str; 5] = [
+    ADMIN_ROLE_ID,
+    RPA_ROLE_ID,
+    CONNECTORS_ROLE_ID,
+    APP_INTEGRATIONS_ROLE_ID,
+    TASK_WORKER_ROLE_ID,
+];
+
+/// Whether `id` names a protected default role ([`DEFAULT_ROLE_IDS`]).
+pub fn is_default_role(id: &str) -> bool {
+    DEFAULT_ROLE_IDS.contains(&id)
+}
+
+/// Who an authorization is granted to (Camunda `AuthorizationOwnerType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum OwnerType {
+    User,
+    Client,
+    Group,
+    Role,
+    MappingRule,
+    Tenant,
+}
+
+impl OwnerType {
+    /// Camunda's wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnerType::User => "USER",
+            OwnerType::Client => "CLIENT",
+            OwnerType::Group => "GROUP",
+            OwnerType::Role => "ROLE",
+            OwnerType::MappingRule => "MAPPING_RULE",
+            OwnerType::Tenant => "TENANT",
+        }
+    }
+}
+
+/// The kind of entity a membership names (Camunda `EntityType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum EntityType {
+    User,
+    Client,
+    Group,
+    Role,
+    MappingRule,
+}
+
+impl EntityType {
+    /// Camunda's wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntityType::User => "USER",
+            EntityType::Client => "CLIENT",
+            EntityType::Group => "GROUP",
+            EntityType::Role => "ROLE",
+            EntityType::MappingRule => "MAPPING_RULE",
+        }
+    }
+}
+
+/// What an entity is a member of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum MembershipTarget {
+    Group,
+    Role,
+    Tenant,
+}
+
+impl MembershipTarget {
+    /// Lower-case noun for rejection messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            MembershipTarget::Group => "group",
+            MembershipTarget::Role => "role",
+            MembershipTarget::Tenant => "tenant",
+        }
+    }
+
+    /// The entity types Camunda accepts as members of this target
+    /// (`GroupAddEntityProcessor`, `RoleAddEntityProcessor`,
+    /// `TenantAddEntityProcessor`).
+    pub fn accepts(self, entity: EntityType) -> bool {
+        match self {
+            MembershipTarget::Group => matches!(
+                entity,
+                EntityType::User | EntityType::Client | EntityType::MappingRule
+            ),
+            MembershipTarget::Role => matches!(
+                entity,
+                EntityType::User | EntityType::Client | EntityType::Group | EntityType::MappingRule
+            ),
+            MembershipTarget::Tenant => true,
+        }
+    }
+}
+
+/// What an authorization's resource side matches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
+pub enum ResourceMatcher {
+    /// Every resource of the type (`resourceId = "*"`).
+    Any,
+    /// One resource, by id.
+    Id(String),
+    /// Resources whose named property holds the caller (Camunda 8.9 grants by
+    /// property, e.g. a user task's `assignee`, `candidateUsers`,
+    /// `candidateGroups`).
+    Property(String),
+}
+
+impl ResourceMatcher {
+    /// The matcher for a Camunda `resourceId` (`*` is the wildcard).
+    pub fn from_resource_id(id: &str) -> ResourceMatcher {
+        if id == WILDCARD {
+            ResourceMatcher::Any
+        } else {
+            ResourceMatcher::Id(id.to_string())
+        }
+    }
+}
+
+/// A user (Camunda `UserRecord`). `password_hash` is an argon2id PHC string,
+/// never a plaintext password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct User {
+    pub key: Key,
+    pub username: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub email: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub password_hash: String,
+}
+
+/// A group, role or tenant: the three named containers of members.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NamedEntity {
+    pub key: Key,
+    pub id: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub description: String,
+}
+
+/// A mapping rule (Camunda `MappingRuleRecord`): a token claim that, when
+/// present with this value, makes the caller the rule's entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MappingRule {
+    pub key: Key,
+    pub mapping_rule_id: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    pub claim_name: String,
+    pub claim_value: String,
+}
+
+/// An authorization (Camunda `AuthorizationRecord`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Authorization {
+    pub key: Key,
+    pub owner_type: OwnerType,
+    pub owner_id: String,
+    pub resource_type: AuthorizationResourceType,
+    pub resource: ResourceMatcher,
+    pub permissions: BTreeSet<PermissionType>,
+}
+
+/// One membership: `entity` is a member of `target`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Membership {
+    pub target: MembershipTarget,
+    pub target_id: String,
+    pub entity_type: EntityType,
+    pub entity_id: String,
+}
+
+/// The authorization fields a create or update carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AuthorizationSpec {
+    pub owner_type: OwnerType,
+    pub owner_id: String,
+    pub resource_type: AuthorizationResourceType,
+    pub resource: ResourceMatcher,
+    pub permissions: BTreeSet<PermissionType>,
+}
+
+/// An identity mutation (the payload of [`crate::Command::Identity`]).
+/// Every command is validated on partition 0 as Camunda's processor for it
+/// does; a rejection emits nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum IdentityCommand {
+    CreateUser {
+        username: String,
+        name: String,
+        email: String,
+        password_hash: String,
+    },
+    /// `None` fields are left unchanged.
+    UpdateUser {
+        username: String,
+        name: Option<String>,
+        email: Option<String>,
+        password_hash: Option<String>,
+    },
+    DeleteUser {
+        username: String,
+    },
+    CreateGroup {
+        group_id: String,
+        name: String,
+        description: String,
+    },
+    UpdateGroup {
+        group_id: String,
+        name: String,
+        description: String,
+    },
+    DeleteGroup {
+        group_id: String,
+    },
+    CreateRole {
+        role_id: String,
+        name: String,
+        description: String,
+    },
+    UpdateRole {
+        role_id: String,
+        name: String,
+        description: String,
+    },
+    DeleteRole {
+        role_id: String,
+    },
+    CreateTenant {
+        tenant_id: String,
+        name: String,
+        description: String,
+    },
+    UpdateTenant {
+        tenant_id: String,
+        name: String,
+        description: String,
+    },
+    DeleteTenant {
+        tenant_id: String,
+    },
+    CreateMappingRule {
+        mapping_rule_id: String,
+        name: String,
+        claim_name: String,
+        claim_value: String,
+    },
+    UpdateMappingRule {
+        mapping_rule_id: String,
+        name: String,
+        claim_name: String,
+        claim_value: String,
+    },
+    DeleteMappingRule {
+        mapping_rule_id: String,
+    },
+    CreateAuthorization(AuthorizationSpec),
+    UpdateAuthorization {
+        authorization_key: Key,
+        spec: AuthorizationSpec,
+    },
+    DeleteAuthorization {
+        authorization_key: Key,
+    },
+    AddMember(Membership),
+    RemoveMember(Membership),
+    /// First-start bootstrap (Camunda `IdentitySetupInitializeProcessor`):
+    /// creates the default tenant, the default roles with their grants, and
+    /// the configured initial entities. Runs once per cluster: once identity
+    /// is initialized, a later `Initialize` emits nothing. Fails closed: if
+    /// any configured entity is rejected, nothing is written.
+    Initialize(IdentityInitialization),
+}
+
+impl IdentityCommand {
+    /// The stable command name (metrics, logs).
+    pub fn name(&self) -> &'static str {
+        match self {
+            IdentityCommand::CreateUser { .. } => "create_user",
+            IdentityCommand::UpdateUser { .. } => "update_user",
+            IdentityCommand::DeleteUser { .. } => "delete_user",
+            IdentityCommand::CreateGroup { .. } => "create_group",
+            IdentityCommand::UpdateGroup { .. } => "update_group",
+            IdentityCommand::DeleteGroup { .. } => "delete_group",
+            IdentityCommand::CreateRole { .. } => "create_role",
+            IdentityCommand::UpdateRole { .. } => "update_role",
+            IdentityCommand::DeleteRole { .. } => "delete_role",
+            IdentityCommand::CreateTenant { .. } => "create_tenant",
+            IdentityCommand::UpdateTenant { .. } => "update_tenant",
+            IdentityCommand::DeleteTenant { .. } => "delete_tenant",
+            IdentityCommand::CreateMappingRule { .. } => "create_mapping_rule",
+            IdentityCommand::UpdateMappingRule { .. } => "update_mapping_rule",
+            IdentityCommand::DeleteMappingRule { .. } => "delete_mapping_rule",
+            IdentityCommand::CreateAuthorization(_) => "create_authorization",
+            IdentityCommand::UpdateAuthorization { .. } => "update_authorization",
+            IdentityCommand::DeleteAuthorization { .. } => "delete_authorization",
+            IdentityCommand::AddMember(_) => "add_member",
+            IdentityCommand::RemoveMember(_) => "remove_member",
+            IdentityCommand::Initialize(_) => "initialize_identity",
+        }
+    }
+
+    /// The identifying strings hashed into the command's identity.
+    pub(crate) fn identity_parts(&self) -> Vec<&str> {
+        match self {
+            IdentityCommand::CreateUser { username, .. }
+            | IdentityCommand::UpdateUser { username, .. }
+            | IdentityCommand::DeleteUser { username } => vec![username],
+            IdentityCommand::CreateGroup { group_id, .. }
+            | IdentityCommand::UpdateGroup { group_id, .. }
+            | IdentityCommand::DeleteGroup { group_id } => vec![group_id],
+            IdentityCommand::CreateRole { role_id, .. }
+            | IdentityCommand::UpdateRole { role_id, .. }
+            | IdentityCommand::DeleteRole { role_id } => vec![role_id],
+            IdentityCommand::CreateTenant { tenant_id, .. }
+            | IdentityCommand::UpdateTenant { tenant_id, .. }
+            | IdentityCommand::DeleteTenant { tenant_id } => vec![tenant_id],
+            IdentityCommand::CreateMappingRule {
+                mapping_rule_id, ..
+            }
+            | IdentityCommand::UpdateMappingRule {
+                mapping_rule_id, ..
+            }
+            | IdentityCommand::DeleteMappingRule { mapping_rule_id } => vec![mapping_rule_id],
+            IdentityCommand::CreateAuthorization(spec)
+            | IdentityCommand::UpdateAuthorization { spec, .. } => {
+                vec![spec.owner_type.as_str(), &spec.owner_id]
+            }
+            IdentityCommand::DeleteAuthorization { .. } | IdentityCommand::Initialize(_) => {
+                Vec::new()
+            }
+            IdentityCommand::AddMember(m) | IdentityCommand::RemoveMember(m) => {
+                vec![m.target.noun(), &m.target_id, &m.entity_id]
+            }
+        }
+    }
+
+    /// The authorization key a command names, if any.
+    pub(crate) fn authorization_key(&self) -> Option<Key> {
+        match self {
+            IdentityCommand::UpdateAuthorization {
+                authorization_key, ..
+            }
+            | IdentityCommand::DeleteAuthorization { authorization_key } => {
+                Some(*authorization_key)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Initialization config (Camunda `camunda.security.initialization`): the
+/// initial users, groups, mapping rules, memberships and authorizations
+/// created with the defaults on first start. The host builds it from its
+/// config, including the migration of the TOML grants and the basic users
+/// file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct IdentityInitialization {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub users: Vec<InitialUser>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub groups: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tenants: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mapping_rules: Vec<InitialMappingRule>,
+    /// Memberships, including role memberships of the default roles
+    /// (`target = Role`, `target_id = "admin"`, …).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub memberships: Vec<Membership>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub authorizations: Vec<AuthorizationSpec>,
+}
+
+impl IdentityInitialization {
+    /// Approximate serialized size, for proposal batching.
+    pub fn approx_bytes(&self) -> u64 {
+        let s = |v: &str| v.len() as u64 + 16;
+        let users: u64 = self
+            .users
+            .iter()
+            .map(|u| s(&u.username) + s(&u.name) + s(&u.email) + s(&u.password_hash))
+            .sum();
+        let names: u64 = self.groups.iter().chain(&self.tenants).map(|g| s(g)).sum();
+        let rules: u64 = self
+            .mapping_rules
+            .iter()
+            .map(|r| s(&r.mapping_rule_id) + s(&r.name) + s(&r.claim_name) + s(&r.claim_value))
+            .sum();
+        let members: u64 = self
+            .memberships
+            .iter()
+            .map(|m| s(&m.target_id) + s(&m.entity_id))
+            .sum();
+        let auths: u64 = self
+            .authorizations
+            .iter()
+            .map(|a| s(&a.owner_id) + 16 * a.permissions.len() as u64)
+            .sum();
+        users + names + rules + members + auths
+    }
+}
+
+/// An initial user. `password_hash` is already hashed by the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InitialUser {
+    pub username: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub email: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub password_hash: String,
+}
+
+/// An initial mapping rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InitialMappingRule {
+    pub mapping_rule_id: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    pub claim_name: String,
+    pub claim_value: String,
+}
+
+/// One identity state change (the payload of
+/// [`crate::Event::IdentityChanged`]). Every record carries the full
+/// post-change entity, so applying it is an idempotent upsert or removal and
+/// re-installing a record on another partition converges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum IdentityRecord {
+    UserCreated(User),
+    UserUpdated(User),
+    UserDeleted(User),
+    GroupCreated(NamedEntity),
+    GroupUpdated(NamedEntity),
+    GroupDeleted(NamedEntity),
+    RoleCreated(NamedEntity),
+    RoleUpdated(NamedEntity),
+    RoleDeleted(NamedEntity),
+    TenantCreated(NamedEntity),
+    TenantUpdated(NamedEntity),
+    TenantDeleted(NamedEntity),
+    MappingRuleCreated(MappingRule),
+    MappingRuleUpdated(MappingRule),
+    MappingRuleDeleted(MappingRule),
+    AuthorizationCreated(Authorization),
+    AuthorizationUpdated(Authorization),
+    AuthorizationDeleted(Authorization),
+    MemberAdded(Membership),
+    MemberRemoved(Membership),
+    /// Identity was initialized (the defaults and initial config are
+    /// written); a later `Initialize` is a no-op.
+    Initialized,
+    /// The whole identity state as partition 0 holds it, replacing the
+    /// receiver's. Only the deployment reconcile and replica seed emit it
+    /// (never a command), so a partition that missed a live copy converges;
+    /// live copies are idempotent and installed in partition 0's commit order
+    /// under the deployment pipeline, so a late one re-applied after a sync
+    /// ends at partition 0's state.
+    Synced(Box<IdentityState>),
+}
+
+impl IdentityRecord {
+    /// The entity key this record carries (0 for keyless records).
+    pub fn key(&self) -> Key {
+        match self {
+            IdentityRecord::UserCreated(u)
+            | IdentityRecord::UserUpdated(u)
+            | IdentityRecord::UserDeleted(u) => u.key,
+            IdentityRecord::GroupCreated(e)
+            | IdentityRecord::GroupUpdated(e)
+            | IdentityRecord::GroupDeleted(e)
+            | IdentityRecord::RoleCreated(e)
+            | IdentityRecord::RoleUpdated(e)
+            | IdentityRecord::RoleDeleted(e)
+            | IdentityRecord::TenantCreated(e)
+            | IdentityRecord::TenantUpdated(e)
+            | IdentityRecord::TenantDeleted(e) => e.key,
+            IdentityRecord::MappingRuleCreated(m)
+            | IdentityRecord::MappingRuleUpdated(m)
+            | IdentityRecord::MappingRuleDeleted(m) => m.key,
+            IdentityRecord::AuthorizationCreated(a)
+            | IdentityRecord::AuthorizationUpdated(a)
+            | IdentityRecord::AuthorizationDeleted(a) => a.key,
+            IdentityRecord::MemberAdded(_)
+            | IdentityRecord::MemberRemoved(_)
+            | IdentityRecord::Initialized => 0,
+            // The highest key the state carries, so a replica's allocator
+            // never reissues one.
+            IdentityRecord::Synced(state) => state.max_key(),
+        }
+    }
+
+    /// The record with every secret removed (the password hash), for any
+    /// surface outside the replicated log: exporters, the read model,
+    /// debug output. The log itself keeps the hash, so every partition can
+    /// authenticate against it.
+    pub fn redacted(&self) -> IdentityRecord {
+        let mut r = self.clone();
+        if let IdentityRecord::UserCreated(u)
+        | IdentityRecord::UserUpdated(u)
+        | IdentityRecord::UserDeleted(u) = &mut r
+        {
+            u.password_hash.clear();
+        }
+        if let IdentityRecord::Synced(state) = &mut r {
+            for u in state.users.values_mut() {
+                u.password_hash.clear();
+            }
+        }
+        r
+    }
+
+    /// Approximate serialized size, for install batching.
+    pub fn approx_bytes(&self) -> u64 {
+        let s = |v: &str| v.len() as u64;
+        64 + match self {
+            IdentityRecord::UserCreated(u)
+            | IdentityRecord::UserUpdated(u)
+            | IdentityRecord::UserDeleted(u) => {
+                s(&u.username) + s(&u.name) + s(&u.email) + s(&u.password_hash)
+            }
+            IdentityRecord::GroupCreated(e)
+            | IdentityRecord::GroupUpdated(e)
+            | IdentityRecord::GroupDeleted(e)
+            | IdentityRecord::RoleCreated(e)
+            | IdentityRecord::RoleUpdated(e)
+            | IdentityRecord::RoleDeleted(e)
+            | IdentityRecord::TenantCreated(e)
+            | IdentityRecord::TenantUpdated(e)
+            | IdentityRecord::TenantDeleted(e) => s(&e.id) + s(&e.name) + s(&e.description),
+            IdentityRecord::MappingRuleCreated(m)
+            | IdentityRecord::MappingRuleUpdated(m)
+            | IdentityRecord::MappingRuleDeleted(m) => {
+                s(&m.mapping_rule_id) + s(&m.name) + s(&m.claim_name) + s(&m.claim_value)
+            }
+            IdentityRecord::AuthorizationCreated(a)
+            | IdentityRecord::AuthorizationUpdated(a)
+            | IdentityRecord::AuthorizationDeleted(a) => {
+                s(&a.owner_id) + 16 * a.permissions.len() as u64
+            }
+            IdentityRecord::MemberAdded(m) | IdentityRecord::MemberRemoved(m) => {
+                s(&m.target_id) + s(&m.entity_id)
+            }
+            IdentityRecord::Initialized => 0,
+            IdentityRecord::Synced(state) => state.approx_bytes(),
+        }
+    }
+}
+
+/// The identity state of a partition, folded only from
+/// [`crate::Event::IdentityChanged`] records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct IdentityState {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub initialized: bool,
+    /// Users by username.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub users: BTreeMap<String, User>,
+    /// Groups by id.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub groups: BTreeMap<String, NamedEntity>,
+    /// Roles by id.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub roles: BTreeMap<String, NamedEntity>,
+    /// Tenants by id.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tenants: BTreeMap<String, NamedEntity>,
+    /// Mapping rules by id.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mapping_rules: BTreeMap<String, MappingRule>,
+    /// Authorizations by key.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub authorizations: BTreeMap<Key, Authorization>,
+    /// Every membership.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub memberships: BTreeSet<Membership>,
+}
+
+impl IdentityState {
+    /// Whether nothing was ever folded (snapshot elision).
+    pub fn is_unused(&self) -> bool {
+        self == &IdentityState::default()
+    }
+
+    /// The highest entity key held.
+    pub fn max_key(&self) -> Key {
+        let users = self.users.values().map(|u| u.key);
+        let named = self
+            .groups
+            .values()
+            .chain(self.roles.values())
+            .chain(self.tenants.values())
+            .map(|e| e.key);
+        let rules = self.mapping_rules.values().map(|r| r.key);
+        let auths = self.authorizations.keys().copied();
+        users
+            .chain(named)
+            .chain(rules)
+            .chain(auths)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Approximate serialized size, for install batching.
+    pub fn approx_bytes(&self) -> u64 {
+        let mut n: u64 = 64;
+        n = n.saturating_add(
+            self.users
+                .values()
+                .map(|u| IdentityRecord::UserCreated(u.clone()).approx_bytes())
+                .sum(),
+        );
+        for e in self
+            .groups
+            .values()
+            .chain(self.roles.values())
+            .chain(self.tenants.values())
+        {
+            n = n.saturating_add(64 + (e.id.len() + e.name.len() + e.description.len()) as u64);
+        }
+        for r in self.mapping_rules.values() {
+            n = n.saturating_add(IdentityRecord::MappingRuleCreated(r.clone()).approx_bytes());
+        }
+        for a in self.authorizations.values() {
+            n = n.saturating_add(64 + a.owner_id.len() as u64 + 16 * a.permissions.len() as u64);
+        }
+        for m in &self.memberships {
+            n = n.saturating_add(64 + (m.target_id.len() + m.entity_id.len()) as u64);
+        }
+        n
+    }
+
+    /// Folds one record. Idempotent: every create/update is an upsert of the
+    /// full entity and every delete a removal.
+    pub fn apply(&mut self, record: &IdentityRecord) {
+        match record {
+            IdentityRecord::UserCreated(u) | IdentityRecord::UserUpdated(u) => {
+                self.users.insert(u.username.clone(), u.clone());
+            }
+            IdentityRecord::UserDeleted(u) => {
+                self.users.remove(&u.username);
+            }
+            IdentityRecord::GroupCreated(e) | IdentityRecord::GroupUpdated(e) => {
+                self.groups.insert(e.id.clone(), e.clone());
+            }
+            IdentityRecord::GroupDeleted(e) => {
+                self.groups.remove(&e.id);
+            }
+            IdentityRecord::RoleCreated(e) | IdentityRecord::RoleUpdated(e) => {
+                self.roles.insert(e.id.clone(), e.clone());
+            }
+            IdentityRecord::RoleDeleted(e) => {
+                self.roles.remove(&e.id);
+            }
+            IdentityRecord::TenantCreated(e) | IdentityRecord::TenantUpdated(e) => {
+                self.tenants.insert(e.id.clone(), e.clone());
+            }
+            IdentityRecord::TenantDeleted(e) => {
+                self.tenants.remove(&e.id);
+            }
+            IdentityRecord::MappingRuleCreated(m) | IdentityRecord::MappingRuleUpdated(m) => {
+                self.mapping_rules
+                    .insert(m.mapping_rule_id.clone(), m.clone());
+            }
+            IdentityRecord::MappingRuleDeleted(m) => {
+                self.mapping_rules.remove(&m.mapping_rule_id);
+            }
+            IdentityRecord::AuthorizationCreated(a) | IdentityRecord::AuthorizationUpdated(a) => {
+                self.authorizations.insert(a.key, a.clone());
+            }
+            IdentityRecord::AuthorizationDeleted(a) => {
+                self.authorizations.remove(&a.key);
+            }
+            IdentityRecord::MemberAdded(m) => {
+                self.memberships.insert(m.clone());
+            }
+            IdentityRecord::MemberRemoved(m) => {
+                self.memberships.remove(m);
+            }
+            IdentityRecord::Initialized => self.initialized = true,
+            IdentityRecord::Synced(state) => *self = (**state).clone(),
+        }
+    }
+
+    /// Whether `id` can be a member of `target` as an `entity` (Camunda's
+    /// `isEntityPresent` in the add/remove-entity processors): the target
+    /// must accept the type, and the entity must exist. Users must exist only
+    /// with `local_users` (Camunda's `isCamundaUsersEnabled`); clients live in
+    /// the identity provider and always do.
+    pub fn member_present(
+        &self,
+        target: MembershipTarget,
+        entity: EntityType,
+        id: &str,
+        local_users: bool,
+    ) -> bool {
+        if !target.accepts(entity) {
+            return false;
+        }
+        match entity {
+            EntityType::User => !local_users || self.users.contains_key(id),
+            EntityType::Client => true,
+            EntityType::Group => self.groups.contains_key(id),
+            EntityType::Role => self.roles.contains_key(id),
+            EntityType::MappingRule => self.mapping_rules.contains_key(id),
+        }
+    }
+
+    /// Whether the target of a membership exists.
+    pub fn target_exists(&self, target: MembershipTarget, id: &str) -> bool {
+        match target {
+            MembershipTarget::Group => self.groups.contains_key(id),
+            MembershipTarget::Role => self.roles.contains_key(id),
+            MembershipTarget::Tenant => self.tenants.contains_key(id),
+        }
+    }
+
+    /// Validates `command` against this state and returns the records it
+    /// produces, minting keys with `mint`. Pure in the state: a rejection
+    /// leaves nothing behind. `local_users` is Camunda's
+    /// `isCamundaUsersEnabled` (users must exist in the engine).
+    pub fn decide(
+        &self,
+        command: &IdentityCommand,
+        local_users: bool,
+        mint: &mut dyn FnMut() -> Key,
+    ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
+        validate::decide(self, command, local_users, mint)
+    }
+}
+
+/// The commands creating Camunda's built-in default roles and their grants
+/// (`PlatformDefaultEntities`), in a fixed order.
+pub fn default_role_commands() -> Vec<IdentityCommand> {
+    let mut out = Vec::new();
+    for (role_id, name, grants) in permissions::default_roles() {
+        out.push(IdentityCommand::CreateRole {
+            role_id: role_id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+        });
+        for (resource_type, resource, perms) in grants {
+            out.push(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+                owner_type: OwnerType::Role,
+                owner_id: role_id.to_string(),
+                resource_type,
+                resource,
+                permissions: perms.into_iter().collect(),
+            }));
+        }
+    }
+    out
+}

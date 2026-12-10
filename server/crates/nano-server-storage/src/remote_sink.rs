@@ -137,12 +137,16 @@ fn max_body_bytes() -> usize {
 /// concatenation of the chunks' element sequences equals the input order, so
 /// per-shard delivery order is preserved. Each chunk is paired with the number
 /// of events it carries (the unit the ack-gated watermark advances by).
+/// Each event is exported [`Event::redacted_for_export`]: one event out per
+/// event in, so counts and positions are unaffected.
 fn serialize_chunks(events: &[&Event], budget: usize) -> anyhow::Result<Vec<(Vec<u8>, usize)>> {
     let mut chunks = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut count = 0usize;
     for &event in events {
-        let enc = serde_json::to_vec(event)?;
+        // The single point every remote export (live and recovery) is
+        // serialized through: secrets never leave the server (#2701).
+        let enc = serde_json::to_vec(event.redacted_for_export().as_ref())?;
         // Bytes added to the in-progress array by appending this element:
         // a separating comma when not the first element, plus the element.
         let add = enc.len() + usize::from(count > 0);
@@ -1744,6 +1748,41 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         let parsed: Vec<serde_json::Value> = serde_json::from_slice(&chunks[0].0).unwrap();
         assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn serialize_chunks_redacts_password_hashes_keeping_counts() {
+        use nanobpmn_engine_core::identity::{IdentityRecord, User};
+        let secret = "$argon2id$v=19$m=19456,t=2,p=1$U0VDUkVU$SECRETHASH";
+        let user = Event::IdentityChanged {
+            record: IdentityRecord::UserCreated(User {
+                key: 7,
+                username: "alice".into(),
+                name: String::new(),
+                email: String::new(),
+                password_hash: secret.into(),
+            }),
+        };
+        let staged = Event::DeploymentInstallStaged {
+            records: vec![user.clone()],
+            unit: 1,
+            seq: 0,
+            marked: true,
+        };
+        let fragment = Event::DeploymentInstallFragmentStaged {
+            unit: 1,
+            seq: 1,
+            bytes: format!("{{\"password_hash\":\"{secret}"),
+            identity: true,
+        };
+        let events = [&user, &staged, &fragment];
+        let chunks = serialize_chunks(&events, 4 * 1024 * 1024).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].1, 3, "one exported event per event");
+        let body = String::from_utf8(chunks[0].0.clone()).unwrap();
+        assert!(!body.contains("SECRETHASH"), "{body}");
+        let decoded: Vec<Event> = serde_json::from_str(&body).unwrap();
+        assert_eq!(decoded.len(), 3);
     }
 
     #[test]
