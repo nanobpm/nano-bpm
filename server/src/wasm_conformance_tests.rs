@@ -341,7 +341,7 @@ fn served_router(server: &ServerImpl) -> axum::Router {
         ServerImpl,
         ServerImpl,
         (),
-        (),
+        crate::RestCaller,
     >(server.clone()))
 }
 

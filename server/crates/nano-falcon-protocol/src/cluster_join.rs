@@ -170,6 +170,14 @@ pub const FEATURE_STORED_VALUE_BOUNDS_V2: &str = "stored-value-bounds-v2";
 /// replica applies the entry under its mark (an unmarked entry unbounded),
 /// and a marked entry never ships to a peer that does not advertise it.
 pub const FEATURE_FANOUT_BOUNDS: &str = "fanout-bounds-v1";
+/// Caller attribution (#2700): this binary applies an entry's `caller` by
+/// journaling the command's `CallerAttributed` lead record. A previous
+/// release ignores the unknown member and journals no such record, so its
+/// Raft entry digest chain would diverge from an upgraded replica's. The Raft
+/// leader replicates a caller only while every group member advertises this,
+/// an attributed entry never ships to a peer that does not advertise it, and
+/// it carries a cluster version a previous release refuses on log reload.
+pub const FEATURE_CALLER_ATTRIBUTION: &str = "caller-attribution-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -318,6 +326,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BOUNDS,
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
+    FEATURE_CALLER_ATTRIBUTION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

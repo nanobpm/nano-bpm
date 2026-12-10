@@ -259,6 +259,34 @@ pub fn install(gate: Arc<SecurityGate>) -> bool {
     INSTALLED.set(gate).is_ok()
 }
 
+static TOKEN_CLAIMS: OnceLock<nano_server_raft::caller::TokenClaimAllowList> = OnceLock::new();
+
+/// Installs the `[security.caller-claims] token-claims` allow-list (once, at
+/// startup) that [`caller_of`] filters token claims through (#2700).
+pub fn install_token_claims(names: Vec<String>) -> bool {
+    TOKEN_CLAIMS
+        .set(nano_server_raft::caller::TokenClaimAllowList::new(names))
+        .is_ok()
+}
+
+/// The engine caller claims of an admitted principal (#2700, ADR 0071).
+pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerClaims> {
+    let empty = nano_server_raft::caller::TokenClaimAllowList::default();
+    nano_server_raft::caller::claims_of(principal, TOKEN_CLAIMS.get().unwrap_or(&empty))
+}
+
+/// REST middleware, inside the security gate: runs the rest of the request as
+/// the principal the gate admitted, so every command it reaches records that
+/// caller (#2700). A request without an admitted principal (no gate
+/// installed) runs with no caller, exactly as before.
+pub async fn scope_rest_caller(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let caller = req.extensions().get::<Principal>().and_then(caller_of);
+    nano_server_raft::caller::scope(caller, next.run(req)).await
+}
+
 /// Authorizes one Falcon frame for the session's principal. With no installed
 /// gate (unit tests, embedded routers) every frame of an admitted session is
 /// allowed, as before.
@@ -287,6 +315,52 @@ impl SecurityGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2700: the REST middleware runs the request as the principal the gate
+    /// admitted (inserted as a request extension), so the handler — and every
+    /// command funnel it reaches — sees that caller; a request with no
+    /// admitted principal runs with none.
+    #[tokio::test]
+    async fn rest_requests_run_as_the_admitted_caller() {
+        use tower::ServiceExt;
+        let app = || {
+            axum::Router::new()
+                .route(
+                    "/who",
+                    axum::routing::get(|| async {
+                        format!("{:?}", nano_server_raft::caller::current())
+                    }),
+                )
+                .layer(axum::middleware::from_fn(scope_rest_caller))
+        };
+        let body = |resp: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        let mut req = axum::extract::Request::get("/who")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(
+            Principal::new(
+                "alice",
+                nano_server_net::security::PrincipalKind::User,
+                "basic",
+            )
+            .with_namespace("basic"),
+        );
+        let seen = body(app().oneshot(req).await.unwrap()).await;
+        let expected = format!(
+            "{:?}",
+            Some(nanobpmn_engine_core::CallerClaims::user("basic:alice"))
+        );
+        assert_eq!(seen, expected);
+        let req = axum::extract::Request::get("/who")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(body(app().oneshot(req).await.unwrap()).await, "None");
+    }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 

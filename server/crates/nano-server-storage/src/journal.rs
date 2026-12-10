@@ -594,6 +594,11 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// This partition's read-model shard, where a rejected caller-attributed
+    /// command records its `FAIL` audit entry (#2705): a rejection journals
+    /// no record, so the exported projection never sees it. `None` until
+    /// [`set_audit_store`](Self::set_audit_store) wires it.
+    audit_store: Option<Arc<nanobpmn_read_model::ReadStore>>,
     /// Per-job-type rotation cursor for cold activation candidates (#1388): the
     /// last key whose cold row was unreadable, so the next poll starts after it
     /// and an unreadable oldest row cannot starve healthy later instances.
@@ -1522,6 +1527,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1565,6 +1571,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1903,6 +1910,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -1955,6 +1963,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2015,6 +2024,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2069,6 +2079,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
@@ -2198,6 +2209,12 @@ impl Journal {
     /// state-machine application (see [`set_replicated_apply`](Self::set_replicated_apply)).
     pub fn replicated_apply(&self) -> bool {
         self.replicated_apply
+    }
+
+    /// Wires the read-model shard that records the `FAIL` audit entries of
+    /// this partition's rejected commands (#2705).
+    pub fn set_audit_store(&mut self, store: Arc<nanobpmn_read_model::ReadStore>) {
+        self.audit_store = Some(store);
     }
 
     /// Wires the engine-actor → Raft-leader propose channel (#1447). Called by
@@ -4440,6 +4457,50 @@ impl Journal {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        // #2700: the caller of the engine job (or task) applying it; `None`
+        // for engine-generated work outside any request scope.
+        let caller = crate::caller_scope::engine_caller();
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            terminal_deadlines,
+            caller.as_ref(),
+        )
+    }
+
+    /// [`apply_command_ref_at`](Self::apply_command_ref_at) for a command
+    /// carrying its authenticated caller (#2700): the engine records it once,
+    /// as the command's lead record
+    /// ([`Engine::apply_command_records_attributed_at`](nanobpmn_engine_core::Engine::apply_command_records_attributed_at)),
+    /// which this journal persists and exports like any other record.
+    pub fn apply_command_caller_ref_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        self.apply_command_attributed_at(
+            command,
+            now,
+            operation_reference,
+            &BTreeMap::new(),
+            caller,
+        )
+    }
+
+    /// [`apply_command_stamped_at`](Self::apply_command_stamped_at) with the
+    /// command's authenticated caller (#2700); the one journal apply body
+    /// every variant delegates to.
+    pub fn apply_command_attributed_at(
+        &mut self,
+        command: Command,
+        now: u64,
+        operation_reference: Option<i64>,
+        terminal_deadlines: &BTreeMap<Key, u64>,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
         // Environmental + retryable: a peer (or this replica once rebuilt
         // from its journal) applies the command; this one must not (#1405).
         self.admit_write()?;
@@ -4461,12 +4522,32 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
-        let records = self.engine.apply_command_records_stamped_at(
+        // #2705: a rejected command a caller issued is a `FAIL` audit entry.
+        // Kept only for an audited command, so nothing else pays the clone.
+        let audited = match (caller, &self.audit_store) {
+            (Some(caller), Some(store))
+                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
+            {
+                let owner = self.engine.command_target_instance(&command);
+                Some((command.clone(), caller, store, owner))
+            }
+            _ => None,
+        };
+        let records = match self.engine.apply_command_records_attributed_at(
             command,
             now,
             operation_reference,
             terminal_deadlines,
-        )?;
+            caller,
+        ) {
+            Ok(records) => records,
+            Err(e) => {
+                if let Some((command, caller, store, owner)) = audited {
+                    store.record_audit_rejection(&command, caller, owner, now);
+                }
+                return Err(e);
+            }
+        };
         // #2578 review: persist the EFFECTIVE reference the engine stamped,
         // not the caller's argument — a tick-proposed `ContinueFanout` chunk
         // passes `None` but runs under its originating command's reference.
@@ -4724,7 +4805,12 @@ impl Journal {
         self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         self.arm_local_start_admission(&command);
-        let events = Arc::new(self.engine.apply_command(command)?);
+        // #2700: the ambient caller, as for every other apply.
+        let caller = crate::caller_scope::engine_caller();
+        let events = Arc::new(
+            self.engine
+                .apply_command_attributed(command, caller.as_ref())?,
+        );
         let commit = self.persist(&events)?;
         self.maybe_spill();
         Ok((events, commit))
@@ -7103,6 +7189,57 @@ mod tests {
         let (a, b) = Commit::failed().tee();
         assert!(!a.wait_durable().await);
         assert!(!b.wait_durable().await);
+    }
+
+    /// #2700: a command applied as a caller (the engine job's ambient caller,
+    /// as the engine mailbox establishes it) journals the caller as its lead
+    /// record; the journal reads back with it and replays (a no-op record);
+    /// a command applied with no caller journals none.
+    #[test]
+    fn caller_round_trips_through_the_journal_and_replay() {
+        use nanobpmn_engine_core::CallerClaims;
+        let dir = std::env::temp_dir().join(format!("nanobpmn-caller-{}", std::process::id()));
+        let path = dir.join("test.journal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bob = CallerClaims::client("static:bob");
+        {
+            let mut journal = Journal::open(&path).unwrap();
+            let (events, commit) = crate::caller_scope::run_as(Some(Arc::new(bob.clone())), || {
+                journal
+                    .apply_command(Command::DeployProcess(demo()))
+                    .unwrap()
+            });
+            commit.blocking_wait();
+            assert!(matches!(
+                events.first(),
+                Some(Event::CallerAttributed { .. })
+            ));
+            let (events, commit) = journal
+                .apply_command(Command::create_instance("demo"))
+                .unwrap();
+            commit.blocking_wait();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::CallerAttributed { .. }))
+            );
+        }
+        let persisted = Journal::read_events(&path).unwrap();
+        let callers: Vec<_> = persisted
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallerAttributed {
+                    caller, command, ..
+                } => Some((command.clone(), caller.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(callers, vec![("deploy_process".to_string(), bob)]);
+        // `replay_verified` rebuilds the engine from the records and verifies
+        // it: the caller record is a replay no-op.
+        Journal::replay_verified(0, persisted).expect("replays");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1582: a journal whose writer thread is gone reports non-durable on

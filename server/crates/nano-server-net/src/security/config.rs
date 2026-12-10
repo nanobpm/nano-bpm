@@ -149,6 +149,21 @@ pub struct SecurityConfig {
     pub metrics: MetricsSection,
     #[serde(default)]
     pub initialization: InitializationSection,
+    #[serde(default)]
+    pub caller_claims: CallerClaimsSection,
+}
+
+/// `[security.caller-claims]` (#2700): what of the caller's verified token
+/// claims is recorded with each engine command (`user_token_claims`, ADR
+/// 0071). Token claims are copied into the replicated log, every snapshot and
+/// every export, so nothing is recorded unless allow-listed here.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CallerClaimsSection {
+    /// Top-level token claim names recorded verbatim. Default empty: no token
+    /// claim is persisted.
+    #[serde(default)]
+    pub token_claims: Vec<String>,
 }
 
 impl SecurityConfig {

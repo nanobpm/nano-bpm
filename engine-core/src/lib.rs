@@ -70,6 +70,7 @@
 //! ```
 
 mod agent;
+mod caller;
 mod cluster_vars;
 mod command;
 mod engine;
@@ -126,10 +127,11 @@ pub use engine::resource_deletion::{fence_frame_command, DeletedResourceKind, Re
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
 pub use engine::{
-    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;
+pub use caller::CallerClaims;
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
@@ -174,9 +176,9 @@ pub use read_query::ReadQuery;
 pub use state::{
     compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
     subscription_partition, AwaitingAck, BufferedMessage, ConditionalSubscription, DeployedProcess,
-    DeployedResource, Incident, IncidentKind, IncidentState, InstanceSnapshot, IoMappingRedrive,
-    Job, JobKind, JobSettlement, JobSettlementOutcome, JobState, JobTerminalEnd, JoinKey, Key,
-    MessageStartSubscription, MessageSubscription, MessageSubscriptionKind,
+    DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState, InstanceSnapshot,
+    IoMappingRedrive, Job, JobKind, JobSettlement, JobSettlementOutcome, JobState, JobTerminalEnd,
+    JoinKey, Key, MessageStartSubscription, MessageSubscription, MessageSubscriptionKind,
     MessageSubscriptionState, ProcessInstance, ProcessInstanceState, SecretProvenance,
     SignalSubscription, StartTimer, State, Timer, TimerKind, TimerState, UserTask, UserTaskState,
     VariablesLostTombstone, DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK,

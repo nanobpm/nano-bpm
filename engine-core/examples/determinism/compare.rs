@@ -281,6 +281,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
     ("pending_fanouts", FieldRule::Exact),
+    ("fanout_continuations_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -1421,6 +1422,8 @@ fn is_field_name(key: &str) -> bool {
 pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/command.rs"),
     include_str!("../../src/event.rs"),
+    // `CallerClaims::user_token_claims` (#2700), carried by `Event::CallerAttributed`.
+    include_str!("../../src/caller.rs"),
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
     include_str!("../../src/engine/mod.rs"),

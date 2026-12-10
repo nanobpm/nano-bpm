@@ -33,6 +33,36 @@ impl Engine {
         self.state.incidents.get(&key)
     }
 
+    /// The process instance owning the entity `command` targets by key (a
+    /// user task, job, incident or variable scope), resolved from the current
+    /// state, or `None` when the command names none or the entity is unknown.
+    /// Lets a rejected command's audit entry (#2705) name its instance, so
+    /// the instance's history deletion removes it too.
+    pub fn command_target_instance(&self, command: &Command) -> Option<Key> {
+        match command {
+            Command::CompleteUserTask { user_task_key, .. }
+            | Command::AssignUserTask { user_task_key, .. }
+            | Command::UnassignUserTask { user_task_key }
+            | Command::UpdateUserTask { user_task_key, .. } => self
+                .state
+                .user_tasks
+                .get(user_task_key)
+                .map(|t| t.instance_key),
+            Command::UpdateJobRetries { job_key, .. }
+            | Command::UpdateJobTimeout { job_key, .. }
+            | Command::UpdateJob { job_key, .. } => {
+                self.state.jobs.get(job_key).map(|j| j.instance_key)
+            }
+            Command::ResolveIncident { incident_key } => self
+                .state
+                .incidents
+                .get(incident_key)
+                .map(|i| i.instance_key),
+            Command::SetVariables { scope_key, .. } => self.resolve_scope(*scope_key),
+            _ => None,
+        }
+    }
+
     /// All incidents ever raised, active and resolved (resolved records are
     /// retained as an audit trail). Filter by [`state::Incident::state`] for a
     /// specific lifecycle state.

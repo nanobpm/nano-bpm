@@ -6969,6 +6969,10 @@ fn build_server(
         let pid = journal.partition_id();
         if let Some((tx, queued)) = senders.get(&pid) {
             journal.set_exporter(tx.clone(), queued.clone());
+            // #2705: rejected commands record their FAIL audit entry here.
+            if let Some(shard) = store.shard_for_partition(pid) {
+                journal.set_audit_store(shard);
+            }
         } else {
             debug_assert!(false, "journal partition {pid} has no read-model shard");
         }
@@ -17277,7 +17281,7 @@ impl ServerImpl {
     {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let mut outcome = engine.with_low(apply).await;
             // The actor has finished with the create (applied or rejected), so
             // its payload is no longer resident in the creation mailbox: the
@@ -19280,6 +19284,62 @@ impl ServerImpl {
                 ),
             ))),
         }
+    }
+
+    /// `GET /v2/audit-logs/{auditLogKey}` (#2705): one entry of the
+    /// user-operations audit log, from this node's read model.
+    pub(crate) async fn get_audit_log_impl(
+        &self,
+        path_params: &models::GetAuditLogPathParams,
+    ) -> Result<apis::audit_log::GetAuditLogResponse, ()> {
+        use apis::audit_log::GetAuditLogResponse as Resp;
+        let raw = &path_params.audit_log_key;
+        let row = raw
+            .parse::<u64>()
+            .ok()
+            .and_then(|k| self.store.audit_log(k));
+        Ok(match row {
+            Some(row) => Resp::Status200_TheAuditLogEntryIsSuccessfullyReturned(
+                nanobpmn_search::audit_log::audit_log_result(&row),
+            ),
+            None => Resp::Status404_TheAuditLogWithTheGivenKeyWasNotFound(rejection(
+                ProblemKind::NotFound,
+                format!("Audit log with key '{raw}' not found"),
+            )),
+        })
+    }
+
+    /// `POST /v2/audit-logs/search` (#2705).
+    pub(crate) async fn search_audit_logs_impl(
+        &self,
+        body: &Option<models::AuditLogSearchQueryRequest>,
+    ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
+        use apis::audit_log::SearchAuditLogsResponse as Resp;
+        let rows = self.store.audit_logs();
+        Ok(Resp::Status200_TheAuditLogsSearchResult(
+            nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
+        ))
+    }
+
+    /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
+    /// audit entries of one user task.
+    pub(crate) async fn search_user_task_audit_logs_impl(
+        &self,
+        path_params: &models::SearchUserTaskAuditLogsPathParams,
+        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
+    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
+        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
+        let raw = &path_params.user_task_key;
+        let Ok(key) = raw.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("User task key '{raw}' is not a valid key."),
+            )));
+        };
+        let rows = self.store.audit_logs_for_user_task(key);
+        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
+            nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
+        ))
     }
 
     pub(crate) async fn get_incident_impl(
@@ -23736,6 +23796,11 @@ impl ServerImpl {
             ));
         };
         let owner = self.clone();
+        // #2705: the detached task does not inherit the request's caller
+        // scope, so capture it here. Only the authoritative deciding
+        // `DeleteResource` runs as the caller (its SUCCESS or FAIL audit
+        // entry); the attempt, fences and partition copies stay unattributed.
+        let caller = nano_server_storage::caller_scope::current();
         let task = tokio::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
@@ -23829,9 +23894,11 @@ impl ServerImpl {
                 attempt: attempt.unwrap_or(0),
                 delete_history,
             };
-            let events = match owner
-                .apply_on_deploy_partition(command, operation_reference)
-                .await
+            let events = match nano_server_storage::caller_scope::scope(
+                caller,
+                owner.apply_on_deploy_partition(command, operation_reference),
+            )
+            .await
             {
                 Ok(events) => events,
                 Err(e) => {
@@ -25577,7 +25644,7 @@ impl ServerImpl {
             let requested =
                 nano_server_raft::deploy_resolution::DeploymentRequestIds::of_command(&command)
                     .unwrap_or_default();
-            let task = tokio::spawn(async move {
+            let task = nano_server_storage::caller_scope::spawn(async move {
                 // Released when this owner finishes (#1932).
                 let _owner_permit = owner_permit;
                 // Held until the fan-out finishes: a retry's owner queues
@@ -29071,7 +29138,7 @@ impl ServerImpl {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
@@ -29085,8 +29152,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 14] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID,
+        const FEATURES: [&str; 15] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29132,6 +29199,11 @@ impl ServerImpl {
                         // the snapshot and every reconcile seed; an
                         // identity-less binary decodes none of them.
                         engine.identity_ever_used(),
+                        // #2660: a (possibly retained) snapshot holding
+                        // `pending_fanouts` is dropped by a pre-#2578 peer;
+                        // sticky, so it survives the continuation clearing,
+                        // compaction and restart.
+                        engine.fanout_continuations_required(),
                     ]
                 }),
             )
@@ -36749,11 +36821,19 @@ impl apis::ErrorHandler<()> for ServerImpl {
     }
 }
 
-/// Accepts any credentials. Authentication is not enforced in the stub server;
-/// real claim extraction will be added when authentication is wired.
+/// The claims every generated REST handler receives (#2700): the request's
+/// authenticated caller, in the engine's Camunda-equivalent claims form, or
+/// `None` for no caller (no security gate installed).
+pub type RestCaller = Option<nanobpmn_engine_core::CallerClaims>;
+
+/// Hands every generated handler the caller the security gate admitted.
+/// Authentication itself happens in the gate, before routing; a request that
+/// reaches a handler is admitted, so extraction never refuses. The caller is
+/// read from the request scope [`security_gate::scope_rest_caller`]
+/// establishes, the same scope every command funnel records it from.
 #[async_trait::async_trait]
 impl apis::ApiAuthBasic for ServerImpl {
-    type Claims = ();
+    type Claims = RestCaller;
 
     async fn extract_claims_from_auth_header(
         &self,
@@ -36761,7 +36841,7 @@ impl apis::ApiAuthBasic for ServerImpl {
         _headers: &http::header::HeaderMap,
         _key: &str,
     ) -> Option<Self::Claims> {
-        Some(())
+        Some(nano_server_raft::caller::current())
     }
 }
 
@@ -40904,79 +40984,80 @@ async fn main() {
     #[cfg(feature = "console")]
     let mcp_catalog_server = server.clone();
 
-    let mut app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(server)
-        .merge(cs_router)
-        .route(
-            "/debug/raft",
-            axum::routing::get(move || {
-                let reg = raft_reg_dbg.clone();
-                async move { raft_debug_body(&reg) }
-            }),
-        )
-        .route(
-            "/debug/journal-snapshot",
-            axum::routing::post(journal_snapshot_trigger::route),
-        )
-        .route(
-            "/debug/instances",
-            axum::routing::get(move || {
-                let srv = dbg_server.clone();
-                async move { instances_debug_body(&srv).await }
-            }),
-        )
-        .route(
-            "/debug/peers",
-            axum::routing::get(move || {
-                let srv = peers_dbg.clone();
-                async move { peers_debug_body(&srv) }
-            }),
-        )
-        .route(
-            "/debug/heap",
-            axum::routing::get(|| async { crate::memory::stats_print() }),
-        )
-        .route(
-            "/debug/heap/prof",
-            axum::routing::get(|| async {
-                // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
-                // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
-                let base = std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                let path = base
-                    .join(format!("nano-heap-{}.prof", std::process::id()))
-                    .to_string_lossy()
-                    .into_owned();
-                if crate::memory::prof_dump(&path) {
-                    format!("dumped {path}\n")
-                } else {
-                    "prof unavailable: build with --features heapprof\n".to_string()
-                }
-            }),
-        )
-        .route(
-            "/v2/system/memory",
-            axum::routing::get(system_memory_handler),
-        )
-        // #1386 snapshot-blockers admin tooling: list which instances block
-        // compaction / were quarantined as off-heap orphans, and cancel a
-        // quarantined orphan so snapshots can fold again. The operator runbook
-        // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
-        .route(
-            "/debug/snapshot-blockers",
-            axum::routing::get(move || {
-                let srv = snapshot_blockers_srv.clone();
-                async move { snapshot_blockers_handler(srv).await }
-            }),
-        )
-        .route(
-            "/debug/snapshot-blockers/{key}/cancel",
-            axum::routing::post(move |path: axum::extract::Path<Key>| {
-                let srv = snapshot_blocker_cancel_srv.clone();
-                async move { snapshot_blocker_cancel_handler(srv, path).await }
-            }),
-        );
+    let mut app =
+        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
+            .merge(cs_router)
+            .route(
+                "/debug/raft",
+                axum::routing::get(move || {
+                    let reg = raft_reg_dbg.clone();
+                    async move { raft_debug_body(&reg) }
+                }),
+            )
+            .route(
+                "/debug/journal-snapshot",
+                axum::routing::post(journal_snapshot_trigger::route),
+            )
+            .route(
+                "/debug/instances",
+                axum::routing::get(move || {
+                    let srv = dbg_server.clone();
+                    async move { instances_debug_body(&srv).await }
+                }),
+            )
+            .route(
+                "/debug/peers",
+                axum::routing::get(move || {
+                    let srv = peers_dbg.clone();
+                    async move { peers_debug_body(&srv) }
+                }),
+            )
+            .route(
+                "/debug/heap",
+                axum::routing::get(|| async { crate::memory::stats_print() }),
+            )
+            .route(
+                "/debug/heap/prof",
+                axum::routing::get(|| async {
+                    // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
+                    // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
+                    let base = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir);
+                    let path = base
+                        .join(format!("nano-heap-{}.prof", std::process::id()))
+                        .to_string_lossy()
+                        .into_owned();
+                    if crate::memory::prof_dump(&path) {
+                        format!("dumped {path}\n")
+                    } else {
+                        "prof unavailable: build with --features heapprof\n".to_string()
+                    }
+                }),
+            )
+            .route(
+                "/v2/system/memory",
+                axum::routing::get(system_memory_handler),
+            )
+            // #1386 snapshot-blockers admin tooling: list which instances block
+            // compaction / were quarantined as off-heap orphans, and cancel a
+            // quarantined orphan so snapshots can fold again. The operator runbook
+            // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
+            .route(
+                "/debug/snapshot-blockers",
+                axum::routing::get(move || {
+                    let srv = snapshot_blockers_srv.clone();
+                    async move { snapshot_blockers_handler(srv).await }
+                }),
+            )
+            .route(
+                "/debug/snapshot-blockers/{key}/cancel",
+                axum::routing::post(move |path: axum::extract::Path<Key>| {
+                    let srv = snapshot_blocker_cancel_srv.clone();
+                    async move { snapshot_blocker_cancel_handler(srv, path).await }
+                }),
+            );
 
     // Spec-generated response-contract guard (issue #1011): validate every
     // implemented `/v2` operation's serialized response against the OpenAPI
@@ -41141,6 +41222,18 @@ async fn main() {
     {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
+        crate::security_gate::install_token_claims(
+            security_config
+                .file
+                .security
+                .caller_claims
+                .token_claims
+                .clone(),
+        );
+        // Inside the gate, so it sees the admitted principal (#2700).
+        app = app.layer(axum::middleware::from_fn(
+            crate::security_gate::scope_rest_caller,
+        ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
     }
 
@@ -45067,6 +45160,56 @@ mod clustered_startup_tests {
             replication_factor: 2,
         };
         let server = build_server_in_memory(vec![journal], topology);
+        assert!(!server.peers.requires_feature(F), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #2660: a node whose recovered state ever recorded a chunked fan-out
+    /// continuation re-establishes the sticky `fanout-bounds-v1` requirement
+    /// before Raft start / peer admission, even after the continuation
+    /// cleared, so a pre-#2578 peer is never admitted and handed a snapshot
+    /// whose `pending_fanouts` it would silently drop.
+    #[tokio::test]
+    async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
+        use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS as F;
+        let continuation = nanobpmn_engine_core::FanoutContinuation::CancelInstance {
+            instance_key: 7,
+            operation_reference: None,
+        };
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![
+                Event::FanoutContinuationRecorded {
+                    partition: 0,
+                    key: 7,
+                    continuation,
+                },
+                Event::FanoutContinuationCleared {
+                    partition: 0,
+                    key: 7,
+                },
+            ],
+        );
+        assert!(journal.engine().state().pending_fanouts.is_empty());
+        // Snapshot-only restart: compaction covered the cleared continuation.
+        let mut restarted = Journal::in_memory();
+        restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+        assert!(
+            restarted.engine().fanout_continuations_required(),
+            "precondition: the latch survives the snapshot"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![restarted], topology);
         assert!(!server.peers.requires_feature(F), "precondition");
         let _transport = server.raft_transport_for_start().await;
         assert!(server.peers.requires_feature(F));
@@ -59807,8 +59950,9 @@ mod clustered_startup_tests {
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
         // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
-        // staged deployment install and the #2404 start-dispatch
-        // acknowledgement protocol, so all are required too.
+        // staged deployment install, the #2404 start-dispatch
+        // acknowledgement protocol and the #2660 sticky fan-out bounds
+        // latch, so all are required too.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -59818,6 +59962,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
                 nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
                 nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+                nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             ])
         );
         assert!(
@@ -82562,3 +82707,7 @@ mod shared_shutdown_tests {
             .expect("released");
     }
 }
+
+#[cfg(test)]
+#[path = "audit_log_tests.rs"]
+mod audit_log_tests;

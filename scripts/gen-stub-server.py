@@ -63,6 +63,9 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("job", "update_job"): "self.update_job_impl(path_params, body).await",
     ("incident", "resolve_incident"): "self.resolve_incident_impl(path_params, body).await",
     ("incident", "get_incident"): "self.get_incident_impl(path_params).await",
+    ("audit_log", "get_audit_log"): "self.get_audit_log_impl(path_params).await",
+    ("audit_log", "search_audit_logs"): "self.search_audit_logs_impl(body).await",
+    ("user_task", "search_user_task_audit_logs"): "self.search_user_task_audit_logs_impl(path_params, body).await",
     ("incident", "search_incidents"): "self.search_incidents_impl(body).await",
     ("process_instance", "search_process_instances"): "self.search_process_instances_impl(body).await",
     ("process_definition", "search_process_definitions"): "self.search_process_definitions_impl(body).await",
@@ -186,7 +189,9 @@ def render_trait_impl(module: str, source: str) -> str | None:
         return None
 
     body = "\n".join(methods)
-    claims = "    type Claims = ();\n\n" if has_claims else ""
+    # #2700: the generated handlers' claims are the request's authenticated
+    # caller (`crate::RestCaller`), never a hardcoded `()`.
+    claims = "    type Claims = crate::RestCaller;\n\n" if has_claims else ""
     return (
         f"#[async_trait]\n"
         f"impl apis::{module}::{trait}<()> for ServerImpl {{\n"

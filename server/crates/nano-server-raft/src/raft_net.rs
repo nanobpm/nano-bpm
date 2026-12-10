@@ -901,7 +901,7 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
@@ -1012,6 +1012,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // undecodable on a peer without identity.
             if command_carries_identity(&item.command) && !required.contains(&FEATURE_IDENTITY) {
                 required.push(FEATURE_IDENTITY);
+            }
+            // #2700: a peer without it ignores the caller and journals no
+            // `CallerAttributed` record, so its digest chain would diverge.
+            if item.caller.is_some() && !required.contains(&FEATURE_CALLER_ATTRIBUTION) {
+                required.push(FEATURE_CALLER_ATTRIBUTION);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1313,6 +1318,37 @@ mod codec_tests {
         );
     }
 
+    /// #2700: an attributed entry never ships to a peer without
+    /// `caller-attribution-v1` (it would journal no `CallerAttributed` record
+    /// and its digest chain would diverge); an unattributed one requires
+    /// nothing.
+    #[test]
+    fn an_attributed_entry_requires_caller_attribution() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |attributed: bool| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            if attributed {
+                item.caller = Some(nanobpmn_engine_core::CallerClaims::client("static:ci"));
+            }
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #2608: an entry marked for the shared DMN evaluation budget never
     /// ships to a peer without `stored-value-bounds-v2` (a v0.18.0 peer would
     /// apply it with v1 limits and diverge); a v1-only entry requires only v1.
@@ -1389,6 +1425,7 @@ mod codec_tests {
                     command,
                     now: 0,
                     operation_reference: None,
+                    caller: None,
                     terminal_deadlines: std::collections::BTreeMap::new(),
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
@@ -2064,6 +2101,7 @@ mod codec_tests {
                         },
                         now: 0,
                         operation_reference: None,
+                        caller: None,
                         terminal_deadlines: std::collections::BTreeMap::new(),
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
