@@ -1552,6 +1552,51 @@ fn fanout_latch_is_sticky_and_fences_the_snapshot_format() {
     assert!(Engine::replay(log.iter().cloned()).fanout_continuations_required());
 }
 
+/// #2660 review: a #2647 snapshot carries `pending_fanouts` but no latch
+/// field; snapshot-only recovery must latch the fence from the pending
+/// fan-outs so it survives the continuation clearing.
+#[test]
+fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(CAP);
+    engine
+        .apply_command(Command::DeployProcess(process_with_signal_catch()))
+        .unwrap();
+    for _ in 0..7 {
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_name: "all-clear".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        })
+        .unwrap();
+    assert!(!engine.state().pending_fanouts.is_empty());
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_continuations_latched");
+    assert!(removed.is_some(), "field present before stripping");
+    let mut restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    restored.set_fanout_cap(CAP);
+    assert!(restored.fanout_continuations_required());
+    while let Some(key) = restored.pending_fanout_keys().first().copied() {
+        restored
+            .apply_command(Command::ContinueFanout { key })
+            .unwrap();
+    }
+    assert!(restored.state().pending_fanouts.is_empty());
+    assert!(restored.fanout_continuations_required(), "sticky");
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
+
 /// #2660: the format selection is total over the latches and monotonic in
 /// them; the fan-out latch alone reaches the current format.
 #[test]

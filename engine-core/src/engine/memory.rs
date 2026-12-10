@@ -50,6 +50,13 @@ impl Engine {
         snapshot
             .state
             .normalize_legacy_tombstones(&std::collections::BTreeSet::new());
+        // #2660 review: a v5/v6 snapshot written by #2647 can carry pending
+        // fan-outs without the sticky latch field (it defaults to false).
+        // Pending fan-outs prove a continuation existed, so latch the fence
+        // here, before any continuation can clear and drop the evidence.
+        if !snapshot.state.pending_fanouts.is_empty() {
+            snapshot.state.fanout_continuations_latched = true;
+        }
         for deployed in snapshot
             .state
             .processes
