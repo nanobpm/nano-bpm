@@ -74,23 +74,20 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<&'static [Target]> 
         (T::ProcessInstance, A::CreateProcessInstance) => {
             &[(R::ProcessDefinition, &[P::CreateProcessInstance])]
         }
-        // Legacy UPDATE_PROCESS_INSTANCE also gates modification,
-        // suspension/resumption and migration (`security_mapping.rs`).
-        (T::ProcessInstance, A::UpdateProcessInstance) => &[(
-            R::ProcessDefinition,
-            &[
-                P::UpdateProcessInstance,
-                P::ModifyProcessInstance,
-                P::SuspendProcessInstance,
-            ],
-        )],
+        // Not `(T::ProcessInstance, A::UpdateProcessInstance)` nor
+        // `(T::ProcessInstance, A::Read)`: Camunda's
+        // `PROCESS_DEFINITION/UPDATE_PROCESS_INSTANCE` also permits job
+        // operations and incident resolution, and `READ_PROCESS_INSTANCE`
+        // permits job, incident and variable reads, which today need
+        // separate `JOB`/`INCIDENT`/`VARIABLE` grants (`security_mapping.rs`).
+        // Without operation restrictions (ADR 0071 §1) either would widen,
+        // so both stay gateway checks (fail closed).
         (T::ProcessInstance, A::DeleteProcessInstance) => {
             &[(R::ProcessDefinition, &[P::DeleteProcessInstance])]
         }
         (T::ProcessInstance, A::CancelProcessInstance) => {
             &[(R::ProcessDefinition, &[P::CancelProcessInstance])]
         }
-        (T::ProcessInstance, A::Read) => &[(R::ProcessDefinition, &[P::ReadProcessInstance])],
         (T::UserTask, A::Read) => &[(R::UserTask, &[P::Read])],
         // Not `(T::UserTask, A::Update)`: Camunda's USER_TASK/UPDATE also
         // allows assignment, unassignment and completion, which today need
@@ -624,7 +621,7 @@ mod tests {
             toml.push_str(&format!(
                 "[[security.authorizations.grants]]\nowner-type = \"principal\"\n\
                  owner-id = \"{owner}\"\nresource-type = \"PROCESS_INSTANCE\"\n\
-                 permissions = [\"READ\"]\n"
+                 permissions = [\"CANCEL_PROCESS_INSTANCE\"]\n"
             ));
         }
         let m = build(&parse(&toml), None, &[], fake_hash).unwrap();
@@ -815,6 +812,9 @@ permissions = ["READ"]
             (T::ProcessInstance, A::Create),
             (T::ProcessInstance, A::Update),
             (T::ProcessInstance, A::Delete),
+            // Wider in Camunda (job/incident/variable access): gateway-only.
+            (T::ProcessInstance, A::UpdateProcessInstance),
+            (T::ProcessInstance, A::Read),
             (T::ProcessDefinition, A::Delete),
             (T::Decision, A::Delete),
             (T::Message, A::Create),
@@ -954,7 +954,7 @@ permissions = ["WORK"]
 owner-type = "principal"
 owner-id = "basic:alice"
 resource-type = "PROCESS_INSTANCE"
-permissions = ["READ"]
+permissions = ["CANCEL_PROCESS_INSTANCE"]
 
 [[security.authorizations.grants]]
 owner-type = "principal"
@@ -1009,7 +1009,7 @@ tenants = ["acme"]
         );
         assert_eq!(
             a.permissions,
-            [P::ReadProcessInstance, P::CreateProcessInstance]
+            [P::CancelProcessInstance, P::CreateProcessInstance]
                 .into_iter()
                 .collect()
         );
@@ -1020,25 +1020,11 @@ tenants = ["acme"]
     /// Every Camunda target a legacy grant authorizes today is migrated, so
     /// no access is lost at enforcement cutover: `ROLE` covers mapping
     /// rules, `DECISION` covers decision instances, requirements and
-    /// expression evaluation, and `UPDATE_PROCESS_INSTANCE` covers
-    /// modification and suspension.
+    /// expression evaluation.
     #[test]
     fn multi_target_legacy_grants_preserve_access() {
         use Action as A;
         use ResourceType as T;
-        assert_eq!(
-            translate(T::ProcessInstance, A::UpdateProcessInstance),
-            Some(
-                &[(
-                    R::ProcessDefinition,
-                    &[
-                        P::UpdateProcessInstance,
-                        P::ModifyProcessInstance,
-                        P::SuspendProcessInstance,
-                    ][..]
-                )][..]
-            )
-        );
         assert_eq!(
             translate(T::Decision, A::Read),
             Some(

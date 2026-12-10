@@ -108,8 +108,6 @@ today) are not migrated as effective authorizations. Actions map as follows
 | Legacy grant | Camunda authorization |
 |---|---|
 | `PROCESS_INSTANCE` `CREATE_PROCESS_INSTANCE` / `DELETE_PROCESS_INSTANCE` / `CANCEL_PROCESS_INSTANCE` | `PROCESS_DEFINITION` same |
-| `PROCESS_INSTANCE` `UPDATE_PROCESS_INSTANCE` | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE`, `MODIFY_PROCESS_INSTANCE`, `SUSPEND_PROCESS_INSTANCE` |
-| `PROCESS_INSTANCE` `READ` | `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE` |
 | `USER_TASK` `READ` | `USER_TASK` `READ` |
 | `DECISION` `READ` | `DECISION_DEFINITION` `READ_DECISION_DEFINITION`, `READ_DECISION_INSTANCE`; `DECISION_REQUIREMENTS_DEFINITION` `READ` |
 | `DECISION` `EVALUATE` | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE`; `EXPRESSION` `EVALUATE` |
@@ -122,4 +120,4 @@ today) are not migrated as effective authorizations. Actions map as follows
 | `SYSTEM` `READ` | `SYSTEM` `READ` + `READ_USAGE_METRIC`, `BACKUP` `READ`, `GLOBAL_LISTENER` `READ_TASK_LISTENER` (every read the gateway routes under `SYSTEM`) |
 | `TENANT`, `USER`, `GROUP`, `AUTHORIZATION`, `CLUSTER_VARIABLE` CRUD | same |
 | `ROLE` CRUD | `ROLE` and `MAPPING_RULE` same (the gateway routes mapping rules under `ROLE`) |
-| anything else (`WORK`, `ADMIN`, `CLUSTER_PEER`, `USER_TASK` `UPDATE`, `PROCESS_DEFINITION` `READ` (it also gates form reads and definition statistics, which Camunda gates elsewhere), and aliases no route checks such as `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE`, `PROCESS_INSTANCE` `CREATE`, `PROCESS_DEFINITION`/`DECISION` `DELETE`, `MESSAGE` `CREATE`, `DEPLOYMENT` `READ`/`DELETE`, `RESOURCE` `CREATE`) | not migrated: stays a gateway check (logged) |
+| anything else (`WORK`, `ADMIN`, `CLUSTER_PEER`, `USER_TASK` `UPDATE`, `PROCESS_INSTANCE` `UPDATE_PROCESS_INSTANCE` / `READ` (Camunda's equivalents also permit job, incident and variable operations that need separate grants today), `PROCESS_DEFINITION` `READ` (it also gates form reads and definition statistics, which Camunda gates elsewhere), and aliases no route checks such as `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE`, `PROCESS_INSTANCE` `CREATE`, `PROCESS_DEFINITION`/`DECISION` `DELETE`, `MESSAGE` `CREATE`, `DEPLOYMENT` `READ`/`DELETE`, `RESOURCE` `CREATE`) | not migrated: stays a gateway check (logged) |
