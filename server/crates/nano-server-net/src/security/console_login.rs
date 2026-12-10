@@ -58,7 +58,6 @@ pub const DEFAULT_RETURN: &str = "/console/";
 /// the user and a "Sign out" button too.
 pub const SESSION_PATH: &str = "/console/auth/session";
 
-/// `true` for a path the gate must let through unauthenticated.
 /// The cookies the gateway owns: never forwarded to a proxied app (#2706).
 pub const GATEWAY_COOKIES: [&str; 2] = [super::session::SESSION_COOKIE, LOGIN_BINDING_COOKIE];
 
@@ -82,6 +81,7 @@ pub fn app_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
     (!kept.is_empty()).then(|| kept.join("; "))
 }
 
+/// `true` for a path the gate must let through unauthenticated.
 pub fn is_auth_path(path: &str) -> bool {
     path.starts_with(AUTH_PREFIX)
 }
