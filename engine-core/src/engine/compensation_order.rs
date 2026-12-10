@@ -303,15 +303,20 @@ mod kani_proofs {
         // of the walk then ran out of memory (#2792).
         let len: usize = kani::any();
         kani::assume(len <= N);
-        match len {
+        let nested = match len {
             0 => check::<0>(),
             1 => check::<1>(),
             2 => check::<2>(),
             _ => check::<3>(),
-        }
+        };
+        // One cover outside the monomorphized `check`: a cover inside it is
+        // instantiated once per length, and the L < 3 copies are vacuous.
+        kani::cover!(nested);
     }
 
-    fn check<const L: usize>() {
+    /// Returns whether all L = 3 subscriptions fired and the third was
+    /// triggered from a nested scope (the non-vacuity witness).
+    fn check<const L: usize>() -> bool {
         let mut parent = [0usize; L];
         let mut is_scope = [false; L];
         let mut i = 0;
@@ -344,6 +349,6 @@ mod kani_proofs {
             }
             j += 1;
         }
-        kani::cover!(L == 3 && order.len() == L && order[2].1 != L);
+        L == 3 && order.len() == L && order.get(2).is_some_and(|o| o.1 != L)
     }
 }
