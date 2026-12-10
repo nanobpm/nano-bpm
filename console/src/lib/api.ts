@@ -341,20 +341,23 @@ function gatewayFetch(
   init?: RequestInit,
 ): Promise<Response> {
   const normalisedPath = path.startsWith("/") ? path : `/${path}`;
-  if (!baseUrl) return fetch(normalisedPath, init);
+  if (!baseUrl) return consoleFetch(normalisedPath, init);
   let target: URL;
   try {
     target = new URL(baseUrl, window.location.href);
   } catch {
+    // consoleFetch-guard: cross-origin — an unparseable base is not this origin.
     return fetch(joinBase(baseUrl, normalisedPath), init);
   }
   if (target.origin === window.location.origin) {
-    return fetch(joinBase(baseUrl, normalisedPath), init);
+    // This gateway's own API: a 401 means the console session ended (#2706).
+    return consoleFetch(joinBase(baseUrl, normalisedPath), init);
   }
   const proxyPath = `/console/api/gateway-proxy${normalisedPath}`;
   const upstreamBase = `${target.origin}${target.pathname.replace(/\/+$/, "")}`;
   const headers = new Headers(init?.headers);
   headers.set("X-Gateway-Target", upstreamBase);
+  // consoleFetch-guard: cross-origin — the proxy relays the upstream's own 401s.
   return fetch(proxyPath, { ...init, headers });
 }
 

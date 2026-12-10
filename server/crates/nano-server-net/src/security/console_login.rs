@@ -661,6 +661,10 @@ impl OidcLogin {
             (Some(authorization), Some(token)) => Endpoints {
                 authorization,
                 token,
+                // Explicit endpoints skip discovery, so there is no
+                // `token_endpoint_auth_methods_supported` to read. RFC 6749
+                // §2.3.1 requires every server to accept HTTP Basic, and it is
+                // also discovery's default, so both paths agree.
                 token_auth: TokenAuth::Basic,
             },
             (auth, token) => {
