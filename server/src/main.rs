@@ -5974,8 +5974,11 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // Identity (#2701, ADR 0071): the whole state as one replacing record, so
     // a partition that missed a live copy (or a new replica) converges to
     // partition 0's. Omitted while identity was never initialized, so the
-    // seed stays decodable by an OLD-binary peer in a rolling upgrade.
-    if !state.identity.is_unused() {
+    // seed stays decodable by an OLD-binary peer in a rolling upgrade. Keyed
+    // on the persisted ever-used latch, not current emptiness: a create then
+    // delete leaves the state looking unused, yet a partition that missed the
+    // delete still needs the empty-state sync to drop its stale entity.
+    if state.staged_identity_ever_used || !state.identity.is_unused() {
         seeded.push(Event::IdentityChanged {
             record: nanobpmn_engine_core::identity::IdentityRecord::Synced(Box::new(
                 state.identity.clone(),
@@ -43515,6 +43518,24 @@ mod clustered_startup_tests {
                 .any(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. })),
             "a never-suspended seed must stay decodable by old-binary peers"
         );
+    }
+
+    /// #2701: identity that was used and then emptied again (create then
+    /// delete) still rides the seed, so a partition that missed the delete
+    /// converges; never-used identity stays out of the seed.
+    #[test]
+    fn deployment_seed_syncs_identity_emptied_after_use() {
+        let has_identity = |state: &nanobpmn_engine_core::State| {
+            deployment_replication_events_from_state(state)
+                .iter()
+                .any(|e| matches!(e, Event::IdentityChanged { .. }))
+        };
+        let mut state = nanobpmn_engine_core::State::default();
+        assert!(state.identity.is_unused());
+        assert!(!has_identity(&state), "never-used identity is omitted");
+        state.staged_identity_ever_used = true;
+        assert!(state.identity.is_unused(), "emptied again");
+        assert!(has_identity(&state), "used-then-emptied identity is synced");
     }
 
     /// #1954: a deleted version keeps riding the deployment seed (from the
