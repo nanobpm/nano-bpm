@@ -1,0 +1,137 @@
+// Console login session (issue #2706).
+//
+// When the gateway has a console login provider (`basic`, or an `oidc` issuer
+// with `console-login`), it serves `/console/auth/*`: a login page, an OIDC
+// authorization-code flow, and logout. The browser holds only an HttpOnly
+// session cookie, so every console and `/v2` request already carries the
+// signed-in user's principal; this module only (a) shows who is signed in,
+// via Camunda's `GET /v2/authentication/me`, (b) signs out, and (c) sends the
+// browser to the login page when a request comes back `401` (the session
+// expired with its token, or was ended elsewhere).
+//
+// Without a login provider `/console/auth/config` is absent, and nothing here
+// changes the console's behaviour (loopback stays as it was).
+
+/** What `/console/auth/config` reports. */
+export interface LoginConfig {
+  loginEnabled: boolean;
+  basic: boolean;
+  oidc: string | null;
+  loginPath: string;
+  logoutPath: string;
+}
+
+/** The subset of Camunda's `CamundaUserResult` the console shows. */
+export interface CurrentUser {
+  username: string | null;
+  displayName: string | null;
+  email: string | null;
+  canLogout: boolean;
+  isAnonymous: boolean;
+}
+
+export const LOGIN_PATH = "/console/auth/login";
+
+type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+/** The login configuration, or `null` when the gateway has no console login. */
+export async function fetchLoginConfig(
+  fetcher: FetchLike = fetch,
+): Promise<LoginConfig | null> {
+  try {
+    const r = await fetcher("/console/auth/config", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    const body = (await r.json()) as Partial<LoginConfig>;
+    return body.loginEnabled ? (body as LoginConfig) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The signed-in user (`/v2/authentication/me`), or `null` if unavailable. */
+export async function fetchCurrentUser(
+  fetcher: FetchLike = fetch,
+): Promise<CurrentUser | null> {
+  try {
+    const r = await fetcher("/v2/authentication/me", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    const b = (await r.json()) as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : null);
+    return {
+      username: str(b.username),
+      displayName: str(b.displayName),
+      email: str(b.email),
+      canLogout: b.canLogout === true,
+      isAnonymous: b.isAnonymous === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The label for the signed-in user: display name, else username. */
+export function userLabel(u: CurrentUser | null): string | null {
+  if (!u || u.isAnonymous) return null;
+  return u.displayName ?? u.username;
+}
+
+/** The login page URL that returns to `here` (a console path) afterwards. */
+export function loginUrl(here: string): string {
+  const target =
+    here.startsWith("/console") && !here.startsWith("/console/auth/")
+      ? here
+      : "/console/";
+  return `${LOGIN_PATH}?return=${encodeURIComponent(target)}`;
+}
+
+let loginEnabled = false;
+let redirecting = false;
+
+/** Records whether console login is on (set once at startup). */
+export function setLoginEnabled(on: boolean): void {
+  loginEnabled = on;
+}
+
+/**
+ * Called with every failed API response status: a `401` while console login is
+ * on means the session is gone, so the browser goes to the login page (once).
+ * Returns whether it redirected.
+ */
+export function redirectToLoginOn401(
+  status: number | undefined,
+  location?: Pick<Location, "pathname" | "search" | "hash" | "assign">,
+): boolean {
+  if (status !== 401 || !loginEnabled || redirecting) return false;
+  const loc = location ?? window.location;
+  redirecting = true;
+  loc.assign(loginUrl(`${loc.pathname}${loc.search}${loc.hash}`));
+  return true;
+}
+
+/** Ends the session and goes to the login page. */
+export async function logout(
+  fetcher: FetchLike = fetch,
+  location: Pick<Location, "assign"> = window.location,
+): Promise<void> {
+  try {
+    await fetcher("/console/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+  } finally {
+    location.assign(LOGIN_PATH);
+  }
+}
+
+/** Test hook: reset module state. */
+export function resetConsoleSessionForTests(): void {
+  loginEnabled = false;
+  redirecting = false;
+}
