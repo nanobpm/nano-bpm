@@ -443,8 +443,12 @@ cannot be updated or deleted nor their authorizations deleted
 - **Password hashes are argon2id** (the basic provider's format), not
   Camunda's bcrypt; they ride the replicated log and are stripped from every
   export.
-- **Owner type `TENANT`** is accepted on authorizations so migrated
-  tenant-owned grants keep their meaning.
+- **Owner type `TENANT`** is accepted and stored on authorizations, so
+  migrated tenant-owned grants are preserved (and deleted with their
+  tenant), but, as in Camunda (`AuthorizationScopeStateAdapter` resolves only
+  `USER`/`CLIENT`/`GROUP`/`ROLE`/`MAPPING_RULE` owners), they never grant
+  access in the engine authorization check (`ResolvedCaller::owns`). Grant
+  tenant members access through a group or role instead.
 - **Mapping rules** are stored and joinable; claim evaluation lands with the
   engine-side enforcement slice of ADR 0071.
 
