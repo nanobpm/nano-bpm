@@ -3186,6 +3186,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_deployment_install_fragment_ever_used: bool,
+    /// Whether this partition has EVER staged or applied an
+    /// `IdentityChanged` record (#2701), whole or as a fragment (the name
+    /// predates the direct-record latch). A direct record latches too, since
+    /// a create-then-delete nets `identity` back to unused while a snapshot
+    /// retained in between still holds identity data. One-way and snapshot-persisted: a
+    /// staged identity record sits in the buffer (and so in every snapshot)
+    /// before the unit commits and `identity` records it, so the
+    /// `identity-v1` peer requirement must cover it from the moment it is
+    /// staged, across restarts. Omitted when `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_identity_ever_used: bool,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3307,6 +3321,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
+    /// mapping rules, authorizations and memberships. Replicated engine
+    /// state, folded only from [`crate::Event::IdentityChanged`].
+    /// `serde(default)`: snapshots written before #2701 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::identity::IdentityState::is_unused"
+        )
+    )]
+    pub identity: crate::identity::IdentityState,
     /// User tasks created for `userTask` elements, keyed by user-task key. A
     /// completed task is retained (transitioned to [`UserTaskState::Completed`])
     /// as an audit trail.

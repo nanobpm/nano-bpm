@@ -944,6 +944,25 @@ pub enum Command {
         )]
         fragment: Option<crate::InstallFragment>,
     },
+    /// An identity mutation (ADR 0071, #2701): users, groups, roles,
+    /// tenants, mapping rules, authorizations and memberships, or the
+    /// first-start initialization. Routed to partition 0 (the identity
+    /// writer), validated as Camunda's identity processors do, and recorded
+    /// as [`crate::Event::IdentityChanged`] records, which every other
+    /// partition receives through [`Command::InstallDeployment`]. A rejection
+    /// is [`crate::EngineError::IdentityRejected`] and emits nothing. Additive
+    /// new variant.
+    Identity {
+        command: crate::identity::IdentityCommand,
+        /// Camunda's `isCamundaUsersEnabled`: when set, a user named as an
+        /// authorization owner or resource, or added as a member, must exist
+        /// in the engine (`AuthorizationEntityValidator`,
+        /// `*AddEntityProcessor`). The writer's config at command time, as in
+        /// Camunda; `false` (users may live in an identity provider) for
+        /// records written before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        local_users_enabled: bool,
+    },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -1655,6 +1674,15 @@ impl Command {
         h.str(self.kind());
         match self {
             Command::DeployProcess(d) => h.str(&d.id),
+            Command::Identity { command, .. } => {
+                h.str(command.name());
+                for part in command.identity_parts() {
+                    h.str(part);
+                }
+                if let Some(key) = command.authorization_key() {
+                    h.key(key);
+                }
+            }
             Command::ContinueFanout { key } => h.key(*key),
             Command::DeployResources(ds) => {
                 for d in ds {
@@ -2108,6 +2136,7 @@ impl Command {
             Command::ResumeInstance { .. } => "resume_instance",
             Command::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
             Command::InstallDeployment { .. } => "install_deployment",
+            Command::Identity { .. } => "identity",
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
@@ -2236,6 +2265,7 @@ impl Command {
             | Command::ResumeInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
             | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
             | Command::MigrateInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::AcknowledgeStartInstanceDispatch { .. }
@@ -2402,6 +2432,11 @@ impl Command {
             Command::DeleteClusterVariable {
                 tenant_id, name, ..
             } => tenant_id.as_ref().map_or(0, |t| t.len() as u64) + name.len() as u64,
+            // An initialization carries the whole initial config (#2701).
+            Command::Identity {
+                command: crate::identity::IdentityCommand::Initialize(init),
+                ..
+            } => init.approx_bytes(),
             // The stamp's strings are leader-resolved metadata of unbounded
             // length (#1574 review): count them so the batcher's byte budget
             // sees the real proposal size.

@@ -408,6 +408,46 @@ decodes it as absent (the legacy unreferenced behaviour) on older peers.
 
 ---
 
+### Identity entities are engine state (ADR 0071, #2701)
+
+Users, groups, roles, tenants, mapping rules, authorizations and their
+memberships are replicated engine state (`Command::Identity`,
+`Event::IdentityChanged`), written on partition 0 and distributed to every
+partition like a deployment. The commands, rejections (`INVALID_ARGUMENT`,
+`NOT_FOUND`, `ALREADY_EXISTS`, `INVALID_STATE`, and `NULL_VAL` for blank
+mapping-rule fields, answered 400 as Camunda's gateway does), their check
+order, default tenant `<default>` and default roles (`admin`,
+`readonly-admin`, `connectors`, `app-integrations`, `rpa`, `task-worker`)
+follow Camunda 8.9: the protected default roles (all but `readonly-admin`)
+cannot be updated or deleted nor their authorizations deleted
+(`INVALID_STATE`), and are members of `<default>`. Deviations:
+
+- **The default tenant cannot be deleted** (`INVALID_ARGUMENT`). Camunda's
+  `TenantDeleteProcessor` has no such guard; Nano keeps it because every
+  single-tenant resource belongs to `<default>`, so deleting it would orphan
+  them.
+- **Users are never required to exist in the engine** (Camunda's
+  `isCamundaUsersEnabled` is false): no Nano provider authenticates against
+  engine users, so, as with Camunda under OIDC, a user named as an
+  authorization owner or resource, or added as a member, may live in the
+  identity provider. The engine implements the check
+  (`Command::Identity.local_users_enabled`) for when one does.
+
+- **Initialization config** is `[security.initialization]` in the TOML file
+  (Camunda `camunda.security.initialization`), off by default. It also
+  migrates `[[security.authorizations.grants]]`, the basic users file and the
+  static token groups/tenants (table in `docs/security/authorizations.md`).
+- **`admins` is required.** Camunda creates a default `demo` admin when none
+  is configured; Nano refuses to initialize (fail closed, error logged, the
+  gateway grant checks stay in force).
+- **Password hashes are argon2id** (the basic provider's format), not
+  Camunda's bcrypt; they ride the replicated log and are stripped from every
+  export.
+- **Owner type `TENANT`** is accepted on authorizations so migrated
+  tenant-owned grants keep their meaning.
+- **Mapping rules** are stored and joinable; claim evaluation lands with the
+  engine-side enforcement slice of ADR 0071.
+
 ### The command caller — a lead record, not a record-envelope field
 
 Camunda carries the caller's claims (`authorized_username`,

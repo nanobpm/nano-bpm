@@ -219,6 +219,7 @@ impl Engine {
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
             | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::AcknowledgeStartInstanceDispatch { .. }
@@ -305,6 +306,7 @@ impl Engine {
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
             | Command::InstallDeployment { .. }
+            | Command::Identity { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::AcknowledgeStartInstanceDispatch { .. }
             | Command::SettleStartInstanceDispatch { .. }
