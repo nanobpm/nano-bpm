@@ -26,9 +26,12 @@
 //! state, but it is never exported: [`IdentityRecord::redacted`] blanks it
 //! and the read model does not project identity records.
 //!
-//! Nothing here enforces authorizations yet: enforcement is a separate slice
-//! (ADR 0071 slice E). With authorizations disabled behaviour is unchanged.
+//! [`authz`] is the engine authorization check over this state (Camunda's
+//! `CslAuthorizationCheck`, `CslTenantCheck` and `UserTaskAuthorizationCheck`,
+//! #2703), with its pure kernel in [`authz_kernel`]. With authorizations disabled behaviour is unchanged.
 
+pub mod authz;
+pub mod authz_kernel;
 mod permissions;
 mod validate;
 

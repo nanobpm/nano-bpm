@@ -121,3 +121,22 @@ today) are not migrated as effective authorizations. Actions map as follows
 | `TENANT`, `USER`, `GROUP`, `AUTHORIZATION`, `CLUSTER_VARIABLE` CRUD | same |
 | `ROLE` CRUD | `ROLE` and `MAPPING_RULE` same (the gateway routes mapping rules under `ROLE`) |
 | anything else (`WORK`, `ADMIN`, `CLUSTER_PEER`, `USER_TASK` `UPDATE`, `PROCESS_INSTANCE` `UPDATE_PROCESS_INSTANCE` / `READ` (Camunda's equivalents also permit job, incident and variable operations that need separate grants today), `PROCESS_DEFINITION` `READ` (it also gates form reads and definition statistics, which Camunda gates elsewhere), and aliases no route checks such as `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE`, `PROCESS_INSTANCE` `CREATE`, `PROCESS_DEFINITION`/`DECISION` `DELETE`, `MESSAGE` `CREATE`, `DEPLOYMENT` `READ`/`DELETE`, `RESOURCE` `CREATE`) | not migrated: stays a gateway check (logged) |
+
+## Engine authorization check (ADR 0071 §4, #2703 — in progress)
+
+`engine-core/src/identity/authz.rs` is Camunda's `CslAuthorizationCheck`,
+`CslTenantCheck` and `UserTaskAuthorizationCheck` over the replicated identity
+state: internal and anonymous callers skip; a caller with no principal is
+refused (`No authenticated user or client could be determined for the
+request.`) only while authorizations are enabled; then the permission check
+(`AuthorizationResourceType` × `PermissionType`, `*` wildcard, specific ids,
+8.9 user-task property grants), then the tenant check with the per-command
+rejection (`FORBIDDEN` or `NOT_FOUND`). Effective owners follow
+`MembershipStateAdapter`: the `USER`/`CLIENT` principal, mapping rules matched
+against `user_token_claims`, groups (the groups claim when present, else
+memberships of the principal and its mapping rules), roles (of the principal,
+its groups and its mapping rules); tenants additionally through roles and
+groups' roles. The pure kernel is `identity/authz_kernel.rs` (Kani harness
+`engine_authz_decide_sound_and_complete`, equivalence proptest
+`kernel_path_matches_reference`). Wiring the check into each engine command
+and reducing the gateway mapping is the remaining part of #2703.
