@@ -709,10 +709,7 @@ impl OidcProvider {
         let nonce_ok = claims
             .get("nonce")
             .and_then(|v| v.as_str())
-            .is_some_and(|n| {
-                use subtle::ConstantTimeEq as _;
-                bool::from(n.as_bytes().ct_eq(nonce.as_bytes()))
-            });
+            .is_some_and(|n| crate::secret_eq(n.as_bytes(), nonce.as_bytes()));
         if !nonce_ok {
             return reject(AuthFailureReason::InvalidCredential);
         }

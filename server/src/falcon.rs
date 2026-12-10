@@ -820,13 +820,13 @@ fn reaper_interval_ms() -> u64 {
 }
 
 /// How often a console-session socket re-checks that its session is live.
-const SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+const SESSION_RECHECK: std::time::Duration = nano_server_net::security::session::SESSION_RECHECK;
 
 async fn ws_handler(
     State(state): State<CsState>,
     Query(params): Query<ConnectParams>,
     principal: Option<axum::Extension<nano_server_net::security::Principal>>,
-    headers: axum::http::HeaderMap,
+    captured: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // The principal the security gate admitted on the upgrade (epic #2533) is
@@ -834,7 +834,10 @@ async fn ws_handler(
     let principal = principal.map(|axum::Extension(p)| p);
     // A console session (#2706) stays revocable for the socket's life: the
     // connection ends when the session is logged out or expires.
-    let session = crate::security_gate::session_handle(principal.as_ref(), &headers);
+    let session = crate::security_gate::session_handle(
+        principal.as_ref(),
+        captured.map(|axum::Extension(h)| h),
+    );
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
     let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {

@@ -62,6 +62,7 @@ pub(super) async fn pty_ws(
     ConnectInfo(peer): ConnectInfo<nano_server_net::PeerAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !super::request_is_loopback(&peer, &headers) {
@@ -82,7 +83,8 @@ pub(super) async fn pty_ws(
     let Some(dir) = super::projects::project_dir(&name) else {
         return (StatusCode::NOT_FOUND, "unknown project").into_response();
     };
-    ws.on_upgrade(move |socket| run_pty(socket, dir))
+    let session = session.map(|axum::Extension(h)| h);
+    ws.on_upgrade(move |socket| run_pty(socket, dir, session))
 }
 
 /// A control frame parsed from a client Text message. Only resize for now.
@@ -98,8 +100,14 @@ enum Control {
 /// dedicated OS thread that talks to the async side over channels; the async
 /// `select!` loop owns the socket and the master (for resize). When either side
 /// closes we drop the input channel (ending the writer thread) and kill the
-/// child so no orphaned shell is left behind.
-async fn run_pty(socket: WebSocket, dir: PathBuf) {
+/// child so no orphaned shell is left behind. A terminal opened with a console
+/// session (#2706) also ends, shell included, when that session is logged out
+/// or expires.
+async fn run_pty(
+    socket: WebSocket,
+    dir: PathBuf,
+    session: Option<nano_server_net::security::session::SessionHandle>,
+) {
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows: 24,
@@ -179,9 +187,12 @@ async fn run_pty(socket: WebSocket, dir: PathBuf) {
     });
 
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let session_ended = nano_server_net::security::session::ended(session);
+    tokio::pin!(session_ended);
 
     loop {
         tokio::select! {
+            () = &mut session_ended => break,
             out = out_rx.recv() => {
                 match out {
                     Some(chunk) => {

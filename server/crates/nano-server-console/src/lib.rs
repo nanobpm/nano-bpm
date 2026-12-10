@@ -1463,8 +1463,10 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
+    let ws = ws.map(|w| (w, session.map(|axum::Extension(h)| h)));
     app_view_proxy_inner(name, String::new(), query, method, headers, ws, body).await
 }
 
@@ -1475,8 +1477,10 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
+    let ws = ws.map(|w| (w, session.map(|axum::Extension(h)| h)));
     app_view_proxy_inner(name, rest, query, method, headers, ws, body).await
 }
 
@@ -1515,7 +1519,11 @@ async fn app_view_proxy_inner(
     query: Option<String>,
     method: axum::http::Method,
     headers: HeaderMap,
-    ws: Option<WebSocketUpgrade>,
+    // The upgrade, with the console session it rides on (#2706), if any.
+    ws: Option<(
+        WebSocketUpgrade,
+        Option<nano_server_net::security::session::SessionHandle>,
+    )>,
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
@@ -1541,7 +1549,9 @@ async fn app_view_proxy_inner(
             .map(|v| v.eq_ignore_ascii_case("websocket"))
             .unwrap_or(false);
         return match (is_websocket, ws) {
-            (true, Some(ws)) => app_view_ws_tunnel(ws, name, rest, query, headers).await,
+            (true, Some((ws, session))) => {
+                app_view_ws_tunnel(ws, session, name, rest, query, headers).await
+            }
             (true, None) => (
                 StatusCode::BAD_REQUEST,
                 "malformed WebSocket handshake for the app view",
@@ -1696,6 +1706,7 @@ async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
 /// be echoed back to the browser in the same 101 response.
 async fn app_view_ws_tunnel(
     ws: WebSocketUpgrade,
+    session: Option<nano_server_net::security::session::SessionHandle>,
     name: String,
     rest: String,
     query: Option<String>,
@@ -1777,7 +1788,7 @@ async fn app_view_ws_tunnel(
         None => ws,
     };
 
-    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream))
+    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream, session))
 }
 
 /// The upstream half of an app-view WebSocket tunnel: a client connection to the
@@ -1794,12 +1805,29 @@ type AppViewUpstream =
 /// socket relies on. When either side closes (a Close frame, EOF, or a transport
 /// error) the close is propagated to the peer and the loop tears both halves
 /// down, so a dead app can never leave a half-open browser socket spinning.
-async fn app_view_ws_bridge(browser: WebSocket, upstream: AppViewUpstream) {
+/// A tunnel opened with a console session (#2706) also closes both sides when
+/// that session is logged out or expires.
+async fn app_view_ws_bridge(
+    browser: WebSocket,
+    upstream: AppViewUpstream,
+    session: Option<nano_server_net::security::session::SessionHandle>,
+) {
     let (mut browser_tx, mut browser_rx) = browser.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    let session_ended = nano_server_net::security::session::ended(session);
+    tokio::pin!(session_ended);
 
     loop {
         tokio::select! {
+            () = &mut session_ended => {
+                let _ = browser_tx
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: Utf8Bytes::from_static("console session ended"),
+                    })))
+                    .await;
+                break;
+            }
             from_browser = browser_rx.next() => {
                 match from_browser {
                     Some(Ok(msg)) => {
@@ -5832,6 +5860,64 @@ mod app_view_ws_tests {
             Some(Ok(WsMessage::Binary(b))) => assert_eq!(&b[..], &[1, 2, 3]),
             other => panic!("expected echoed binary, got {other:?}"),
         }
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    /// #2706: a tunnel opened with a console session closes both sides when
+    /// that session is logged out, instead of outliving it.
+    #[tokio::test]
+    async fn logout_closes_a_session_bound_tunnel() {
+        use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+        let _g = glock();
+        let name = "ws_logout";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_echo_upstream(Some(tx)).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let store = std::sync::Arc::new(SessionStore::new(std::time::Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let handle = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let app = Router::new()
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::Extension(handle));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = connect(console, name, "agentic", &[]).await.unwrap();
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(WsMessage::Text(_)))));
+        store.remove(&n.id);
+        let closed = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(frame))) => break frame.map(|f| f.reason.to_string()),
+                    None | Some(Err(_)) => break None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            closed.ok().flatten().as_deref(),
+            Some("console session ended"),
+            "logout must close the browser socket"
+        );
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK, rx.recv())
+                .await
+                .is_ok(),
+            "and the upstream app's"
+        );
 
         super::projects::supervisor().test_force_stopped(name).await;
     }

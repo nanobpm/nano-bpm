@@ -236,6 +236,38 @@ async fn oidc_session_expires_with_the_id_token() {
     assert_socket_ends(&mut ws).await;
 }
 
+/// A confidential client authenticates at the token endpoint the way the
+/// provider advertises: `client_secret_basic` by default (discovery silent),
+/// `client_secret_post` when that is all it supports. The mock IdP rejects
+/// any other method with `invalid_client`.
+#[tokio::test(flavor = "multi_thread")]
+async fn confidential_client_uses_the_advertised_token_auth_method() {
+    // A secret with characters RFC 6749 2.3.1 form-encodes for Basic.
+    const SECRET: &str = "s3cret:/+ &=";
+    for methods in [
+        None,
+        Some(&["client_secret_post"][..]),
+        Some(&["client_secret_basic"][..]),
+    ] {
+        let idp = MockIdp::start(AUD, &[(CLIENT, SECRET)]);
+        if let Some(m) = methods {
+            idp.set_token_auth_methods(m);
+        }
+        let toml = format!(
+            "[security]\nproviders = [\"oidc\"]\n{}\n[security.oidc.console-login]\nclient-id = \"{CLIENT}\"\nclient-secret = {SECRET:?}\n",
+            idp.oidc_toml("idp", "")
+        );
+        let gw = tokio::task::block_in_place(|| Gateway::boot(&cfg(toml)));
+        let http = http();
+        let base = format!("http://127.0.0.1:{}", gw.port);
+        let (r, _) = oidc_login(&http, &base, true).await;
+        assert_eq!(r.status(), 200, "{methods:?}");
+        let session = set_cookie(&r, SESSION).unwrap();
+        let r = get(&http, &base, "/v2/authentication/me", &session).await;
+        assert_eq!(r.status(), 200, "{methods:?}");
+    }
+}
+
 fn write_users(path: &Path) {
     let users = format!(
         "[[user]]\nusername = \"alice\"\nhash = \"{}\"\n",

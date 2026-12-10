@@ -220,9 +220,79 @@ async fn session_endpoint_reports_the_signed_in_user() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["username"], "alice");
     assert_eq!(v["canLogout"], true);
+    // Gate-exempt, so it checks provenance itself: a cross-site or untrusted
+    // same-site request never learns who is signed in.
+    for site in ["cross-site", "same-site"] {
+        let r = send(
+            &app,
+            Request::get(SESSION_PATH)
+                .header("cookie", cookie.clone())
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{site}");
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let r = send(
+        &app,
+        Request::get(SESSION_PATH)
+            .header("cookie", cookie.clone())
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "same-origin");
     login.sessions().remove(&n.id);
     let r = send(&app, get(Some(cookie))).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "after logout");
+}
+
+#[tokio::test]
+async fn login_redirect_captures_the_session_before_the_gate() {
+    use crate::security::session::SessionHandle;
+    async fn handle_of(h: Option<axum::Extension<SessionHandle>>) -> Response {
+        match h {
+            Some(axum::Extension(h)) => h.principal().id.clone().into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+    let login = login_with_basic();
+    let app = apply_login_redirect(
+        axum::Router::new().route("/x", axum::routing::get(handle_of)),
+        login.clone(),
+    );
+    let alice =
+        crate::security::Principal::new("alice", crate::security::PrincipalKind::User, "basic");
+    let n = login.sessions().create(alice, None).unwrap();
+    let get = |c: &str| {
+        Request::get("/x")
+            .header("cookie", format!("{SESSION_COOKIE}={c}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = send(&app, get(&n.id)).await;
+    assert_eq!(r.status(), StatusCode::OK, "live session: a handle");
+    let r = send(&app, get("forged")).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT, "unknown cookie: none");
+}
+
+#[test]
+fn token_endpoint_auth_follows_the_provider() {
+    assert_eq!(token_auth_for(None), TokenAuth::Basic, "spec default");
+    assert_eq!(token_auth_for(Some(&[])), TokenAuth::Basic);
+    assert_eq!(
+        token_auth_for(Some(&["client_secret_post", "client_secret_basic"])),
+        TokenAuth::Basic
+    );
+    assert_eq!(
+        token_auth_for(Some(&["client_secret_post"])),
+        TokenAuth::Post
+    );
+    assert_eq!(token_auth_for(Some(&["private_key_jwt"])), TokenAuth::Basic);
+    assert_eq!(form_encode("a b/c:d+e"), "a%20b%2Fc%3Ad%2Be");
 }
 
 #[test]

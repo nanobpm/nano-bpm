@@ -311,19 +311,20 @@ pub fn authorize_frame(principal: &Principal, frame: &ClientFrame) -> bool {
     gate.authorize_frame(principal, frame)
 }
 
-/// The revocable session behind a Falcon upgrade (#2706): `Some` when the
-/// request carries a live console session cookie whose user is the admitted
-/// `principal`, so the socket can end when that session is logged out or
-/// expires. `None` for a principal admitted by any other credential.
+/// The revocable session behind a Falcon upgrade (#2706): the session
+/// `login_redirect` captured before the gate ran, when its user is the
+/// admitted `principal`, so the socket ends when that session is logged out
+/// or expires. `None` for a principal admitted by any other credential.
+///
+/// It never re-looks the session up: a logout racing the upgrade leaves the
+/// captured (now dead) handle in place, so the socket closes at its first
+/// re-check instead of running unrevocable.
 pub fn session_handle(
     principal: Option<&Principal>,
-    headers: &axum::http::HeaderMap,
+    captured: Option<nano_server_net::security::session::SessionHandle>,
 ) -> Option<nano_server_net::security::session::SessionHandle> {
-    use nano_server_net::security::session;
     let principal = principal?;
-    let store = INSTALLED.get()?.console_login.as_ref()?.sessions();
-    let id = session::cookie_value(headers, session::SESSION_COOKIE)?;
-    (store.lookup(id).as_ref() == Some(principal)).then(|| session::SessionHandle::new(store, id))
+    captured.filter(|h| h.principal() == principal)
 }
 
 impl SecurityGate {
@@ -344,6 +345,27 @@ impl SecurityGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2706: a logout racing a Falcon upgrade (after the gate admitted it,
+    /// before the handler) must not leave the socket unrevocable. The handle
+    /// was captured before the gate, so the handler still gets it, already
+    /// dead; a principal admitted by another credential gets none.
+    #[test]
+    fn falcon_keeps_the_captured_session_through_a_racing_logout() {
+        use nano_server_net::security::session::{SessionHandle, SessionStore};
+        let store = std::sync::Arc::new(SessionStore::new(std::time::Duration::from_secs(600)));
+        let alice = Principal::new("alice", PrincipalKind::User, "basic");
+        let n = store.create(alice.clone(), None).unwrap();
+        let captured = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        store.remove(&n.id);
+        let h = session_handle(Some(&alice), Some(captured.clone()))
+            .expect("the captured handle survives the logout");
+        assert!(!h.is_live(), "and reports the session ended");
+        let bob = Principal::new("bob", PrincipalKind::User, "basic");
+        assert!(session_handle(Some(&bob), Some(captured.clone())).is_none());
+        assert!(session_handle(None, Some(captured)).is_none());
+        assert!(session_handle(Some(&alice), None).is_none());
+    }
 
     /// #2700: the REST middleware runs the request as the principal the gate
     /// admitted (inserted as a request extension), so the handler — and every

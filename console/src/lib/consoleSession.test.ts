@@ -1,6 +1,7 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
+  consoleFetch,
   fetchCurrentUser,
   fetchLoginConfig,
   initConsoleSession,
@@ -121,5 +122,50 @@ describe("console session (#2706)", () => {
     assert.deepEqual(l.assign.mock.calls.at(-1)?.arguments, [
       "/console/auth/login",
     ]);
+  });
+
+  it("stays on the page when the logout fails, so the user can retry", async () => {
+    for (const fetcher of [
+      () => Promise.resolve(new Response(null, { status: 503 })),
+      () => Promise.reject(new TypeError("network down")),
+    ]) {
+      const l = loc();
+      await assert.rejects(logout(fetcher, l));
+      assert.equal(l.assign.mock.callCount(), 0);
+    }
+    // No session left to end: the login page is the right place.
+    const l = loc();
+    await logout(() => Promise.resolve(new Response(null, { status: 401 })), l);
+    assert.equal(l.assign.mock.callCount(), 1);
+  });
+
+  it("handwritten API calls return to login on a 401 too", async () => {
+    const l = loc();
+    const g = globalThis as { window?: unknown; fetch: typeof fetch };
+    const savedWindow = g.window;
+    const savedFetch = g.fetch;
+    g.window = { location: l };
+    try {
+      g.fetch = (() =>
+        Promise.resolve(new Response(null, { status: 401 }))) as typeof fetch;
+      // Login off: the 401 is just an error for the caller.
+      assert.equal((await consoleFetch("/console/api/fs/browse")).status, 401);
+      assert.equal(l.assign.mock.callCount(), 0);
+      setLoginEnabled(true);
+      g.fetch = (() =>
+        Promise.resolve(new Response(null, { status: 200 }))) as typeof fetch;
+      await consoleFetch("/console/api/config/terminal");
+      assert.equal(l.assign.mock.callCount(), 0, "a success does not redirect");
+      g.fetch = (() =>
+        Promise.resolve(new Response(null, { status: 401 }))) as typeof fetch;
+      const r = await consoleFetch("/console/api/fs/browse");
+      assert.equal(r.status, 401, "the response still reaches the caller");
+      assert.deepEqual(l.assign.mock.calls.at(-1)?.arguments, [
+        "/console/auth/login?return=%2Fconsole%2Finstances%3Fx%3D1",
+      ]);
+    } finally {
+      g.window = savedWindow;
+      g.fetch = savedFetch;
+    }
   });
 });

@@ -184,22 +184,43 @@ impl SessionStore {
 }
 
 /// A revocable reference to one session, for a connection that outlives the
-/// request that opened it (a Falcon WebSocket upgraded with the session
-/// cookie). The connection re-checks [`Self::is_live`] and ends when the
-/// session is logged out or expires.
+/// request that opened it (a Falcon WebSocket, the local terminal or an
+/// app-view WebSocket upgraded with the session cookie). The connection
+/// re-checks [`Self::is_live`] (see [`ended`]) and ends when the session is
+/// logged out or expires.
+///
+/// It is captured once, by [`super::console_login::login_redirect`], before
+/// the security gate authenticates the request, and travels in the request
+/// extensions. A connection never re-discovers its session after admission,
+/// so a logout racing the upgrade cannot leave the connection without a
+/// handle (and so unrevocable): the captured handle is simply already dead.
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     store: std::sync::Arc<SessionStore>,
     id: String,
+    principal: Principal,
 }
 
 impl SessionHandle {
-    /// A handle on session `id` in `store`.
-    pub fn new(store: std::sync::Arc<SessionStore>, id: impl Into<String>) -> Self {
-        Self {
+    /// A handle on session `id` in `store` as of `now`: `None` unless it is
+    /// live then.
+    pub fn capture_at(store: std::sync::Arc<SessionStore>, id: &str, now: u64) -> Option<Self> {
+        let principal = store.lookup_at(id, now)?;
+        Some(Self {
             store,
-            id: id.into(),
-        }
+            id: id.to_owned(),
+            principal,
+        })
+    }
+
+    /// [`Self::capture_at`] now.
+    pub fn capture(store: std::sync::Arc<SessionStore>, id: &str) -> Option<Self> {
+        Self::capture_at(store, id, now_secs())
+    }
+
+    /// The session's principal when it was captured.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
     }
 
     /// Whether the session is still live as of `now`.
@@ -210,6 +231,27 @@ impl SessionHandle {
     /// [`Self::is_live_at`] now.
     pub fn is_live(&self) -> bool {
         self.is_live_at(now_secs())
+    }
+}
+
+/// How often a session-bound connection re-checks that its session is live.
+pub const SESSION_RECHECK: Duration = Duration::from_secs(5);
+
+/// Resolves when `session` has ended (logout or expiry), re-checking every
+/// [`SESSION_RECHECK`]; never resolves for `None` (a connection admitted by
+/// another credential). The one revocation check every session-bound
+/// long-lived connection selects on.
+pub async fn ended(session: Option<SessionHandle>) {
+    let Some(session) = session else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval(SESSION_RECHECK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !session.is_live() {
+            return;
+        }
     }
 }
 
@@ -329,14 +371,47 @@ mod tests {
     fn handle_ends_with_logout_and_expiry() {
         let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(100)));
         let n = store.create_at(alice(), None, 1_000).unwrap();
-        let h = SessionHandle::new(store.clone(), n.id.clone());
+        let h = SessionHandle::capture_at(store.clone(), &n.id, 1_000).unwrap();
+        assert_eq!(h.principal(), &alice());
         assert!(h.is_live_at(1_050));
         assert!(!h.is_live_at(1_100), "expired");
         let n = store.create_at(alice(), None, 1_000).unwrap();
-        let h = SessionHandle::new(store.clone(), n.id.clone());
+        let h = SessionHandle::capture_at(store.clone(), &n.id, 1_000).unwrap();
         assert!(h.is_live_at(1_001));
         store.remove(&n.id);
         assert!(!h.is_live_at(1_001), "logged out");
+        assert!(
+            SessionHandle::capture_at(store.clone(), &n.id, 1_001).is_none(),
+            "a dead session yields no handle"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_resolves_after_logout_and_never_without_a_session() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(3_600)));
+        let n = store.create(alice(), None).unwrap();
+        let h = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let fut = ended(Some(h));
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 3, &mut fut)
+                .await
+                .is_err(),
+            "a live session does not end"
+        );
+        store.remove(&n.id);
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 2, &mut fut)
+                .await
+                .is_ok(),
+            "logout ends it within one re-check"
+        );
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 3, ended(None))
+                .await
+                .is_err(),
+            "no session: never ends"
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import * as monaco from "monaco-editor";
 import { Editor, loader } from "@monaco-editor/react";
 import { useTheme } from "../theme/ThemeProvider";
+import { consoleFetch } from "../lib/consoleSession";
 
 // Bundle Monaco's web workers through Vite (the `?worker` suffix emits each as a
 // separate chunk) instead of fetching them from a CDN. This keeps the console
@@ -116,7 +117,7 @@ async function ensureSdkLib(): Promise<void> {
   if (sdkLibRegistered) return;
   sdkLibRegistered = true;
   try {
-    const res = await fetch("/console/api/worker-sdk");
+    const res = await consoleFetch("/console/api/worker-sdk");
     if (!res.ok) {
       sdkLibRegistered = false;
       return;
@@ -145,7 +146,7 @@ async function ensureUrbanLib(): Promise<void> {
   if (urbanLibRegistered) return;
   urbanLibRegistered = true;
   try {
-    const res = await fetch("/console/api/urban-types");
+    const res = await consoleFetch("/console/api/urban-types");
     if (!res.ok) {
       urbanLibRegistered = false;
       return;

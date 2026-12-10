@@ -137,20 +137,42 @@ export function redirectToLoginOn401(
   return true;
 }
 
-/** Ends the session and goes to the login page. */
+/**
+ * `fetch` for this gateway's own same-origin API (`/console/api`, `/v2`):
+ * a `401` while console login is on sends the browser to the login page,
+ * exactly as the generated client's interceptor does. Every handwritten call
+ * to this gateway goes through it; a foreign gateway's responses (the
+ * gateway proxy) do not, so its auth failures stay its own.
+ */
+export async function consoleFetch(
+  input: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const r = await globalThis.fetch(input, init);
+  redirectToLoginOn401(r.status);
+  return r;
+}
+
+/**
+ * Ends the session and goes to the login page. Navigates only when the
+ * gateway confirms the logout: on a failure (network, `5xx`) the session is
+ * still live, so it throws for the caller to offer a retry instead of landing
+ * on a login page that sends the user straight back.
+ */
 export async function logout(
   fetcher: FetchLike = fetch,
   location: Pick<Location, "assign"> = window.location,
 ): Promise<void> {
-  try {
-    await fetcher("/console/auth/logout", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-    });
-  } finally {
-    location.assign(LOGIN_PATH);
+  const r = await fetcher("/console/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  // A 401 means there is no session left to end.
+  if (!r.ok && r.status !== 401) {
+    throw new Error(`Sign-out failed (HTTP ${r.status}). Try again.`);
   }
+  location.assign(LOGIN_PATH);
 }
 
 /** Test hook: reset module state. */

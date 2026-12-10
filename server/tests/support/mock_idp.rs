@@ -12,6 +12,9 @@
 //!   to `redirect_uri` with `code` and `state`; the token endpoint checks the
 //!   code (single use), `client_id`, `redirect_uri` and the `code_verifier`,
 //!   and answers with an ID token (`aud` = the client, the request's `nonce`).
+//!   A confidential client authenticates with `client_secret_basic` or
+//!   `client_secret_post`, whichever [`MockIdp::set_token_auth_methods`]
+//!   advertises (absent: `client_secret_basic` only, the specified default).
 //!
 //! The server runs on its own thread and runtime, so it works from plain
 //! `#[test]` functions while the gateway under test is a separate process.
@@ -93,6 +96,8 @@ struct Shared {
     id_token_ttl: std::sync::atomic::AtomicU64,
     /// Outstanding authorization codes.
     codes: std::sync::Mutex<HashMap<String, PendingCode>>,
+    /// The advertised `token_endpoint_auth_methods_supported` (`None`: absent).
+    token_auth_methods: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -130,6 +135,7 @@ impl MockIdp {
             login_user: std::sync::Mutex::new("alice".to_string()),
             id_token_ttl: std::sync::atomic::AtomicU64::new(300),
             codes: std::sync::Mutex::new(HashMap::new()),
+            token_auth_methods: std::sync::Mutex::new(None),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -178,6 +184,13 @@ impl MockIdp {
     /// The lifetime of the ID tokens it mints (default 300 s).
     pub fn set_id_token_ttl(&self, secs: u64) {
         self.shared.id_token_ttl.store(secs, Ordering::SeqCst);
+    }
+
+    /// Advertises (and enforces, for the authorization-code grant) these
+    /// `token_endpoint_auth_methods_supported`.
+    pub fn set_token_auth_methods(&self, methods: &[&str]) {
+        *self.shared.token_auth_methods.lock().unwrap() =
+            Some(methods.iter().map(|m| m.to_string()).collect());
     }
 
     /// How many times `/jwks` was fetched.
@@ -250,7 +263,7 @@ impl Drop for MockIdp {
 }
 
 async fn discovery(State(s): State<Arc<Shared>>) -> Json<Value> {
-    Json(json!({
+    let mut doc = json!({
         "issuer": s.issuer,
         "jwks_uri": format!("{}/jwks", s.issuer),
         "token_endpoint": format!("{}/token", s.issuer),
@@ -258,7 +271,11 @@ async fn discovery(State(s): State<Arc<Shared>>) -> Json<Value> {
         "grant_types_supported": ["client_credentials", "authorization_code"],
         "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["ES256"],
-    }))
+    });
+    if let Some(m) = s.token_auth_methods.lock().unwrap().clone() {
+        doc["token_endpoint_auth_methods_supported"] = json!(m);
+    }
+    Json(doc)
 }
 
 async fn jwks(State(s): State<Arc<Shared>>) -> Json<Value> {
@@ -268,10 +285,11 @@ async fn jwks(State(s): State<Arc<Shared>>) -> Json<Value> {
 
 async fn token(
     State(s): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> axum::response::Response {
     if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
-        return authorization_code(&s, &form);
+        return authorization_code(&s, &headers, &form);
     }
     if form.get("grant_type").map(String::as_str) != Some("client_credentials") {
         return (
@@ -338,7 +356,64 @@ fn now_nanos() -> u128 {
         .as_nanos()
 }
 
-fn authorization_code(s: &Shared, form: &HashMap<String, String>) -> axum::response::Response {
+/// The `(method, client_id, secret)` a confidential client presented:
+/// `client_secret_basic` (form-urlencoded id and secret, RFC 6749 2.3.1) or
+/// `client_secret_post`. `None` when it presented none, or both.
+fn client_auth(
+    headers: &axum::http::HeaderMap,
+    form: &HashMap<String, String>,
+) -> Option<(&'static str, String, String)> {
+    let basic = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|cred| {
+            let (id, secret) = cred.split_once(':')?;
+            let dec = |s: &str| {
+                let b = s.as_bytes();
+                let mut out = Vec::with_capacity(b.len());
+                let mut i = 0;
+                while i < b.len() {
+                    match b[i] {
+                        b'%' => {
+                            out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?);
+                            i += 3;
+                        }
+                        b'+' => {
+                            out.push(b' ');
+                            i += 1;
+                        }
+                        c => {
+                            out.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+                String::from_utf8(out).ok()
+            };
+            Some(("client_secret_basic", dec(id)?, dec(secret)?))
+        });
+    let post = form.get("client_secret").map(|secret| {
+        (
+            "client_secret_post",
+            form.get("client_id").cloned().unwrap_or_default(),
+            secret.clone(),
+        )
+    });
+    match (basic, post) {
+        (Some(b), None) => Some(b),
+        (None, Some(p)) => Some(p),
+        _ => None,
+    }
+}
+
+fn authorization_code(
+    s: &Shared,
+    headers: &axum::http::HeaderMap,
+    form: &HashMap<String, String>,
+) -> axum::response::Response {
     use sha2::Digest as _;
     let get = |k: &str| form.get(k).cloned().unwrap_or_default();
     let bad = || {
@@ -358,8 +433,16 @@ fn authorization_code(s: &Shared, form: &HashMap<String, String>) -> axum::respo
     {
         return bad();
     }
+    let allowed = s
+        .token_auth_methods
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| vec!["client_secret_basic".to_string()]);
     if let Some(secret) = s.clients.get(&p.client_id)
-        && form.get("client_secret") != Some(secret)
+        && !client_auth(headers, form).is_some_and(|(method, id, presented)| {
+            allowed.iter().any(|m| m == method) && id == p.client_id && &presented == secret
+        })
     {
         return (
             StatusCode::UNAUTHORIZED,

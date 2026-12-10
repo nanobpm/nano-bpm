@@ -90,6 +90,37 @@ pub fn is_auth_path(path: &str) -> bool {
 struct Endpoints {
     authorization: String,
     token: String,
+    /// How a confidential client authenticates at `token`.
+    token_auth: TokenAuth,
+}
+
+/// How a confidential client presents its secret at the token endpoint
+/// (OpenID Connect Core 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenAuth {
+    /// HTTP Basic (`client_secret_basic`), the specified default.
+    Basic,
+    /// Form body (`client_secret_post`).
+    Post,
+}
+
+/// The method for the provider's advertised
+/// `token_endpoint_auth_methods_supported`: `client_secret_basic` when it is
+/// absent (the specified default) or listed, else `client_secret_post` when
+/// listed, else `client_secret_basic`.
+fn token_auth_for(supported: Option<&[&str]>) -> TokenAuth {
+    match supported {
+        Some(m) if !m.contains(&"client_secret_basic") && m.contains(&"client_secret_post") => {
+            TokenAuth::Post
+        }
+        _ => TokenAuth::Basic,
+    }
+}
+
+/// `application/x-www-form-urlencoded` encoding of a client id or secret for
+/// `client_secret_basic` (RFC 6749 2.3.1).
+fn form_encode(s: &str) -> String {
+    query_encode(s).replace('/', "%2F")
 }
 
 #[derive(Debug)]
@@ -558,6 +589,14 @@ async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> R
 /// `/v2/authentication/me` subset the console reads; `401` without a live
 /// session.
 async fn current_session(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
+    // Gate-exempt, so it applies the session provider's provenance rule
+    // itself: a cross-site request never learns who is signed in.
+    if !provenance_ok(&login, &headers, "/console/auth/session") {
+        let mut resp = StatusCode::FORBIDDEN.into_response();
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
     let principal =
         cookie_value(&headers, SESSION_COOKIE).and_then(|id| login.sessions().lookup(id));
     let mut resp = match principal {
@@ -622,6 +661,7 @@ impl OidcLogin {
             (Some(authorization), Some(token)) => Endpoints {
                 authorization,
                 token,
+                token_auth: TokenAuth::Basic,
             },
             (auth, token) => {
                 let url = format!(
@@ -655,6 +695,12 @@ impl OidcLogin {
                         Some(t) => t,
                         None => field("token_endpoint")?,
                     },
+                    token_auth: token_auth_for(
+                        doc.get("token_endpoint_auth_methods_supported")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>())
+                            .as_deref(),
+                    ),
                 }
             }
         };
@@ -839,10 +885,8 @@ async fn oidc_callback(
             "The sign-in expired or was already used. Sign in again.",
         );
     };
-    let bound = cookie_value(&headers, LOGIN_BINDING_COOKIE).is_some_and(|b| {
-        use subtle::ConstantTimeEq as _;
-        bool::from(binding_digest(b).ct_eq(&pending.binding))
-    });
+    let bound = cookie_value(&headers, LOGIN_BINDING_COOKIE)
+        .is_some_and(|b| crate::secret_eq(&binding_digest(b), &pending.binding));
     if !bound {
         tracing::info!(issuer = %oidc.name, "console login rejected: not the browser that started it");
         return fail(
@@ -918,13 +962,21 @@ async fn exchange_code(oidc: &OidcLogin, code: &str, pending: &Pending) -> Resul
         ("client_id", oidc.section.client_id.as_str()),
         ("code_verifier", pending.verifier.as_str()),
     ];
-    if let Some(secret) = oidc.section.client_secret.as_deref() {
+    let secret = oidc.section.client_secret.as_deref();
+    if let (Some(secret), TokenAuth::Post) = (secret, endpoints.token_auth) {
         form.push(("client_secret", secret));
     }
     let url = &endpoints.token;
-    let resp = idp_client()?
+    let mut req = idp_client()?
         .post(url)
-        .header(header::ACCEPT, "application/json")
+        .header(header::ACCEPT, "application/json");
+    if let (Some(secret), TokenAuth::Basic) = (secret, endpoints.token_auth) {
+        req = req.basic_auth(
+            form_encode(&oidc.section.client_id),
+            Some(form_encode(secret)),
+        );
+    }
+    let resp = req
         .form(&form)
         .send()
         .await
@@ -965,10 +1017,18 @@ fn is_console_page(path: &str) -> bool {
 /// `canLogout: true`.
 pub async fn login_redirect(
     State(login): State<Arc<ConsoleLogin>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let in_session = live_session(&login, req.headers());
+    // Capture the session once, before the gate authenticates: a long-lived
+    // connection reads this handle instead of re-discovering its session
+    // after admission (see `SessionHandle`).
+    let handle = cookie_value(req.headers(), SESSION_COOKIE)
+        .and_then(|id| super::session::SessionHandle::capture(login.sessions.clone(), id));
+    let in_session = handle.is_some();
+    if let Some(h) = handle {
+        req.extensions_mut().insert(h);
+    }
     let fetch_mode = req
         .headers()
         .get("sec-fetch-mode")
