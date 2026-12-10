@@ -434,11 +434,16 @@ with these differences:
   (default: none), each as its JSON text. The claims reach the replicated log,
   snapshots and every export, so nothing is persisted unless configured.
   `user_groups_claims` is the OIDC groups claim only.
-- **Tenants.** `authorized_tenants` is resolved from engine state when tenant
-  checks land, never from the principal; it is recorded empty today.
+- **Tenants.** `authorized_tenants` is not a gateway claim: as in Camunda, the
+  engine resolves the caller's tenants from engine state when tenant checks
+  land, never from the principal. It is recorded empty today.
 - **No behaviour change.** Recording the caller changes no status code, error
   body or authorization decision. With authorizations disabled (the zero-config
   default) the only difference is the extra lead record.
+- **One identity claim.** Exactly one of `authorized_username` /
+  `authorized_client_id` is set, matching the admitted principal's kind.
+  Camunda can set both on one command; Nano admits a request as exactly one
+  principal.
 - **Compatibility.** Journals, snapshots, Raft entries and peer frames written
   before #2700 decode with no caller; the new Raft envelope field and the
   peer-frame `caller` member are additive and ignored by older nodes. A
@@ -492,6 +497,29 @@ recorded as a `FAIL` entry. Where Nano differs:
   (`USER_TASK:READ` or `PROCESS_DEFINITION:READ_USER_TASK`), as Camunda does.
 - **No secrets.** An entry stores the caller's id, never a token, password or
   variable value.
+
+### Identity and authorization deviations (ADR 0071)
+
+Planned behaviour of engine-level authorization
+([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) that differs from
+Camunda 8.8/8.9:
+
+- **Search without read permission is `403`, not a filtered `200`.** Camunda
+  answers a search the caller has no read permission for with `200` and filtered
+  (empty) results (`AbstractResourceAccessController.doPreFiltering`). Nano keeps
+  `403` through the migration so status codes stay unchanged; moving to the
+  filtered `200` is a later, explicit decision.
+- **Provider-qualified ids.** Principals are `basic:alice`, `oidc:<issuer>:<id>`,
+  `static:ci`, not bare usernames / client ids.
+- **One identity claim per command** (see above), and `authorized_anonymous_user`
+  is never set.
+- **Tenant rejection types follow Camunda per command** (not a deviation, noted
+  for clients): `NOT_FOUND` where a lookup hides another tenant's record (user
+  tasks), `FORBIDDEN` for creation (deployment create), `403` for search
+  get-by-key.
+- **Identity changes are eventually visible across partitions**, as in Camunda;
+  a command racing a revocation on another partition may pass once. The owner
+  has accepted this window.
 
 ## 6. What is deliberately absent
 

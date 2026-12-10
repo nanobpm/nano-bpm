@@ -52,13 +52,16 @@ attached to every engine command:
 | `authorized_client_id` | an OIDC token admitted as a `Client` (by `client-id-claim`), or the static token name |
 | `authorized_client_id` = `loopback` | the `loopback` principal (`PrincipalKind::Loopback`). It is not internal: it gets this ordinary client claim, so existing grants with `owner-id = "loopback"` migrate to client authorizations for owner `loopback` and keep matching it. The migration baseline includes the loopback principal |
 | `authorized_client_id` = `anonymous` | the `none` provider's built-in `anonymous` principal. It never gets Camunda's `authorized_anonymous_user` flag: in Camunda that flag bypasses authorization, while Nano's `none` callers are grant-checked today (`server/src/security_gate.rs`), so setting it would widen limited anonymous access. Like `loopback`, it gets an ordinary client claim, so existing grants with `owner-id = "anonymous"` migrate to client authorizations for owner `anonymous` and keep matching it, and every other operation stays denied. The migration baseline includes the anonymous principal with both a granted and a denied operation. Nano never sets `authorized_anonymous_user` |
-| `authorized_tenants` | the caller's tenant memberships resolved from engine state, never from the principal. Static-token clients' token-file tenants (copied into `Principal.tenants` today, `security/static_tokens.rs`) are initialization-only, like file groups: initialization seeds them as engine memberships, and after that removing a membership through the API revokes it even though the token file still lists the tenant |
+| *(not a claim)* tenants | `authorized_tenants` is **not** a claim the gateway sends. As in Camunda, the engine resolves the caller's tenants itself, from its tenant memberships in engine state (directly and through its groups, roles and mapping rules), never from the principal or the command record. Static-token clients' token-file tenants (copied into `Principal.tenants` today, `security/static_tokens.rs`) are initialization-only, like file groups: initialization seeds them as engine memberships, and after that removing a membership through the API revokes it even though the token file still lists the tenant |
 | `user_groups_claims` | the OIDC `groups-claim` only. Basic users and static-token clients get no group claims: initialization seeds their file groups (users file for basic users, token file for static tokens, `security/static_tokens.rs`) as engine memberships, and after that their memberships come only from engine state, so removing one from a group through the API revokes access even though its file still lists the group (today `security/basic.rs` and `security/static_tokens.rs` copy file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
 
 Exactly one identity claim is set, the one matching the admitted principal's kind: a `User` gets
 `authorized_username` and no `authorized_client_id` (even if the token also carries a client-id
-claim), a `Client` gets `authorized_client_id` only. The value is the provider-qualified id, so the
+claim), a `Client` gets `authorized_client_id` only. This is a deviation: Camunda can set both
+`authorized_username` and `authorized_client_id` on one command and matches owners of either kind.
+Nano admits a request as exactly one principal, so a token admitted as a user is never also checked
+as a client (listed in `docs/camunda-compatibility.md`). The value is the provider-qualified id, so the
 claim always matches the principal the gateway admitted.
 
 Nano keeps its provider-qualified ids (`basic:alice`, `oidc:corp:alice`, `static:ci`) as the principal
@@ -66,11 +69,14 @@ key, so the no-cross-issuer-leak property of today's grants survives. `metrics` 
 kind, not to a Camunda claim. **The authenticated principal is preserved end to end.** When a request
 is forwarded (a follower forwarding to the leader, a gateway routing to another node's partition, or a
 Falcon request), the original caller's claims travel unchanged and the receiving engine checks them.
-Committed distribution copies (partition 0 distributing an identity or deployment copy) are
-different: the change was already authorized and committed on partition 0, so each copy executes as
+Committed **identity and deployment** distribution copies (partition 0 distributing an identity or
+deployment copy) are different, and only these: the change was already authorized and committed on partition 0, so each copy executes as
 an internal command (section 4, rule 1) and is never re-checked. The copy still carries the original
 caller as audit attribution only, so propagation cannot be blocked by the caller losing a permission
-after the commit. The forwarding node never substitutes its own node identity,
+after the commit. This exemption does not extend to other distributed commands: Camunda re-checks
+distributed commands such as batch operations and signal broadcasts on every partition with the
+original caller's claims, and Nano does the same, so each partition that executes them checks the
+claims carried with the command. The forwarding node never substitutes its own node identity,
 the cluster secret's identity or a service identity for the caller, and the engine check always
 evaluates the claims of the principal the gateway authenticated. Only commands the engine or cluster
 generates itself (section 4, rule 1) carry the internal caller, and the internal caller cannot be set
@@ -120,6 +126,10 @@ Why this choice:
 The cost is that an identity change is visible on partition N only once its copy is installed there.
 That window is the same as for deployments and is documented as eventual across partitions; a
 command racing a revocation on another partition may still pass once, as in Camunda.
+
+**Decision (accepted by the owner):** this eventual cross-partition window for identity changes is
+accepted, as in Camunda. Nano does not add a synchronous barrier for identity changes; the window is
+recorded in `docs/camunda-compatibility.md`.
 
 ### 3. The authorization model is Camunda's
 
@@ -226,9 +236,13 @@ Each command processor asks a single check before it changes state:
    the gateway check stays in force (section 3), so no partition runs unchecked meanwhile. The policy
    command is delivered by slice B and seeded by slice F. Re-applying a command evaluates it against the policy in force at its log
    position, never against node config.
-5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`; a resource the caller's
-   tenants cannot see is `404 NOT_FOUND` (so its existence does not leak). Error bodies use Camunda's
-   problem-detail shape and messages.
+5. **Status codes as Camunda's.** A missing permission is `403 FORBIDDEN`. The tenant rejection
+   type is **per command**, as in Camunda, not one global rule: lookups that must hide records owned
+   by other tenants (for example user-task commands resolving the task by key) reject with
+   `NOT_FOUND`, so the record's existence does not leak; creation in a tenant the caller is not
+   assigned to (for example deployment create) rejects with `FORBIDDEN`; and search get-by-key reads
+   reject with `403`. Each command's rejection type is taken from the matching Camunda processor and
+   pinned by a test. Error bodies use Camunda's problem-detail shape and messages.
 
 The decision follows the kernel rule of `AGENTS.md`: an impure collector resolves the claims and
 identity state into dense indices, and a pure, total kernel decides (as
@@ -239,12 +253,16 @@ identity state into dense indices, and a pure, total kernel decides (as
 and operator endpoints such as the clock and backups. Reads served by the read model apply the same
 permission table through the same kernel. **Search** endpoints keep today's contract: a principal
 without the read permission for the searched resource type gets `403 FORBIDDEN`, as it does before
-migration, so the migration gate's status-code equality holds. Within an authorized search, results
-are filtered to the caller's tenants and resource-id grants. Turning that 403 into a `200` with an
-empty result would be an API contract change, so it is out of scope here and is tracked separately
-if Camunda's reference behaviour calls for it. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
+migration, so the migration gate's status-code equality holds. This is **not** Camunda's behaviour:
+Camunda answers such a search with `200` and filtered (empty) results
+(`AbstractResourceAccessController.doPreFiltering`). The 403 is kept deliberately for the migration
+and is listed as a deviation in `docs/camunda-compatibility.md`. Within an authorized search, results
+are filtered to the caller's tenants and resource-id grants. Moving to Camunda's filtered `200` is an
+API contract change and needs a later, explicit decision after slice F; until then the deviation stays
+listed. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
 `get_process_instance_impl`) keep the permission and tenant errors their contract defines
-(`spec/process-instances.yaml`): 403 for a missing permission, 404 for a tenant the caller cannot see.
+(`spec/process-instances.yaml`): 403 for a missing permission, and for the tenant check the
+per-command rejection type of rule 5 above.
 
 ### 5. Default roles at bootstrap
 
@@ -291,7 +309,9 @@ process definitions and user tasks; captain approvals are user tasks granted by 
 
 Any behaviour that cannot match Camunda is listed in
 [`docs/camunda-compatibility.md`](../camunda-compatibility.md) by the slice that introduces it. Known
-ahead of time: provider-qualified principal ids, and the eventual (not synchronous) visibility of
+ahead of time: provider-qualified principal ids, the one-identity-claim rule (section 1), never
+setting `authorized_anonymous_user` (section 1), search without read permission answering `403`
+instead of a filtered `200` (section 4), and the eventual (not synchronous) visibility of
 identity changes across partitions noted in section 2.
 
 ## Follow-up issues and their dependencies
@@ -367,7 +387,12 @@ a slice that comes after it:
    Camunda's. For example the fixture grants Alice `USER_TASK`/`UPDATE` but not `WORK`, so assignment
    is denied today (`server/src/security_mapping.rs`), while Camunda's `USER_TASK`/`UPDATE` alone
    would allow it (`spec/user-tasks.yaml`). Migration therefore maps each legacy grant to the exact
-   set of Camunda permissions whose operations it allowed, never to a coarser one: a legacy permission
+   set of Camunda permissions whose operations it allowed, never to a coarser one. Where Camunda has a
+   permission that fits a legacy grant exactly, migration uses it: `USER_TASK` × `CLAIM` and
+   `COMPLETE`, and `PROCESS_DEFINITION` × `CLAIM_USER_TASK`, `COMPLETE_USER_TASK` and
+   `UPDATE_USER_TASK` (for example a legacy grant that allows assignment and completion but not
+   PATCH maps to `CLAIM` plus `COMPLETE`, with no restriction). Operation restrictions are used only
+   for what these permissions cannot express: a legacy permission
    that covers only part of a Camunda permission's operations is migrated as that permission plus an
    engine-enforced **operation restriction** stored on the authorization (the set of operations the
    legacy grant allowed, e.g. `USER_TASK`/`UPDATE` restricted to PATCH, excluding assignment). The
