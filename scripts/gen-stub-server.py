@@ -175,9 +175,9 @@ def identity_override(module: str, name: str, params: str) -> str | None:
 
 ENUM_RE = re.compile(r"pub enum (?P<name>\w+Response)\s*\{(?P<body>[\s\S]*?)\n\}")
 OK_VARIANT_RE = re.compile(
-    r"\n\s*(?P<variant>Status2\d\d_\w+)(?:\((?P<payload>models::\w+)\))?,"
+    r"\n\s*(?P<variant>Status2\d\d_\w+)(?:\s*\(\s*(?P<payload>models::\w+)\s*\))?\s*(?:,|\Z)"
 )
-PROBLEM_VARIANT_RE = re.compile(r"\n\s*(?P<variant>Status(?P<status>\d{3})_\w+)\(models::ProblemDetail\)")
+PROBLEM_VARIANT_RE = re.compile(r"\n\s*(?P<variant>Status(?P<status>\d{3})_\w+)\s*\(\s*models::ProblemDetail\s*\)")
 
 
 def render_from_problem(module: str, source: str) -> list[str]:

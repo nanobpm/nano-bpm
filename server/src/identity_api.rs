@@ -55,18 +55,16 @@ fn problem_of(p: IdentityProblem) -> models::ProblemDetail {
     rejection(p.kind, p.detail)
 }
 
-/// The problem of a write the engine (or the cluster) refused. The engine's
-/// status carries its rejection class, except that 409 is shared by
-/// `ALREADY_EXISTS` and `INVALID_STATE`, told apart by the command.
-fn write_problem(
-    command: &IdentityCommand,
-    (status, detail): (u16, String),
-) -> models::ProblemDetail {
-    let kind = match status {
-        400 => ProblemKind::InvalidArgument,
-        404 => ProblemKind::NotFound,
-        409 => commands::conflict_kind(command),
-        503 => ProblemKind::Unavailable,
+/// The problem of a write the engine (or the cluster) refused: the engine's
+/// own rejection class when it rejected the command (409 alone cannot tell
+/// `ALREADY_EXISTS` from `INVALID_STATE`), else the class of a cluster-side
+/// status.
+fn write_problem((status, detail, kind): crate::Refusal) -> models::ProblemDetail {
+    let kind = match (kind, status) {
+        (Some(kind), _) => kind,
+        (None, 400) => ProblemKind::InvalidArgument,
+        (None, 404) => ProblemKind::NotFound,
+        (None, 503) => ProblemKind::Unavailable,
         _ => return crate::problem("Identity write failed", 500, format!("({status}) {detail}")),
     };
     rejection(kind, detail)
@@ -93,10 +91,9 @@ fn shared<T>(r: Result<T, IdentityProblem>) -> Answer<T> {
 impl ServerImpl {
     /// Applies an identity write and returns the committed events.
     async fn identity_write(&self, command: IdentityCommand) -> Answer<Arc<Vec<Event>>> {
-        let probe = command.clone();
         self.apply_identity_command(command)
             .await
-            .map_err(|e| write_problem(&probe, e))
+            .map_err(write_problem)
     }
 
     /// Applies an identity write that answers `204 No Content`.

@@ -6004,14 +6004,34 @@ async fn bounded_deletion_copy<F, T>(
 where
     F: std::future::Future<Output = Result<T, (u16, String)>>,
 {
+    bounded_deletion_copy_with(p, limit, attempt, |e| e).await
+}
+
+/// [`bounded_deletion_copy`] for any error shape: `timed_out` builds it from
+/// the timeout's `(503, message)`.
+async fn bounded_deletion_copy_with<F, T, E>(
+    p: u64,
+    limit: std::time::Duration,
+    attempt: F,
+    timed_out: impl FnOnce((u16, String)) -> E,
+) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
     match tokio::time::timeout(limit, attempt).await {
         Ok(outcome) => outcome,
-        Err(_) => Err((
+        Err(_) => Err(timed_out((
             503,
             format!("partition {p} resource-deletion proposal exceeded {limit:?}; retry"),
-        )),
+        ))),
     }
 }
+
+/// A refused write: its HTTP status and message, and the engine's rejection
+/// class when the engine rejected it (`None` for a cluster-side refusal such
+/// as a lost leadership or a timeout). 409 is shared by `ALREADY_EXISTS` and
+/// `INVALID_STATE`, so only the class tells them apart (#2702).
+pub(crate) type Refusal = (u16, String, Option<nanobpmn_engine_core::ProblemKind>);
 
 /// One idempotent per-partition step of a resource deletion, proposed on
 /// every partition other than the deployment partition through its own log
@@ -23951,12 +23971,24 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> Result<Vec<Event>, (u16, String)> {
+        self.apply_on_deploy_partition_kinded(command, operation_reference)
+            .await
+            .map_err(|(status, message, _)| (status, message))
+    }
+
+    /// [`apply_on_deploy_partition`](Self::apply_on_deploy_partition),
+    /// keeping the engine's rejection class of a refused command (#2702).
+    async fn apply_on_deploy_partition_kinded(
+        &self,
+        command: Command,
+        operation_reference: Option<i64>,
+    ) -> Result<Vec<Event>, Refusal> {
         let apply = async move {
             if self.deploys_through_raft() {
                 return self
-                    .propose_partition_command_ref(0, command, false, operation_reference)
+                    .propose_partition_outcome_kinded(0, command, false, operation_reference)
                     .await
-                    .map(|(evs, _commit)| evs.iter().cloned().collect());
+                    .map(|(evs, _)| evs.iter().cloned().collect());
             }
             let (evs, commit) = self
                 .engine
@@ -23965,7 +23997,10 @@ impl ServerImpl {
                     journal
                         .apply_command_ref_at(command, now_millis(), operation_reference)
                         .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
-                        .map_err(|e| (e.problem_kind().status(), e.to_string()))
+                        .map_err(|e| {
+                            let kind = e.problem_kind();
+                            (kind.status(), e.to_string(), Some(kind))
+                        })
                 })
                 .await?;
             // A non-durable write must not report success (#2447 review):
@@ -23974,11 +24009,15 @@ impl ServerImpl {
                 return Err((
                     503,
                     "the deployment partition journal write did not become durable".to_string(),
+                    None,
                 ));
             }
             Ok(evs)
         };
-        bounded_deletion_copy(0, self.resource_deletion_proposal_limit, apply).await
+        bounded_deletion_copy_with(0, self.resource_deletion_proposal_limit, apply, |(s, m)| {
+            (s, m, None)
+        })
+        .await
     }
 
     /// The single write path for identity commands (#2701, ADR 0071):
@@ -23992,14 +24031,16 @@ impl ServerImpl {
     pub(crate) async fn apply_identity_command(
         &self,
         command: nanobpmn_engine_core::identity::IdentityCommand,
-    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
-        self.identity_cluster_ready().await?;
+    ) -> Result<Arc<Vec<Event>>, Refusal> {
+        self.identity_cluster_ready()
+            .await
+            .map_err(|(status, message)| (status, message, None))?;
         let owner = self.clone();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             let events = Arc::new(
                 owner
-                    .apply_on_deploy_partition(
+                    .apply_on_deploy_partition_kinded(
                         Command::Identity {
                             command,
                             // Camunda's `isCamundaUsersEnabled`: false, because no
@@ -24026,7 +24067,7 @@ impl ServerImpl {
             Ok(events)
         });
         task.await
-            .map_err(|e| (500, format!("identity owner task failed: {e}")))?
+            .map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -24091,7 +24132,7 @@ impl ServerImpl {
                         }
                         return;
                     }
-                    Err((status, detail)) if !identity_init::bootstrap_retryable(status) => {
+                    Err((status, detail, _)) if !identity_init::bootstrap_retryable(status) => {
                         tracing::error!(
                             status,
                             %detail,
@@ -24100,7 +24141,7 @@ impl ServerImpl {
                         );
                         return;
                     }
-                    Err((status, detail)) => {
+                    Err((status, detail, _)) => {
                         if !warned {
                             tracing::warn!(status, %detail, "identity initialization not committed yet; retrying");
                             warned = true;
@@ -32520,6 +32561,31 @@ impl ServerImpl {
         ),
         (u16, String),
     > {
+        self.propose_partition_outcome_kinded(
+            key,
+            command,
+            record_stream_outcome,
+            operation_reference,
+        )
+        .await
+        .map_err(|(status, message, _)| (status, message))
+    }
+
+    /// [`propose_partition_outcome`](Self::propose_partition_outcome), keeping
+    /// the engine's rejection class of a refused command (#2702).
+    async fn propose_partition_outcome_kinded(
+        &self,
+        key: Key,
+        command: Command,
+        record_stream_outcome: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<
+        (
+            Arc<Vec<Event>>,
+            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+        ),
+        Refusal,
+    > {
         let p = partition_of(key);
         // Bounded completion write-pause (ADR 0019): while this node is handing
         // `p` back to its returning owner, pause job-mutation writes so the raft
@@ -32529,10 +32595,11 @@ impl ServerImpl {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("handoff_pause");
             }
-            return Err((503, format!("partition {p} handing off; retry")));
+            return Err((503, format!("partition {p} handing off; retry"), None));
         }
         let Some(part) = self.raft.get(p) else {
-            return Err(raft_group_missing(p));
+            let (status, message) = raft_group_missing(p);
+            return Err((status, message, None));
         };
         let node_id = self.engine.topology().node_id as u64;
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
@@ -32542,6 +32609,7 @@ impl ServerImpl {
             return Err((
                 503,
                 crate::deploy_leader_probe::leader_unavailable_detail(p),
+                None,
             ));
         }
         let response = part
@@ -32559,15 +32627,20 @@ impl ServerImpl {
                     crate::raft::ProposeError::Leader => (
                         503,
                         crate::deploy_leader_probe::leader_unavailable_detail(p),
+                        None,
                     ),
-                    other => (500, other.to_string()),
+                    other => (500, other.to_string(), None),
                 }
             })?;
         if let Some((status, message)) = response.error {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("apply_err");
             }
-            return Err((status, message));
+            let kind = response
+                .error_title
+                .as_deref()
+                .and_then(nanobpmn_engine_core::ProblemKind::from_title);
+            return Err((status, message, kind));
         }
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
@@ -44423,6 +44496,71 @@ mod clustered_startup_tests {
         assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
     }
 
+    /// #2702: a 409 identity rejection keeps the engine's own class, never
+    /// one re-guessed from the command. Updating a mapping rule to a claim
+    /// another rule already uses is an update, yet the engine rejects it
+    /// `ALREADY_EXISTS` (as Camunda does); a protected default role is
+    /// `INVALID_STATE`.
+    #[tokio::test]
+    async fn identity_409_carries_the_engine_rejection_class() {
+        use nanobpm_gateway_rest::models;
+        let server =
+            build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+        let caller: RestCaller = None;
+        let rule = |id: &str, value: &str| -> Option<models::MappingRuleCreateRequest> {
+            Some(
+                serde_json::from_value(serde_json::json!({
+                    "mappingRuleId": id, "name": id,
+                    "claimName": "group", "claimValue": value,
+                }))
+                .expect("create body"),
+            )
+        };
+        for (id, value) in [("first", "a"), ("second", "b")] {
+            server
+                .create_mapping_rule_impl(&caller, &rule(id, value))
+                .await
+                .expect("created");
+        }
+        let title = |p: models::ProblemDetail| {
+            serde_json::to_value(p).expect("problem")["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        let path: models::UpdateMappingRulePathParams =
+            serde_json::from_value(serde_json::json!({"mapping_rule_id": "second"})).expect("path");
+        let update: Option<models::MappingRuleUpdateRequest> = Some(
+            serde_json::from_value(serde_json::json!({
+                "name": "second", "claimName": "group", "claimValue": "a",
+            }))
+            .expect("update body"),
+        );
+        let err = server
+            .update_mapping_rule_impl(&caller, &path, &update)
+            .await
+            .expect_err("the claim is taken");
+        assert_eq!(title(err), "ALREADY_EXISTS");
+
+        // A default role is protected: the engine's INVALID_STATE.
+        server
+            .apply_identity_command(nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                Default::default(),
+            ))
+            .await
+            .expect("initialized");
+        let role: models::DeleteRolePathParams = serde_json::from_value(
+            serde_json::json!({"role_id": nanobpmn_engine_core::identity::ADMIN_ROLE_ID}),
+        )
+        .expect("path");
+        let err = server
+            .delete_role_impl(&caller, &role)
+            .await
+            .expect_err("a default role cannot be deleted");
+        assert_eq!(title(err), "INVALID_STATE");
+    }
+
     /// #2701 rolling upgrade: an identity command (initialization included)
     /// is refused 503 before any proposal while a peer lacks identity; a
     /// fully upgraded cluster accepts it.
@@ -44453,7 +44591,7 @@ mod clustered_startup_tests {
         );
         let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
         match server.apply_identity_command(init).await {
-            Err((status, detail)) => assert_eq!(status, 503, "{detail}"),
+            Err((status, detail, _)) => assert_eq!(status, 503, "{detail}"),
             Ok(_) => panic!("the identity write path is gated"),
         }
         assert!(
@@ -72338,6 +72476,7 @@ mod subscription_placement_tests {
         let item = crate::raft::ReplicatedItem {
             events: vec![opening, other.clone()],
             error: None,
+            error_title: None,
             deployment: None,
         };
         let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");

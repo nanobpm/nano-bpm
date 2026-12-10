@@ -265,21 +265,3 @@ pub fn membership(
         IdentityCommand::RemoveMember(m)
     }
 }
-
-/// The problem class of an identity write the engine rejected with a 409:
-/// a create or an assign collides with an existing entity
-/// (`ALREADY_EXISTS`); an update or delete hits a protected one
-/// (`INVALID_STATE`, e.g. a default role).
-pub fn conflict_kind(command: &IdentityCommand) -> nanobpmn_engine_core::ProblemKind {
-    use nanobpmn_engine_core::ProblemKind;
-    match command {
-        IdentityCommand::CreateUser { .. }
-        | IdentityCommand::CreateGroup { .. }
-        | IdentityCommand::CreateRole { .. }
-        | IdentityCommand::CreateTenant { .. }
-        | IdentityCommand::CreateMappingRule { .. }
-        | IdentityCommand::CreateAuthorization(_)
-        | IdentityCommand::AddMember(_) => ProblemKind::AlreadyExists,
-        _ => ProblemKind::InvalidState,
-    }
-}
