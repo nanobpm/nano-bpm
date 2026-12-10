@@ -42,6 +42,10 @@ struct Metrics {
     /// Wall time of the snapshot file `sync_all()` inside each build — the media
     /// barrier that contends with the Raft-log fsync path and stalls appends.
     raft_snapshot_fsync_seconds: Histogram,
+    /// Wall time the engine actor spends capturing a periodic streaming
+    /// snapshot (validate + clone + decompose + seal), during which every
+    /// create/complete queued behind it waits (#2840). O(live state).
+    snapshot_capture_seconds: Histogram,
     /// Serialized bytes of the most recently built snapshot (resident-SM size
     /// proxy: why a returning owner's builds are heavier than a survivor's).
     raft_snapshot_bytes: IntGauge,
@@ -482,6 +486,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         HistogramOpts::new(
             "nanobpm_raft_snapshot_serialize_seconds",
             "Wall time of the state-machine serialize inside each snapshot build.",
+        )
+        .buckets(snapshot_buckets.clone()),
+    )
+    .expect("valid histogram opts");
+    let snapshot_capture_seconds = Histogram::with_opts(
+        HistogramOpts::new(
+            "nanobpm_snapshot_capture_seconds",
+            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + decompose + seal); commands queue behind it.",
         )
         .buckets(snapshot_buckets.clone()),
     )
@@ -1156,6 +1168,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_fsync_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_builds_total.clone())))
         .and(registry.register(Box::new(raft_snapshot_serialize_seconds.clone())))
+        .and(registry.register(Box::new(snapshot_capture_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_fsync_seconds.clone())))
         .and(registry.register(Box::new(raft_snapshot_bytes.clone())))
         .and(registry.register(Box::new(raft_snapshot_file_bytes.clone())))
@@ -1253,6 +1266,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_fsync_seconds,
         raft_snapshot_builds_total,
         raft_snapshot_serialize_seconds,
+        snapshot_capture_seconds,
         raft_snapshot_fsync_seconds,
         raft_snapshot_bytes,
         raft_snapshot_file_bytes,
@@ -1417,6 +1431,15 @@ pub fn observe_snapshot_build(serialize: Duration, fsync: Duration, bytes: u64) 
         .raft_snapshot_fsync_seconds
         .observe(fsync.as_secs_f64());
     METRICS.raft_snapshot_bytes.set(bytes as i64);
+}
+
+/// Records how long the engine actor was blocked capturing one periodic
+/// streaming snapshot (#2840), so a harness can see actor stalls that scale
+/// with the live backlog directly.
+pub fn observe_snapshot_capture(capture: Duration) {
+    METRICS
+        .snapshot_capture_seconds
+        .observe(capture.as_secs_f64());
 }
 
 /// Serialized bytes of the most recently built snapshot — a proxy for the resident

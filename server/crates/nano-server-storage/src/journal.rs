@@ -6713,6 +6713,20 @@ impl Journal {
             return None;
         }
         self.seg.as_ref()?;
+        let started = std::time::Instant::now();
+        let out = self.streaming_snapshot_and_rotate_inner();
+        crate::metrics::observe_snapshot_capture(started.elapsed());
+        out
+    }
+
+    fn streaming_snapshot_and_rotate_inner(
+        &mut self,
+    ) -> Option<(
+        crate::snapstream::StreamingCapture,
+        Vec<Key>,
+        crate::snapstream::SpillStores,
+        u64,
+    )> {
         // Validate + quarantine row-at-a-time (journaling any `VariablesLost`
         // incident BEFORE the seal), collecting the cold keys proven ABSENT so
         // they are excluded from the streaming write. No whole-set fold happens
