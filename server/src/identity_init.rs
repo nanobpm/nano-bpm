@@ -57,7 +57,11 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> 
         (T::ProcessInstance, A::Read) => (R::ProcessDefinition, &[P::ReadProcessInstance]),
         (T::ProcessDefinition, A::Delete) => (R::Resource, &[P::DeleteProcess]),
         (T::UserTask, A::Read) => (R::UserTask, &[P::Read]),
-        (T::UserTask, A::Update) => (R::UserTask, &[P::Update]),
+        // Not `(T::UserTask, A::Update)`: Camunda's USER_TASK/UPDATE also
+        // allows assignment, unassignment and completion, which today need
+        // `WORK` (`security_mapping.rs`). Without an engine-enforced
+        // operation restriction (ADR 0071 §1) the grant would widen, so it is
+        // not migrated and stays a gateway check (fail closed).
         (T::Decision, A::Read) => (R::DecisionDefinition, &[P::ReadDecisionDefinition]),
         (T::Decision, A::Evaluate) => (R::DecisionDefinition, &[P::CreateDecisionInstance]),
         (T::Decision, A::Delete) => (R::Resource, &[P::DeleteDrd]),
@@ -589,6 +593,18 @@ permissions = ["READ"]
         let m = build(&cfg, None, &[], fake_hash).unwrap();
         assert!(m.init.authorizations.is_empty());
         assert!(m.warnings.iter().any(|w| w.contains("not migrated")));
+    }
+
+    /// Camunda USER_TASK/UPDATE would also allow assignment/completion,
+    /// which legacy rules gate on WORK: never migrate it unrestricted.
+    #[test]
+    fn user_task_update_is_not_widened() {
+        assert_eq!(translate(ResourceType::UserTask, Action::Update), None);
+        assert!(translate(ResourceType::UserTask, Action::Work).is_none());
+        assert_eq!(
+            translate(ResourceType::UserTask, Action::Read),
+            Some((R::UserTask, &[P::Read][..]))
+        );
     }
 
     #[test]
