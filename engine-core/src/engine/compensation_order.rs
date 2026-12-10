@@ -75,19 +75,30 @@ pub(crate) fn trigger_order(parent: &[usize], is_scope: &[bool]) -> Vec<(usize, 
         }
         i += 1;
     }
-    let mut order: Vec<(usize, usize)> = Vec::new();
+    // Fixed-size buffers with explicit cursors instead of `Vec::push`/`pop`:
+    // at most n triggers and n + 1 frames, so nothing reallocates, and the
+    // walk stays small enough for Kani (#2792).
+    let mut order: Vec<(usize, usize)> = vec![(0, 0); n];
+    let mut count: usize = 0;
     let mut taken: Vec<bool> = vec![false; n];
     // (scope, next position in `children`, end of the scope's bucket). A frame
     // is pushed only for the root and for a newly taken subscription, so there
     // are at most n + 1 frames, and each child is looked at once per frame of
     // its scope: O(n) for an acyclic parent mapping.
     let (lo, hi) = bucket(&start, n);
-    let mut stack: Vec<(usize, usize, usize)> = vec![(n, lo, hi)];
-    while let Some(top) = stack.last_mut() {
+    let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, 0); buckets];
+    if let Some(root) = stack.get_mut(0) {
+        *root = (n, lo, hi);
+    }
+    let mut depth: usize = 1;
+    while depth > 0 {
+        let Some(top) = stack.get_mut(depth - 1) else {
+            break;
+        };
         let scope = top.0;
         let pos = top.1;
         if pos >= top.2 {
-            stack.pop();
+            depth -= 1;
             continue;
         }
         top.1 = pos.saturating_add(1);
@@ -101,12 +112,19 @@ pub(crate) fn trigger_order(parent: &[usize], is_scope: &[bool]) -> Vec<(usize, 
         if let Some(slot) = taken.get_mut(child) {
             *slot = true;
         }
-        order.push((child, scope));
+        if let Some(slot) = order.get_mut(count) {
+            *slot = (child, scope);
+            count = count.saturating_add(1);
+        }
         if is_scope.get(child).copied().unwrap_or(false) {
             let (lo, hi) = bucket(&start, child);
-            stack.push((child, lo, hi));
+            if let Some(frame) = stack.get_mut(depth) {
+                *frame = (child, lo, hi);
+                depth = depth.saturating_add(1);
+            }
         }
     }
+    order.truncate(count);
     order
 }
 
@@ -280,40 +298,52 @@ mod kani_proofs {
     #[kani::unwind(8)]
     fn compensation_trigger_order_total_and_sound() {
         const N: usize = 3;
+        // One concrete length per branch: a symbolic `len` makes every
+        // vector in the kernel symbolically sized, and symbolic execution
+        // of the walk then ran out of memory (#2792).
         let len: usize = kani::any();
         kani::assume(len <= N);
-        let mut parent = [0usize; N];
-        let mut is_scope = [false; N];
+        match len {
+            0 => check::<0>(),
+            1 => check::<1>(),
+            2 => check::<2>(),
+            _ => check::<3>(),
+        }
+    }
+
+    fn check<const L: usize>() {
+        let mut parent = [0usize; L];
+        let mut is_scope = [false; L];
         let mut i = 0;
-        while i < N {
+        while i < L {
             let p: usize = kani::any();
-            kani::assume(p <= N + 1);
+            kani::assume(p <= L + 1);
             parent[i] = p;
             is_scope[i] = kani::any();
             i += 1;
         }
-        let order = trigger_order(&parent[..len], &is_scope[..len]);
-        assert!(order.len() <= len);
-        let mut seen = [false; N];
+        let order = trigger_order(&parent, &is_scope);
+        assert!(order.len() <= L);
+        let mut seen = [false; L];
         let mut k = 0;
-        while k < order.len() {
+        while k < L && k < order.len() {
             let (idx, p) = order[k];
-            assert!(idx < len);
+            assert!(idx < L);
             assert!(!seen[idx]);
             seen[idx] = true;
             assert!(parent[idx] == p);
-            if p != len {
-                assert!(p < len && seen[p] && is_scope[p]);
+            if p != L {
+                assert!(p < L && seen[p] && is_scope[p]);
             }
             k += 1;
         }
         let mut j = 0;
-        while j < len {
-            if parent[j] == len {
+        while j < L {
+            if parent[j] == L {
                 assert!(seen[j]);
             }
             j += 1;
         }
-        kani::cover!(len == N && order.len() == N && order[2].1 != len);
+        kani::cover!(L == 3 && order.len() == L && order[2].1 != L);
     }
 }
