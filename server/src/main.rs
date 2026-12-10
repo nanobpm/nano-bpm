@@ -23980,9 +23980,14 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> Result<Vec<Event>, (u16, String)> {
-        self.apply_on_deploy_partition_kinded(command, operation_reference, 503)
-            .await
-            .map_err(|(status, message, _)| (status, message))
+        self.apply_on_deploy_partition_kinded(
+            command,
+            operation_reference,
+            503,
+            Some(self.resource_deletion_proposal_limit),
+        )
+        .await
+        .map_err(|(status, message, _)| (status, message))
     }
 
     /// [`apply_on_deploy_partition`](Self::apply_on_deploy_partition),
@@ -23996,6 +24001,7 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
         ambiguous_status: u16,
+        limit: Option<std::time::Duration>,
     ) -> Result<Vec<Event>, Refusal> {
         let apply = async move {
             if self.deploys_through_raft() {
@@ -24028,23 +24034,12 @@ impl ServerImpl {
             }
             Ok(evs)
         };
-        let limit = self.resource_deletion_proposal_limit;
-        bounded_deletion_copy_with(0, limit, apply, |(_, m)| {
-            if ambiguous_status == IDENTITY_AMBIGUOUS_STATUS {
-                // Not "retry": the command may still commit (#2702 review).
-                (
-                    ambiguous_status,
-                    format!(
-                        "identity command outcome unknown (partition 0 proposal exceeded \
-                         {limit:?}); check state before retrying"
-                    ),
-                    None,
-                )
-            } else {
-                (ambiguous_status, m, None)
-            }
-        })
-        .await
+        // `None`: the caller bounds only its own wait (identity, #2702
+        // review), so the apply and what follows it run to completion.
+        let Some(limit) = limit else {
+            return apply.await;
+        };
+        bounded_deletion_copy_with(0, limit, apply, |(s, m)| (s, m, None)).await
     }
 
     /// The single write path for identity commands (#2701, ADR 0071):
@@ -24139,6 +24134,9 @@ impl ServerImpl {
                         },
                         None,
                         IDENTITY_AMBIGUOUS_STATUS,
+                        // Unbounded: a timed-out caller must not stop the
+                        // apply nor its distribution below (#2702 review).
+                        None,
                     ),
                 )
                 .await?,
@@ -24155,8 +24153,24 @@ impl ServerImpl {
             }
             Ok(events)
         });
-        task.await
-            .map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
+        // Only the caller's wait is bounded: on timeout the detached owner
+        // still applies and distributes the command, in pipeline order, so a
+        // late commit reaches every partition (#2702 review).
+        let limit = self.resource_deletion_proposal_limit;
+        match tokio::time::timeout(limit, task).await {
+            Ok(joined) => {
+                joined.map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
+            }
+            // Not "retry": the command may still commit.
+            Err(_) => Err((
+                IDENTITY_AMBIGUOUS_STATUS,
+                format!(
+                    "identity command outcome unknown (partition 0 proposal exceeded \
+                     {limit:?}); check state before retrying"
+                ),
+                None,
+            )),
+        }
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -44672,9 +44686,10 @@ mod clustered_startup_tests {
             replication_factor: 1,
         };
         let mut server = build_server_in_memory(vec![Journal::in_memory()], topology);
-        // The engine actor always answers asynchronously, so a zero deadline
-        // elapses before the reply.
-        server.resource_deletion_proposal_limit = std::time::Duration::ZERO;
+        // Hold the owner pipeline so the owner task cannot finish before the
+        // deadline, whatever the schedule.
+        let pipeline = server.deploy_pipeline.clone().lock_owned().await;
+        server.resource_deletion_proposal_limit = std::time::Duration::from_millis(50);
         let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
         match server.apply_identity_command(init).await {
             Err((status, detail, kind)) => {
@@ -44684,8 +44699,21 @@ mod clustered_startup_tests {
                 assert!(!detail.contains("; retry"), "{detail}");
                 assert!(detail.contains("outcome unknown"), "{detail}");
             }
-            Ok(_) => panic!("a zero deadline must time out"),
+            Ok(_) => panic!("a held pipeline must time out"),
         }
+        // The timed-out caller did not cancel the owner: once the pipeline
+        // is free the command still commits (a later Initialize is a no-op).
+        drop(pipeline);
+        // The tokio mutex is FIFO: once this lock is ours, the owner task
+        // queued before it has finished.
+        drop(server.deploy_pipeline.clone().lock_owned().await);
+        let initialized = server
+            .engine_handle_for(0)
+            .expect("hosted")
+            .with(|j| Ok::<_, ()>(!j.engine().state().identity.is_unused()))
+            .await
+            .expect("read");
+        assert!(initialized, "the timed-out command still commits");
     }
 
     /// #2701 rolling upgrade: an identity command (initialization included)
