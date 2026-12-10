@@ -3151,7 +3151,13 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
 /// so intake self-limits to the sustainable rate; otherwise it grants the full
 /// request.
 fn grant_submission_credit_if_clear(server: &ServerImpl, conn: &Arc<Connection>, n: i64) {
-    if n <= 0 || server.create_admission_blocked() {
+    if n <= 0 {
+        return;
+    }
+    if server.create_admission_blocked() {
+        if server.drain_guard().blocks_creates() {
+            server.drain_guard().note_paced();
+        }
         return;
     }
     let n = if server.drain_guard().is_metering() {
@@ -3789,6 +3795,9 @@ fn dispatch_concurrency() -> usize {
 /// topped back to full.
 fn topup_submission_credits(server: &ServerImpl, registry: &Arc<Registry>) {
     if server.create_admission_blocked() {
+        if server.drain_guard().blocks_creates() {
+            server.drain_guard().note_paced();
+        }
         return;
     }
     let metering = server.drain_guard().is_metering();

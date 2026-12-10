@@ -30879,6 +30879,9 @@ impl ServerImpl {
         fetch_variable: Option<&[String]>,
         with_lease: bool,
     ) -> Vec<models::ActivatedJobResult> {
+        // Drain demand for the drain-stall guard (#2839): any activation attempt,
+        // even one that returns no job, means a consumer is present.
+        self.drain_guard.note_activation_demand();
         let handles = self.engine.all();
         let n = handles.len();
         // Raft path: activation is a state mutation (it locks jobs), so when this
@@ -41628,7 +41631,8 @@ async fn main() {
             let mut drain_sm = crate::drain_guard::DrainStateMachine::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
             );
-            let mut prev_completions = monitor_server.drain_guard().completions();
+            let mut drain_window =
+                crate::drain_guard::DrainWindow::new(monitor_server.drain_guard());
             let mut prev_drain_instant = std::time::Instant::now();
             let mut drain_meter_lit = false;
             let mut drain_halt_lit = false;
@@ -41923,9 +41927,9 @@ async fn main() {
                     let now = std::time::Instant::now();
                     let dt = now.duration_since(prev_drain_instant).as_secs_f64();
                     prev_drain_instant = now;
-                    let completions_now = monitor_server.drain_guard().completions();
-                    let completed = completions_now.saturating_sub(prev_completions);
-                    prev_completions = completions_now;
+                    let window = drain_window.advance(monitor_server.drain_guard());
+                    let completed = window.completed;
+                    crate::metrics::add_drain_guard_paced(window.paced);
                     let completes_per_sec = if dt > 0.0 { completed as f64 / dt } else { 0.0 };
                     let backlog = monitor_server.active_backlog();
 
@@ -42054,6 +42058,10 @@ async fn main() {
                         backlog,
                         backlog_cap: effective_cap as i64,
                         actor_alive: any_actor_alive,
+                        // #2839: demand = any activation attempt or completion this
+                        // window; without it the guard stands down (no consumer is
+                        // not a wedge).
+                        drain_demand: window.demand(),
                     });
                     let guard = monitor_server.drain_guard();
                     guard.publish(decision.metering, decision.halted);
@@ -42099,7 +42107,9 @@ async fn main() {
                                 backlog,
                                 budget = guard.budget(),
                                 "drain-stall guard: servo engaged — backlog in the pressure \
-                                 band; pacing create admission to the completion rate"
+                                 band with consumers draining; pacing create admission to the \
+                                 completion rate (held creates count in \
+                                 nanobpm_drain_guard_paced_total)"
                             );
                         } else {
                             tracing::info!(
@@ -57248,6 +57258,106 @@ mod clustered_startup_tests {
         // Cleared: the guard no longer blocks creates.
         guard.publish(false, false);
         assert!(!server.drain_guard().blocks_creates());
+    }
+
+    /// #2839 server-level: a pre-load with no workers past 75% of the backlog cap
+    /// must never be paced to zero by the drain-stall guard; once a worker
+    /// connects, activation demand re-arms the guard and the drain works. Drives
+    /// the guard exactly as the ~1 Hz monitor does (the shared `DrainWindow`
+    /// sampler + `DrainStateMachine`), one tick per batch.
+    #[tokio::test]
+    async fn drain_guard_admits_a_no_worker_preload_then_drains() {
+        use crate::drain_guard::{DrainSample, DrainStateMachine, DrainWindow};
+        let server = ServerImpl::default();
+        let proc = ProcessBuilder::new("preload")
+            .start_event("s")
+            .service_task("work", "preload-work")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .expect("valid definition");
+        let mut names = std::collections::HashMap::new();
+        names.insert("preload".to_string(), "preload.bpmn".to_string());
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+
+        let guard = server.drain_guard().clone();
+        let cfg = crate::drain_guard::DrainGuardCfg {
+            meter_engage_ticks: 1,
+            ..crate::drain_guard::DrainGuardCfg::default()
+        };
+        let mut sm = DrainStateMachine::new(cfg);
+        let mut window = DrainWindow::new(&guard);
+        // Small cap: 75% engage = 30 instances, pre-load to 38 (95%).
+        let cap: i64 = 40;
+        let mut tick = |sm: &mut DrainStateMachine, backlog: i64| {
+            let w = window.advance(&guard);
+            let d = sm.observe(DrainSample {
+                completes_per_sec: w.completed as f64,
+                backlog,
+                backlog_cap: cap,
+                actor_alive: true,
+                drain_demand: w.demand(),
+            });
+            guard.publish(d.metering, d.halted);
+            d
+        };
+
+        let mut created = 0i64;
+        while created < 38 {
+            for _ in 0..2 {
+                server
+                    .create_for_stream(Some("preload".into()), None, Default::default())
+                    .await
+                    .expect("pre-load create admitted");
+                created += 1;
+            }
+            let d = tick(&mut sm, created);
+            assert!(
+                !d.metering && !d.halted,
+                "no-worker pre-load paced at backlog {created}/{cap}"
+            );
+            assert!(!server.create_admission_blocked());
+        }
+        assert_eq!(guard.paced(), 0, "nothing held back during the pre-load");
+
+        // A worker connects: activation demand re-arms the guard, which now
+        // meters against the real drain, and the backlog drains.
+        let mut drained = 0i64;
+        let mut metered = false;
+        while drained < created {
+            let jobs = server
+                .activate_for_stream("preload-work", "w", 8, 60_000, None)
+                .await;
+            assert!(!jobs.is_empty(), "pre-loaded jobs activate");
+            for j in jobs {
+                let key: u64 = j.job_key.0.parse().expect("numeric job key");
+                server
+                    .complete_job_for_stream(key, Default::default(), None, None)
+                    .await
+                    .expect("complete")
+                    .wait()
+                    .await;
+                server.note_job_completion("stream");
+                drained += 1;
+            }
+            let d = tick(&mut sm, created - drained);
+            assert!(!d.halted, "a working drain never trips the hard valve");
+            metered |= d.metering;
+        }
+        assert!(
+            metered,
+            "with a consumer present the servo engages over the cap band"
+        );
     }
 
     #[tokio::test]
