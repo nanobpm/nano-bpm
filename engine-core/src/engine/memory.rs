@@ -1256,23 +1256,61 @@ impl Engine {
 /// member of a mixed-version cluster can install a new leader's snapshot at
 /// every step of a rolling upgrade. Pick the version to write with
 /// [`snapshot_format_version`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+/// Version `7` is written once the partition has recorded a chunked fan-out
+/// continuation (`State::fanout_continuations_latched`, #2660). The payload
+/// then may carry `State::pending_fanouts` (#2578), which a pre-#2578 build
+/// would silently drop (serde ignores unknown fields), losing the remaining
+/// signal deliveries or stranding a chunked cancel. Writing v7 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which rejects the unknown `FanoutContinuationRecorded` variant (fail
+/// closed, #1066). The field is additive, so this build reads v5/v6
+/// snapshots unchanged. Before the latch the snapshot keeps the version
+/// [`snapshot_format_version`] picks from the earlier latches, so an old
+/// member of a mixed-version cluster can install it mid-roll.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
 
 /// The snapshot format version written while the `start-dispatch-ack-v1` latch
 /// is not recorded (#2404): the newest format a pre-#2404 build reads. See
 /// [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
-/// The snapshot format version to WRITE for a snapshot whose state has
-/// `start_dispatch_ack_latched` (#2404): [`SNAPSHOT_FORMAT_VERSION`] once the
-/// latch is recorded, else [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`],
-/// so a mixed-version cluster stays readable by its old members until every
-/// member has upgraded, and a rolled-back binary refuses post-latch data.
-pub const fn snapshot_format_version(start_dispatch_ack_latched: bool) -> u32 {
-    if start_dispatch_ack_latched {
+/// The snapshot format version written once the `start-dispatch-ack-v1` latch
+/// is recorded but no fan-out continuation ever was (#2660): the newest
+/// format a pre-#2578 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
+
+/// The snapshot format version to WRITE for a snapshot whose state has the
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a fan-out
+/// continuation was ever recorded (#2660), else
+/// [`PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION`] once
+/// `start-dispatch-ack-v1` is latched (#2404), else
+/// [`PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION`]. So a mixed-version
+/// cluster stays readable by its old members until every member has upgraded,
+/// and a rolled-back binary refuses post-latch data. Prefer
+/// [`State::snapshot_format_version`](crate::state::State::snapshot_format_version),
+/// which reads the latches from the state itself.
+pub const fn snapshot_format_version(
+    start_dispatch_ack_latched: bool,
+    fanout_continuations_latched: bool,
+) -> u32 {
+    if fanout_continuations_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if start_dispatch_ack_latched {
+        PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION
     } else {
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
+    }
+}
+
+impl State {
+    /// The snapshot format version to write for this state (#2404, #2660):
+    /// the single derivation from its one-way latches, so every snapshot
+    /// writer (seglog, multi-partition, Raft transfer) picks the same one.
+    pub fn snapshot_format_version(&self) -> u32 {
+        snapshot_format_version(
+            self.start_dispatch_ack_latched,
+            self.fanout_continuations_latched,
+        )
     }
 }
 
