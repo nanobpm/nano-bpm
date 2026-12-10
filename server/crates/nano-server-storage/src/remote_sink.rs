@@ -1773,6 +1773,7 @@ mod tests {
             unit: 1,
             seq: 1,
             bytes: format!("{{\"password_hash\":\"{secret}"),
+            identity: true,
         };
         let events = [&user, &staged, &fragment];
         let chunks = serialize_chunks(&events, 4 * 1024 * 1024).unwrap();

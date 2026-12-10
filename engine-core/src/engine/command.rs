@@ -4004,6 +4004,7 @@ impl Engine {
                                 unit: stage.unit(),
                                 seq: stage.seq(),
                                 bytes: f.bytes,
+                                identity: f.identity,
                             },
                         );
                     }

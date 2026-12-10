@@ -1093,17 +1093,16 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
 /// is an arbitrary slice of one record's JSON, so its classification is
 /// never inferred from the bytes (a continuation slice of any record can
 /// start with `{"IdentityChanged":`): it is the typed `identity` flag the
-/// fragmenter stamps on every slice of an `IdentityChanged` record. Only a
-/// journaled `DeploymentInstallFragmentStaged` event nested in the batch,
-/// which has no such flag, falls back to whether it opens the record's
-/// externally-tagged `IdentityChanged` shape.
+/// fragmenter stamps on every slice of an `IdentityChanged` record, and
+/// that a journaled `DeploymentInstallFragmentStaged` event nested in the
+/// batch carries over from it.
 pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool {
     use nanobpmn_engine_core::{Command, Event};
     fn event_carries(e: &Event) -> bool {
         match e {
             Event::IdentityChanged { .. } => true,
             Event::DeploymentInstallStaged { records, .. } => records.iter().any(event_carries),
-            Event::DeploymentInstallFragmentStaged { bytes, .. } => opens_identity_record(bytes),
+            Event::DeploymentInstallFragmentStaged { identity, .. } => *identity,
             _ => false,
         }
     }
@@ -1114,16 +1113,6 @@ pub fn command_carries_identity(command: &nanobpmn_engine_core::Command) -> bool
         } => events.iter().any(event_carries) || fragment.as_ref().is_some_and(|f| f.identity),
         _ => false,
     }
-}
-
-/// Whether a fragment's bytes open a serialized `Event::IdentityChanged`
-/// record: the externally-tagged JSON `{"IdentityChanged":...`.
-fn opens_identity_record(bytes: &str) -> bool {
-    bytes
-        .trim_start()
-        .strip_prefix('{')
-        .map(str::trim_start)
-        .is_some_and(|rest| rest.starts_with("\"IdentityChanged\""))
 }
 
 #[cfg(test)]
@@ -1818,18 +1807,48 @@ mod codec_tests {
                         unit: 1,
                         seq: 0,
                         bytes: decoy.to_string(),
+                        identity: false,
                     }],
                     None,
                 ))]))
                 .contains(&ID)
             );
-            // ...while a nested fragment that opens an identity record is.
+            // A nested staged CONTINUATION slice of a non-identity record
+            // that opens with the identity tag is not either: the staged
+            // event's typed flag, not its bytes, decides.
+            assert!(
+                !required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
+                        identity: false,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
+            // ...while a nested slice of an identity record is, even one
+            // whose bytes do not open the record.
+            assert!(
+                required_features_for(&req(vec![entry(install(
+                    vec![Event::DeploymentInstallFragmentStaged {
+                        unit: 1,
+                        seq: 0,
+                        bytes: "\"tail\"}".to_string(),
+                        identity: true,
+                    }],
+                    None,
+                ))]))
+                .contains(&ID)
+            );
             assert!(
                 required_features_for(&req(vec![entry(install(
                     vec![Event::DeploymentInstallFragmentStaged {
                         unit: 1,
                         seq: 0,
                         bytes: first_fragment[..first_fragment.len() / 2].to_string(),
+                        identity: true,
                     }],
                     None,
                 ))]))

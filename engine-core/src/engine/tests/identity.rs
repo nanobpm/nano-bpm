@@ -903,6 +903,7 @@ fn nested_password_hashes_never_leave_the_log() {
         unit: 3,
         seq: 2,
         bytes: format!("{{\"IdentityChanged\":{{\"password_hash\":\"{hash}"),
+        identity: true,
     };
     for ev in [&staged, &fragment] {
         let exported = ev.redacted_for_export();
@@ -926,6 +927,7 @@ fn nested_password_hashes_never_leave_the_log() {
             unit: 3,
             seq: 2,
             bytes,
+            identity: true,
         } => assert!(bytes.is_empty()),
         other => panic!("{other:?}"),
     }

@@ -1543,7 +1543,20 @@ pub enum Event {
     /// partial record. Only a marker-published unit (#2423) carries
     /// fragments. Partition-level; names no key. Additive, replay-safe new
     /// variant.
-    DeploymentInstallFragmentStaged { unit: u64, seq: u64, bytes: String },
+    DeploymentInstallFragmentStaged {
+        unit: u64,
+        seq: u64,
+        bytes: String,
+        /// Whether `bytes` is a slice of an `IdentityChanged` record
+        /// (#2701), copied from [`crate::InstallFragment::identity`]. A
+        /// slice is arbitrary JSON, so its classification is never inferred
+        /// from the bytes. Additive: older records decode as `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        identity: bool,
+    },
 
     /// The deployment partition recorded that this cluster crossed the
     /// staged-deployment-install upgrade boundary (#2387, proposed by
@@ -3010,13 +3023,17 @@ impl Event {
                     None => Cow::Borrowed(self),
                 }
             }
-            Event::DeploymentInstallFragmentStaged { unit, seq, bytes } if !bytes.is_empty() => {
-                Cow::Owned(Event::DeploymentInstallFragmentStaged {
-                    unit: *unit,
-                    seq: *seq,
-                    bytes: String::new(),
-                })
-            }
+            Event::DeploymentInstallFragmentStaged {
+                unit,
+                seq,
+                bytes,
+                identity,
+            } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
+                unit: *unit,
+                seq: *seq,
+                bytes: String::new(),
+                identity: *identity,
+            }),
             _ => Cow::Borrowed(self),
         }
     }

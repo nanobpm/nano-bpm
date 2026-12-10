@@ -16607,6 +16607,7 @@ mod install_fragment_identity_tests {
             unit: 1,
             seq: 0,
             bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
+            identity: false,
         };
         for (event, want) in [(id, true), (other, false)] {
             let mut pieces = None;

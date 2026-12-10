@@ -118,7 +118,9 @@ pub fn apply(state: &mut State, event: &Event) {
         }
         // A leading record fragment (#2420): only marker-published units
         // carry fragments.
-        Event::DeploymentInstallFragmentStaged { unit, seq, bytes } => {
+        Event::DeploymentInstallFragmentStaged {
+            unit, seq, bytes, ..
+        } => {
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
             state.staged_deployment_install_marker_ever_used = true;
