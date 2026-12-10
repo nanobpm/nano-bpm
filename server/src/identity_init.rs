@@ -37,14 +37,24 @@ pub struct Migration {
     pub warnings: Vec<String>,
 }
 
-/// The Camunda permission(s) a legacy `(resource type, action)` grant maps
+/// One Camunda authorization target of a legacy grant: a resource type and
+/// the permissions on it.
+pub type Target = (R, &'static [P]);
+
+/// The Camunda authorization(s) a legacy `(resource type, action)` grant maps
 /// to, or `None` when Camunda has no equivalent (the grant stays a gateway
 /// check). The one published table (ADR 0071 §3).
-pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> {
+///
+/// A legacy pair can cover several Camunda targets (the gateway routes
+/// `mapping-rules` under `ROLE`, and `decision-instances`,
+/// `decision-requirements` and `expression` under `DECISION`), so every
+/// target the legacy grant authorizes today is returned: migrating only one
+/// would lose access at engine-enforcement cutover.
+pub fn translate(rt: ResourceType, action: Action) -> Option<&'static [Target]> {
     use Action as A;
     use ResourceType as T;
     Some(match (rt, action) {
-        (T::ProcessDefinition, A::Read) => (R::ProcessDefinition, &[P::ReadProcessDefinition]),
+        (T::ProcessDefinition, A::Read) => &[(R::ProcessDefinition, &[P::ReadProcessDefinition])],
         // Only the exact pairs the gateway checks (`security_mapping.rs`
         // `rest_action` / `falcon`) are migrated: its authorizer matches
         // `(type, action)` exactly, so an alias such as
@@ -52,57 +62,90 @@ pub fn translate(rt: ResourceType, action: Action) -> Option<(R, &'static [P])> 
         // `PROCESS_INSTANCE/CREATE` authorizes nothing today and must not
         // become an effective permission at enforcement cutover. Likewise
         // `PROCESS_DEFINITION/DELETE`, `DECISION/DELETE` (no such route:
-        // deletion is `RESOURCE/DELETE`) and `MESSAGE/CREATE` (publication
-        // and correlation check `CORRELATE`) are inert, so not migrated.
+        // deletion is `RESOURCE/DELETE`), `MESSAGE/CREATE` (publication
+        // and correlation check `CORRELATE`), `DEPLOYMENT/READ`/`DELETE`
+        // and `RESOURCE/CREATE` (deploying checks `DEPLOYMENT/CREATE`,
+        // reads and deletion check `RESOURCE/READ`/`DELETE`) are inert.
         (T::ProcessInstance, A::CreateProcessInstance) => {
-            (R::ProcessDefinition, &[P::CreateProcessInstance])
+            &[(R::ProcessDefinition, &[P::CreateProcessInstance])]
         }
-        (T::ProcessInstance, A::UpdateProcessInstance) => {
-            (R::ProcessDefinition, &[P::UpdateProcessInstance])
-        }
+        // Legacy UPDATE_PROCESS_INSTANCE also gates modification,
+        // suspension/resumption and migration (`security_mapping.rs`).
+        (T::ProcessInstance, A::UpdateProcessInstance) => &[(
+            R::ProcessDefinition,
+            &[
+                P::UpdateProcessInstance,
+                P::ModifyProcessInstance,
+                P::SuspendProcessInstance,
+            ],
+        )],
         (T::ProcessInstance, A::DeleteProcessInstance) => {
-            (R::ProcessDefinition, &[P::DeleteProcessInstance])
+            &[(R::ProcessDefinition, &[P::DeleteProcessInstance])]
         }
         (T::ProcessInstance, A::CancelProcessInstance) => {
-            (R::ProcessDefinition, &[P::CancelProcessInstance])
+            &[(R::ProcessDefinition, &[P::CancelProcessInstance])]
         }
-        (T::ProcessInstance, A::Read) => (R::ProcessDefinition, &[P::ReadProcessInstance]),
-        (T::UserTask, A::Read) => (R::UserTask, &[P::Read]),
+        (T::ProcessInstance, A::Read) => &[(R::ProcessDefinition, &[P::ReadProcessInstance])],
+        (T::UserTask, A::Read) => &[(R::UserTask, &[P::Read])],
         // Not `(T::UserTask, A::Update)`: Camunda's USER_TASK/UPDATE also
         // allows assignment, unassignment and completion, which today need
         // `WORK` (`security_mapping.rs`). Without an engine-enforced
         // operation restriction (ADR 0071 §1) the grant would widen, so it is
         // not migrated and stays a gateway check (fail closed).
-        (T::Decision, A::Read) => (R::DecisionDefinition, &[P::ReadDecisionDefinition]),
-        (T::Decision, A::Evaluate) => (R::DecisionDefinition, &[P::CreateDecisionInstance]),
-        (T::Message, A::Correlate) => (R::Message, &[P::Create]),
-        (T::Message, A::Read) => (R::Message, &[P::Read]),
-        (T::Deployment | T::Resource, A::Create) => (R::Resource, &[P::Create]),
-        (T::Deployment | T::Resource, A::Read) => (R::Resource, &[P::Read]),
-        (T::Deployment | T::Resource, A::Delete) => (R::Resource, &[P::DeleteResource]),
-        (T::Document, A::Create) => (R::Document, &[P::Create]),
-        (T::Document, A::Read) => (R::Document, &[P::Read]),
-        (T::Document, A::Delete) => (R::Document, &[P::Delete]),
-        (T::AuditLog, A::Read) => (R::AuditLog, &[P::Read]),
-        (T::System, A::Read) => (R::System, &[P::Read]),
-        (T::Tenant, a) => (R::Tenant, crud(a)?),
-        (T::User, a) => (R::User, crud(a)?),
-        (T::Group, a) => (R::Group, crud(a)?),
-        (T::Role, a) => (R::Role, crud(a)?),
-        (T::Authorization, a) => (R::Authorization, crud(a)?),
-        (T::ClusterVariable, a) => (R::ClusterVariable, crud(a)?),
+        (T::Decision, A::Read) => &[
+            (
+                R::DecisionDefinition,
+                &[P::ReadDecisionDefinition, P::ReadDecisionInstance],
+            ),
+            (R::DecisionRequirementsDefinition, &[P::Read]),
+        ],
+        (T::Decision, A::Evaluate) => &[
+            (R::DecisionDefinition, &[P::CreateDecisionInstance]),
+            (R::Expression, &[P::Evaluate]),
+        ],
+        (T::Message, A::Correlate) => &[(R::Message, &[P::Create])],
+        (T::Message, A::Read) => &[(R::Message, &[P::Read])],
+        (T::Deployment, A::Create) => &[(R::Resource, &[P::Create])],
+        (T::Resource, A::Read) => &[(R::Resource, &[P::Read])],
+        (T::Resource, A::Delete) => &[(R::Resource, &[P::DeleteResource])],
+        (T::Document, A::Create) => &[(R::Document, &[P::Create])],
+        (T::Document, A::Read) => &[(R::Document, &[P::Read])],
+        (T::Document, A::Delete) => &[(R::Document, &[P::Delete])],
+        (T::AuditLog, A::Read) => &[(R::AuditLog, &[P::Read])],
+        (T::System, A::Read) => &[(R::System, &[P::Read])],
+        (T::Tenant, a) => crud(a, R::Tenant)?,
+        (T::User, a) => crud(a, R::User)?,
+        (T::Group, a) => crud(a, R::Group)?,
+        // The gateway routes `mapping-rules` under `ROLE`.
+        (T::Role, a) => match a {
+            A::Create => &[(R::Role, &[P::Create]), (R::MappingRule, &[P::Create])],
+            A::Read => &[(R::Role, &[P::Read]), (R::MappingRule, &[P::Read])],
+            A::Update => &[(R::Role, &[P::Update]), (R::MappingRule, &[P::Update])],
+            A::Delete => &[(R::Role, &[P::Delete]), (R::MappingRule, &[P::Delete])],
+            _ => return None,
+        },
+        (T::Authorization, a) => crud(a, R::Authorization)?,
+        (T::ClusterVariable, a) => crud(a, R::ClusterVariable)?,
         _ => return None,
     })
 }
 
-fn crud(a: Action) -> Option<&'static [P]> {
-    Some(match a {
-        Action::Create => &[P::Create],
-        Action::Read => &[P::Read],
-        Action::Update => &[P::Update],
-        Action::Delete => &[P::Delete],
-        _ => return None,
-    })
+/// A single-target CRUD translation onto `r`.
+fn crud(a: Action, r: R) -> Option<&'static [Target]> {
+    macro_rules! one {
+        ($($r:ident),*) => {
+            match (a, r) {
+                $(
+                    (Action::Create, R::$r) => &[(R::$r, &[P::Create])],
+                    (Action::Read, R::$r) => &[(R::$r, &[P::Read])],
+                    (Action::Update, R::$r) => &[(R::$r, &[P::Update])],
+                    (Action::Delete, R::$r) => &[(R::$r, &[P::Delete])],
+                )*
+                _ => return None,
+            }
+        };
+    }
+    Some(one!(Tenant, User, Group, Authorization, ClusterVariable))
 }
 
 /// The engine owner types a provider-qualified principal id maps to: a
@@ -391,7 +434,7 @@ fn build_with_users(
             }
         };
         for action in &g.permissions {
-            let Some((rt, perms)) = translate(g.resource_type, *action) else {
+            let Some(targets) = translate(g.resource_type, *action) else {
                 warnings.push(format!(
                     "grant #{i} (owner `{}`): {:?} on {:?} is not migrated (no Camunda \
                      equivalent, or inert: no gateway route checks it); it stays a \
@@ -400,12 +443,14 @@ fn build_with_users(
                 ));
                 continue;
             };
-            for owner in &owners {
-                grants
-                    .entry((g.owner_id.clone(), owner.as_str(), rt.as_str().to_string()))
-                    .or_insert_with(|| (*owner, rt, BTreeSet::new()))
-                    .2
-                    .extend(perms.iter().copied());
+            for (rt, perms) in targets {
+                for owner in &owners {
+                    grants
+                        .entry((g.owner_id.clone(), owner.as_str(), rt.as_str().to_string()))
+                        .or_insert_with(|| (*owner, *rt, BTreeSet::new()))
+                        .2
+                        .extend(perms.iter().copied());
+                }
             }
         }
     }
@@ -614,7 +659,7 @@ permissions = ["READ"]
         assert!(translate(ResourceType::UserTask, Action::Work).is_none());
         assert_eq!(
             translate(ResourceType::UserTask, Action::Read),
-            Some((R::UserTask, &[P::Read][..]))
+            Some(&[(R::UserTask, &[P::Read][..])][..])
         );
     }
 
@@ -638,6 +683,9 @@ permissions = ["READ"]
             (T::ProcessDefinition, A::Delete),
             (T::Decision, A::Delete),
             (T::Message, A::Create),
+            (T::Deployment, A::Read),
+            (T::Deployment, A::Delete),
+            (T::Resource, A::Create),
         ] {
             assert_eq!(translate(rt, a), None, "{rt:?}/{a:?} is inert today");
         }
@@ -650,11 +698,6 @@ permissions = ["READ"]
             ),
             (
                 T::ProcessInstance,
-                A::UpdateProcessInstance,
-                P::UpdateProcessInstance,
-            ),
-            (
-                T::ProcessInstance,
                 A::DeleteProcessInstance,
                 P::DeleteProcessInstance,
             ),
@@ -664,11 +707,18 @@ permissions = ["READ"]
                 P::CancelProcessInstance,
             ),
         ] {
-            assert_eq!(translate(rt, a), Some((R::ProcessDefinition, &[p][..])));
+            assert_eq!(
+                translate(rt, a),
+                Some(&[(R::ProcessDefinition, &[p][..])][..])
+            );
         }
         assert_eq!(
             translate(T::Message, A::Correlate),
-            Some((R::Message, &[P::Create][..]))
+            Some(&[(R::Message, &[P::Create][..])][..])
+        );
+        assert_eq!(
+            translate(T::Deployment, A::Create),
+            Some(&[(R::Resource, &[P::Create][..])][..])
         );
         let cfg = parse(
             r#"
@@ -832,14 +882,112 @@ tenants = ["acme"]
         assert_eq!(m.warnings.len(), 2, "{:?}", m.warnings);
     }
 
+    /// Every Camunda target a legacy grant authorizes today is migrated, so
+    /// no access is lost at enforcement cutover: `ROLE` covers mapping
+    /// rules, `DECISION` covers decision instances, requirements and
+    /// expression evaluation, and `UPDATE_PROCESS_INSTANCE` covers
+    /// modification and suspension.
+    #[test]
+    fn multi_target_legacy_grants_preserve_access() {
+        use Action as A;
+        use ResourceType as T;
+        assert_eq!(
+            translate(T::ProcessInstance, A::UpdateProcessInstance),
+            Some(
+                &[(
+                    R::ProcessDefinition,
+                    &[
+                        P::UpdateProcessInstance,
+                        P::ModifyProcessInstance,
+                        P::SuspendProcessInstance,
+                    ][..]
+                )][..]
+            )
+        );
+        assert_eq!(
+            translate(T::Decision, A::Read),
+            Some(
+                &[
+                    (
+                        R::DecisionDefinition,
+                        &[P::ReadDecisionDefinition, P::ReadDecisionInstance][..]
+                    ),
+                    (R::DecisionRequirementsDefinition, &[P::Read][..]),
+                ][..]
+            )
+        );
+        assert_eq!(
+            translate(T::Decision, A::Evaluate),
+            Some(
+                &[
+                    (R::DecisionDefinition, &[P::CreateDecisionInstance][..]),
+                    (R::Expression, &[P::Evaluate][..]),
+                ][..]
+            )
+        );
+        for (a, p) in [
+            (A::Create, P::Create),
+            (A::Read, P::Read),
+            (A::Update, P::Update),
+            (A::Delete, P::Delete),
+        ] {
+            assert_eq!(
+                translate(T::Role, a),
+                Some(&[(R::Role, &[p][..]), (R::MappingRule, &[p][..])][..])
+            );
+        }
+        // The builder merges every target into the built authorizations.
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["basic:a"]
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "basic:alice"
+resource-type = "DECISION"
+permissions = ["READ", "EVALUATE"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let got: BTreeSet<_> = m
+            .init
+            .authorizations
+            .iter()
+            .filter(|a| a.owner_id == "basic:alice")
+            .map(|a| (a.resource_type, a.permissions.clone()))
+            .collect();
+        let want: BTreeSet<_> = [
+            (
+                R::DecisionDefinition,
+                [
+                    P::ReadDecisionDefinition,
+                    P::ReadDecisionInstance,
+                    P::CreateDecisionInstance,
+                ]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            ),
+            (
+                R::DecisionRequirementsDefinition,
+                [P::Read].into_iter().collect(),
+            ),
+            (R::Expression, [P::Evaluate].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, want);
+    }
+
     /// The published table only ever produces permissions the resource type
     /// supports (else initialization would be rejected).
     #[test]
     fn every_translation_is_supported_by_its_resource_type() {
         for rt in ResourceType::ALL {
             for a in Action::ALL {
-                if let Some((crt, perms)) = translate(rt, a) {
-                    for p in perms {
+                for (crt, perms) in translate(rt, a).unwrap_or(&[]) {
+                    for p in *perms {
                         assert!(crt.supports(*p), "{rt:?}/{a:?} -> {crt:?}/{p:?}");
                     }
                 }
