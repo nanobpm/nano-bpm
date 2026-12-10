@@ -341,6 +341,16 @@ fn claim_matching() {
     assert!(claim_matches("true", "true"));
     assert!(!claim_matches("\"opsx\"", "ops"));
     assert!(!claim_matches("[]", "ops"));
+    // Surrogate pairs decode like the literal UTF-8 (both encodings match).
+    assert!(claim_matches("\"\\uD83D\\uDE00\"", "\u{1F600}"));
+    assert!(claim_matches("\"\u{1F600}\"", "\u{1F600}"));
+    assert!(claim_matches("[\"x\", \"\\ud83d\\ude00\"]", "\u{1F600}"));
+    // Lone or mismatched surrogates and short escapes are malformed.
+    assert!(!claim_matches("\"\\uD83D\"", "\u{FFFD}"));
+    assert!(!claim_matches("\"\\uD83Dx\"", "x"));
+    assert!(!claim_matches("\"\\uD83D\\u0041\"", "A"));
+    assert!(!claim_matches("\"\\uDE00\"", "\u{FFFD}"));
+    assert!(!claim_matches("\"\\u41\"", "A"));
 }
 
 #[test]
