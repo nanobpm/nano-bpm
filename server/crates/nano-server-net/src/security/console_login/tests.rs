@@ -394,3 +394,54 @@ fn pending_logins_are_single_use_and_expire() {
         "expired"
     );
 }
+
+/// #2706: concurrent logins against a down IdP share one discovery request,
+/// and a failure is answered from memory for [`DISCOVERY_BACKOFF`] instead of
+/// opening a new outbound connection per unauthenticated request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_is_single_flight_and_backs_off_after_failure() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { return };
+            h.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    let login: ConsoleLoginSection =
+        serde_json::from_value(serde_json::json!({"client-id": "console"})).unwrap();
+    let oidc = Arc::new(OidcLogin {
+        provider: Arc::new(OidcProvider::with_sources(Vec::new())),
+        name: "idp".into(),
+        issuer,
+        section: login,
+        endpoints: Mutex::new(None),
+        discovery: tokio::sync::Mutex::new(None),
+    });
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let o = oidc.clone();
+        tasks.push(tokio::spawn(async move { o.endpoints().await }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap().is_err());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "one discovery for 8 logins");
+    assert!(oidc.endpoints().await.is_err());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "backed off after the failure"
+    );
+}

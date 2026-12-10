@@ -130,7 +130,14 @@ struct OidcLogin {
     issuer: String,
     section: ConsoleLoginSection,
     endpoints: Mutex<Option<Endpoints>>,
+    /// Single-flights discovery and records the last failure, so concurrent
+    /// unauthenticated logins against a slow or down IdP make at most one
+    /// outbound request per [`DISCOVERY_BACKOFF`] (#2706).
+    discovery: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
+
+/// How long a failed discovery is answered from memory before retrying.
+const DISCOVERY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 struct Pending {
@@ -189,6 +196,7 @@ impl ConsoleLogin {
                     issuer: o.issuer.clone(),
                     section: l.clone(),
                     endpoints: Mutex::new(None),
+                    discovery: tokio::sync::Mutex::new(None),
                 })
             }
             (None, Some((o, _))) => {
@@ -645,14 +653,29 @@ impl OidcLogin {
     /// The authorization and token endpoints: configured, else discovered
     /// (and cached once both are known).
     async fn endpoints(&self) -> Result<Endpoints, String> {
-        if let Some(e) = self
-            .endpoints
+        if let Some(e) = self.cached_endpoints() {
+            return Ok(e);
+        }
+        let mut last_failure = self.discovery.lock().await;
+        if let Some(e) = self.cached_endpoints() {
+            return Ok(e);
+        }
+        if last_failure.is_some_and(|at| at.elapsed() < DISCOVERY_BACKOFF) {
+            return Err("discovery failed recently; backing off".into());
+        }
+        let r = self.resolve_endpoints().await;
+        *last_failure = r.is_err().then(std::time::Instant::now);
+        r
+    }
+
+    fn cached_endpoints(&self) -> Option<Endpoints> {
+        self.endpoints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-        {
-            return Ok(e);
-        }
+    }
+
+    async fn resolve_endpoints(&self) -> Result<Endpoints, String> {
         let (auth, token) = (
             self.section.authorization_endpoint.clone(),
             self.section.token_endpoint.clone(),

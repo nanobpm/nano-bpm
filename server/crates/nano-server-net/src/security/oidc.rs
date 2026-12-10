@@ -496,10 +496,11 @@ impl Issuer {
     /// The principal of a console login's ID token (#2706): always a user
     /// (an interactive sign-in), named by `username-claim` (default `sub`),
     /// in the same `oidc:<name>` namespace as this issuer's bearer users.
+    /// A token without that claim is refused, never mapped by `sub` instead:
+    /// that would name a different identity than the bearer path does.
     fn map_login_user(&self, claims: Claims) -> Result<Principal, AuthError> {
         let id = claims
             .get(&self.username_claim)
-            .or_else(|| claims.get(DEFAULT_USERNAME_CLAIM))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)

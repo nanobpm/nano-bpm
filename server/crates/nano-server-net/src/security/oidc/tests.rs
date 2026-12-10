@@ -1158,3 +1158,30 @@ fn library_validation_rejects_registered_claims_of_the_wrong_json_type() {
     }
     assert!(jsonwebtoken::decode::<Claims>(&key.sign(&claims(ISS_A)), &decoding, &v).is_ok());
 }
+
+/// #2706: a console login whose ID token lacks the configured
+/// `username-claim` is refused rather than silently mapped by `sub`, which
+/// would name a different identity than the bearer path in the same
+/// `oidc:<name>` namespace.
+#[test]
+fn login_without_the_configured_username_claim_is_refused_not_mapped_by_sub() {
+    let mut s = section("a", ISS_A);
+    s.username_claim = Some("preferred_username".into());
+    let p = OidcProvider::with_sources(vec![(s, Box::new(Fixed::new(Vec::new())))]);
+    let issuer = &p.issuers[0];
+    let without: Claims = serde_json::from_value(json!({"sub": "u-1"})).unwrap();
+    assert_eq!(
+        issuer.map_login_user(without).unwrap_err().reason,
+        AuthFailureReason::InvalidCredential
+    );
+    let with: Claims =
+        serde_json::from_value(json!({"sub": "u-1", "preferred_username": "demo"})).unwrap();
+    assert_eq!(issuer.map_login_user(with).unwrap().id, "demo");
+    // The default claim is `sub`.
+    let d = OidcProvider::with_sources(vec![(
+        section("a", ISS_A),
+        Box::new(Fixed::new(Vec::new())),
+    )]);
+    let sub_only: Claims = serde_json::from_value(json!({"sub": "u-1"})).unwrap();
+    assert_eq!(d.issuers[0].map_login_user(sub_only).unwrap().id, "u-1");
+}
