@@ -4795,7 +4795,7 @@ impl State {
         Some(instance)
     }
 
-    fn unlink_child(&mut self, parent: Key, child: Key) {
+    pub(crate) fn unlink_child(&mut self, parent: Key, child: Key) {
         if let Some(children) = self.children_by_parent.get_mut(&parent) {
             children.remove(&child);
             if children.is_empty() {

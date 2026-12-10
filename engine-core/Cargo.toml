@@ -71,6 +71,10 @@ test = true
 
 # On-actor snapshot-clone profile (issue #50); needs serde for Engine::snapshot().
 [[example]]
+name = "create_depth_probe"
+required-features = ["serde"]
+
+[[example]]
 name = "snapshot_clone"
 required-features = ["serde"]
 
