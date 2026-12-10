@@ -1076,3 +1076,37 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
         assert!(recovered.identity_ever_used());
     }
 }
+
+/// #2701: a DIRECT `IdentityChanged` record latches too. Creating then
+/// deleting the only user returns `identity` to unused, but a snapshot
+/// retained from between those records holds identity data, so the
+/// `identity-v1` requirement must survive the delete and a restart.
+#[cfg(feature = "serde")]
+#[test]
+fn direct_identity_records_latch_identity_ever_used_across_snapshot() {
+    use crate::identity::{IdentityRecord, User};
+    let user = User {
+        key: 1,
+        username: "u".into(),
+        name: String::new(),
+        email: String::new(),
+        password_hash: String::new(),
+    };
+    let mut engine = Engine::new();
+    engine.apply_replayed_events([
+        Event::IdentityChanged {
+            record: IdentityRecord::UserCreated(user.clone()),
+        },
+        Event::IdentityChanged {
+            record: IdentityRecord::UserDeleted(user),
+        },
+    ]);
+    assert!(
+        engine.state().identity.is_unused(),
+        "create+delete nets out"
+    );
+    assert!(engine.identity_ever_used());
+    let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
+    let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+    assert!(recovered.identity_ever_used());
+}

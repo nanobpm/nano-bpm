@@ -3186,8 +3186,11 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_deployment_install_fragment_ever_used: bool,
-    /// Whether this partition has EVER staged an `IdentityChanged` record
-    /// (#2701), whole or as a fragment. One-way and snapshot-persisted: a
+    /// Whether this partition has EVER staged or applied an
+    /// `IdentityChanged` record (#2701), whole or as a fragment (the name
+    /// predates the direct-record latch). A direct record latches too, since
+    /// a create-then-delete nets `identity` back to unused while a snapshot
+    /// retained in between still holds identity data. One-way and snapshot-persisted: a
     /// staged identity record sits in the buffer (and so in every snapshot)
     /// before the unit commits and `identity` records it, so the
     /// `identity-v1` peer requirement must cover it from the moment it is

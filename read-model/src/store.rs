@@ -25420,6 +25420,7 @@ mod staged_install_marker_tests {
                     fragment: Some(nanobpmn_engine_core::InstallFragment {
                         bytes: bytes.to_string(),
                         last,
+                        identity: false,
                     }),
                 })
                 .unwrap(),
