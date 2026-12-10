@@ -438,6 +438,17 @@ impl DrainGuard {
         DrainWork { guard: self }
     }
 
+    /// Owned twin of [`begin_drain_work`](Self::begin_drain_work) for work that
+    /// outlives the caller's borrow — a settlement whose durability is awaited by a
+    /// detached task (#2839 review).
+    #[inline]
+    pub fn begin_drain_work_owned(self: &std::sync::Arc<Self>) -> OwnedDrainWork {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        OwnedDrainWork {
+            guard: std::sync::Arc::clone(self),
+        }
+    }
+
     /// Drain-side work currently in flight.
     #[inline]
     pub fn in_flight(&self) -> u64 {
@@ -571,6 +582,19 @@ pub struct DrainWork<'a> {
 }
 
 impl Drop for DrainWork<'_> {
+    fn drop(&mut self) {
+        self.guard.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owned RAII token for in-flight drain work
+/// ([`DrainGuard::begin_drain_work_owned`]).
+#[must_use = "drain work is only in flight while the token is alive"]
+pub struct OwnedDrainWork {
+    guard: std::sync::Arc<DrainGuard>,
+}
+
+impl Drop for OwnedDrainWork {
     fn drop(&mut self) {
         self.guard.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1329,6 +1353,22 @@ mod demand_tests {
         drop(work);
         assert_eq!(g.in_flight(), 0);
         assert!(!w.advance(&g).demand(), "nothing in flight, no activity");
+    }
+
+    #[test]
+    fn owned_drain_work_is_demand_until_dropped() {
+        let cfg = DrainGuardCfg::default();
+        let g = std::sync::Arc::new(DrainGuard::new(cfg.clone()));
+        let mut w = DrainWindow::new(&g);
+        let work = g.begin_drain_work_owned();
+        let moved = std::thread::spawn(move || work);
+        let work = moved.join().unwrap();
+        for _ in 0..(cfg.demand_hold_ticks.saturating_mul(3).max(3)) {
+            assert!(w.advance(&g).demand(), "owned in-flight work is demand");
+        }
+        drop(work);
+        assert_eq!(g.in_flight(), 0);
+        assert!(!w.advance(&g).demand());
     }
 
     #[test]

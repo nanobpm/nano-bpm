@@ -21800,7 +21800,13 @@ impl ServerImpl {
     where
         M: Send + 'static,
     {
-        self.engine
+        // A job settlement is drain demand until its write settles (#2839
+        // review): hold the token across the actor apply AND the durability wait
+        // the caller (or Falcon's detached waiter) performs, so a stalled apply
+        // or fsync never reads as "no consumer".
+        let work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
+        let (meta, result) = self
+            .engine
             .by_key(job_key)
             .with(move |journal| {
                 let meta = pre_apply(journal);
@@ -21809,7 +21815,12 @@ impl ServerImpl {
                     journal.apply_command_ref_at(command, now_millis(), operation_reference),
                 )
             })
-            .await
+            .await;
+        let result = match work {
+            Some(work) => result.map(|(events, commit)| (events, commit.hold_until_settled(work))),
+            None => result,
+        };
+        (meta, result)
     }
 
     async fn forward_agent_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(

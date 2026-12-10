@@ -273,6 +273,29 @@ impl Commit {
         }
     }
 
+    /// Keeps `keep` alive until this write settles (durable or writer gone), and
+    /// returns a handle that resolves with the same outcome. A `Ready`/`Failed`
+    /// commit drops `keep` immediately; a pending one relays through a detached
+    /// task (so this must be called within a Tokio runtime). Lets a host track
+    /// work as in flight through a durability wait it hands to someone else.
+    pub fn hold_until_settled<K: Send + 'static>(self, keep: K) -> Commit {
+        match self.into_inner() {
+            CommitInner::Ready => Commit::ready(),
+            CommitInner::Failed => Commit::failed(),
+            CommitInner::Pending(rx) => {
+                let (tx, out) = oneshot::channel();
+                tokio::spawn(async move {
+                    let durable = rx.await.is_ok();
+                    drop(keep);
+                    if durable {
+                        let _ = tx.send(());
+                    }
+                });
+                Commit(CommitInner::Pending(out))
+            }
+        }
+    }
+
     /// Blocks the current thread until the write backing this commit has been
     /// fsynced. For synchronous callers (tests, startup seeding) that cannot
     /// `.await`; must NOT be called from within an async runtime. Resolves
@@ -7173,6 +7196,39 @@ mod tests {
         drop(tx);
         assert!(!a.wait_durable().await);
         assert!(!b.wait_durable().await);
+    }
+
+    /// #2839 review: `hold_until_settled` keeps its token alive for exactly as
+    /// long as the write is pending (a stalled fsync stays "in flight") and
+    /// relays the durable / lost outcome unchanged.
+    #[tokio::test]
+    async fn commit_hold_until_settled_keeps_token_until_write_settles() {
+        let live = std::sync::Arc::new(());
+        assert!(
+            Commit::ready()
+                .hold_until_settled(live.clone())
+                .wait_durable()
+                .await
+        );
+        assert_eq!(std::sync::Arc::strong_count(&live), 1);
+
+        let (tx, rx) = oneshot::channel();
+        let held = Commit(CommitInner::Pending(rx)).hold_until_settled(live.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(std::sync::Arc::strong_count(&live), 2, "held while pending");
+        tx.send(()).unwrap();
+        assert!(held.wait_durable().await);
+        assert_eq!(
+            std::sync::Arc::strong_count(&live),
+            1,
+            "released once durable"
+        );
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let held = Commit(CommitInner::Pending(rx)).hold_until_settled(live.clone());
+        drop(tx);
+        assert!(!held.wait_durable().await);
+        assert_eq!(std::sync::Arc::strong_count(&live), 1);
     }
 
     /// #1582: a write that never reached the writer (enqueue failed / writer
