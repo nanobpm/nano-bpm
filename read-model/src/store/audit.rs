@@ -244,12 +244,15 @@ pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> ru
 
 /// Restores what [`stash_audit`] kept into the rebuilt schema, minus the
 /// entries of instances whose history was deleted (their tombstones are
-/// restored first). An entry still collecting records is closed.
+/// restored first). A history deletion's own `DELETE PROCESS_INSTANCE`
+/// entry outlives the purge it records, so it is kept. An entry still
+/// collecting records is closed.
 pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "INSERT OR IGNORE INTO main.audit_logs SELECT * FROM temp.audit_keep \
-         WHERE process_instance_key IS NULL OR process_instance_key NOT IN \
-           (SELECT key FROM main.deleted_process_instances); \
+         WHERE process_instance_key IS NULL \
+           OR (operation_type = 'DELETE' AND entity_type = 'PROCESS_INSTANCE') \
+           OR process_instance_key NOT IN (SELECT key FROM main.deleted_process_instances); \
          UPDATE main.audit_logs SET remaining = 0 WHERE remaining > 0; \
          INSERT INTO main.meta (k, v) SELECT k, v FROM temp.audit_meta_keep WHERE true \
            ON CONFLICT(k) DO UPDATE SET v = excluded.v; \
@@ -806,9 +809,12 @@ mod tests {
             .unwrap()
             .key;
         let del = engine
-            .apply_command(Command::DeleteProcessInstanceHistory {
-                instance_key: piks[1],
-            })
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory {
+                    instance_key: piks[1],
+                },
+                Some(&alice),
+            )
             .unwrap();
         export(&store, &del);
         let before = store.audit_logs();
@@ -817,6 +823,12 @@ mod tests {
                 .iter()
                 .all(|r| r.facts.process_instance_key != Some(piks[1])
                     || r.operation_type == "DELETE")
+        );
+        assert!(
+            before.iter().any(|r| r.operation_type == "DELETE"
+                && r.entity_type == "PROCESS_INSTANCE"
+                && r.facts.process_instance_key == Some(piks[1])),
+            "the attributed deletion left no audit entry: {before:?}"
         );
 
         store.reset_for_reseed().unwrap();
