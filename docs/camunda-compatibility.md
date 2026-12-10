@@ -556,9 +556,19 @@ The identity endpoints answer in Camunda's shapes, with these differences:
 - **The caller is anonymous** (`isAnonymous: true`, `username: null`) when no
   security provider is configured or the request is admitted as the
   `anonymous` principal. Otherwise `username` is the provider-qualified id
-  (`basic:alice`, `static:ci`, …); groups, roles and tenants are resolved
+  (`static:ci`, `oidc:corp:alice`, …), except that a `basic` user is its bare
+  username (`alice`), as in Camunda: a user created over REST as `alice` is
+  the Basic caller `alice`, and memberships and authorizations of a `basic`
+  principal key on the bare username. Groups, roles and tenants are resolved
   transitively from the engine memberships, the token's groups claim and the
   mapping rules whose claim the token carries.
+- **Spec-only deviation: 409 on identity conflicts.** Camunda returns 409
+  at runtime for every `ALREADY_EXISTS` and `INVALID_STATE` rejection
+  (`GatewayErrorMapper`), but its published spec omits 409 on
+  `createAuthorization`, `updateAuthorization`, `deleteAuthorization`,
+  `updateRole`, `deleteRole`, `updateMappingRule` and the `assign*ToTenant`
+  operations. Nano declares it there (`spec-patches/patches.yaml`) and
+  answers 409, never 500, as Camunda does.
 - **Users are not required to exist** (`local_users_enabled` is false, see
   *Identity entities are engine state*): memberships and authorization owners
   may name identity-provider users. A user created through `POST /v2/users`

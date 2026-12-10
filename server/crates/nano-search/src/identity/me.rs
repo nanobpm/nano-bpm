@@ -280,7 +280,7 @@ mod tests {
     fn fixture() -> IdentityState {
         state(vec![
             C::CreateUser {
-                username: "basic:alice".into(),
+                username: "alice".into(),
                 name: "Alice".into(),
                 email: "alice@example.com".into(),
                 password_hash: String::new(),
@@ -309,12 +309,7 @@ mod tests {
                 },
                 "acme",
             ),
-            member(
-                MembershipTarget::Group,
-                "ops",
-                EntityType::User,
-                "basic:alice",
-            ),
+            member(MembershipTarget::Group, "ops", EntityType::User, "alice"),
             member(MembershipTarget::Role, "auditor", EntityType::Group, "ops"),
             member(
                 MembershipTarget::Tenant,
@@ -331,7 +326,7 @@ mod tests {
             }),
             C::CreateAuthorization(AuthorizationSpec {
                 owner_type: OwnerType::User,
-                owner_id: "basic:bob".into(),
+                owner_id: "bob".into(),
                 resource_type: AuthorizationResourceType::ProcessDefinition,
                 resource: ResourceMatcher::from_resource_id("*"),
                 permissions: [PermissionType::ReadProcessDefinition].into(),
@@ -341,7 +336,7 @@ mod tests {
 
     fn alice() -> CallerClaims {
         CallerClaims {
-            authorized_username: Some("basic:alice".into()),
+            authorized_username: Some("alice".into()),
             ..CallerClaims::default()
         }
     }
@@ -372,7 +367,7 @@ mod tests {
         let s = fixture();
         let me = current_user(&s, Some(&alice()));
         assert!(!me.is_anonymous);
-        assert_eq!(me.username, Nullable::Present("basic:alice".into()));
+        assert_eq!(me.username, Nullable::Present("alice".into()));
         assert_eq!(me.display_name, Nullable::Present("Alice".into()));
         assert_eq!(me.email, Nullable::Present("alice@example.com".into()));
         assert_eq!(me.groups, vec!["ops".to_string()]);

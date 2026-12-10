@@ -1529,7 +1529,7 @@ async fn identity_write_on_a_non_owner_is_forwarded_to_partition_0() {
         name: "Auditors".to_string(),
         description: String::new(),
     };
-    let alice = CallerClaims::user("basic:alice");
+    let alice = CallerClaims::user("alice");
     let events = nano_server_storage::caller_scope::scope(
         Some(alice.clone()),
         gateway.apply_identity_command(create.clone()),

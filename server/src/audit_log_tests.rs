@@ -23,7 +23,7 @@ const USER_TASK_BPMN: &str = r#"
   </bpmn:definitions>"#;
 
 fn alice() -> Option<CallerClaims> {
-    Some(CallerClaims::user("basic:alice"))
+    Some(CallerClaims::user("alice"))
 }
 
 async fn search(server: &ServerImpl) -> Vec<models::AuditLogResult> {
@@ -179,14 +179,14 @@ async fn caller_operations_are_audited_and_served() {
         items.iter().any(
             |r| r.entity_type == models::AuditLogEntityTypeEnum::Resource
                 && r.operation_type == models::AuditLogOperationTypeEnum::Create
-                && r.actor_id == types::Nullable::Present("basic:alice".to_string())
+                && r.actor_id == types::Nullable::Present("alice".to_string())
         ),
         "a CREATE RESOURCE entry: {ops:?}"
     );
     assert_eq!(create.result, models::AuditLogResultEnum::Success);
     assert_eq!(
         create.actor_id,
-        types::Nullable::Present("basic:alice".to_string())
+        types::Nullable::Present("alice".to_string())
     );
     assert_eq!(
         create.actor_type,
@@ -346,7 +346,7 @@ async fn rest_resource_deletion_keeps_its_caller() {
     }
     let is_delete = |r: &models::AuditLogResult| {
         r.operation_type == models::AuditLogOperationTypeEnum::Delete
-            && r.actor_id == types::Nullable::Present("basic:alice".to_string())
+            && r.actor_id == types::Nullable::Present("alice".to_string())
     };
     let items = search_until(&server, |items| {
         items

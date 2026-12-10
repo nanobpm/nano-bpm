@@ -208,6 +208,36 @@ impl Gateway {
         line.split_whitespace().nth(1)?.parse().ok()
     }
 
+    /// Sends `method path` with `creds` and an optional JSON body; returns the
+    /// status code and the whole raw response (headers and body).
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        creds: &RequestCredentials,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let body = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            creds.headers(),
+            body.len()
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).expect("response");
+        let text = String::from_utf8_lossy(&got).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .expect("status line");
+        (status, text)
+    }
+
     /// The REST decision for `creds` (`GET /v2/topology`).
     pub fn rest_decision(&self, creds: &RequestCredentials) -> Expected {
         let req = format!(

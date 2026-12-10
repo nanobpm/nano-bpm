@@ -453,3 +453,59 @@ impl ServerImpl {
             .await)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nanobpm_gateway_rest::apis::{authorization, group, mapping_rule, role, tenant, user};
+    use nanobpmn_engine_core::ProblemKind;
+
+    use super::*;
+
+    /// The response variant an operation's problem lands on, by its Debug
+    /// name (`Status<code>_...`).
+    fn status_of<R: FromProblem + std::fmt::Debug>(kind: ProblemKind) -> String {
+        let p = rejection(kind, "x".into());
+        let r = R::from_problem(p).expect("declared or 500");
+        format!("{r:?}").chars().skip(6).take(3).collect()
+    }
+
+    /// #2702: every identity write whose command the engine can reject
+    /// `ALREADY_EXISTS` or `INVALID_STATE` answers 409, as Camunda's
+    /// `GatewayErrorMapper` does, never the 500 fallback of an undeclared
+    /// status (`spec-patches/patches.yaml` adds the 409s upstream omits).
+    #[test]
+    fn identity_conflicts_answer_409() {
+        macro_rules! conflicts {
+            ($($t:ty),* $(,)?) => {$(
+                for kind in [ProblemKind::AlreadyExists, ProblemKind::InvalidState] {
+                    assert_eq!(status_of::<$t>(kind), "409", "{} {kind:?}", stringify!($t));
+                }
+            )*};
+        }
+        conflicts!(
+            user::CreateUserResponse,
+            group::CreateGroupResponse,
+            group::AssignClientToGroupResponse,
+            group::AssignMappingRuleToGroupResponse,
+            group::AssignUserToGroupResponse,
+            role::CreateRoleResponse,
+            role::UpdateRoleResponse,
+            role::DeleteRoleResponse,
+            role::AssignRoleToClientResponse,
+            role::AssignRoleToGroupResponse,
+            role::AssignRoleToMappingRuleResponse,
+            role::AssignRoleToUserResponse,
+            tenant::CreateTenantResponse,
+            tenant::AssignClientToTenantResponse,
+            tenant::AssignGroupToTenantResponse,
+            tenant::AssignMappingRuleToTenantResponse,
+            tenant::AssignRoleToTenantResponse,
+            tenant::AssignUserToTenantResponse,
+            mapping_rule::CreateMappingRuleResponse,
+            mapping_rule::UpdateMappingRuleResponse,
+            authorization::CreateAuthorizationResponse,
+            authorization::UpdateAuthorizationResponse,
+            authorization::DeleteAuthorizationResponse,
+        );
+    }
+}

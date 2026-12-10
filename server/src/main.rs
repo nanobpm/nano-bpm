@@ -44603,7 +44603,13 @@ mod clustered_startup_tests {
             .update_mapping_rule_impl(&caller, &path, &update)
             .await
             .expect_err("the claim is taken");
-        assert_eq!(title(err), "ALREADY_EXISTS");
+        assert_eq!(title(err.clone()), "ALREADY_EXISTS");
+        // The response the router serves: 409, as Camunda's GatewayErrorMapper.
+        use nanobpm_gateway_rest::apis::{mapping_rule, role};
+        assert!(matches!(
+            crate::identity_api::respond::<mapping_rule::UpdateMappingRuleResponse>(Err(err)),
+            Ok(mapping_rule::UpdateMappingRuleResponse::Status409_AnotherMappingRuleAlreadyUsesThisClaim(_))
+        ));
 
         // A default role is protected: the engine's INVALID_STATE.
         server
@@ -44620,7 +44626,11 @@ mod clustered_startup_tests {
             .delete_role_impl(&caller, &role)
             .await
             .expect_err("a default role cannot be deleted");
-        assert_eq!(title(err), "INVALID_STATE");
+        assert_eq!(title(err.clone()), "INVALID_STATE");
+        assert!(matches!(
+            crate::identity_api::respond::<role::DeleteRoleResponse>(Err(err)),
+            Ok(role::DeleteRoleResponse::Status409_TheRoleIsADefaultRoleAndCannotBeDeleted(_))
+        ));
     }
 
     /// #2701 rolling upgrade: an identity command (initialization included)

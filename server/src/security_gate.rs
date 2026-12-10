@@ -358,7 +358,7 @@ mod tests {
         let seen = body(app().oneshot(req).await.unwrap()).await;
         let expected = format!(
             "{:?}",
-            Some(nanobpmn_engine_core::CallerClaims::user("basic:alice"))
+            Some(nanobpmn_engine_core::CallerClaims::user("alice"))
         );
         assert_eq!(seen, expected);
         let req = axum::extract::Request::get("/who")
