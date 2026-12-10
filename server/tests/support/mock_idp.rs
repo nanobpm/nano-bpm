@@ -5,7 +5,13 @@
 //! - `GET /jwks` (one ES256 key, counted in [`MockIdp::jwks_hits`]);
 //! - `POST /token`: the OAuth2 client-credentials grant, form encoded
 //!   (`grant_type`, `client_id`, `client_secret`, optional `audience`), exactly
-//!   what a Camunda SDK sends with `CAMUNDA_AUTH_STRATEGY=OAUTH`.
+//!   what a Camunda SDK sends with `CAMUNDA_AUTH_STRATEGY=OAUTH`;
+//! - `GET /authorize` + `POST /token` `authorization_code`: the browser login
+//!   flow with PKCE (S256) and `nonce` (#2706). `/authorize` signs in the
+//!   user set with [`MockIdp::set_login_user`] without a page, and redirects
+//!   to `redirect_uri` with `code` and `state`; the token endpoint checks the
+//!   code (single use), `client_id`, `redirect_uri` and the `code_verifier`,
+//!   and answers with an ID token (`aud` = the client, the request's `nonce`).
 //!
 //! The server runs on its own thread and runtime, so it works from plain
 //! `#[test]` functions while the gateway under test is a separate process.
@@ -81,6 +87,21 @@ struct Shared {
     clients: HashMap<String, String>,
     audience: String,
     jwks_hits: AtomicUsize,
+    /// The `sub` `/authorize` signs in.
+    login_user: std::sync::Mutex<String>,
+    /// Lifetime of minted ID tokens, in seconds.
+    id_token_ttl: std::sync::atomic::AtomicU64,
+    /// Outstanding authorization codes.
+    codes: std::sync::Mutex<HashMap<String, PendingCode>>,
+}
+
+#[derive(Clone)]
+struct PendingCode {
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    nonce: String,
+    sub: String,
 }
 
 /// A running mock IdP. Stops when dropped.
@@ -106,11 +127,15 @@ impl MockIdp {
                 .collect(),
             audience: audience.to_string(),
             jwks_hits: AtomicUsize::new(0),
+            login_user: std::sync::Mutex::new("alice".to_string()),
+            id_token_ttl: std::sync::atomic::AtomicU64::new(300),
+            codes: std::sync::Mutex::new(HashMap::new()),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
             .route("/jwks", get(jwks))
             .route("/token", post(token))
+            .route("/authorize", get(authorize))
             .with_state(shared.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -143,6 +168,16 @@ impl MockIdp {
     /// The client-credentials token endpoint.
     pub fn token_endpoint(&self) -> String {
         format!("{}/token", self.shared.issuer)
+    }
+
+    /// The user `/authorize` signs in (default `alice`).
+    pub fn set_login_user(&self, sub: &str) {
+        *self.shared.login_user.lock().unwrap() = sub.to_string();
+    }
+
+    /// The lifetime of the ID tokens it mints (default 300 s).
+    pub fn set_id_token_ttl(&self, secs: u64) {
+        self.shared.id_token_ttl.store(secs, Ordering::SeqCst);
     }
 
     /// How many times `/jwks` was fetched.
@@ -219,7 +254,9 @@ async fn discovery(State(s): State<Arc<Shared>>) -> Json<Value> {
         "issuer": s.issuer,
         "jwks_uri": format!("{}/jwks", s.issuer),
         "token_endpoint": format!("{}/token", s.issuer),
-        "grant_types_supported": ["client_credentials"],
+        "authorization_endpoint": format!("{}/authorize", s.issuer),
+        "grant_types_supported": ["client_credentials", "authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["ES256"],
     }))
 }
@@ -233,6 +270,9 @@ async fn token(
     State(s): State<Arc<Shared>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> axum::response::Response {
+    if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+        return authorization_code(&s, &form);
+    }
     if form.get("grant_type").map(String::as_str) != Some("client_credentials") {
         return (
             StatusCode::BAD_REQUEST,
@@ -257,6 +297,88 @@ async fn token(
         "access_token": s.key.sign(&claims),
         "token_type": "Bearer",
         "expires_in": 300,
+    }))
+    .into_response()
+}
+
+async fn authorize(
+    State(s): State<Arc<Shared>>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+    if get("response_type") != "code" || get("code_challenge_method") != "S256" {
+        return (StatusCode::BAD_REQUEST, "unsupported request").into_response();
+    }
+    let code = format!("code-{}", now_nanos());
+    s.codes.lock().unwrap().insert(
+        code.clone(),
+        PendingCode {
+            client_id: get("client_id"),
+            redirect_uri: get("redirect_uri"),
+            challenge: get("code_challenge"),
+            nonce: get("nonce"),
+            sub: s.login_user.lock().unwrap().clone(),
+        },
+    );
+    let mut url = reqwest::Url::parse(&get("redirect_uri")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &get("state"));
+    (
+        StatusCode::FOUND,
+        [(axum::http::header::LOCATION, url.to_string())],
+    )
+        .into_response()
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+fn authorization_code(s: &Shared, form: &HashMap<String, String>) -> axum::response::Response {
+    use sha2::Digest as _;
+    let get = |k: &str| form.get(k).cloned().unwrap_or_default();
+    let bad = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response()
+    };
+    let Some(p) = s.codes.lock().unwrap().remove(&get("code")) else {
+        return bad();
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(get("code_verifier").as_bytes()));
+    if p.client_id != get("client_id")
+        || p.redirect_uri != get("redirect_uri")
+        || p.challenge != challenge
+    {
+        return bad();
+    }
+    if let Some(secret) = s.clients.get(&p.client_id) {
+        if form.get("client_secret") != Some(secret) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_client"})),
+            )
+                .into_response();
+        }
+    }
+    let ttl = s.id_token_ttl.load(Ordering::SeqCst);
+    let id_token = s.key.sign(&json!({
+        "iss": s.issuer, "aud": p.client_id, "sub": p.sub, "nonce": p.nonce,
+        "iat": now(), "exp": now() + ttl, "name": "Alice Example",
+    }));
+    Json(json!({
+        "access_token": s.key.sign(&json!({
+            "iss": s.issuer, "aud": s.audience, "sub": p.sub, "iat": now(), "exp": now() + ttl,
+        })),
+        "id_token": id_token,
+        "token_type": "Bearer",
+        "expires_in": ttl,
     }))
     .into_response()
 }

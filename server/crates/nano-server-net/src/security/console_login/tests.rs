@@ -211,6 +211,7 @@ async fn signed_out_browser_is_sent_to_the_login_page() {
         axum::Router::new()
             .route("/console/{*rest}", axum::routing::get(deny))
             .route("/v2/topology", axum::routing::get(deny)),
+        login_with_basic(),
     );
     let nav = |uri: &str| {
         Request::get(uri)

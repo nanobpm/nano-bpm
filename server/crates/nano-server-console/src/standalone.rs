@@ -456,8 +456,8 @@ pub async fn run(
         }
     };
     let mut app = nano_server_net::security::gate::apply_gate(app, gate);
-    if login.is_some() {
-        app = nano_server_net::security::console_login::apply_login_redirect(app);
+    if let Some(login) = login {
+        app = nano_server_net::security::console_login::apply_login_redirect(app, login);
     }
     let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)

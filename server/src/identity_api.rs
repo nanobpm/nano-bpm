@@ -437,9 +437,14 @@ impl ServerImpl {
         claims: &RestCaller,
     ) -> Answer<models::CamundaUserResult> {
         let caller = claims.clone();
-        Ok(self
+        // A console login session can be ended (#2706); a per-request
+        // credential cannot.
+        let can_logout = nano_server_net::security::session::in_console_session();
+        let mut me = self
             .identity_read(move |s| me::current_user(s, caller.as_ref()))
-            .await)
+            .await;
+        me.can_logout = can_logout && !me.is_anonymous;
+        Ok(me)
     }
 
     pub(crate) async fn search_own_authorizations_impl(

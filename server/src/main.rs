@@ -41434,8 +41434,8 @@ async fn main() {
             crate::security_gate::scope_rest_caller,
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
-        if console_login.is_some() {
-            app = nano_server_net::security::console_login::apply_login_redirect(app);
+        if let Some(login) = console_login {
+            app = nano_server_net::security::console_login::apply_login_redirect(app, login);
         }
     }
 

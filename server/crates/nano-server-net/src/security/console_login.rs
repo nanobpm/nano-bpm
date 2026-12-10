@@ -843,7 +843,16 @@ fn is_console_page(path: &str) -> bool {
 /// - every other `401` to a browser (`Sec-Fetch-Mode` present) loses its
 ///   `Basic` challenge, so the browser never shows its own Basic prompt. A
 ///   native client (no `Sec-Fetch-*`) keeps the challenge.
-pub async fn login_redirect(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+///
+/// It also runs the request inside [`super::session::scope_console_session`]
+/// when it carries a live session, so `/v2/authentication/me` can answer
+/// `canLogout: true`.
+pub async fn login_redirect(
+    State(login): State<Arc<ConsoleLogin>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let in_session = live_session(&login, req.headers());
     let fetch_mode = req
         .headers()
         .get("sec-fetch-mode")
@@ -860,7 +869,7 @@ pub async fn login_redirect(req: axum::extract::Request, next: axum::middleware:
         .path_and_query()
         .map_or_else(|| req.uri().path().to_string(), |p| p.as_str().to_string());
     let page = is_console_page(req.uri().path());
-    let mut resp = next.run(req).await;
+    let mut resp = super::session::scope_console_session(in_session, next.run(req)).await;
     if resp.status() != StatusCode::UNAUTHORIZED {
         return resp;
     }
@@ -896,11 +905,11 @@ pub async fn login_redirect(req: axum::extract::Request, next: axum::middleware:
 }
 
 /// Applies [`login_redirect`] over `router`.
-pub fn apply_login_redirect<S>(router: axum::Router<S>) -> axum::Router<S>
+pub fn apply_login_redirect<S>(router: axum::Router<S>, login: Arc<ConsoleLogin>) -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(axum::middleware::from_fn(login_redirect))
+    router.layer(axum::middleware::from_fn_with_state(login, login_redirect))
 }
 
 #[cfg(test)]

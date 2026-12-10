@@ -209,6 +209,21 @@ pub fn clear_session_cookie() -> String {
     format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
 }
 
+tokio::task_local! {
+    static IN_CONSOLE_SESSION: bool;
+}
+
+/// Runs `fut` marked as (not) carrying a live console session.
+pub async fn scope_console_session<F: std::future::Future>(in_session: bool, fut: F) -> F::Output {
+    IN_CONSOLE_SESSION.scope(in_session, fut).await
+}
+
+/// Whether the current request carries a live console session (Camunda's
+/// `canLogout`).
+pub fn in_console_session() -> bool {
+    IN_CONSOLE_SESSION.try_with(|b| *b).unwrap_or(false)
+}
+
 /// Admits a request carrying a live console session cookie.
 #[derive(Debug)]
 pub struct SessionProvider {
