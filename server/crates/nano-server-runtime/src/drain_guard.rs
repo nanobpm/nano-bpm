@@ -1358,7 +1358,7 @@ mod demand_tests {
     #[test]
     fn owned_drain_work_is_demand_until_dropped() {
         let cfg = DrainGuardCfg::default();
-        let g = std::sync::Arc::new(DrainGuard::new(cfg.clone()));
+        let g = std::sync::Arc::new(DrainGuard::new(cfg));
         let mut w = DrainWindow::new(&g);
         let work = g.begin_drain_work_owned();
         let moved = std::thread::spawn(move || work);

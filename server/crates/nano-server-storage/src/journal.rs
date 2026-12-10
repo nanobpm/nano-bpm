@@ -7231,6 +7231,40 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&live), 1);
     }
 
+    /// #2839 review (cancellation): the direct settlement path attaches the
+    /// token on the engine thread (outside the runtime, via an entered handle)
+    /// and the requester may be gone. The token must still live until the
+    /// write settles, not until the abandoned result is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn token_held_from_engine_thread_survives_dropped_result() {
+        let live = std::sync::Arc::new(());
+        let (tx, rx) = oneshot::channel();
+        let rt = tokio::runtime::Handle::current();
+        let keep = live.clone();
+        let held = std::thread::spawn(move || {
+            let _rt = rt.enter();
+            Commit(CommitInner::Pending(rx)).hold_until_settled(keep)
+        })
+        .join()
+        .unwrap();
+        // The cancelled requester abandons the result.
+        held.detach();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(std::sync::Arc::strong_count(&live), 2, "held while pending");
+        tx.send(()).unwrap();
+        for _ in 0..100 {
+            if std::sync::Arc::strong_count(&live) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&live),
+            1,
+            "released once settled"
+        );
+    }
+
     /// #1582: a write that never reached the writer (enqueue failed / writer
     /// gone) must NOT report durable — otherwise a routing gate could forward a
     /// delivery key whose source records were lost, and the peer's durable

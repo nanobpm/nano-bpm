@@ -21804,23 +21804,30 @@ impl ServerImpl {
         // review): hold the token across the actor apply AND the durability wait
         // the caller (or Falcon's detached waiter) performs, so a stalled apply
         // or fsync never reads as "no consumer".
+        // The token moves INTO the engine-thread job, and is attached to the
+        // commit there, so it is owned by the queued write rather than by this
+        // request future: cancelling the request at the await below cannot
+        // release it while the write is still pending.
         let work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
-        let (meta, result) = self
-            .engine
+        let rt = tokio::runtime::Handle::current();
+        self.engine
             .by_key(job_key)
             .with(move |journal| {
                 let meta = pre_apply(journal);
-                (
-                    meta,
-                    journal.apply_command_ref_at(command, now_millis(), operation_reference),
-                )
+                let result =
+                    journal.apply_command_ref_at(command, now_millis(), operation_reference);
+                let result = match work {
+                    Some(work) => {
+                        // `hold_until_settled` spawns its waiter; the engine
+                        // thread is outside the runtime, so enter it first.
+                        let _rt = rt.enter();
+                        result.map(|(events, commit)| (events, commit.hold_until_settled(work)))
+                    }
+                    None => result,
+                };
+                (meta, result)
             })
-            .await;
-        let result = match work {
-            Some(work) => result.map(|(events, commit)| (events, commit.hold_until_settled(work))),
-            None => result,
-        };
-        (meta, result)
+            .await
     }
 
     async fn forward_agent_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -32737,27 +32744,37 @@ impl ServerImpl {
         }
         // A job settlement waiting on the log is drain demand (#2839 review): hold
         // it in flight so a long commit stall never reads as "no consumer".
-        let _drain_work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work());
-        let response = part
-            .propose_result_ref(command, now_millis(), operation_reference)
-            .await
-            .map_err(|e| {
-                if record_stream_outcome {
-                    crate::metrics::record_complete_outcome("propose_err");
-                }
-                match e {
-                    // The leader pre-check above runs before the batched
-                    // `client_write`, so leadership can still turn over while the
-                    // command is queued. That `ForwardToLeader` race is retryable
-                    // (503), not an internal fault (500). #1306.
-                    crate::raft::ProposeError::Leader => (
-                        503,
-                        crate::deploy_leader_probe::leader_unavailable_detail(p),
-                        None,
-                    ),
-                    other => (500, other.to_string(), None),
-                }
-            })?;
+        // The proposal runs in its own task that owns the token, so a cancelled
+        // request cannot release it while the proposal is still in the log.
+        let drain_work =
+            is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
+        let proposing = Arc::clone(&part);
+        let response = tokio::spawn(async move {
+            let response = proposing
+                .propose_result_ref(command, now_millis(), operation_reference)
+                .await;
+            drop(drain_work);
+            response
+        })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        .map_err(|e| {
+            if record_stream_outcome {
+                crate::metrics::record_complete_outcome("propose_err");
+            }
+            match e {
+                // The leader pre-check above runs before the batched
+                // `client_write`, so leadership can still turn over while the
+                // command is queued. That `ForwardToLeader` race is retryable
+                // (503), not an internal fault (500). #1306.
+                crate::raft::ProposeError::Leader => (
+                    503,
+                    crate::deploy_leader_probe::leader_unavailable_detail(p),
+                    None,
+                ),
+                other => (500, other.to_string(), None),
+            }
+        })?;
         if let Some((status, message)) = response.error {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("apply_err");
