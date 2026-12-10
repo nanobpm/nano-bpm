@@ -54,11 +54,7 @@ impl<'a> InstanceResources<'a> {
                 r.jobs.push(j);
             }
         }
-        for t in st
-            .timers
-            .values()
-            .filter(|t| t.state == state::TimerState::Created)
-        {
+        for t in st.timers.values().filter(|t| timer_live(t)) {
             if let Some(r) = out.get_mut(&t.instance_key) {
                 r.timers.push(t);
             }
@@ -75,7 +71,7 @@ impl<'a> InstanceResources<'a> {
         for s in st
             .signal_subscriptions
             .values()
-            .filter(|s| s.state == state::MessageSubscriptionState::Open)
+            .filter(|s| signal_sub_open(s))
         {
             if let Some(r) = out.get_mut(&s.instance_key) {
                 r.signal_subscriptions.push(s);
@@ -84,17 +80,13 @@ impl<'a> InstanceResources<'a> {
         for s in st
             .conditional_subscriptions
             .values()
-            .filter(|s| s.state == state::MessageSubscriptionState::Open)
+            .filter(|s| conditional_sub_open(s))
         {
             if let Some(r) = out.get_mut(&s.instance_key) {
                 r.conditional_subscriptions.push(s);
             }
         }
-        for t in st
-            .user_tasks
-            .values()
-            .filter(|t| t.state == state::UserTaskState::Created)
-        {
+        for t in st.user_tasks.values().filter(|t| user_task_live(t)) {
             if let Some(r) = out.get_mut(&t.instance_key) {
                 r.user_tasks.push(t);
             }
@@ -132,17 +124,75 @@ fn index_by<'a, T: 'a>(
 
 /// Live (cancellable) predicates — the single definition shared by the
 /// per-call scans and the [`TeardownIndex`] build.
-fn job_in_play(j: &state::Job) -> bool {
+pub(super) fn job_in_play(j: &state::Job) -> bool {
     !matches!(
         j.state,
         state::JobState::Completed | state::JobState::Errored | state::JobState::Canceled
     )
 }
-fn message_sub_open(s: &state::MessageSubscription) -> bool {
+pub(super) fn message_sub_open(s: &state::MessageSubscription) -> bool {
     matches!(
         s.state,
         state::MessageSubscriptionState::Open | state::MessageSubscriptionState::Opening
     )
+}
+pub(super) fn timer_live(t: &state::Timer) -> bool {
+    t.state == state::TimerState::Created
+}
+pub(super) fn signal_sub_open(s: &state::SignalSubscription) -> bool {
+    s.state == state::MessageSubscriptionState::Open
+}
+pub(super) fn conditional_sub_open(s: &state::ConditionalSubscription) -> bool {
+    s.state == state::MessageSubscriptionState::Open
+}
+pub(super) fn user_task_live(t: &state::UserTask) -> bool {
+    t.state == state::UserTaskState::Created
+}
+
+/// The teardown cancel record of each live resource — the single definition
+/// shared by the eager [`Engine::discard_instance_token_events`] and the lazy
+/// chunked-cancel descendant teardown (#2663). Message subscriptions use
+/// [`Engine::disarm_subscription_event`].
+pub(super) fn job_cancel_event(j: &state::Job, instance_key: Key, now: u64) -> Event {
+    Event::JobCanceled {
+        job_key: j.key,
+        instance_key,
+        canceled_at: now,
+        deadline: None, // stamped centrally in `emit` (#1440)
+    }
+}
+pub(super) fn timer_cancel_event(t: &state::Timer, instance_key: Key) -> Event {
+    Event::TimerCanceled {
+        timer_key: t.key,
+        instance_key,
+        element_instance_key: t.element_instance_key,
+        element_id: t.element_id.clone(),
+    }
+}
+pub(super) fn signal_cancel_event(s: &state::SignalSubscription, instance_key: Key) -> Event {
+    Event::SignalSubscriptionCanceled {
+        subscription_key: s.key,
+        instance_key,
+        element_instance_key: s.element_instance_key,
+        element_id: s.element_id.clone(),
+    }
+}
+pub(super) fn conditional_cancel_event(
+    s: &state::ConditionalSubscription,
+    instance_key: Key,
+) -> Event {
+    Event::ConditionalSubscriptionCanceled {
+        subscription_key: s.key,
+        instance_key,
+        element_instance_key: s.element_instance_key,
+        element_id: s.element_id.clone(),
+    }
+}
+pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key) -> Event {
+    Event::UserTaskCanceled {
+        user_task_key: t.key,
+        instance_key,
+    }
 }
 
 impl Engine {

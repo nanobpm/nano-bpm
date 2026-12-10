@@ -25,6 +25,9 @@ The decision lives in `fanout_budget.rs`, in two functions:
 
 - `plan_chunk` returns how many items to take and whether a continuation remains.
 - `truncate` clamps a candidate list.
+- `probe_limit` and `charge` drive the chunked cancel's capped collectors
+  (#2663): each phase is read in key order only up to the unspent budget plus
+  one, never materialized and sorted in full.
 
 Both are total: they cannot panic and their arithmetic saturates. They take only
 plain integers and slices. The Kani harness `fanout_chunk_is_bounded_and_progresses`

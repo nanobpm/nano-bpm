@@ -52,3 +52,21 @@ fn fanout_chunk_is_bounded_and_progresses() {
     assert!(truncate(len, cap) <= cap.max(1));
     kani::cover!(c.next_cursor.is_some() && c.end > c.start);
 }
+
+/// #2663: counting a collector only up to `probe_limit(remaining)` decides
+/// the same fit as the full count, and `charge` never underflows. Run with
+/// `formal/kani/check.sh fanout_capped_charge_matches_full_count`.
+#[kani::proof]
+fn fanout_capped_charge_matches_full_count() {
+    use super::{charge, probe_limit};
+    let remaining: usize = kani::any();
+    let full: usize = kani::any();
+    let limit = probe_limit(remaining);
+    let capped = if full < limit { full } else { limit };
+    let decided = charge(remaining, capped);
+    assert_eq!(decided.is_some(), full <= remaining);
+    if let Some(left) = decided {
+        assert_eq!(left, remaining - full);
+    }
+    kani::cover!(decided.is_none() && remaining > 0);
+}

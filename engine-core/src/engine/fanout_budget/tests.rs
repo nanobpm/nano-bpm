@@ -71,3 +71,23 @@ fn truncate_caps_and_never_stalls() {
     assert_eq!(truncate(5, 0), 1);
     assert_eq!(truncate(0, 0), 0);
 }
+
+/// `probe_limit`/`charge` (#2663) against the obvious definition: a capped
+/// count of `probe_limit(r)` records exceeds `r` exactly when the uncapped
+/// count does, so the early-stopping check decides like a full count.
+#[test]
+fn capped_charge_decides_like_a_full_count() {
+    use super::{charge, probe_limit};
+    for remaining in 0usize..8 {
+        for full in 0usize..12 {
+            let capped = full.min(probe_limit(remaining));
+            let decided = charge(remaining, capped);
+            if full <= remaining {
+                assert_eq!(decided, Some(remaining - full));
+            } else {
+                assert_eq!(decided, None);
+            }
+        }
+    }
+    assert_eq!(probe_limit(usize::MAX), usize::MAX);
+}

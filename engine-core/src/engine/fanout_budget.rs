@@ -88,6 +88,19 @@ pub fn truncate(len: usize, cap: usize) -> usize {
     }
 }
 
+/// How many records a capped collector reads to decide whether `remaining`
+/// budget covers them: one past the budget, so "more than fits" is visible
+/// without counting the whole backlog (#2663). Saturating; total.
+pub fn probe_limit(remaining: usize) -> usize {
+    remaining.saturating_add(1)
+}
+
+/// Charges `count` records against `remaining` budget: the budget left when
+/// they all fit, `None` when they exceed it. Total.
+pub fn charge(remaining: usize, count: usize) -> Option<usize> {
+    remaining.checked_sub(count)
+}
+
 #[cfg(test)]
 mod tests;
 

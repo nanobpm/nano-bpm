@@ -1612,3 +1612,139 @@ fn snapshot_format_version_orders_the_latches() {
     assert_eq!(v(true, true), V7);
     const { assert!(V5 < V6 && V6 < V7) };
 }
+
+/// #2663: the capped cancel collectors read each phase in key order and stop
+/// at the limit. Each capped read is the key-ordered prefix of the full phase
+/// (the pre-#2663 sort-then-truncate), and the capped count agrees with the
+/// full count up to the limit, so chunks emit the same records as before.
+#[test]
+fn capped_cancel_collectors_are_the_key_ordered_prefix() {
+    let mut engine = Engine::new();
+    let (inst, _) = mi_instance(&mut engine, 8);
+    for phase in 0..7 {
+        let full = engine.cancel_phase_events(inst, phase, usize::MAX);
+        for limit in 0..=full.len() + 1 {
+            let capped = engine.cancel_phase_events(inst, phase, limit);
+            assert_eq!(capped.as_slice(), &full[..limit.min(full.len())]);
+            assert_eq!(
+                engine.cancel_phase_count_capped(inst, phase, limit),
+                limit.min(full.len())
+            );
+        }
+    }
+    let jobs = engine.cancel_phase_events(inst, 0, usize::MAX);
+    let job_keys: Vec<Key> = jobs
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::JobCanceled { job_key, .. } => Some(job_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(job_keys.len(), 8);
+    assert!(
+        job_keys.windows(2).all(|w| w[0] < w[1]),
+        "ascending key order"
+    );
+}
+
+/// #2663: a called child's teardown is counted and collected lazily, capped,
+/// and is exactly the eager `discard_instance_token_events` plus the child's
+/// `ProcessInstanceTerminated`, in the same order, at every limit.
+#[test]
+fn descendant_teardown_iter_matches_discard_events() {
+    let leaf = ProcessBuilder::new("leaf")
+        .start_event("ls")
+        .service_task("leaf_work", "leaf-job")
+        .with_multi_instance(
+            "leaf_work",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .timer_boundary_event("leaf_timer", "leaf_work", 60_000)
+        .message_boundary_event("leaf_msg", "leaf_work", "leaf-msg", "=\"k\"")
+        .signal_boundary_event("leaf_sig", "leaf_work", "leaf-sig")
+        .conditional_boundary_event("leaf_cond", "leaf_work", "=never = true")
+        .user_task("leaf_ut")
+        .parallel_gateway("fork")
+        .end_event("le")
+        .end_event("le_ut")
+        .end_event("le_b")
+        .connect("ls", "fork")
+        .connect("fork", "leaf_work")
+        .connect("fork", "leaf_ut")
+        .connect("leaf_work", "le")
+        .connect("leaf_ut", "le_ut")
+        .connect("leaf_timer", "le_b")
+        .connect("leaf_msg", "le_b")
+        .connect("leaf_sig", "le_b")
+        .connect("leaf_cond", "le_b")
+        .build()
+        .unwrap();
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .call_activity("c", "leaf")
+        .end_event("done")
+        .connect("start", "c")
+        .connect("c", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(leaf)).unwrap();
+    engine.apply_command(Command::DeployProcess(orch)).unwrap();
+    let items = Value::List((0..7).map(Value::Int).collect());
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "orch",
+            vars(&[("items", items)]),
+        ))
+        .unwrap();
+    let root = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let child = engine
+        .state()
+        .instances
+        .values()
+        .find(|i| i.parent_process_instance_key == Some(root))
+        .map(|i| i.key)
+        .unwrap();
+    let mut full = engine.discard_instance_token_events(child);
+    full.push(Event::ProcessInstanceTerminated {
+        instance_key: child,
+    });
+    // Every phase is non-empty, so a predicate or ordering drift in any of
+    // them fails the equivalence below.
+    let kinds: Vec<u8> = full
+        .iter()
+        .map(|e| match e {
+            Event::JobCanceled { .. } => 0,
+            Event::TimerCanceled { .. } => 1,
+            Event::MessageSubscriptionClosing { .. }
+            | Event::MessageSubscriptionCanceled { .. } => 2,
+            Event::SignalSubscriptionCanceled { .. } => 3,
+            Event::ConditionalSubscriptionCanceled { .. } => 4,
+            Event::UserTaskCanceled { .. } => 5,
+            Event::ProcessInstanceTerminated { .. } => 6,
+            other => panic!("unexpected teardown record {other:?}"),
+        })
+        .collect();
+    for k in 0..=6u8 {
+        assert!(kinds.contains(&k), "phase {k} is empty: {kinds:?}");
+    }
+    assert!(kinds.windows(2).all(|w| w[0] <= w[1]), "phase order");
+    for limit in 0..=full.len() + 1 {
+        assert_eq!(
+            engine.descendant_teardown_events(child, limit).as_slice(),
+            &full[..limit.min(full.len())]
+        );
+        assert_eq!(
+            engine.descendant_teardown_count_capped(child, limit),
+            limit.min(full.len())
+        );
+    }
+}
