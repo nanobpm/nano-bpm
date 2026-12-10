@@ -1667,9 +1667,24 @@ fn descendant_teardown_iter_matches_discard_events() {
                 sequential: false,
             },
         )
+        .timer_boundary_event("leaf_timer", "leaf_work", 60_000)
+        .message_boundary_event("leaf_msg", "leaf_work", "leaf-msg", "=\"k\"")
+        .signal_boundary_event("leaf_sig", "leaf_work", "leaf-sig")
+        .conditional_boundary_event("leaf_cond", "leaf_work", "=never = true")
+        .user_task("leaf_ut")
+        .parallel_gateway("fork")
         .end_event("le")
-        .connect("ls", "leaf_work")
+        .end_event("le_ut")
+        .end_event("le_b")
+        .connect("ls", "fork")
+        .connect("fork", "leaf_work")
+        .connect("fork", "leaf_ut")
         .connect("leaf_work", "le")
+        .connect("leaf_ut", "le_ut")
+        .connect("leaf_timer", "le_b")
+        .connect("leaf_msg", "le_b")
+        .connect("leaf_sig", "le_b")
+        .connect("leaf_cond", "le_b")
         .build()
         .unwrap();
     let orch = ProcessBuilder::new("orch")
@@ -1702,7 +1717,26 @@ fn descendant_teardown_iter_matches_discard_events() {
     full.push(Event::ProcessInstanceTerminated {
         instance_key: child,
     });
-    assert_eq!(full.len(), 8, "seven jobs plus the terminal record");
+    // Every phase is non-empty, so a predicate or ordering drift in any of
+    // them fails the equivalence below.
+    let kinds: Vec<u8> = full
+        .iter()
+        .map(|e| match e {
+            Event::JobCanceled { .. } => 0,
+            Event::TimerCanceled { .. } => 1,
+            Event::MessageSubscriptionClosing { .. }
+            | Event::MessageSubscriptionCanceled { .. } => 2,
+            Event::SignalSubscriptionCanceled { .. } => 3,
+            Event::ConditionalSubscriptionCanceled { .. } => 4,
+            Event::UserTaskCanceled { .. } => 5,
+            Event::ProcessInstanceTerminated { .. } => 6,
+            other => panic!("unexpected teardown record {other:?}"),
+        })
+        .collect();
+    for k in 0..=6u8 {
+        assert!(kinds.contains(&k), "phase {k} is empty: {kinds:?}");
+    }
+    assert!(kinds.windows(2).all(|w| w[0] <= w[1]), "phase order");
     for limit in 0..=full.len() + 1 {
         assert_eq!(
             engine.descendant_teardown_events(child, limit).as_slice(),

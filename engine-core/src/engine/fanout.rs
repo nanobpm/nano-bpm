@@ -754,6 +754,13 @@ impl Engine {
     /// key-ordered map; jobs through `jobs_by_instance`). Pinned to the
     /// eager path by `descendant_teardown_iter_matches_discard_events`.
     fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
+        use super::boundary::{
+            conditional_cancel_event, conditional_sub_open, job_cancel_event, job_in_play,
+            message_sub_open, signal_cancel_event, signal_sub_open, timer_cancel_event, timer_live,
+            user_task_cancel_event, user_task_live,
+        };
+        // Same predicates and constructors as the eager path (one source of
+        // truth in `boundary`); only the iteration is lazy here.
         let now = self.now;
         let st = &self.state;
         let jobs = st
@@ -762,75 +769,33 @@ impl Engine {
             .into_iter()
             .flatten()
             .filter_map(|key| st.jobs.get(key))
-            .filter(move |j| {
-                j.instance_key == child
-                    && !matches!(
-                        j.state,
-                        state::JobState::Completed
-                            | state::JobState::Errored
-                            | state::JobState::Canceled
-                    )
-            })
-            .map(move |j| Event::JobCanceled {
-                job_key: j.key,
-                instance_key: child,
-                canceled_at: now,
-                deadline: None, // stamped centrally in `emit` (#1440)
-            });
+            .filter(move |j| j.instance_key == child && job_in_play(j))
+            .map(move |j| job_cancel_event(j, child, now));
         let timers = st
             .timers
             .values()
-            .filter(move |t| t.instance_key == child && t.state == state::TimerState::Created)
-            .map(move |t| Event::TimerCanceled {
-                timer_key: t.key,
-                instance_key: child,
-                element_instance_key: t.element_instance_key,
-                element_id: t.element_id.clone(),
-            });
+            .filter(move |t| t.instance_key == child && timer_live(t))
+            .map(move |t| timer_cancel_event(t, child));
         let messages = st
             .message_subscriptions
             .values()
-            .filter(move |s| {
-                s.instance_key == child
-                    && matches!(
-                        s.state,
-                        state::MessageSubscriptionState::Open
-                            | state::MessageSubscriptionState::Opening
-                    )
-            })
+            .filter(move |s| s.instance_key == child && message_sub_open(s))
             .map(Self::disarm_subscription_event);
         let signals = st
             .signal_subscriptions
             .values()
-            .filter(move |s| {
-                s.instance_key == child && s.state == state::MessageSubscriptionState::Open
-            })
-            .map(move |s| Event::SignalSubscriptionCanceled {
-                subscription_key: s.key,
-                instance_key: child,
-                element_instance_key: s.element_instance_key,
-                element_id: s.element_id.clone(),
-            });
+            .filter(move |s| s.instance_key == child && signal_sub_open(s))
+            .map(move |s| signal_cancel_event(s, child));
         let conditionals = st
             .conditional_subscriptions
             .values()
-            .filter(move |s| {
-                s.instance_key == child && s.state == state::MessageSubscriptionState::Open
-            })
-            .map(move |s| Event::ConditionalSubscriptionCanceled {
-                subscription_key: s.key,
-                instance_key: child,
-                element_instance_key: s.element_instance_key,
-                element_id: s.element_id.clone(),
-            });
+            .filter(move |s| s.instance_key == child && conditional_sub_open(s))
+            .map(move |s| conditional_cancel_event(s, child));
         let user_tasks = st
             .user_tasks
             .values()
-            .filter(move |t| t.instance_key == child && t.state == state::UserTaskState::Created)
-            .map(move |t| Event::UserTaskCanceled {
-                user_task_key: t.key,
-                instance_key: child,
-            });
+            .filter(move |t| t.instance_key == child && user_task_live(t))
+            .map(move |t| user_task_cancel_event(t, child));
         jobs.chain(timers)
             .chain(messages)
             .chain(signals)
