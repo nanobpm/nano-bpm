@@ -504,15 +504,12 @@ Planned behaviour of engine-level authorization
 ([ADR 0071](adr/0071-engine-identity-authorization-parity.md)) that differs from
 Camunda 8.8/8.9:
 
-- **Search without read permission is `403`, not a filtered `200`.** Camunda
-  answers a search the caller has no read permission for with `200` and filtered
-  (empty) results (`AbstractResourceAccessController.doPreFiltering`). Nano keeps
-  `403` through the migration so status codes stay unchanged; moving to the
-  filtered `200` is a later, explicit decision.
 - **Provider-qualified ids.** Principals are `basic:alice`, `oidc:<issuer>:<id>`,
   `static:ci`, not bare usernames / client ids.
-- **One identity claim per command** (see above), and `authorized_anonymous_user`
-  is never set.
+- **One identity claim per command** (see above). Internal only: clients cannot
+  observe it. (`none`-provider callers will get `authorized_anonymous_user` and
+  skip the check, as in Camunda; startup is refused while any grant names owner
+  `anonymous`.)
 - **Tenant rejection types follow Camunda per command** (not a deviation, noted
   for clients): `NOT_FOUND` where a lookup hides another tenant's record (user
   tasks), `FORBIDDEN` for creation (deployment create), `403` for search

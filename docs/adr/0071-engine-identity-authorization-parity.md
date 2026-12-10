@@ -51,7 +51,7 @@ attached to every engine command:
 | `authorized_username` | a basic user, or an OIDC token admitted as a `User` (by `username-claim`, whether it was preferred or the only claim present, `security/oidc.rs`) |
 | `authorized_client_id` | an OIDC token admitted as a `Client` (by `client-id-claim`), or the static token name |
 | `authorized_client_id` = `loopback` | the `loopback` principal (`PrincipalKind::Loopback`). It is not internal: it gets this ordinary client claim, so existing grants with `owner-id = "loopback"` migrate to client authorizations for owner `loopback` and keep matching it. The migration baseline includes the loopback principal |
-| `authorized_client_id` = `anonymous` | the `none` provider's built-in `anonymous` principal. It never gets Camunda's `authorized_anonymous_user` flag: in Camunda that flag bypasses authorization, while Nano's `none` callers are grant-checked today (`server/src/security_gate.rs`), so setting it would widen limited anonymous access. Like `loopback`, it gets an ordinary client claim, so existing grants with `owner-id = "anonymous"` migrate to client authorizations for owner `anonymous` and keep matching it, and every other operation stays denied. The migration baseline includes the anonymous principal with both a granted and a denied operation. Nano never sets `authorized_anonymous_user` |
+| `authorized_anonymous_user` = `true` | the `none` provider's built-in `anonymous` principal (`none` is Camunda's `camunda.security.authentication.unprotected-api=true`). As in Camunda (`CslAuthorizationCheck`), the flag skips the permission check, so with authorizations enabled an anonymous caller has unlimited access. To avoid silently widening existing configs (today `none` callers are grant-checked, `server/src/security_gate.rs`), startup is **refused** with an error explaining the change when any TOML grant or engine authorization names owner `anonymous`. Tests cover the refusal and unlimited anonymous access. With authorizations disabled (`[security.authorizations]` absent or `enabled = false`, Camunda's `camunda.security.authorizations.enabled=false`) the check is skipped for every admitted caller, so the single-user unlimited default keeps working exactly as today; with authorizations enabled, an unlimited user is a member of the bootstrap `admin` role (section 5), assigned by the initialization config |
 | *(not a claim)* tenants | `authorized_tenants` is **not** a claim the gateway sends. As in Camunda, the engine resolves the caller's tenants itself, from its tenant memberships in engine state (directly and through its groups, roles and mapping rules), never from the principal or the command record. Static-token clients' token-file tenants (copied into `Principal.tenants` today, `security/static_tokens.rs`) are initialization-only, like file groups: initialization seeds them as engine memberships, and after that removing a membership through the API revokes it even though the token file still lists the tenant |
 | `user_groups_claims` | the OIDC `groups-claim` only. Basic users and static-token clients get no group claims: initialization seeds their file groups (users file for basic users, token file for static tokens, `security/static_tokens.rs`) as engine memberships, and after that their memberships come only from engine state, so removing one from a group through the API revokes access even though its file still lists the group (today `security/basic.rs` and `security/static_tokens.rs` copy file groups into the principal) |
 | `user_token_claims` | the verified JWT claims (OIDC only), for mapping-rule evaluation |
@@ -218,8 +218,9 @@ failure test: it leaves initialization uncommitted.
 Each command processor asks a single check before it changes state:
 
 1. **Internal commands pass.** Commands the engine or cluster issues itself (timers, job timeouts,
-   distribution copies, `InstallDeployment`, replay of pre-identity records) carry an internal caller
-   and are never checked.
+   committed identity and deployment distribution copies, `InstallDeployment`, replay of pre-identity records) carry an internal caller
+   and are never checked. Other distributed commands (batch-operation and signal-broadcast copies)
+   are not internal: they carry the original caller's claims and are re-checked on every partition.
 2. **No caller.** A command with no caller is rejected only when authorizations are enabled; with
    them disabled it passes, which keeps today's behaviour.
 3. **Permission before tenant.** The permission check runs first, then the tenant check
@@ -251,15 +252,10 @@ identity state into dense indices, and a pure, total kernel decides (as
 **What stays in the gateway:** checks on things that are not engine commands. These are the console,
 `/cluster` peer traffic (the cluster secret and mTLS, ADR 0068), the Falcon upgrade itself, `/metrics`
 and operator endpoints such as the clock and backups. Reads served by the read model apply the same
-permission table through the same kernel. **Search** endpoints keep today's contract: a principal
-without the read permission for the searched resource type gets `403 FORBIDDEN`, as it does before
-migration, so the migration gate's status-code equality holds. This is **not** Camunda's behaviour:
-Camunda answers such a search with `200` and filtered (empty) results
-(`AbstractResourceAccessController.doPreFiltering`). The 403 is kept deliberately for the migration
-and is listed as a deviation in `docs/camunda-compatibility.md`. Within an authorized search, results
-are filtered to the caller's tenants and resource-id grants. Moving to Camunda's filtered `200` is an
-API contract change and needs a later, explicit decision after slice F; until then the deviation stays
-listed. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
+permission table through the same kernel. **Search** endpoints follow Camunda: a principal without the read permission for the searched
+resource type gets `200` with results filtered by its authorized resource ids and tenants (empty when
+it has none), never `403` (`AbstractResourceAccessController.doPreFiltering`). This replaces today's
+`403`, and slice F's migration gate checks that the change exposes no data. **Point reads** (for example `GET /v2/process-instances/{key}`, served by
 `get_process_instance_impl`) keep the permission and tenant errors their contract defines
 (`spec/process-instances.yaml`): 403 for a missing permission, and for the tenant check the
 per-command rejection type of rule 5 above.
@@ -309,9 +305,8 @@ process definitions and user tasks; captain approvals are user tasks granted by 
 
 Any behaviour that cannot match Camunda is listed in
 [`docs/camunda-compatibility.md`](../camunda-compatibility.md) by the slice that introduces it. Known
-ahead of time: provider-qualified principal ids, the one-identity-claim rule (section 1), never
-setting `authorized_anonymous_user` (section 1), search without read permission answering `403`
-instead of a filtered `200` (section 4), and the eventual (not synchronous) visibility of
+ahead of time: provider-qualified principal ids, the one-identity-claim rule (section 1, internal and
+not observable by clients), and the eventual (not synchronous) visibility of
 identity changes across partitions noted in section 2.
 
 ## Follow-up issues and their dependencies
@@ -390,8 +385,12 @@ a slice that comes after it:
    set of Camunda permissions whose operations it allowed, never to a coarser one. Where Camunda has a
    permission that fits a legacy grant exactly, migration uses it: `USER_TASK` × `CLAIM` and
    `COMPLETE`, and `PROCESS_DEFINITION` × `CLAIM_USER_TASK`, `COMPLETE_USER_TASK` and
-   `UPDATE_USER_TASK` (for example a legacy grant that allows assignment and completion but not
-   PATCH maps to `CLAIM` plus `COMPLETE`, with no restriction). Operation restrictions are used only
+   `UPDATE_USER_TASK` (for example a legacy grant that allows only claiming and completing maps to `CLAIM`
+   plus `COMPLETE`, with no restriction). `CLAIM` covers only self-assignment: assigning to another
+   user and unassigning need `USER_TASK`/`UPDATE` or `PROCESS_DEFINITION`/`UPDATE_USER_TASK`
+   (`spec/user-tasks.yaml`). Legacy `WORK` allows both (`server/src/security_mapping.rs`), so it
+   migrates to `CLAIM` plus `COMPLETE` plus `UPDATE` restricted to assignment and unassignment
+   (excluding PATCH), never to `CLAIM` plus `COMPLETE` alone, which would revoke access. Operation restrictions are used only
    for what these permissions cannot express: a legacy permission
    that covers only part of a Camunda permission's operations is migrated as that permission plus an
    engine-enforced **operation restriction** stored on the authorization (the set of operations the
@@ -401,9 +400,12 @@ a slice that comes after it:
    are rejected by the engine, not by a gateway check that could not override an engine rejection.
    The restriction is removed only when an operator grants the unrestricted permission explicitly. Slice F's test also replays every
    REST and Falcon operation in the fixture's operation catalogue for every principal before and
-   after migration and asserts identical status codes (searches included: a search that was 403
-   stays 403), not only identical allow/deny decisions, so a widening hidden by the action mapping
-   fails the gate.
+   after migration and compares access, not legacy status codes: for every principal × operation the set of records
+   the principal can read or change must be identical, and no `DENY` may become `ALLOW`. Status codes
+   may change only to Camunda's (a search that was `403` becomes a `200` with filtered, empty results),
+   and the test checks that each such change exposes no data. The golden decisions table is kept
+   alongside this data-visibility comparison, so a widening hidden by the action mapping fails the
+   gate.
 2. **The authenticated OIDC principal is used for authorization** (slices A and E). An OIDC caller
    sends a command through a node that is not the partition leader (forwarded) and through Falcon. The
    test asserts that the claims on the journaled command and on the exported record are the OIDC
