@@ -21,10 +21,10 @@ use nano_server_net::security::authz::{
     AllowAuthenticated, Authorizer, Decision, Resource, ResourceType,
 };
 use nano_server_net::security::config::{AuthorizationsSection, FileConfig};
+use nano_server_net::security::console_login::{self, ConsoleLogin};
 use nano_server_net::security::gate::GateVerdictOr;
 use nano_server_net::security::gate::{GateVerdict, RequestGate, authenticate_and_record};
 use nano_server_net::security::loopback::{EXEMPT_NAME, ExemptPaths, LoopbackProvider};
-use nano_server_net::security::console_login::{self, ConsoleLogin};
 use nano_server_net::security::registry::{RegistryInputs, build_chain};
 use nano_server_net::security::{
     AuthProvider, ConfigError, Principal, PrincipalKind, ProviderChain, RequestParts,

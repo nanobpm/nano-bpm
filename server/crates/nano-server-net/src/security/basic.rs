@@ -318,7 +318,11 @@ impl BasicProvider {
     /// Checks a username and password (the Basic header's, or the console
     /// login form's, #2706): always exactly one argon2 verification, known
     /// user or not. Blocking (argon2).
-    pub fn verify_credentials(&self, username: &str, password: &[u8]) -> Result<Principal, AuthError> {
+    pub fn verify_credentials(
+        &self,
+        username: &str,
+        password: &[u8],
+    ) -> Result<Principal, AuthError> {
         let user = self.store.find(username);
         let hash = user.as_ref().map_or(self.dummy_hash.as_str(), |u| &u.hash);
         let ok = (self.verifier)(hash, password);

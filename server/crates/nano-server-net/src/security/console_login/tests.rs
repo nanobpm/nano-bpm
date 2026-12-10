@@ -82,9 +82,15 @@ fn redirect_uri_follows_the_host() {
 fn login_page_escapes_its_inputs() {
     let login = login_with_basic();
     let page = login_page_html(&login, "/console/\"><script>", Some("<b>"));
-    assert!(!page.contains("<script>") && !page.contains("<b>"), "{page}");
+    assert!(
+        !page.contains("<script>") && !page.contains("<b>"),
+        "{page}"
+    );
     assert!(page.contains("name=\"password\""));
-    assert!(!page.contains("oidc/start"), "no OIDC issuer: no OIDC button");
+    assert!(
+        !page.contains("oidc/start"),
+        "no OIDC issuer: no OIDC button"
+    );
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> Response {
@@ -115,7 +121,10 @@ async fn basic_form_login_and_logout() {
 
     let r = send(
         &app,
-        form("username=alice&password=wrong&return=%2Fconsole%2F", "same-origin"),
+        form(
+            "username=alice&password=wrong&return=%2Fconsole%2F",
+            "same-origin",
+        ),
     )
     .await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
@@ -191,7 +200,10 @@ async fn config_reports_the_sign_in_methods() {
 #[tokio::test]
 async fn oidc_routes_without_an_issuer_are_not_found() {
     let app = router(login_with_basic());
-    for uri in ["/console/auth/oidc/start", "/console/auth/oidc/callback?code=x&state=y"] {
+    for uri in [
+        "/console/auth/oidc/start",
+        "/console/auth/oidc/callback?code=x&state=y",
+    ] {
         let r = send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{uri}");
     }
@@ -237,7 +249,11 @@ async fn signed_out_browser_is_sent_to_the_login_page() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert!(r.headers().get(header::WWW_AUTHENTICATE).is_none());
     // A native client keeps the challenge.
-    let r = send(&app, Request::get("/v2/topology").body(Body::empty()).unwrap()).await;
+    let r = send(
+        &app,
+        Request::get("/v2/topology").body(Body::empty()).unwrap(),
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert!(r.headers().get(header::WWW_AUTHENTICATE).is_some());
 }
@@ -258,5 +274,8 @@ fn pending_logins_are_single_use_and_expire() {
     assert!(login.take_pending("s1", now).is_some());
     assert!(login.take_pending("s1", now).is_none(), "single use");
     login.put_pending("s2".into(), p(now));
-    assert!(login.take_pending("s2", now + PENDING_TTL_SECS).is_none(), "expired");
+    assert!(
+        login.take_pending("s2", now + PENDING_TTL_SECS).is_none(),
+        "expired"
+    );
 }

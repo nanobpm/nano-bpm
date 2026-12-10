@@ -73,14 +73,19 @@ async fn oidc_login(
     with_binding: bool,
 ) -> (reqwest::Response, String) {
     let r = http
-        .get(format!("{base}/console/auth/oidc/start?return=%2Fconsole%2Finstances"))
+        .get(format!(
+            "{base}/console/auth/oidc/start?return=%2Fconsole%2Finstances"
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 302, "start");
     let binding = set_cookie(&r, BINDING).unwrap();
     let authorize = location(&r);
-    assert!(authorize.contains("code_challenge_method=S256"), "{authorize}");
+    assert!(
+        authorize.contains("code_challenge_method=S256"),
+        "{authorize}"
+    );
     assert!(authorize.contains("nonce="), "{authorize}");
     assert!(!authorize.contains("code_verifier"), "{authorize}");
     let r = http.get(&authorize).send().await.unwrap();
@@ -133,7 +138,10 @@ async fn oidc_login_carries_the_user_principal_and_logout_ends_it() {
     assert_eq!(r.status(), 200);
     let page = r.text().await.unwrap();
     assert!(page.contains("Sign in with idp"), "{page}");
-    assert!(!page.contains("type=\"password\""), "no basic: no password form");
+    assert!(
+        !page.contains("type=\"password\""),
+        "no basic: no password form"
+    );
 
     let (r, callback) = oidc_login(&http, &base, true).await;
     assert_eq!(r.status(), 200, "callback");
@@ -197,7 +205,10 @@ async fn oidc_login_carries_the_user_principal_and_logout_ends_it() {
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
-    assert_eq!(set_cookie(&r, SESSION).as_deref(), Some(&*format!("{SESSION}=")));
+    assert_eq!(
+        set_cookie(&r, SESSION).as_deref(),
+        Some(&*format!("{SESSION}="))
+    );
     let r = get(&http, &base, "/v2/authentication/me", &session).await;
     assert_eq!(r.status(), 401, "the old cookie no longer works");
 }
@@ -255,7 +266,11 @@ async fn basic_form_login_and_logout() {
             .any(|v| v.to_str().unwrap().starts_with("Basic"))
     };
     assert!(!basic_challenge(&r), "{:?}", r.headers());
-    let r = http.get(format!("{base}/v2/topology")).send().await.unwrap();
+    let r = http
+        .get(format!("{base}/v2/topology"))
+        .send()
+        .await
+        .unwrap();
     assert!(basic_challenge(&r));
 
     let login = |password: &'static str| {
@@ -319,5 +334,8 @@ async fn loopback_is_unchanged_without_a_login_provider() {
         .send()
         .await
         .unwrap();
-    assert_ne!(r.status(), 200, "no login routes");
+    // Without the routes the path is a 404, or the console SPA's fallback
+    // page with the `console` feature: never the login config.
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("loginEnabled"), "no login routes: {body}");
 }

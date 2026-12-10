@@ -484,9 +484,7 @@ impl Issuer {
             return reject(AuthFailureReason::UnknownKey);
         };
         match result {
-            Ok(d) if !audience_ok(audiences, &d.claims) => {
-                reject(AuthFailureReason::WrongAudience)
-            }
+            Ok(d) if !audience_ok(audiences, &d.claims) => reject(AuthFailureReason::WrongAudience),
             Ok(d) => match check_nbf(&d.claims, jsonwebtoken::get_current_timestamp()) {
                 Err(r) => reject(r),
                 Ok(()) => Ok(d.claims),

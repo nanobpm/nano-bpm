@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use super::config::{ProviderName, SecurityConfig};
-use super::loopback::LoopbackProvider;
 use super::console_login::ConsoleLogin;
+use super::loopback::LoopbackProvider;
 use super::none::NoneProvider;
 use super::{AuthProvider, ConfigError, WatchedFileFactory, basic, oidc, static_tokens};
 

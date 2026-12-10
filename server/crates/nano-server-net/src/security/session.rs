@@ -277,7 +277,10 @@ mod tests {
         assert_eq!(s.lookup_at(&n.id, 1_001), None);
         assert!(!s.remove(&n.id));
         assert_eq!(s.lookup_at("forged", 1_001), None);
-        assert!(s.create_at(alice(), Some(999), 1_000).is_none(), "already expired");
+        assert!(
+            s.create_at(alice(), Some(999), 1_000).is_none(),
+            "already expired"
+        );
     }
 
     #[test]
@@ -295,12 +298,21 @@ mod tests {
     #[test]
     fn cookies() {
         let mut h = axum::http::HeaderMap::new();
-        h.append("cookie", "a=1; __Host-nano_session=abc ; b=2".parse().unwrap());
+        h.append(
+            "cookie",
+            "a=1; __Host-nano_session=abc ; b=2".parse().unwrap(),
+        );
         assert_eq!(cookie_value(&h, SESSION_COOKIE), Some("abc"));
         assert_eq!(cookie_value(&h, "b"), Some("2"));
         assert_eq!(cookie_value(&h, "c"), None);
         let c = session_cookie("abc", 1_100, 1_000);
-        for attr in ["Path=/", "Max-Age=100", "HttpOnly", "Secure", "SameSite=Lax"] {
+        for attr in [
+            "Path=/",
+            "Max-Age=100",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+        ] {
             assert!(c.contains(attr), "{c} lacks {attr}");
         }
         assert!(clear_session_cookie().contains("Max-Age=0"));
@@ -321,7 +333,10 @@ mod tests {
         assert!(auth(&h).is_none(), "no cookie: not ours");
         h.insert("cookie", format!("{SESSION_COOKIE}=nope").parse().unwrap());
         assert!(auth(&h).is_none(), "unknown session: not ours");
-        h.insert("cookie", format!("{SESSION_COOKIE}={}", n.id).parse().unwrap());
+        h.insert(
+            "cookie",
+            format!("{SESSION_COOKIE}={}", n.id).parse().unwrap(),
+        );
         assert_eq!(auth(&h).unwrap().unwrap(), alice());
         h.insert("sec-fetch-site", "cross-site".parse().unwrap());
         assert_eq!(

@@ -266,9 +266,14 @@ fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
     if authority.as_str().contains('@') {
         return None;
     }
-    let bare = authority.host().trim_start_matches('[').trim_end_matches(']');
+    let bare = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let loopback = bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     let scheme = if loopback { "http" } else { "https" };
     Some(format!("{scheme}://{authority}{CALLBACK_PATH}"))
 }
@@ -330,7 +335,10 @@ fn login_page_html(login: &ConsoleLogin, return_to: &str, error: Option<&str>) -
     let rt = html_escape(return_to);
     let mut inner = String::from("<h1>Sign in to Nano BPM</h1>");
     if let Some(e) = error {
-        inner.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", html_escape(e)));
+        inner.push_str(&format!(
+            "<p class=\"err\" role=\"alert\">{}</p>",
+            html_escape(e)
+        ));
     }
     if login.has_basic() {
         inner.push_str(&format!(
@@ -413,7 +421,11 @@ fn see_other(to: &str) -> Response {
 fn unavailable_page(login: &ConsoleLogin, return_to: &str) -> Response {
     let mut resp = html(
         StatusCode::SERVICE_UNAVAILABLE,
-        login_page_html(login, return_to, Some("Sign-in is busy. Try again shortly.")),
+        login_page_html(
+            login,
+            return_to,
+            Some("Sign-in is busy. Try again shortly."),
+        ),
     );
     resp.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -435,7 +447,11 @@ async fn login_form(
     if !provenance_ok(&login, &headers, LOGIN_PATH) {
         return html(
             StatusCode::FORBIDDEN,
-            login_page_html(&login, &return_to, Some("Sign in from the console's own page.")),
+            login_page_html(
+                &login,
+                &return_to,
+                Some("Sign in from the console's own page."),
+            ),
         );
     }
     let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
@@ -480,7 +496,11 @@ fn start_session(
         }
         None => html(
             StatusCode::UNAUTHORIZED,
-            login_page_html(login, DEFAULT_RETURN, Some("The sign-in has already expired.")),
+            login_page_html(
+                login,
+                DEFAULT_RETURN,
+                Some("The sign-in has already expired."),
+            ),
         ),
     }
 }
@@ -489,10 +509,10 @@ async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> R
     if !provenance_ok(&login, &headers, "/console/auth/logout") {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(id) = cookie_value(&headers, SESSION_COOKIE) {
-        if login.sessions.remove(id) {
-            tracing::info!("console session ended (logout)");
-        }
+    if let Some(id) = cookie_value(&headers, SESSION_COOKIE)
+        && login.sessions.remove(id)
+    {
+        tracing::info!("console session ended (logout)");
     }
     let wants_json = headers
         .get(header::ACCEPT)
@@ -646,7 +666,11 @@ async fn oidc_start(
     Query(q): Query<ReturnQuery>,
 ) -> Response {
     let Some(oidc) = login.oidc.as_ref() else {
-        return login_error(&login, StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.");
+        return login_error(
+            &login,
+            StatusCode::NOT_FOUND,
+            "OIDC sign-in is not enabled.",
+        );
     };
     let return_to = sanitize_return(q.return_to.as_deref());
     let endpoints = match oidc.endpoints().await {
@@ -677,7 +701,11 @@ async fn oidc_start(
     let mut url = match reqwest::Url::parse(&endpoints.authorization) {
         Ok(u) => u,
         Err(_) => {
-            return login_error(&login, StatusCode::BAD_GATEWAY, "Bad authorization endpoint.");
+            return login_error(
+                &login,
+                StatusCode::BAD_GATEWAY,
+                "Bad authorization endpoint.",
+            );
         }
     };
     url.query_pairs_mut()
@@ -734,19 +762,29 @@ async fn oidc_callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let fail = |status, msg: &str| with_cookie(login_error(&login, status, msg), &clear_binding_cookie());
+    let fail =
+        |status, msg: &str| with_cookie(login_error(&login, status, msg), &clear_binding_cookie());
     let Some(oidc) = login.oidc.as_ref() else {
         return fail(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.");
     };
     if let Some(e) = q.error.as_deref() {
         tracing::info!(issuer = %oidc.name, error = %e.chars().take(64).collect::<String>(), "console login: the IdP returned an error");
-        return fail(StatusCode::UNAUTHORIZED, "The identity provider refused the sign-in.");
+        return fail(
+            StatusCode::UNAUTHORIZED,
+            "The identity provider refused the sign-in.",
+        );
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
-        return fail(StatusCode::BAD_REQUEST, "The sign-in response is incomplete.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The sign-in response is incomplete.",
+        );
     };
     let Some(pending) = login.take_pending(&state, now_secs()) else {
-        return fail(StatusCode::BAD_REQUEST, "The sign-in expired or was already used. Sign in again.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The sign-in expired or was already used. Sign in again.",
+        );
     };
     let bound = cookie_value(&headers, LOGIN_BINDING_COOKIE).is_some_and(|b| {
         use subtle::ConstantTimeEq as _;
@@ -754,17 +792,26 @@ async fn oidc_callback(
     });
     if !bound {
         tracing::info!(issuer = %oidc.name, "console login rejected: not the browser that started it");
-        return fail(StatusCode::BAD_REQUEST, "The sign-in was started in another browser. Sign in again.");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "The sign-in was started in another browser. Sign in again.",
+        );
     }
     let id_token = match exchange_code(oidc, &code, &pending).await {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(issuer = %oidc.name, error = %e, "console login: code exchange failed");
-            return fail(StatusCode::BAD_GATEWAY, "The identity provider did not complete the sign-in.");
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                "The identity provider did not complete the sign-in.",
+            );
         }
     };
     let Ok(permit) = Arc::clone(&login.permits).try_acquire_owned() else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is busy. Try again shortly.");
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is busy. Try again shortly.",
+        );
     };
     let (provider, name, client_id, nonce) = (
         Arc::clone(&oidc.provider),
@@ -782,14 +829,30 @@ async fn oidc_callback(
         Ok(Err(e)) => {
             super::metrics::record_failure(super::session::NAME, e.reason);
             tracing::info!(issuer = %oidc.name, reason = e.reason.as_str(), "console login rejected: ID token");
-            return fail(StatusCode::UNAUTHORIZED, "The identity provider's answer could not be verified.");
+            return fail(
+                StatusCode::UNAUTHORIZED,
+                "The identity provider's answer could not be verified.",
+            );
         }
-        Err(_) => return fail(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is busy. Try again shortly."),
+        Err(_) => {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign-in is busy. Try again shortly.",
+            );
+        }
     };
     let return_to = pending.return_to;
-    start_session(&login, identity.principal, Some(identity.expires_at), |cookie| {
-        with_cookie(with_cookie(continue_page(&return_to), cookie), &clear_binding_cookie())
-    })
+    start_session(
+        &login,
+        identity.principal,
+        Some(identity.expires_at),
+        |cookie| {
+            with_cookie(
+                with_cookie(continue_page(&return_to), cookie),
+                &clear_binding_cookie(),
+            )
+        },
+    )
 }
 
 /// The authorization-code grant with the PKCE verifier: the `id_token`.

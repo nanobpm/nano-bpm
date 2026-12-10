@@ -358,14 +358,14 @@ fn authorization_code(s: &Shared, form: &HashMap<String, String>) -> axum::respo
     {
         return bad();
     }
-    if let Some(secret) = s.clients.get(&p.client_id) {
-        if form.get("client_secret") != Some(secret) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid_client"})),
-            )
-                .into_response();
-        }
+    if let Some(secret) = s.clients.get(&p.client_id)
+        && form.get("client_secret") != Some(secret)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
     }
     let ttl = s.id_token_ttl.load(Ordering::SeqCst);
     let id_token = s.key.sign(&json!({
