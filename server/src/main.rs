@@ -59731,8 +59731,9 @@ mod clustered_startup_tests {
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
         // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
-        // staged deployment install and the #2404 start-dispatch
-        // acknowledgement protocol, so all are required too.
+        // staged deployment install, the #2404 start-dispatch
+        // acknowledgement protocol and the #2660 sticky fan-out bounds
+        // latch, so all are required too.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -59742,6 +59743,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
                 nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
                 nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+                nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             ])
         );
         assert!(
