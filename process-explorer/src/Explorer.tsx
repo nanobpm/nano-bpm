@@ -9,7 +9,9 @@ import { InstanceRow } from "./InstanceRow";
 import { Button, useIsNarrow } from "./ui";
 import {
   ProcessDefinitionsList,
+  PROCESSES_QUERY_KEY,
   ProcessFilterControls,
+  VERSIONS_QUERY_KEY,
 } from "./DefinitionFilters";
 import {
   applyFilterChange,
@@ -131,7 +133,8 @@ export default function Explorer({
 
   // Live: the SSE feed invalidates the list whenever the read model advances.
   // The prefix `["instances"]` invalidates every page query.
-  useLiveInvalidation(["instances"]);
+  // Definition lists go stale on deploy too, so invalidate them as well.
+  useLiveInvalidation(["instances", PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY]);
 
   // Active filters are sourced from the URL so a filtered view is
   // deep-linkable / reload-stable (cf. the `?instance=` deep-link above).

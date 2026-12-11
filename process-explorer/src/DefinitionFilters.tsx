@@ -14,6 +14,9 @@ import { Button, inputClass } from "./ui";
 
 /** Page size of the processes list and of the selectors' option lists. */
 export const DEFINITIONS_PAGE_SIZE = 50;
+/** Query-key prefixes of the definition queries (live invalidation keys). */
+export const PROCESSES_QUERY_KEY = "process-definitions";
+export const VERSIONS_QUERY_KEY = "process-definition-versions";
 
 const selectClass =
   "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
@@ -195,7 +198,7 @@ export function ProcessFilterControls({
   const [versionPage, setVersionPage] = useState(0);
   const selectedId = filters.processDefinitionId;
   const processes = useQuery({
-    queryKey: ["process-definitions", processPage, processSearch],
+    queryKey: [PROCESSES_QUERY_KEY, processPage, processSearch],
     queryFn: () =>
       definitions!.listProcesses({
         page: processPage,
@@ -206,7 +209,7 @@ export function ProcessFilterControls({
     placeholderData: keepPreviousData,
   });
   const versions = useQuery({
-    queryKey: ["process-definition-versions", selectedId, versionPage],
+    queryKey: [VERSIONS_QUERY_KEY, selectedId, versionPage],
     queryFn: () =>
       definitions!.listVersions({
         processDefinitionId: selectedId!,
@@ -214,7 +217,11 @@ export function ProcessFilterControls({
         pageSize: DEFINITIONS_PAGE_SIZE,
       }),
     enabled: definitions != null && selectedId !== undefined,
-    placeholderData: keepPreviousData,
+    // Keep the previous page only while paging the SAME process: placeholder
+    // versions from another process would let the user pick a nonexistent
+    // process/version combination.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === selectedId ? prev : undefined,
   });
   if (!definitions) return null;
   return (
@@ -293,7 +300,7 @@ export function ProcessDefinitionsList({
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
   const { data, isLoading, error } = useQuery({
-    queryKey: ["process-definitions", page, search],
+    queryKey: [PROCESSES_QUERY_KEY, page, search],
     queryFn: () =>
       definitions!.listProcesses({
         page,
