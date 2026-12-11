@@ -30,7 +30,10 @@
 # fully parallel.
 #
 # The in-process RF=3 cluster tests (`clustered_startup_tests::*_rf3::`, in the
-# server's own unit-test binary) boot THREE nodes on a 4-worker runtime each and
+# server's own unit-test binary — the suites live in sibling files of `main.rs`
+# such as `src/clustered_startup_tests/`, not inline, since ADR 0064 phase 4
+# (#1051, #2868); `test()` predicates match the module path, so moving a module
+# to its own file does not change its test names) boot THREE nodes on a 4-worker runtime each and
 # drive quorum loss, failover and owner kills (#2509). Run in parallel with each
 # other and the rest of the suite they oversubscribed the 4-core runner, so they
 # join the serial-heavy group too: one at a time, nothing else alongside.
