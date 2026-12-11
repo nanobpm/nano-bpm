@@ -569,16 +569,18 @@ pub struct Journal {
     /// the scan-count ratchet (#2840): the per-create share of these scans is the
     /// cost that grew with backlog depth.
     spill_scans: u64,
-    /// Resident-instance count at which the current skip window ends early: the
-    /// count at the last scan plus the candidate headroom left under the cap, so
-    /// instance growth (a create can add several spill candidates) cannot push
-    /// the candidate count past the cap within one window.
-    spill_instance_limit: usize,
-    /// Spilled payloads rehydrated into RAM since the last backstop scan (job
-    /// activation, reads). A rehydrate makes an instance a resident candidate
-    /// again without growing the instance count, so it is charged against the
-    /// same window allowance as instance growth (#2866 review).
-    spill_restored: usize,
+    /// Spill-candidate additions the current skip window may absorb before it
+    /// ends early: the candidate headroom left under the cap at the last scan
+    /// (floored at [`SPILL_CHECK_INTERVAL`]).
+    spill_allowance: usize,
+    /// Monotonic upper bound on spill candidates added since the last backstop
+    /// scan (#2866 review). Charged by instance growth (positive deltas only, so
+    /// evicting terminal shells never masks additions), by rehydrated payloads,
+    /// and by event fan-out beyond what the growth accounts for (released
+    /// async waiters become candidates without growing the instance count).
+    spill_charge: usize,
+    /// Resident-instance count at the last charge; growth is measured from it.
+    spill_last_resident: usize,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -774,6 +776,12 @@ const MAX_GROUP_BATCH: usize = 8192;
 /// bounding memory overshoot to at most this many commands' worth of newly
 /// spillable variables.
 const SPILL_CHECK_INTERVAL: u32 = 256;
+
+/// Events one created instance may account for before the rest of a command's
+/// events are charged to the spill skip window as fan-out (see
+/// `Journal::charge_spill_window`). Each released async waiter emits at least
+/// one event, so fan-out beyond this budget bounds waiter releases.
+const SPILL_EVENTS_PER_CREATE: usize = 32;
 
 /// Plans one per-command backstop scan (#2840): given the spill cap and the
 /// measured spill-candidate count, returns `(target, skip)` — the count to shed
@@ -1610,8 +1618,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         }
@@ -1657,8 +1666,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -1706,6 +1716,7 @@ impl Journal {
         let legacy = self.legacy_lenient_completion;
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
+        self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
         // journal they are Raft-entry decisions only (#2047 review).
         self.disarm_capability_envelopes();
@@ -1894,6 +1905,7 @@ impl Journal {
         self.engine = engine;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
+        self.reset_spill_window();
         // As in `restore_engine_from_snapshot` (#2047 review).
         self.disarm_capability_envelopes();
         if self.varstore.is_some() {
@@ -1999,8 +2011,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2055,8 +2068,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2119,8 +2133,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2177,8 +2192,9 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
-            spill_instance_limit: 0,
-            spill_restored: 0,
+            spill_allowance: 0,
+            spill_charge: 0,
+            spill_last_resident: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -4704,6 +4720,7 @@ impl Journal {
             // the entry checks once at commit: a batched entry can create many
             // spill candidates (#2866 review).
             self.spill_check_skip = self.spill_check_skip.saturating_sub(1);
+            self.charge_spill_window(events.len());
             return Ok((events, Commit::ready()));
         }
         // An eventless success (an idempotent settlement replay, #1181) has
@@ -4725,6 +4742,7 @@ impl Journal {
             // events that were never journaled.
             self.persist_with(&events, operation_reference)?
         };
+        self.charge_spill_window(events.len());
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4909,6 +4927,7 @@ impl Journal {
                 .apply_command_attributed(command, caller.as_ref())?,
         );
         let commit = self.persist(&events)?;
+        self.charge_spill_window(events.len());
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4974,14 +4993,8 @@ impl Journal {
             return;
         }
         // Over the cheap bound: amortise the precise scan/shed across commands,
-        // unless instance growth has already used up the window's headroom.
-        if self.spill_check_skip > 0
-            && self
-                .engine
-                .resident_instance_count()
-                .saturating_add(self.spill_restored)
-                <= self.spill_instance_limit
-        {
+        // unless candidate additions (`spill_charge`) have used up its headroom.
+        if self.spill_check_skip > 0 && self.spill_charge <= self.spill_allowance {
             self.spill_check_skip -= 1;
             return;
         }
@@ -4991,8 +5004,9 @@ impl Journal {
         let shed = self.shed_variables_from(resident, target);
         let skip = spill_backstop_skip_after(target, resident, skip, shed);
         self.spill_check_skip = skip;
-        self.spill_restored = 0;
-        // Charge the window by instance growth too (#2866 review): one create can
+        self.spill_charge = 0;
+        self.spill_last_resident = self.engine.resident_instance_count();
+        // Charge the window by candidate additions too (#2866 review): one create can
         // add several candidates (parent + called child), so a count of commands
         // alone could let candidates outrun the cap. New instances may consume at
         // most the measured headroom left under the cap before the next scan.
@@ -5008,18 +5022,38 @@ impl Journal {
             cap.saturating_sub(remaining)
         }
         .max(SPILL_CHECK_INTERVAL as usize);
-        self.spill_instance_limit = self
-            .engine
-            .resident_instance_count()
-            .saturating_add(allowance);
+        self.spill_allowance = allowance;
+    }
+
+    /// Charges one applied command against the backstop skip window (see
+    /// `spill_charge`). Growth counts only positive instance deltas; events a
+    /// command emits beyond [`SPILL_EVENTS_PER_CREATE`] per created instance are
+    /// charged one each, so a fan-out that releases many async waiters (a
+    /// broadcast signal) ends the window instead of hiding inside it.
+    fn charge_spill_window(&mut self, events: usize) {
+        let now = self.engine.resident_instance_count();
+        let growth = now.saturating_sub(self.spill_last_resident);
+        self.spill_last_resident = now;
+        let fanout = events.saturating_sub(growth.saturating_mul(SPILL_EVENTS_PER_CREATE));
+        self.spill_charge = self.spill_charge.saturating_add(growth.max(fanout));
+    }
+
+    /// Ends the backstop skip window so the next command runs a full scan.
+    /// Used when the engine is replaced wholesale: the installed state is fully
+    /// resident and was never charged against the window (#2866 review).
+    fn reset_spill_window(&mut self) {
+        self.spill_check_skip = 0;
+        self.spill_charge = 0;
+        self.spill_allowance = 0;
+        self.spill_last_resident = self.engine.resident_instance_count();
     }
 
     /// Rehydrates `key`'s spilled variables and charges the backstop window
-    /// (see `spill_restored`). Every rehydrate outside the shed loop's own
+    /// (see `spill_charge`). Every rehydrate outside the shed loop's own
     /// failed-write rollback goes through here.
     fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
         self.engine.rehydrate_variables(key, variables);
-        self.spill_restored = self.spill_restored.saturating_add(1);
+        self.spill_charge = self.spill_charge.saturating_add(1);
     }
 
     /// Sheds the oldest spill-candidate instances' variables to disk until the
@@ -11292,6 +11326,134 @@ mod tests {
             resident <= CAP,
             "{resident} resident candidates over a {CAP} cap after rehydrates"
         );
+    }
+
+    fn spill_backstop_journal(cap: usize) -> Journal {
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, cap);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        journal
+    }
+
+    fn spill_payload() -> std::collections::BTreeMap<String, nanobpmn_engine_core::Value> {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert(
+            "data".to_string(),
+            nanobpmn_engine_core::Value::Str("payload".to_string()),
+        );
+        vars
+    }
+
+    #[test]
+    fn spill_backstop_charges_released_signal_waiters() {
+        // #2866 review: a broadcast releases async waiters into spillable
+        // service-task instances without growing the instance count; the event
+        // fan-out must end the skip window.
+        const CAP: usize = 1024;
+        const WAITERS: usize = 4 * CAP;
+        let waiter = ProcessBuilder::new("sig_waiter")
+            .start_event("s")
+            .signal_intermediate_catch_event("wait", "go")
+            .service_task("work", "sig-work")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut journal = spill_backstop_journal(CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(waiter))
+            .unwrap();
+        let vars = spill_payload();
+        for _ in 0..WAITERS {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("sig_waiter", vars.clone()))
+                .unwrap();
+        }
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let _ = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_name: "go".to_string(),
+                variables: Default::default(),
+                signal_key: None,
+            })
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", vars.clone()))
+            .unwrap();
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after releasing {WAITERS} waiters"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_evictions_do_not_mask_growth() {
+        // #2866 review: the window charge must be monotonic. A drop in the
+        // resident count (terminal shells evicted) must not offset later growth.
+        let mut journal = spill_backstop_journal(1024);
+        let resident = journal.engine.resident_instance_count();
+        journal.spill_charge = 0;
+        // As if 100 shells were evicted since the last charge.
+        journal.spill_last_resident = resident + 100;
+        journal.charge_spill_window(0);
+        assert_eq!(journal.spill_charge, 0);
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", spill_payload()))
+            .unwrap();
+        assert!(
+            journal.spill_charge >= 1,
+            "growth after an eviction is still charged"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_window_resets_on_engine_replacement() {
+        // #2866 review: restoring or replacing the engine installs fully
+        // resident state that was never charged; a long skip armed before must
+        // not survive it.
+        const CAP: usize = 1024;
+        let vars = spill_payload();
+        let mut source = Journal::in_memory();
+        let _ = source.apply_synced(Command::DeployProcess(demo())).unwrap();
+        // No more instances than the target holds, so instance growth alone
+        // cannot end the window: only the reset does.
+        for _ in 0..2 * CAP {
+            let _ = source
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        for replace in [false, true] {
+            let mut journal = spill_backstop_journal(CAP);
+            for _ in 0..2 * CAP {
+                let _ = journal
+                    .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                    .unwrap();
+            }
+            assert!(journal.spill_check_skip > 0, "a long skip is armed");
+            if replace {
+                journal.replace_engine(Engine::from_snapshot(source.engine.snapshot()));
+            } else {
+                journal.restore_engine_from_snapshot(source.engine.snapshot());
+            }
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let resident = journal.engine.resident_spillable_count();
+            assert!(
+                resident <= CAP,
+                "replace={replace}: {resident} resident candidates over a {CAP} cap"
+            );
+        }
     }
 
     #[test]
