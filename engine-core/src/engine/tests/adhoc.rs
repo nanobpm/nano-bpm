@@ -577,9 +577,11 @@ fn top_level_terminate_end_clears_an_adhoc_container() {
     assert_eq!(engine.instance(key).unwrap().adhoc_instances.len(), 1);
 
     let events = complete_one(&mut engine, "trigger-job");
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+    );
     assert!(
         engine.instance(key).unwrap().adhoc_instances.is_empty(),
         "terminal teardown must clear the ad-hoc container runtime record"
@@ -2651,10 +2653,12 @@ fn plain_job_completion_ignores_absent_adhoc_result() {
         .apply_command(Command::complete_job(job.key))
         .unwrap();
     assert!(engine.is_completed(inst));
-    assert!(engine
-        .instance(inst)
-        .map(|i| i.adhoc_instances.is_empty())
-        .unwrap_or(true));
+    assert!(
+        engine
+            .instance(inst)
+            .map(|i| i.adhoc_instances.is_empty())
+            .unwrap_or(true)
+    );
 }
 
 #[test]
@@ -5296,6 +5300,15 @@ fn adhoc_tool_with_message_boundary_xml(interrupting: bool, tool_kind: &str) -> 
               <bpmn:sequenceFlow id="rf2" sourceRef="ask" targetRef="r_e" />
             </bpmn:subProcess>"#
             .to_string(),
+        "user" => r#"<bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>"#
+            .to_string(),
+        "call" => r#"<bpmn:callActivity id="review">
+              <bpmn:extensionElements>
+                <zeebe:calledElement processId="tool-child" propagateAllChildVariables="false" />
+                <zeebe:ioMapping><zeebe:output source="=result" target="result" /></zeebe:ioMapping>
+              </bpmn:extensionElements>
+            </bpmn:callActivity>"#
+            .to_string(),
         _ => r#"<bpmn:serviceTask id="review">
               <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
             </bpmn:serviceTask>"#
@@ -5325,6 +5338,15 @@ fn adhoc_tool_with_message_boundary_xml(interrupting: bool, tool_kind: &str) -> 
           <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
           <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
         </bpmn:process>
+        <bpmn:process id="tool-child">
+          <bpmn:startEvent id="c_s" />
+          <bpmn:serviceTask id="c_work">
+            <bpmn:extensionElements><zeebe:taskDefinition type="child-type" /></bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="c_e" />
+          <bpmn:sequenceFlow id="cf1" sourceRef="c_s" targetRef="c_work" />
+          <bpmn:sequenceFlow id="cf2" sourceRef="c_work" targetRef="c_e" />
+        </bpmn:process>
         <bpmn:message id="M" name="tool-timeout">
           <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
         </bpmn:message>
@@ -5332,16 +5354,38 @@ fn adhoc_tool_with_message_boundary_xml(interrupting: bool, tool_kind: &str) -> 
     )
 }
 
+/// The `review` tool's own live work item, per host kind (#632): the user
+/// task of a `user` tool, or the called child instance of a `call` tool.
+fn tool_user_task(engine: &Engine) -> Option<&state::UserTask> {
+    engine
+        .state()
+        .user_tasks
+        .values()
+        .find(|t| t.element_id == "review")
+}
+
+fn tool_child_instance(engine: &Engine) -> Option<(u64, state::ProcessInstanceState)> {
+    engine
+        .state()
+        .instances
+        .values()
+        .find(|i| i.process_id == "tool-child")
+        .map(|i| (i.key, i.state))
+}
+
 /// Drive #632: activate `review`, fire the boundary, run `fallback`, then let
 /// the agent finish. Returns `(engine, inst, container)`.
 fn run_adhoc_tool_boundary(interrupting: bool, tool_kind: &str) -> (Engine, u64, u64, Vec<Event>) {
     let mut engine = Engine::new();
-    engine
-        .apply_command(Command::DeployProcess(adhoc_tool_with_message_boundary(
-            interrupting,
-            tool_kind,
-        )))
-        .unwrap();
+    // Deploy every process (the `call` host's callee included).
+    for def in crate::bpmn::parse_bpmn(&adhoc_tool_with_message_boundary_xml(
+        interrupting,
+        tool_kind,
+    ))
+    .unwrap()
+    {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
     let inst = engine
         .apply_command(Command::create_instance_with(
             "p",
@@ -5388,8 +5432,29 @@ fn complete_fallback_job(engine: &mut Engine) {
 
 #[test]
 fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_container_complete() {
-    for kind in ["subprocess", "service"] {
+    for kind in ["subprocess", "service", "user", "call"] {
         let (mut engine, inst, container, fired) = run_adhoc_tool_boundary(true, kind);
+        match kind {
+            "user" => assert_eq!(
+                tool_user_task(&engine).map(|t| t.state),
+                Some(state::UserTaskState::Canceled),
+                "[user] the interrupted tool's own user task is cancelled"
+            ),
+            "call" => {
+                assert_eq!(
+                    tool_child_instance(&engine).map(|(_, s)| s),
+                    Some(state::ProcessInstanceState::Terminated),
+                    "[call] the interrupted tool's called child is terminated"
+                );
+                assert!(
+                    engine
+                        .activate_jobs("child-type", "W", 10, 1_000, 0)
+                        .is_empty(),
+                    "[call] no job of the terminated child stays activatable"
+                );
+            }
+            _ => {}
+        }
         assert!(
             fired.iter().any(|e| matches!(
                 e,
@@ -5449,7 +5514,7 @@ fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_contain
 
 #[test]
 fn non_interrupting_boundary_on_an_adhoc_tool_spawns_a_path_while_the_tool_continues() {
-    for kind in ["subprocess", "service"] {
+    for kind in ["subprocess", "service", "user", "call"] {
         let (mut engine, inst, container, fired) = run_adhoc_tool_boundary(false, kind);
         assert!(
             fired.iter().any(|e| matches!(
@@ -5460,7 +5525,38 @@ fn non_interrupting_boundary_on_an_adhoc_tool_spawns_a_path_while_the_tool_conti
         );
         complete_fallback_job(&mut engine);
         // The tool is still running; finish it.
-        if kind == "subprocess" {
+        if kind == "user" {
+            let ut = tool_user_task(&engine)
+                .filter(|t| t.state == state::UserTaskState::Created)
+                .map(|t| t.key)
+                .expect("[user] the tool's user task survives a non-interrupting boundary");
+            engine
+                .apply_command(Command::complete_user_task_with(
+                    ut,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                ))
+                .unwrap();
+        } else if kind == "call" {
+            let (child, st) = tool_child_instance(&engine).expect("[call] child spawned");
+            assert_eq!(
+                st,
+                state::ProcessInstanceState::Active,
+                "[call] the called child survives a non-interrupting boundary"
+            );
+            let j = engine
+                .activate_jobs("child-type", "W", 10, 1_000, 0)
+                .into_iter()
+                .next()
+                .expect("[call] the child's job is still live");
+            engine
+                .apply_command(Command::complete_job_with_result(
+                    j.key,
+                    vars(&[("result", Value::Str("tool".into()))]),
+                    Default::default(),
+                ))
+                .unwrap();
+            assert!(engine.is_completed(child), "[call] the child completes");
+        } else if kind == "subprocess" {
             let ut = engine
                 .state()
                 .user_tasks
