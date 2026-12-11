@@ -538,7 +538,11 @@ impl apis::instances::Instances for ServerImpl {
             query_params.page_size.map(i64::from).unwrap_or(50),
             query_params.search.as_deref(),
         );
-        Ok(apis::instances::ListProcessDefinitionsResponse::Status200_OnePageOfProcesses(from_dto(dto)))
+        Ok(
+            apis::instances::ListProcessDefinitionsResponse::Status200_OnePageOfProcesses(
+                from_dto(dto),
+            ),
+        )
     }
 
     async fn list_process_definition_versions(

@@ -1129,9 +1129,8 @@ mod rows_page_tests {
         );
         // Combined with state: order v2 and Active leaves only 2.
         let mut active = def(Some("order"), Some(2), None);
-        active.state = Some(models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(
-            S::Active,
-        ));
+        active.state =
+            Some(models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(S::Active));
         assert_eq!(page(&store, Some(&active), 0, 50), (vec![2], 1));
         // Combined with incident: no order instance carries one.
         let mut incident = def(Some("order"), None, None);

@@ -3389,7 +3389,9 @@ pub fn process_definition_groups(
             None => true,
             Some(n) => {
                 g.process_definition_id.to_lowercase().contains(n)
-                    || g.name.as_deref().is_some_and(|name| name.to_lowercase().contains(n))
+                    || g.name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(n))
             }
         })
         .collect();
@@ -3458,7 +3460,12 @@ mod process_definition_list_tests {
         for n in 0..7 {
             for v in 1..=(n + 1) {
                 key += 1;
-                rows.push(def(key, &format!("p{n}"), v, Some(&format!("Proc {n} v{v}"))));
+                rows.push(def(
+                    key,
+                    &format!("p{n}"),
+                    v,
+                    Some(&format!("Proc {n} v{v}")),
+                ));
             }
         }
         rows
@@ -3479,7 +3486,10 @@ mod process_definition_list_tests {
     fn pages_over_more_than_one_page_of_processes() {
         let rows = corpus();
         let ids = |p: &ProcessDefinitionGroupPage| -> Vec<String> {
-            p.items.iter().map(|g| g.process_definition_id.clone()).collect()
+            p.items
+                .iter()
+                .map(|g| g.process_definition_id.clone())
+                .collect()
         };
         let first = process_definition_groups(&rows, 0, 3, None);
         let second = process_definition_groups(&rows, 1, 3, None);
@@ -3514,7 +3524,10 @@ mod process_definition_list_tests {
         // Only the latest version's name counts.
         assert!(ids("old title").is_empty());
         assert_eq!(ids("  "), ["invoice", "order-flow"]);
-        assert_eq!(process_definition_groups(&rows, 0, 50, Some("voi")).total, 1);
+        assert_eq!(
+            process_definition_groups(&rows, 0, 50, Some("voi")).total,
+            1
+        );
     }
 
     #[test]
@@ -3525,7 +3538,10 @@ mod process_definition_list_tests {
         let vs: Vec<i32> = page.items.iter().map(|v| v.version).collect();
         assert_eq!(vs, [5, 4]);
         let last = process_definition_versions(&rows, "p4", 2, 2);
-        assert_eq!(last.items.iter().map(|v| v.version).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            last.items.iter().map(|v| v.version).collect::<Vec<_>>(),
+            [1]
+        );
         assert_eq!(process_definition_versions(&rows, "nope", 0, 50).total, 0);
     }
 }
