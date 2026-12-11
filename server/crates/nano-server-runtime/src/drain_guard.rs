@@ -92,6 +92,19 @@ pub struct DrainGuardCfg {
     /// When the setpoint is active, the servo *releases* below this percentage of
     /// it. Strictly below `meter_engage_frac_pct` for hysteresis.
     pub meter_release_frac_pct: u32,
+    /// Minimum backlog growth (instances per tick) for a tick to count toward
+    /// engaging the servo (#2865). A *high* backlog alone is not a drain problem:
+    /// a deep pre-load that healthy workers are draining shrinks every tick, and
+    /// pacing creates against it only costs throughput. The servo engages only
+    /// while intake is actually outrunning drain, i.e. the backlog is growing.
+    /// A negative value (e.g. `i64::MIN`) disables the growth gate.
+    pub meter_engage_min_growth: i64,
+    /// Relative growth gate (#2865): a tick counts toward engaging only if the
+    /// backlog grew by at least this percentage of the tick's completion rate
+    /// (intake exceeds drain by this margin), floored at
+    /// [`Self::meter_engage_min_growth`]. Scale-invariant, so steady-state
+    /// create/complete noise at high throughput never engages the servo.
+    pub meter_engage_growth_pct: u32,
     /// Token-bucket burst: the most create tokens the servo will hold. While
     /// metering, admitted-but-undrained creates can lead completions by at most
     /// this much, so it bounds the backlog overshoot above the engage level.
@@ -154,6 +167,11 @@ impl Default for DrainGuardCfg {
             // intake is paced to drain *before* the backlog reaches the cap.
             meter_engage_frac_pct: 75,
             meter_release_frac_pct: 50,
+            // Engage only while intake outruns drain by >=10% of the completion
+            // rate (and at least 100 instances/tick): a flood grows by thousands
+            // per tick, a healthy steady state or a draining pre-load does not.
+            meter_engage_min_growth: 100,
+            meter_engage_growth_pct: 10,
             // Allow a few thousand admitted creates to lead the drain before the
             // bucket empties; bounds the backlog overshoot while metering.
             burst: 4_000,
@@ -200,6 +218,10 @@ impl DrainGuardCfg {
     /// * `NANOBPMN_DRAIN_GUARD_RELEASE_PCT=<0..engage>` overrides
     ///   [`Self::meter_release_frac_pct`] (servo release level, % of the live cap;
     ///   must stay strictly below the engage percentage).
+    /// * `NANOBPMN_DRAIN_GUARD_ENGAGE_MIN_GROWTH=<n>` overrides
+    ///   [`Self::meter_engage_min_growth`] (negative disables the growth gate).
+    /// * `NANOBPMN_DRAIN_GUARD_ENGAGE_GROWTH_PCT=<n>` overrides
+    ///   [`Self::meter_engage_growth_pct`].
     /// * `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS=<n>` overrides
     ///   [`Self::demand_hold_ticks`].
     ///
@@ -266,6 +288,16 @@ impl DrainGuardCfg {
         // Keep the hysteresis band non-empty: release strictly below engage.
         if cfg.meter_release_frac_pct >= cfg.meter_engage_frac_pct {
             cfg.meter_release_frac_pct = cfg.meter_engage_frac_pct.saturating_sub(1);
+        }
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_ENGAGE_MIN_GROWTH")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            cfg.meter_engage_min_growth = n;
+        }
+        if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_ENGAGE_GROWTH_PCT")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            cfg.meter_engage_growth_pct = n;
         }
         if let Ok(v) = var("NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS")
             && let Ok(n) = v.trim().parse::<u32>()
@@ -665,6 +697,38 @@ pub fn demand_active(demand_this_tick: bool, idle_ticks: u32, hold: u32) -> (u32
     (idle, idle < hold)
 }
 
+/// Pure servo-engage kernel (#2865). Whether one tick qualifies toward engaging
+/// the completion-paced servo: the backlog is at or above the engage level **and**
+/// intake is outrunning drain — the backlog grew since the previous tick by at
+/// least `max(min_growth, completes_per_sec * growth_pct / 100)`. A deep backlog
+/// that is flat or shrinking (a pre-load being drained, a healthy steady state) is
+/// not a drain problem, so pacing creates against it would only cost throughput.
+/// `prev_backlog == None` (first observation) cannot show growth and never
+/// qualifies. A negative `min_growth` disables the growth gate (level only). Total: saturating integer arithmetic, no panics.
+pub fn meter_engage_qualifies(
+    backlog: i64,
+    prev_backlog: Option<i64>,
+    engage_level: i64,
+    completes_per_sec: i64,
+    min_growth: i64,
+    growth_pct: u32,
+) -> bool {
+    if backlog < engage_level {
+        return false;
+    }
+    if min_growth < 0 {
+        // Growth gate disabled: the level alone qualifies (pre-#2865 behaviour).
+        return true;
+    }
+    let prev = match prev_backlog {
+        Some(p) => p,
+        None => return false,
+    };
+    let growth = backlog.saturating_sub(prev);
+    let relative = completes_per_sec.max(0).saturating_mul(growth_pct as i64) / 100;
+    growth >= min_growth.max(relative)
+}
+
 /// The published outcome of one observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrainDecision {
@@ -696,6 +760,8 @@ pub struct DrainStateMachine {
     /// Consecutive ticks without drain demand. Starts saturated (no consumer seen
     /// yet), so a cold pre-load with no workers is never paced.
     idle_ticks: u32,
+    /// The previous tick's backlog, for the servo's growth gate (#2865).
+    prev_backlog: Option<i64>,
 }
 
 impl DrainStateMachine {
@@ -709,6 +775,7 @@ impl DrainStateMachine {
             halt_stall_ticks: 0,
             halt_recover_ticks: 0,
             idle_ticks: cfg.demand_hold_ticks,
+            prev_backlog: None,
         }
     }
 
@@ -731,6 +798,10 @@ impl DrainStateMachine {
                 mint_permille: 1000,
             };
         }
+
+        // Growth since the previous tick (servo engage gate, #2865). Tracked on
+        // every tick, demand or not, so the first demand tick already has a base.
+        let prev_backlog = self.prev_backlog.replace(s.backlog);
 
         // ---- Drain demand (#2839): no consumer ⇒ nothing to protect. ----------
         // A completion rate of 0 with nobody activating jobs is not a wedge; the
@@ -774,7 +845,14 @@ impl DrainStateMachine {
 
         // ---- Soft throttle (option 3): completion-paced servo, banded. ---------
         if !self.metering {
-            if s.backlog >= engage_level {
+            if meter_engage_qualifies(
+                s.backlog,
+                prev_backlog,
+                engage_level,
+                s.completes_per_sec as i64,
+                self.cfg.meter_engage_min_growth,
+                self.cfg.meter_engage_growth_pct,
+            ) {
                 self.meter_engage_ticks = self.meter_engage_ticks.saturating_add(1);
             } else {
                 self.meter_engage_ticks = 0;
@@ -861,8 +939,14 @@ impl DrainStateMachine {
 mod tests {
     use super::*;
 
+    /// Defaults with the #2865 growth gate disabled, so the band/hysteresis tests
+    /// exercise the level logic alone. Growth-gate behaviour is pinned separately
+    /// against the real defaults.
     fn cfg() -> DrainGuardCfg {
-        DrainGuardCfg::default()
+        DrainGuardCfg {
+            meter_engage_min_growth: -1,
+            ..DrainGuardCfg::default()
+        }
     }
 
     fn healthy(backlog: i64) -> DrainSample {
@@ -1464,21 +1548,148 @@ mod demand_tests {
         );
     }
 
-    /// After a no-consumer pre-load, workers connecting re-engage the servo, which
-    /// paces against completions (the drain works), never against zero.
+    /// #2865: after a no-consumer pre-load, workers connecting and draining it
+    /// must NOT engage the servo. The backlog is deep but shrinking, so intake is
+    /// not outrunning drain and pacing creates would only cost throughput (the
+    /// 20-30% steady-state regression on 0.20.0). The hard valve stays off too.
     #[test]
-    fn preload_then_workers_connect_meters_against_the_drain() {
+    fn preload_then_workers_drain_it_without_metering() {
         let c = DrainGuardCfg::default();
         let cap = 800_000;
         let mut sm = DrainStateMachine::new(c);
         for _ in 0..10 {
             assert!(!sm.observe(sample(0.0, 700_000, cap, false)).metering);
         }
-        let mut d = sm.observe(sample(500.0, 700_000, cap, true));
-        for _ in 0..c.meter_engage_ticks {
-            d = sm.observe(sample(500.0, 700_000, cap, true));
+        let mut backlog = 700_000;
+        for _ in 0..60 {
+            backlog -= 500;
+            let d = sm.observe(sample(500.0, backlog, cap, true));
+            assert!(!d.metering && !d.halted && d.mint_permille == 1000);
         }
-        assert!(d.metering && !d.halted && d.mint_permille == 1000);
+    }
+
+    /// #2865 cost ratchet: the SDK perf-matrix shape. A 150k pre-load drained by
+    /// healthy workers while producers keep creating at about the drain rate
+    /// (backlog flat with noise, well inside any band) must never meter, pace or
+    /// drain-down, with or without a live setpoint. If the guard's steady-state
+    /// decision ever starts pacing a healthy drain again, this fails.
+    #[test]
+    fn steady_state_150k_backlog_is_never_paced() {
+        for cap in [0, 10_000, 100_000, 800_000] {
+            let mut sm = DrainStateMachine::new(DrainGuardCfg::default());
+            let guard = DrainGuard::new(DrainGuardCfg::default());
+            let mut backlog: i64 = 150_000;
+            for tick in 0..600i64 {
+                // ±1% noise around intake==drain at ~16k completes/s.
+                backlog += ((tick * 7919) % 300) - 150;
+                let d = sm.observe(sample(16_000.0, backlog, cap, true));
+                assert!(
+                    !d.metering && !d.halted && d.mint_permille == 1000,
+                    "healthy steady state paced (cap {cap}, tick {tick}): {d:?}"
+                );
+                guard.publish(d.metering, d.halted);
+                guard.set_mint_permille(d.mint_permille);
+                assert!(!guard.is_metering() && !guard.blocks_creates());
+            }
+            assert_eq!(guard.paced(), 0);
+        }
+    }
+
+    /// #2865 keeps the wedge protection: a create flood on top of a deep backlog
+    /// (backlog growing faster than the drain) still engages the servo.
+    #[test]
+    fn create_flood_over_a_deep_backlog_still_meters() {
+        let c = DrainGuardCfg::default();
+        let mut sm = DrainStateMachine::new(c);
+        let mut backlog = 150_000;
+        let mut d = sm.observe(sample(2_000.0, backlog, 0, true));
+        for _ in 0..c.meter_engage_ticks {
+            backlog += 5_000;
+            d = sm.observe(sample(2_000.0, backlog, 0, true));
+        }
+        assert!(d.metering && !d.halted, "a growing flood must meter");
+    }
+
+    #[test]
+    fn engage_kernel_cases() {
+        // Below the level never qualifies.
+        assert!(!meter_engage_qualifies(10, Some(0), 100, 0, 0, 10));
+        // First observation cannot show growth.
+        assert!(!meter_engage_qualifies(1_000, None, 100, 0, 100, 10));
+        // Shrinking / flat backlog does not qualify.
+        assert!(!meter_engage_qualifies(1_000, Some(1_100), 100, 0, 100, 10));
+        assert!(!meter_engage_qualifies(1_000, Some(1_000), 100, 0, 100, 10));
+        // Absolute floor.
+        assert!(meter_engage_qualifies(1_100, Some(1_000), 100, 0, 100, 10));
+        // Relative margin: 10% of 16k/s = 1_600.
+        assert!(!meter_engage_qualifies(
+            2_500,
+            Some(1_000),
+            100,
+            16_000,
+            100,
+            10
+        ));
+        assert!(meter_engage_qualifies(
+            2_600,
+            Some(1_000),
+            100,
+            16_000,
+            100,
+            10
+        ));
+        // Disabled gate: level only (pre-#2865 behaviour), even without history.
+        assert!(meter_engage_qualifies(1_000, None, 100, 0, -1, 10));
+        // Total at the extremes.
+        assert!(meter_engage_qualifies(
+            i64::MAX,
+            Some(i64::MIN),
+            0,
+            i64::MAX,
+            0,
+            u32::MAX
+        ));
+        assert!(!meter_engage_qualifies(
+            i64::MIN,
+            Some(i64::MAX),
+            i64::MIN,
+            i64::MIN,
+            0,
+            0
+        ));
+    }
+
+    /// Equivalence (#2865): the kernel matches a reference written in i128
+    /// arithmetic exhaustively over a small bound, and with the gate disabled it is
+    /// exactly the old level-only engage condition.
+    #[test]
+    fn engage_kernel_matches_reference_exhaustively() {
+        for backlog in -3i64..=12 {
+            for prev in (-3i64..=12).map(Some).chain([None]) {
+                for level in -2i64..=10 {
+                    for rate in -2i64..=40 {
+                        for min_growth in -2i64..=4 {
+                            for pct in 0u32..=30 {
+                                let got = meter_engage_qualifies(
+                                    backlog, prev, level, rate, min_growth, pct,
+                                );
+                                let want = backlog >= level
+                                    && (min_growth < 0
+                                        || prev.is_some_and(|p| {
+                                            let rel = (rate.max(0) as i128) * (pct as i128) / 100;
+                                            (backlog as i128 - p as i128)
+                                                >= (min_growth as i128).max(rel)
+                                        }));
+                                assert_eq!(got, want);
+                                if min_growth < 0 {
+                                    assert_eq!(got, backlog >= level, "old path");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

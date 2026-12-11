@@ -2189,11 +2189,19 @@ last `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` monitor ticks (default 30, ~30 s).
 A pre-load with no workers connected is therefore bounded only by
 `NANOBPMN_ADMISSION_MAX_BACKLOG`, never paced to 0 (#2839).
 
+The servo also engages only while **intake is outrunning drain**: a tick counts
+toward engaging only if the backlog is in the band *and* grew since the last tick
+by at least `max(_ENGAGE_MIN_GROWTH, completes/s × _ENGAGE_GROWTH_PCT / 100)`
+(#2865). A deep backlog that healthy workers are draining, or a flat steady state,
+is never paced — on 0.20.0 pacing it cost 20–30% of steady-state throughput.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `NANOBPMN_DRAIN_GUARD` | on | `off` disables the guard entirely (pacing and hard valve). |
 | `NANOBPMN_DRAIN_GUARD_ENGAGE_PCT` | `75` | Servo engages at this % of the live backlog cap (1–100). |
 | `NANOBPMN_DRAIN_GUARD_RELEASE_PCT` | `50` | Servo releases below this % of the cap; forced strictly below the engage %. |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_MIN_GROWTH` | `100` | Minimum backlog growth per tick for the servo to engage; negative disables the growth gate (level only). |
+| `NANOBPMN_DRAIN_GUARD_ENGAGE_GROWTH_PCT` | `10` | Backlog growth per tick, as % of completes/s, required for the servo to engage. |
 | `NANOBPMN_DRAIN_GUARD_DEMAND_HOLD_TICKS` | `30` | Ticks a demand observation stays valid. |
 | `NANOBPMN_DRAIN_GUARD_ENGAGE_BACKLOG`, `_BURST`, `_MINT_FLOOR_PERMILLE`, `_HALT_FLOOR`, `_RECOVER_RATE` | see `DrainGuardCfg` | Absolute band, token burst and hard-valve thresholds. |
 
