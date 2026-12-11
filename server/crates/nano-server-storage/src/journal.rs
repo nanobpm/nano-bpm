@@ -569,6 +569,11 @@ pub struct Journal {
     /// the scan-count ratchet (#2840): the per-create share of these scans is the
     /// cost that grew with backlog depth.
     spill_scans: u64,
+    /// Resident-instance count at which the current skip window ends early: the
+    /// count at the last scan plus the candidate headroom left under the cap, so
+    /// instance growth (a create can add several spill candidates) cannot push
+    /// the candidate count past the cap within one window.
+    spill_instance_limit: usize,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -789,6 +794,18 @@ fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
         .unwrap_or(u32::MAX)
         .max(SPILL_CHECK_INTERVAL);
     (target, skip)
+}
+
+/// The skip to arm after a backstop scan: the planned `skip` only when the shed
+/// actually reached `target`. A shed that came up short (spill writes failed and
+/// the payloads were restored) keeps the short [`SPILL_CHECK_INTERVAL`] retry,
+/// so a recovering store is retried promptly (#2866 review).
+fn spill_backstop_skip_after(target: usize, resident: usize, skip: u32, shed: usize) -> u32 {
+    if shed < resident.saturating_sub(target) {
+        SPILL_CHECK_INTERVAL
+    } else {
+        skip
+    }
 }
 
 /// How many instances' variables the adaptive RAM-pressure sweep sheds per batch
@@ -1588,6 +1605,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         }
@@ -1633,6 +1651,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -1973,6 +1992,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2027,6 +2047,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2089,6 +2110,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2145,6 +2167,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_instance_limit: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -4939,18 +4962,36 @@ impl Journal {
             self.spill_check_skip = 0;
             return;
         }
-        // Over the cheap bound: amortise the precise scan/shed across commands.
-        if self.spill_check_skip > 0 {
+        // Over the cheap bound: amortise the precise scan/shed across commands,
+        // unless instance growth has already used up the window's headroom.
+        if self.spill_check_skip > 0
+            && self.engine.resident_instance_count() <= self.spill_instance_limit
+        {
             self.spill_check_skip -= 1;
             return;
         }
         self.spill_scans = self.spill_scans.saturating_add(1);
         let resident = self.engine.resident_spillable_count();
         let (target, skip) = spill_backstop_plan(cap, resident);
-        if resident > target {
-            self.shed_variables_from(resident, target);
-        }
+        let shed = self.shed_variables_from(resident, target);
+        let skip = spill_backstop_skip_after(target, resident, skip, shed);
         self.spill_check_skip = skip;
+        // Charge the window by instance growth too (#2866 review): one create can
+        // add several candidates (parent + called child), so a count of commands
+        // alone could let candidates outrun the cap. New instances may consume at
+        // most the measured headroom left under the cap before the next scan.
+        // A short shed (store writes failed) leaves no headroom to measure; it
+        // keeps the plain short retry window rather than rescanning every command.
+        let remaining = resident.saturating_sub(shed);
+        let allowance = if remaining > target {
+            skip as usize
+        } else {
+            cap.saturating_sub(remaining)
+        };
+        self.spill_instance_limit = self
+            .engine
+            .resident_instance_count()
+            .saturating_add(allowance);
     }
     /// Sheds the oldest spill-candidate instances' variables to disk until the
     /// resident spill-candidate count is back down to `target`. Returns how many
@@ -11089,6 +11130,82 @@ mod tests {
                 "entry {index}: {resident} resident spill candidates over a {CAP} cap"
             );
         }
+    }
+
+    #[test]
+    fn spill_backstop_holds_the_cap_under_multi_candidate_creates() {
+        // #2866 review: one create can add several spill candidates (a parallel
+        // parent parked on a job plus a called child parked on its own job), so
+        // a skip window counted in commands alone let candidates run past the
+        // cap. The window is also charged by resident-instance growth.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 8192;
+        let child = ProcessBuilder::new("mc_child")
+            .start_event("cs")
+            .service_task("cwork", "child-work")
+            .end_event("ce")
+            .connect("cs", "cwork")
+            .connect("cwork", "ce")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("mc_parent")
+            .start_event("ps")
+            .parallel_gateway("fork")
+            .service_task("pwork", "parent-work")
+            .call_activity_with_propagation("call", "mc_child", true, false)
+            .parallel_gateway("join")
+            .end_event("pe")
+            .connect("ps", "fork")
+            .connect("fork", "pwork")
+            .connect("fork", "call")
+            .connect("pwork", "join")
+            .connect("call", "join")
+            .connect("join", "pe")
+            .build()
+            .unwrap();
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut worst = 0;
+        for _ in 0..3 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("mc_parent", vars.clone()))
+                .unwrap();
+            worst = worst.max(journal.engine.resident_spillable_count());
+        }
+        assert!(
+            worst <= CAP + 2,
+            "{worst} resident spill candidates over a {CAP} cap under two-candidate creates"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_retries_soon_after_a_failed_shed() {
+        // #2866 review: the long headroom skip is only earned by a shed that
+        // actually reached its target; a shed that came up short (store writes
+        // failed and payloads were restored) keeps the short retry interval.
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 1000),
+            1000
+        );
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 0),
+            super::SPILL_CHECK_INTERVAL,
+            "a failed shed keeps the short retry interval"
+        );
+        assert_eq!(
+            super::spill_backstop_skip_after(8000, 9000, 1000, 999),
+            super::SPILL_CHECK_INTERVAL,
+            "a partial shed keeps the short retry interval"
+        );
+        assert_eq!(super::spill_backstop_skip_after(8000, 100, 1000, 0), 1000);
     }
 
     #[test]
