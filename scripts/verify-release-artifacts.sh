@@ -7,25 +7,25 @@
 # itself, not restated: every build leg is named `Build <asset>` (the workflow's
 # `name: Build ${{ matrix.asset }}`), so the run's `Build ` jobs are the matrix.
 #
-# Only the CURRENT attempt's jobs count (#2860): `jobs?filter=all` also returns
-# earlier attempts, and a failed attempt's skipped, never-expanded matrix job is
-# named literally `Build ${{ matrix.asset }}`, so every re-run failed. Skipped
-# jobs and unexpanded (`${{`) names are ignored too, as a second line of defence.
+# Jobs from EVERY attempt count (`filter=all`), deduplicated: a failed-jobs or
+# publish-only re-run does not re-list the Build legs that succeeded earlier, yet
+# their artifacts are still downloaded. A failed attempt's skipped, never-expanded
+# matrix job is named literally `Build ${{ matrix.asset }}` (#2860), so skipped
+# jobs and unexpanded (`${{`) names are excluded.
 #
 # Usage: verify-release-artifacts.sh <dir>
-# Env:   GH_TOKEN (actions: read), GITHUB_REPOSITORY, GITHUB_RUN_ID,
-#        GITHUB_RUN_ATTEMPT
+# Env:   GH_TOKEN (actions: read), GITHUB_REPOSITORY, GITHUB_RUN_ID
 set -euo pipefail
 
 dir="${1:?usage: verify-release-artifacts.sh <dir>}"
-: "${GITHUB_REPOSITORY:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
+: "${GITHUB_REPOSITORY:?}" "${GITHUB_RUN_ID:?}"
 
 # shellcheck disable=SC2016 # `${{` is a literal jq string, not a shell expansion
-expected="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+expected="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
   --jq '.jobs[] | select(.conclusion != "skipped") | .name | select(startswith("Build ") and (contains("${{") | not)) | sub("^Build "; "")' \
   | LC_ALL=C sort -u)"
 if [ -z "$expected" ]; then
-  echo "::error::no 'Build <asset>' jobs found in run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT; cannot verify the artifact set" >&2
+  echo "::error::no 'Build <asset>' jobs found in run $GITHUB_RUN_ID; cannot verify the artifact set" >&2
   exit 1
 fi
 # No exemption for SHA256SUMS: this runs before the manifest is written, so a

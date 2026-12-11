@@ -62,16 +62,19 @@ verify_openapi_generator_jar() {
 # Longest Retry-After (seconds) we honour; a larger value is clamped.
 OPENAPI_GENERATOR_MAX_RETRY_AFTER="${OPENAPI_GENERATOR_MAX_RETRY_AFTER:-120}"
 
-# Fetch $1 into $2 once. Succeeds on HTTP 2xx. On failure, sets
+# Fetch $1 into $2 once. Succeeds on HTTP 2xx with a clean curl exit. On failure, sets
 # _OPENAPI_FETCH_RETRY_AFTER to the server's Retry-After delay in seconds
 # (clamped; 0 when absent or not a delta-seconds value).
 _openapi_generator_fetch() {
   _OPENAPI_FETCH_RETRY_AFTER=0
   if command -v curl >/dev/null 2>&1; then
-    local headers code ra
+    local headers code ra rc=0
     headers="$(mktemp)"
-    code="$(curl -sSL --connect-timeout 20 --max-time 300 -D "${headers}" -o "$2" -w '%{http_code}' "$1" 2>/dev/null)" || code="${code:-000}"
-    if [[ "${code}" == 2?? ]]; then
+    code="$(curl -sSL --connect-timeout 20 --max-time 300 -D "${headers}" -o "$2" -w '%{http_code}' "$1" 2>/dev/null)" || rc=$?
+    code="${code:-000}"
+    # Accept only a clean transfer: curl can report 200 yet exit nonzero on a
+    # truncated or timed-out body, which must fall through to the next mirror.
+    if [[ "${rc}" -eq 0 && "${code}" == 2?? ]]; then
       rm -f "${headers}"
       return 0
     fi
@@ -83,7 +86,7 @@ _openapi_generator_fetch() {
       if [[ "${ra}" -gt "${OPENAPI_GENERATOR_MAX_RETRY_AFTER}" ]]; then ra="${OPENAPI_GENERATOR_MAX_RETRY_AFTER}"; fi
       _OPENAPI_FETCH_RETRY_AFTER="${ra}"
     fi
-    echo "warning: HTTP ${code} from $1" >&2
+    echo "warning: HTTP ${code} (curl exit ${rc}) from $1" >&2
     return 1
   elif command -v wget >/dev/null 2>&1; then
     wget -q --tries=1 -O "$2" "$1"

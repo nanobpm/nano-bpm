@@ -16,11 +16,16 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const job = (name, conclusion, run_attempt) => ({ name, conclusion, run_attempt });
-const ATTEMPT1 = [job('Prepare', 'failure', 1), job('Build ${{ matrix.asset }}', 'skipped', 1)];
-const ATTEMPT2 = [job('Prepare', 'success', 2), job('Build app-linux-x64', 'success', 2), job('Build app-darwin-arm64', 'success', 2)];
+const DEFAULT1 = [job('Prepare', 'failure', 1), job('Build ${{ matrix.asset }}', 'skipped', 1)];
+const DEFAULT2 = [job('Prepare', 'success', 2), job('Build app-linux-x64', 'success', 2), job('Build app-darwin-arm64', 'success', 2)];
+
+// Failed-jobs re-run: attempt 2 re-runs only the failed leg; the other leg succeeded in attempt 1.
+const PARTIAL = [[job('Build app-linux-x64', 'success', 1), job('Build app-darwin-arm64', 'failure', 1)], [job('Build app-darwin-arm64', 'success', 2)]];
+// Publish-only re-run: attempt 2 runs no Build job at all.
+const PUBLISH_ONLY = [[job('Build app-linux-x64', 'success', 1), job('Build app-darwin-arm64', 'success', 1), job('Publish', 'failure', 1)], [job('Publish', 'success', 2)]];
 
 /** A `gh` stub serving a 2-attempt run: `filter=all` returns both attempts, as the real API does. */
-function ghStub(bin) {
+function ghStub(bin, [ATTEMPT1, ATTEMPT2] = [DEFAULT1, DEFAULT2]) {
   const fixture = join(bin, 'jobs');
   mkdirSync(fixture, { recursive: true });
   writeFileSync(join(fixture, 'all.json'), JSON.stringify({ jobs: [...ATTEMPT1, ...ATTEMPT2] }));
@@ -52,11 +57,11 @@ jq -r "$filter" "${fixture}/$f.json"
   chmodSync(join(bin, 'gh'), 0o755);
 }
 
-function verify(files) {
+function verify(files, attempts) {
   const tmp = mkdtempSync(join(tmpdir(), 'verify-artifacts-'));
   try {
     const bin = join(tmp, 'bin');
-    ghStub(bin);
+    ghStub(bin, attempts);
     const dist = join(tmp, 'dist');
     mkdirSync(dist);
     for (const f of files) writeFileSync(join(dist, f), 'x');
@@ -81,11 +86,13 @@ test('verify-release-artifacts still fails when a platform is missing', () => {
   assert.match(r.stderr, /do not match the build matrix/);
 });
 
-test('verify-release-artifacts reads only the current attempt', () => {
-  const s = readFileSync(join(root, 'scripts', 'verify-release-artifacts.sh'), 'utf8');
-  assert.doesNotMatch(s, /gh api[^\n]*filter=all/);
-  assert.match(s, /attempts\/\$GITHUB_RUN_ATTEMPT\/jobs/);
-});
+for (const [name, attempts] of [['failed-jobs', PARTIAL], ['publish-only', PUBLISH_ONLY]]) {
+  test(`verify-release-artifacts counts Build legs from earlier attempts on a ${name} re-run`, () => {
+    const ok = verify(['app-darwin-arm64', 'app-linux-x64'], attempts);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.notEqual(verify(['app-darwin-arm64'], attempts).status, 0, 'an earlier-attempt leg missing still fails');
+  });
+}
 
 /** Run ensure_openapi_generator_jar against a scripted `curl` (one response per call). */
 function fetchJar(responses) {
@@ -96,7 +103,7 @@ function fetchJar(responses) {
     const jar = 'fake-jar-bytes';
     const sha = createHash('sha256').update(jar).digest('hex');
     writeFileSync(join(tmp, 'responses'), responses.join('\n') + '\n');
-    // curl stub: pops a response "<code> [retry-after]"; writes headers (-D), body (-o), prints code (-w).
+    // curl stub: pops a response "<code> [retry-after|trunc]" (trunc: partial body, curl exit 28); writes headers (-D), body (-o), prints code (-w).
     writeFileSync(
       join(bin, 'curl'),
       `#!/usr/bin/env bash
@@ -105,7 +112,8 @@ while [ $# -gt 0 ]; do case "$1" in -D) shift; hdr="$1";; -o) shift; out="$1";; 
 echo "$url" >> "${tmp}/calls"
 line="$(head -n1 "${tmp}/responses")"; tail -n +2 "${tmp}/responses" > "${tmp}/responses.new" && mv "${tmp}/responses.new" "${tmp}/responses"
 code="\${line%% *}"; ra="\${line#* }"; [ "$ra" = "$line" ] && ra=""
-{ printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && printf 'retry-after: %s\\r\\n' "$ra"; printf '\\r\\n'; } > "$hdr"
+{ printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && [ "$ra" != trunc ] && printf 'retry-after: %s\\r\\n' "$ra"; printf '\\r\\n'; } > "$hdr"
+if [ "$ra" = trunc ]; then printf %s 'fake' > "$out"; printf %s "$code"; exit 28; fi
 if [ "\${code:0:1}" = 2 ]; then printf %s '${jar}' > "$out"; else : > "$out"; fi
 printf %s "$code"
 [ "\${code:0:1}" = 2 ]
@@ -155,4 +163,11 @@ test('a leading-zero Retry-After is read as decimal, not invalid octal', () => {
   const r = fetchJar(['429 080', '429 090', '429 080', '200']);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.sleeps, ['90']);
+});
+
+test('a 200 with a truncated transfer (curl exit nonzero) falls through to the next mirror', () => {
+  const r = fetchJar(['200 trunc', '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.calls.length, 2);
+  assert.match(r.calls[1], /repo\.maven\.apache\.org/);
 });
