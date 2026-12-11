@@ -1,7 +1,7 @@
 # ADR 0069 — Release security gate: fork camunda/sdk-infra's gate, fail closed on our own misconfiguration
 
-Status: **Accepted**, 2026-12-08 (report mode; enforce mode tracked in
-https://github.com/nanobpm/nano-bpm/issues/2682).
+Status: **Accepted**, 2026-12-08 (report mode); enforce mode since 2026-12-11
+(https://github.com/nanobpm/nano-bpm/issues/2682).
 Relates to: issue https://github.com/nanobpm/nano-bpm/issues/2673, upstream
 https://github.com/camunda/sdk-infra/blob/1a4d2e5be00d9abddff565b73c64ce954b60e246/.github/workflows/sdk-security-gate.yml,
 https://github.com/camunda/sdk-infra/issues/148 (non-Vault token path, declined).
@@ -91,7 +91,8 @@ transitively need the gate, or uses `!cancelled()`/`always()` without requiring
 `needs.security-gate.result == 'success'`.
 
 The gate starts in **report mode**: findings are warnings and publishing proceeds, while existing
-alerts are triaged. Switching to enforce is https://github.com/nanobpm/nano-bpm/issues/2682.
+alerts are triaged. It switched to enforce on 2026-12-11, once the alerts were triaged
+(https://github.com/nanobpm/nano-bpm/issues/2682).
 
 ## Consequences
 

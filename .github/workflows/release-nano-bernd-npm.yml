@@ -21,8 +21,8 @@ permissions:
 
 jobs:
   # Release security gate (#2673): open Dependabot (runtime, high+), secret
-  # scanning and code scanning alerts. Report mode until the M21 switch to
-  # enforce; see RELEASE.md "Security gate". Code scanning does not analyse
+  # scanning and code scanning alerts. Enforce mode (#2682): findings block
+  # the publish; see RELEASE.md "Security gate". Code scanning does not analyse
   # tags, so the gate checks main at the tagged commit (assert-release-ref
   # proves the tag is on main). scripts/security-gate-wiring.test.mjs fails
   # if a publishing job stops needing it.
@@ -33,7 +33,7 @@ jobs:
       security-events: read
     uses: ./.github/workflows/security-gate.yml
     with:
-      mode: report
+      mode: enforce
       ref: refs/heads/main
       sha: ${{ github.sha }}
       override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)

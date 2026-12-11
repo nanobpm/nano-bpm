@@ -8,7 +8,7 @@
 // it. When the publish job's `if:` uses a status function (`!cancelled()`,
 // `always()`, `failure()`, `success()`) — which makes it run even after a
 // needed job failed — it must also require `needs.<gate>.result == 'success'`.
-// Each gate call must pass the override variables, a valid mode, the
+// Each gate call must pass the override variables, mode enforce (#2682), the
 // least-privilege permissions and the App key, and a tag-triggered workflow
 // must check `refs/heads/main` at the tagged `github.sha` (code scanning does
 // not analyse tags).
@@ -113,7 +113,9 @@ export function requiresSuccess(cond, gate) {
 export function gateCallViolations(doc, id, job) {
   const why = [];
   const w = job.with ?? {};
-  if (!['report', 'enforce', "${{ inputs.mode || 'report' }}"].includes(w.mode)) why.push(`${id}: \`with.mode\` must be report or enforce (or a dispatch input) (got ${JSON.stringify(w.mode)})`);
+  // Enforce since #2682: a publish must not silently fall back to report mode.
+  // Only the manual check (security-gate-check.yml) may pick report, via its input.
+  if (!['enforce', "${{ inputs.mode || 'report' }}"].includes(w.mode)) why.push(`${id}: \`with.mode\` must be enforce (or the manual check's dispatch input) (got ${JSON.stringify(w.mode)})`);
   if (w['override-reason'] !== '${{ vars.SECURITY_GATE_OVERRIDE_REASON }}') why.push(`${id}: must pass override-reason: \${{ vars.SECURITY_GATE_OVERRIDE_REASON }}`);
   if (w['override-expires'] !== '${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}') why.push(`${id}: must pass override-expires: \${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}`);
   if (job.secrets?.RELEASE_APP_PRIVATE_KEY !== '${{ secrets.RELEASE_APP_PRIVATE_KEY }}') why.push(`${id}: must pass the RELEASE_APP_PRIVATE_KEY secret`);
