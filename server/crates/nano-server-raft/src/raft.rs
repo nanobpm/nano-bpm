@@ -4805,7 +4805,17 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
         fragment: None,
     }
     .approx_bytes();
-    (exact, approx)
+    // #2827: a batch holding a policy record is stamped with the
+    // enforcement-policy cluster version, which neither the empty envelope
+    // nor the bare record measures. Charge it to the record (once per
+    // carrying record, an upper bound) in both measures, so a batch that
+    // passes chunk sizing also passes Raft admission.
+    let stamp = if event.carries_enforcement_policy() {
+        AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
+    };
+    (exact.saturating_add(stamp), approx.saturating_add(stamp))
 }
 
 /// The bound of a deployment that could never be installed into another
@@ -7673,6 +7683,98 @@ mod tests {
     /// #2284 round 10: interleaved deployments must not be reordered — a
     /// caller published before its callee would let a create between batches
     /// raise a called-element incident.
+    /// #2827 review: a reconcile batch holding the enforcement policy is
+    /// stamped with its cluster version, so chunk sizing must budget that
+    /// stamp. Swept across the boundary, every batch the chunker cuts from a
+    /// `Synced` + policy seed passes Raft admission at the same limit.
+    #[test]
+    fn chunk_install_deployment_budgets_the_enforcement_policy_stamp() {
+        use nanobpmn_engine_core::identity::{
+            IdentityRecord, IdentityState, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let state = IdentityState {
+            enforcement: policy,
+            ..Default::default()
+        };
+        let seed: Vec<Event> = state
+            .sync_records()
+            .into_iter()
+            .map(|record| Event::IdentityChanged { record })
+            .collect();
+        assert!(matches!(
+            seed.last(),
+            Some(Event::IdentityChanged {
+                record: IdentityRecord::EnforcementPolicySet(_)
+            })
+        ));
+        let admits = |batch: &InstallBatch, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(batch.command(), u64::MAX);
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        let whole = submission_bytes(&ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: seed.clone(),
+                stage: nanobpmn_engine_core::InstallStage::Publish,
+                fragment: None,
+            },
+            u64::MAX,
+        ));
+        // The per-record charge covers everything the record adds to an
+        // admitted entry, stamp included, in both measures (red without the
+        // stamp reservation: the bare record undercounts by the stamp).
+        for event in &seed {
+            let (rec_exact, rec_approx) = install_record_bytes(event);
+            for stage in [
+                nanobpmn_engine_core::InstallStage::Publish,
+                nanobpmn_engine_core::InstallStage::Begin { unit: u64::MAX },
+            ] {
+                let entry = |events: Vec<Event>| {
+                    ReplicatedCommand::new(
+                        Command::InstallDeployment {
+                            events,
+                            stage,
+                            fragment: None,
+                        },
+                        u64::MAX,
+                    )
+                };
+                let (empty, with) = (entry(Vec::new()), entry(vec![event.clone()]));
+                assert!(
+                    serialized_len(&with) <= serialized_len(&empty) + rec_exact,
+                    "{event:?}: exact charge covers the record and its stamp"
+                );
+                assert!(
+                    with.approx_bytes() <= empty.approx_bytes() + rec_approx,
+                    "{event:?}: approx charge covers the record and its stamp"
+                );
+            }
+        }
+        for (staging, marker) in [(false, false), (true, false), (true, true)] {
+            for limit in whole.saturating_sub(64)..whole + 64 {
+                let batches =
+                    chunk_install_deployment_for(seed.clone(), limit, staging, marker, false);
+                // Only limits that admit each record alone are meaningful.
+                let single_ok = seed.iter().all(|e| {
+                    chunk_install_deployment_for(vec![e.clone()], limit, staging, marker, false)
+                        .iter()
+                        .all(|b| admits(b, limit))
+                });
+                if !single_ok {
+                    continue;
+                }
+                assert!(
+                    batches.iter().all(|b| admits(b, limit)),
+                    "staging={staging} marker={marker} limit {limit}: every batch is admitted"
+                );
+            }
+        }
+    }
+
     #[test]
     fn chunk_install_deployment_keeps_seed_order_across_interleaved_deployments() {
         use nanobpmn_engine_core::Event as E;

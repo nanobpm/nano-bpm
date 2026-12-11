@@ -92,6 +92,8 @@ pub fn apply(state: &mut State, event: &Event) {
             // Latch (#2701): a create-then-delete nets `identity` back to
             // unused, but a snapshot retained in between still holds it.
             state.staged_identity_ever_used = true;
+            // #2827: one-way policy fence (the policy itself only joins).
+            state.enforcement_policy_latched |= record.carries_enforcement_policy();
             state.identity.apply(record)
         }
         // A pure journal-order marker (#2114): the child instance and its
@@ -118,6 +120,10 @@ pub fn apply(state: &mut State, event: &Event) {
             state.staged_identity_ever_used |= records
                 .iter()
                 .any(|r| matches!(r, Event::IdentityChanged { .. }));
+            // #2827: a staged policy record sits in every snapshot before its
+            // unit commits, so the policy fence latches from staging.
+            state.enforcement_policy_latched |=
+                records.iter().any(Event::carries_enforcement_policy);
             for record in records {
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes

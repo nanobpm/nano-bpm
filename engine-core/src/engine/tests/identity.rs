@@ -1564,6 +1564,55 @@ mod enforcement_policy {
         }
     }
 
+    /// #2827 review: the policy is a one-way snapshot fence. A state that
+    /// ever applied OR merely staged (uncommitted install unit) the policy
+    /// writes the current snapshot format, which a pre-#2827 reader refuses
+    /// instead of dropping `enforcement`; a policy-free state keeps the
+    /// earlier format, and the latch survives snapshot restore.
+    #[test]
+    fn the_policy_fences_the_snapshot_format() {
+        let fresh = Engine::new();
+        assert!(!fresh.enforcement_policy_required());
+        assert!(fresh.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+
+        let mut applied = Engine::new();
+        ok(&mut applied, set(AUTHZ));
+        assert!(applied.enforcement_policy_required());
+        assert_eq!(
+            applied.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+
+        let mut staged = Engine::new();
+        staged
+            .apply_command(Command::InstallDeployment {
+                events: vec![Event::IdentityChanged {
+                    record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                }],
+                stage: crate::InstallStage::Begin { unit: 7 },
+                fragment: None,
+            })
+            .expect("staging is never rejected");
+        assert!(
+            staged.state().identity.enforcement.is_off(),
+            "not yet published"
+        );
+        assert!(staged.enforcement_policy_required());
+        assert_eq!(
+            staged.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+        #[cfg(feature = "serde")]
+        {
+            let restored = Engine::from_snapshot(staged.snapshot());
+            assert!(restored.enforcement_policy_required());
+            assert_eq!(
+                restored.state().snapshot_format_version(),
+                crate::SNAPSHOT_FORMAT_VERSION
+            );
+        }
+    }
+
     #[test]
     fn the_policy_in_force_is_a_no_op() {
         let mut engine = Engine::new();

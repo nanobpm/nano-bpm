@@ -29334,7 +29334,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_CLUSTER_VARIABLES as CV,
+            FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
@@ -29350,8 +29351,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 15] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB,
+        const FEATURES: [&str; 16] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29402,6 +29403,12 @@ impl ServerImpl {
                         // sticky, so it survives the continuation clearing,
                         // compaction and restart.
                         engine.fanout_continuations_required(),
+                        // #2827: a (possibly retained) snapshot holding the
+                        // enforcement policy, applied or only staged, is
+                        // refused or misread by a pre-#2827 peer; sticky, so
+                        // a snapshot-only recovery (policy entries purged)
+                        // still requires it before Raft starts.
+                        engine.enforcement_policy_required(),
                     ]
                 }),
             )
@@ -45645,6 +45652,51 @@ mod clustered_startup_tests {
         let _transport = server.raft_transport_for_start().await;
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #2827 review: a node restarted from a snapshot whose policy-bearing
+    /// entries were compacted away re-establishes the sticky
+    /// `authz-enforcement-policy-v1` requirement (from the policy in the
+    /// recovered state) before Raft start / peer admission, so an older
+    /// identity-capable peer is never admitted and handed a snapshot whose
+    /// enforcement policy it would silently drop.
+    #[tokio::test]
+    async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_IDENTITY as ID,
+        };
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::IdentityChanged {
+                record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
+                    nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                        authorizations_enabled: true,
+                        multi_tenancy_checks_enabled: false,
+                    },
+                ),
+            }],
+        );
+        // Snapshot-only restart: compaction covered the policy entry.
+        let mut restarted = Journal::in_memory();
+        restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+        assert!(
+            restarted.engine().enforcement_policy_required(),
+            "precondition: the policy survives the snapshot"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![restarted], topology);
+        assert!(!server.peers.requires_feature(EP), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(EP));
+        assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
     }
 
     /// #1661 review finding: the requirement probe runs on the partition-recovery

@@ -1539,21 +1539,14 @@ impl Command {
     /// policy rides its own small record ([`crate::identity::IdentityState::sync_records`]),
     /// and a binary predating it fails closed on that unknown variant.
     pub fn carries_enforcement_policy(&self) -> bool {
-        fn event_carries(e: &crate::Event) -> bool {
-            match e {
-                crate::Event::IdentityChanged { record } => record.carries_enforcement_policy(),
-                crate::Event::DeploymentInstallStaged { records, .. } => {
-                    records.iter().any(event_carries)
-                }
-                _ => false,
-            }
-        }
         match self {
             Command::Identity {
                 command: crate::identity::IdentityCommand::SetEnforcementPolicy(_),
                 ..
             } => true,
-            Command::InstallDeployment { events, .. } => events.iter().any(event_carries),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_enforcement_policy)
+            }
             _ => false,
         }
     }

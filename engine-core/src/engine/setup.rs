@@ -456,6 +456,14 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `authz-enforcement-policy-v1` (#2827): the enforcement policy was
+    /// ever applied or staged here, so a snapshot carries it and a
+    /// pre-#2827 peer would drop it. One-way.
+    pub fn enforcement_policy_required(&self) -> bool {
+        self.state.enforcement_policy_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched

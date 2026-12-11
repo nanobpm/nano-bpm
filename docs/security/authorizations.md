@@ -164,6 +164,14 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   previous release refuses it on log reload (downgrade refused). The command is
   refused 503 until every peer advertises `authz-enforcement-policy-v1`, and
   such an entry never replicates to a peer that does not.
+- **Fenced in snapshots too.** Once a partition has applied or staged the
+  policy (`State::enforcement_policy_required`, sticky), its snapshots are
+  written at `SNAPSHOT_FORMAT_VERSION` 8 under the `policy_control` streaming
+  key, so a previous release refuses a snapshot whose policy-bearing entries
+  were compacted away instead of dropping the policy. The host re-derives the
+  `authz-enforcement-policy-v1` peer requirement from the same predicate after
+  a snapshot-only restart, so such a snapshot is never sent to an older peer.
+  Install chunk sizing charges the policy stamp to the records that carry it.
 
 The per-command checks that read this policy are
 https://github.com/nanobpm/nano-bpm/issues/2828; seeding it from the config
