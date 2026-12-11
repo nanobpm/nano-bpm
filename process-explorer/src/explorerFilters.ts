@@ -9,6 +9,11 @@
 // URL contract (mirrors the existing `?instance=` deep-link pattern):
 //   - `state=Active|Suspended|Completed|Terminated`  (absent = All)
 //   - `incident=1`                          (absent = no incident constraint)
+//   - `process=<bpmnProcessId>`             (absent = every process)
+//   - `version=<n>`                         (absent = All versions; only read
+//                                            together with `process`)
+//   - `view=processes`                      (the process definitions list
+//                                            instead of the instance list)
 
 /**
  * The name of the deep-link query param that preselects — and, on a narrow
@@ -61,7 +66,31 @@ export type ExplorerFilters = {
   state?: InstanceStateFilter;
   /** When true, restrict to instances with an open incident. */
   hasIncident: boolean;
+  /** BPMN process id to restrict to (absent = every process). */
+  processDefinitionId?: string;
+  /** Version of {@link processDefinitionId} (absent = All versions). */
+  processDefinitionVersion?: number;
 };
+
+/** The URL params of the definition filters (#2874). */
+export const PROCESS_FILTER_PARAM = "process";
+export const VERSION_FILTER_PARAM = "version";
+/** `?view=processes` shows the process definitions list. */
+export const VIEW_PARAM = "view";
+export type ExplorerView = "instances" | "processes";
+
+/** Which list the Explorer shows: instances (default) or process definitions. */
+export function parseExplorerView(params: URLSearchParams): ExplorerView {
+  return params.get(VIEW_PARAM) === "processes" ? "processes" : "instances";
+}
+
+/** A positive integer version, or undefined for anything else. */
+function parseVersion(value: string | null): number | undefined {
+  if (value == null || !/^[1-9][0-9]{0,8}$/.test(value.trim())) {
+    return undefined;
+  }
+  return Number(value.trim());
+}
 
 /** The `state` query param the console API accepts (undefined = All). */
 function isStateFilter(value: string | null): value is InstanceStateFilter {
@@ -75,16 +104,40 @@ function isStateFilter(value: string | null): value is InstanceStateFilter {
  */
 export function parseExplorerFilters(params: URLSearchParams): ExplorerFilters {
   const stateParam = params.get("state");
-  return {
+  const filters: ExplorerFilters = {
     state: isStateFilter(stateParam) ? stateParam : undefined,
     hasIncident: params.get("incident") === "1",
   };
+  const process = params.get(PROCESS_FILTER_PARAM)?.trim();
+  if (process) {
+    filters.processDefinitionId = process;
+    // A version means nothing without its process, so it is read only here.
+    const version = parseVersion(params.get(VERSION_FILTER_PARAM));
+    if (version !== undefined) filters.processDefinitionVersion = version;
+  }
+  return filters;
+}
+
+/** Whether any filter dimension is constrained. */
+export function hasActiveFilters(filters: ExplorerFilters): boolean {
+  return (
+    filters.state !== undefined ||
+    filters.hasIncident ||
+    filters.processDefinitionId !== undefined
+  );
+}
+
+/** Whether a definition (process / version) filter is constrained. */
+export function hasDefinitionFilter(filters: ExplorerFilters): boolean {
+  return filters.processDefinitionId !== undefined;
 }
 
 /** The `listInstances` query object shape for the filter dimensions. */
 export type InstanceQueryFilters = {
   state?: InstanceStateFilter;
   hasIncident?: boolean;
+  processDefinitionId?: string;
+  processDefinitionVersion?: number;
 };
 
 /**
@@ -98,6 +151,12 @@ export function toInstanceQuery(
   const query: InstanceQueryFilters = {};
   if (filters.state) query.state = filters.state;
   if (filters.hasIncident) query.hasIncident = true;
+  if (filters.processDefinitionId !== undefined) {
+    query.processDefinitionId = filters.processDefinitionId;
+    if (filters.processDefinitionVersion !== undefined) {
+      query.processDefinitionVersion = filters.processDefinitionVersion;
+    }
+  }
   return query;
 }
 
@@ -109,14 +168,23 @@ export function toInstanceQuery(
  */
 export function filtersQueryKey(
   filters: ExplorerFilters,
-): [string | null, boolean] {
-  return [filters.state ?? null, filters.hasIncident];
+): [string | null, boolean, string | null, number | null] {
+  return [
+    filters.state ?? null,
+    filters.hasIncident,
+    filters.processDefinitionId ?? null,
+    filters.processDefinitionVersion ?? null,
+  ];
 }
 
 /** A single change to one filter dimension. */
 export type FilterChange =
   | { kind: "state"; state?: InstanceStateFilter }
-  | { kind: "hasIncident"; hasIncident: boolean };
+  | { kind: "hasIncident"; hasIncident: boolean }
+  /** Select a process (or none). Always clears the version: versions belong
+   *  to one process. Also leaves the process definitions view. */
+  | { kind: "process"; processDefinitionId?: string }
+  | { kind: "version"; version?: number };
 
 /**
  * Apply a filter change to the current search params, returning the next params
@@ -133,9 +201,19 @@ export function applyFilterChange(
   if (change.kind === "state") {
     if (change.state) next.set("state", change.state);
     else next.delete("state");
-  } else {
+  } else if (change.kind === "hasIncident") {
     if (change.hasIncident) next.set("incident", "1");
     else next.delete("incident");
+  } else if (change.kind === "process") {
+    next.delete(VERSION_FILTER_PARAM);
+    next.delete(VIEW_PARAM);
+    const id = change.processDefinitionId?.trim();
+    if (id) next.set(PROCESS_FILTER_PARAM, id);
+    else next.delete(PROCESS_FILTER_PARAM);
+  } else {
+    if (change.version !== undefined && change.version > 0) {
+      next.set(VERSION_FILTER_PARAM, String(change.version));
+    } else next.delete(VERSION_FILTER_PARAM);
   }
   return next;
 }
@@ -147,4 +225,34 @@ export function applyFilterChange(
  */
 export function shouldResetPageOnFilterChange(): boolean {
   return true;
+}
+
+/**
+ * Switch between the instance list and the process definitions list, keeping
+ * every other param.
+ */
+export function applyViewChange(
+  current: URLSearchParams,
+  view: ExplorerView,
+): URLSearchParams {
+  const next = new URLSearchParams(current);
+  if (view === "processes") next.set(VIEW_PARAM, "processes");
+  else next.delete(VIEW_PARAM);
+  return next;
+}
+
+/**
+ * The definition filters a data source cannot honour, as user-facing names.
+ * A source that has no `definitions` capability would otherwise silently
+ * ignore `?process=` / `?version=` and show an unfiltered list, so the Explorer
+ * shows an error instead of the list whenever this is non-empty.
+ */
+export function unsupportedFilters(
+  filters: ExplorerFilters,
+  supportsDefinitions: boolean,
+): string[] {
+  if (supportsDefinitions || !hasDefinitionFilter(filters)) return [];
+  const out = ["process"];
+  if (filters.processDefinitionVersion !== undefined) out.push("version");
+  return out;
 }

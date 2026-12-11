@@ -26,6 +26,10 @@ import type {
   InstancePage,
   InstanceTrace,
   ListInstancesData,
+  ListProcessDefinitionsData,
+  ListProcessDefinitionVersionsData,
+  ProcessDefinitionGroupPage,
+  ProcessDefinitionVersionPage,
   SetInstanceVariablesRequest,
 } from "./gen";
 import type {
@@ -34,12 +38,38 @@ import type {
 } from "./gen-c8/types.gen";
 import type { TranscriptPage } from "./liveTranscript.ts";
 
-/** The list query: paging plus the Explorer's state / incident filters. */
+/** The list query: paging plus the Explorer's state / incident / definition
+ *  filters. */
 export type InstanceListQuery = NonNullable<ListInstancesData["query"]>;
+/** One page of processes, grouped by BPMN process id, with a text filter. */
+export type ProcessListQuery = NonNullable<ListProcessDefinitionsData["query"]>;
+/** One page of the versions of one process, newest first. */
+export type ProcessVersionListQuery =
+  ListProcessDefinitionVersionsData["query"];
 
 export interface ExplorerDataSource {
-  /** One page of process instances, newest first. */
+  /**
+   * One page of process instances, newest first. Must honour every filter in
+   * the query; the definition filters (`processDefinitionId`,
+   * `processDefinitionVersion`) are only ever sent when `definitions` is
+   * provided (see below).
+   */
   listInstances(query: InstanceListQuery): Promise<InstancePage>;
+
+  /**
+   * Process definitions (#2874): the paged process list and each process's
+   * versions. Providing this also declares that `listInstances` honours the
+   * definition filters. Leave it out when the host cannot filter by
+   * definition: the Explorer then hides the process selectors and the
+   * processes view, and shows an error for a `?process=` deep link rather than
+   * an unfiltered list that claims to be filtered.
+   */
+  definitions?: {
+    listProcesses(query: ProcessListQuery): Promise<ProcessDefinitionGroupPage>;
+    listVersions(
+      query: ProcessVersionListQuery,
+    ): Promise<ProcessDefinitionVersionPage>;
+  };
   /** An instance with its variables, jobs, incidents and live tokens. */
   getInstance(instanceKey: string): Promise<InstanceDetail>;
   /**

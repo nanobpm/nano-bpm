@@ -8,14 +8,26 @@ import InstanceDetail from "./InstanceDetail";
 import { InstanceRow } from "./InstanceRow";
 import { Button, useIsNarrow } from "./ui";
 import {
+  ProcessDefinitionsList,
+  PROCESSES_QUERY_KEY,
+  ProcessFilterControls,
+  VERSIONS_QUERY_KEY,
+} from "./DefinitionFilters";
+import {
   applyFilterChange,
+  applyViewChange,
   explorerStackView,
   filtersQueryKey,
+  hasActiveFilters,
   INSTANCE_DEEP_LINK_PARAM,
   INSTANCE_STATE_FILTERS,
   parseExplorerFilters,
+  parseExplorerView,
   readInstanceParam,
   toInstanceQuery,
+  unsupportedFilters,
+  type ExplorerView,
+  type FilterChange,
   type InstanceStateFilter,
 } from "./explorerFilters";
 
@@ -121,11 +133,18 @@ export default function Explorer({
 
   // Live: the SSE feed invalidates the list whenever the read model advances.
   // The prefix `["instances"]` invalidates every page query.
-  useLiveInvalidation(["instances"]);
+  // Definition lists go stale on deploy too, so invalidate them as well.
+  useLiveInvalidation(["instances", PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY]);
 
   // Active filters are sourced from the URL so a filtered view is
   // deep-linkable / reload-stable (cf. the `?instance=` deep-link above).
   const filters = parseExplorerFilters(searchParams);
+  const view: ExplorerView = source.definitions
+    ? parseExplorerView(searchParams)
+    : "instances";
+  // A source without the `definitions` capability cannot honour a `?process=`
+  // deep link: show an error instead of an unfiltered list (#2874).
+  const unsupported = unsupportedFilters(filters, source.definitions != null);
 
   // Changing a filter rewrites the URL params and resets to the first page —
   // the filtered set can be smaller than the current offset, so keeping the old
@@ -146,6 +165,17 @@ export default function Explorer({
     );
     setPage(0);
   };
+  // Process / version selection (and picking a row in the processes view,
+  // which opens the instance list filtered to it).
+  const changeFilter = (change: FilterChange) => {
+    setSearchParams((prev) => applyFilterChange(prev, change), {
+      replace: true,
+    });
+    setPage(0);
+  };
+  const setView = (next: ExplorerView) => {
+    setSearchParams((prev) => applyViewChange(prev, next), { replace: true });
+  };
 
   const { data, isLoading, error, isPlaceholderData } = useQuery({
     queryKey: ["instances", page, ...filtersQueryKey(filters)],
@@ -158,6 +188,9 @@ export default function Explorer({
     // Keep the current page visible while the next one loads, so paging and the
     // live SSE refetch don't flash an empty list.
     placeholderData: keepPreviousData,
+    // Only the Instances view shows this list: don't fetch (or live-refetch) an
+    // invisible page, or run a filtered scan, from the Processes view.
+    enabled: unsupported.length === 0 && view === "instances",
   });
 
   const total = data?.total ?? 0;
@@ -263,8 +296,35 @@ export default function Explorer({
         />
         Has incident
       </label>
+      <ProcessFilterControls filters={filters} onChange={changeFilter} />
     </div>
   );
+
+  // Instances | Processes switch, only for a source that lists definitions.
+  const viewTabs = source.definitions ? (
+    <div
+      role="tablist"
+      aria-label="Explorer view"
+      className="mt-2 inline-flex overflow-hidden rounded-md border border-edge"
+    >
+      {(["instances", "processes"] as const).map((v, i) => (
+        <button
+          key={v}
+          type="button"
+          role="tab"
+          aria-selected={view === v}
+          onClick={() => setView(v)}
+          className={`${i > 0 ? "border-l border-edge " : ""}px-2.5 py-1 text-xs ${
+            view === v
+              ? "bg-accent text-on-accent"
+              : "bg-panel text-fg-muted hover:bg-hover"
+          }`}
+        >
+          {v === "instances" ? "Instances" : "Processes"}
+        </button>
+      ))}
+    </div>
+  ) : null;
 
   // Mobile filter controls: a horizontally-scrollable chip row. The row bleeds
   // to the header's padding edges (`-mx-4 px-4`) and scrolls on its own
@@ -299,56 +359,80 @@ export default function Explorer({
       </FilterChip>
     </div>
   );
+  const mobileDefinitionFilters = source.definitions ? (
+    <div className="mt-2">
+      <ProcessFilterControls filters={filters} onChange={changeFilter} />
+    </div>
+  ) : null;
 
   // The instance list body — shared by the desktop left pane and the mobile
   // stacked list. On mobile each row renders as a spaced, tappable card.
-  const listBody = (
-    <div className="min-h-0 flex-1 overflow-auto">
-      {isLoading && <p className="p-5 text-fg-muted">Loading…</p>}
-      {error && (
-        <p className="p-5 text-danger">Failed to load: {String(error)}</p>
-      )}
-      {data && data.items.length === 0 && (
-        <p className="p-5 text-fg-faint">
-          {filters.state !== undefined || filters.hasIncident
-            ? "No instances match the current filters."
-            : "No instances yet. Deploy a process and create one."}
+  const listBody =
+    view === "processes" ? (
+      <ProcessDefinitionsList
+        onSelect={(processDefinitionId) =>
+          changeFilter({ kind: "process", processDefinitionId })
+        }
+      />
+    ) : unsupported.length > 0 ? (
+      <div className="min-h-0 flex-1 overflow-auto">
+        <p role="alert" className="p-5 text-danger">
+          This engine connection cannot filter instances by{" "}
+          {unsupported.join(" or ")}. Remove the filter to see the list.
         </p>
-      )}
-      <ul className={isNarrow ? "flex flex-col gap-2 p-3" : ""}>
-        {pinned && (
-          <li key={`pinned-${pinned.key}`}>
-            <InstanceRow
-              inst={pinned}
-              selected
-              onSelect={setSelected}
-              rowRef={(node) => (selectedRowRef.current = node)}
-              pinnedLabel
-              card={isNarrow}
-            />
-          </li>
+        <div className="px-5">
+          <Button size="sm" onClick={() => changeFilter({ kind: "process" })}>
+            Clear process filter
+          </Button>
+        </div>
+      </div>
+    ) : (
+      <div className="min-h-0 flex-1 overflow-auto">
+        {isLoading && <p className="p-5 text-fg-muted">Loading…</p>}
+        {error && (
+          <p className="p-5 text-danger">Failed to load: {String(error)}</p>
         )}
-        {items.map((inst: Instance) => (
-          <li key={inst.key}>
-            <InstanceRow
-              inst={inst}
-              selected={selected === inst.key}
-              onSelect={setSelected}
-              rowRef={
-                selected === inst.key
-                  ? (node) => (selectedRowRef.current = node)
-                  : undefined
-              }
-              card={isNarrow}
-            />
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
+        {data && data.items.length === 0 && (
+          <p className="p-5 text-fg-faint">
+            {hasActiveFilters(filters)
+              ? "No instances match the current filters."
+              : "No instances yet. Deploy a process and create one."}
+          </p>
+        )}
+        <ul className={isNarrow ? "flex flex-col gap-2 p-3" : ""}>
+          {pinned && (
+            <li key={`pinned-${pinned.key}`}>
+              <InstanceRow
+                inst={pinned}
+                selected
+                onSelect={setSelected}
+                rowRef={(node) => (selectedRowRef.current = node)}
+                pinnedLabel
+                card={isNarrow}
+              />
+            </li>
+          )}
+          {items.map((inst: Instance) => (
+            <li key={inst.key}>
+              <InstanceRow
+                inst={inst}
+                selected={selected === inst.key}
+                onSelect={setSelected}
+                rowRef={
+                  selected === inst.key
+                    ? (node) => (selectedRowRef.current = node)
+                    : undefined
+                }
+                card={isNarrow}
+              />
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
 
   const pager =
-    total > PAGE_SIZE ? (
+    view === "instances" && unsupported.length === 0 && total > PAGE_SIZE ? (
       <footer className="flex shrink-0 items-center justify-between border-t border-edge px-5 py-3 text-xs">
         <Button
           size="sm"
@@ -401,7 +485,9 @@ export default function Explorer({
         >
           <h1 className="text-xl font-semibold text-fg">{title}</h1>
           <p className="text-xs text-fg-faint">{countText}</p>
-          {filterChips}
+          {viewTabs}
+          {view === "instances" && filterChips}
+          {view === "instances" && mobileDefinitionFilters}
           {headerExtra}
         </header>
         {listBody}
@@ -423,7 +509,8 @@ export default function Explorer({
         >
           <h1 className="text-xl font-semibold text-fg">{title}</h1>
           <p className="text-xs text-fg-faint">{countText}</p>
-          {filterBar}
+          {viewTabs}
+          {view === "instances" && filterBar}
           {headerExtra}
         </header>
         {listBody}

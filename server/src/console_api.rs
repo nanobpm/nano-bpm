@@ -444,11 +444,30 @@ impl apis::instances::Instances for ServerImpl {
                 .as_deref()
                 .and_then(console_instance_state_filter),
             has_incident: query_params.has_incident,
+            // Definition dimensions (#2874): the same filter fields, so the
+            // same matcher, as `POST /v2/process-instances/search`.
+            process_definition_id: query_params
+                .process_definition_id
+                .clone()
+                .map(nanobpm_gateway_rest::models::StringFilterProperty::String),
+            process_definition_version: query_params
+                .process_definition_version
+                .map(nanobpm_gateway_rest::models::IntegerFilterProperty::I32),
+            process_definition_key: query_params.process_definition_key.clone().map(|k| {
+                nanobpm_gateway_rest::models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey(
+                    nanobpm_gateway_rest::models::ProcessDefinitionKey(k),
+                )
+            }),
             ..nanobpm_gateway_rest::models::ProcessInstanceFilter::new()
         };
         // No console filter → pass `None` so the page is pushed into the
         // store's bounded `key DESC LIMIT/OFFSET` query (#2169).
-        let filter = (filter.state.is_some() || filter.has_incident.is_some()).then_some(filter);
+        let filter = (filter.state.is_some()
+            || filter.has_incident.is_some()
+            || filter.process_definition_id.is_some()
+            || filter.process_definition_version.is_some()
+            || filter.process_definition_key.is_some())
+        .then_some(filter);
         let source = self.read_source();
         if query_params.include.as_deref() == Some("archive") {
             // Fused history view (#1783): hot + archived rows, with a
@@ -464,6 +483,16 @@ impl apis::instances::Instances for ServerImpl {
                 page_size,
                 state,
                 query_params.has_incident,
+                {
+                    let filter = filter
+                        .clone()
+                        .unwrap_or_else(nanobpm_gateway_rest::models::ProcessInstanceFilter::new);
+                    move |row: &nano_server_storage::readstore::ProcessInstanceRow| {
+                        nanobpmn_search::process_instance::match_process_instance_definition(
+                            &filter, row,
+                        )
+                    }
+                },
                 |offset, limit| {
                     nanobpmn_search::process_instance::process_instance_rows_page(
                         &source,
@@ -492,6 +521,48 @@ impl apis::instances::Instances for ServerImpl {
             apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(from_dto(
                 dto,
             )),
+        )
+    }
+
+    async fn list_process_definitions(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        query_params: &models::ListProcessDefinitionsQueryParams,
+    ) -> Result<apis::instances::ListProcessDefinitionsResponse, ()> {
+        let rows = self.store.process_definitions();
+        let dto = nano_server_console::process_definition_groups(
+            &rows,
+            query_params.page.map(i64::from).unwrap_or(0),
+            query_params.page_size.map(i64::from).unwrap_or(50),
+            query_params.search.as_deref(),
+        );
+        Ok(
+            apis::instances::ListProcessDefinitionsResponse::Status200_OnePageOfProcesses(
+                from_dto(dto),
+            ),
+        )
+    }
+
+    async fn list_process_definition_versions(
+        &self,
+        _method: &Method,
+        _host: &Host,
+        _cookies: &CookieJar,
+        query_params: &models::ListProcessDefinitionVersionsQueryParams,
+    ) -> Result<apis::instances::ListProcessDefinitionVersionsResponse, ()> {
+        let rows = self.store.process_definitions();
+        let dto = nano_server_console::process_definition_versions(
+            &rows,
+            &query_params.process_definition_id,
+            query_params.page.map(i64::from).unwrap_or(0),
+            query_params.page_size.map(i64::from).unwrap_or(50),
+        );
+        Ok(
+            apis::instances::ListProcessDefinitionVersionsResponse::Status200_OnePageOfVersions(
+                from_dto(dto),
+            ),
         )
     }
 
@@ -2139,6 +2210,9 @@ mod tests {
                         page_size: None,
                         state: None,
                         has_incident: None,
+                        process_definition_id: None,
+                        process_definition_version: None,
+                        process_definition_key: None,
                         include,
                     },
                 )
@@ -2163,6 +2237,47 @@ mod tests {
         assert!(notice.complete && notice.available && !notice.truncated);
         assert_eq!(notice.partitions[0].partition, 1);
         assert_eq!(notice.partitions[0].segments_scanned, 1);
+
+        // Definition filters (#2874) apply to archived rows through the same
+        // matcher as the hot side: never silently ignored on the cold side.
+        let by_definition = |id: &str, version: Option<i32>, def_key: Option<&str>| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            let id = id.to_string();
+            let def_key = def_key.map(str::to_string);
+            async move {
+                match apis::instances::Instances::list_instances(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::ListInstancesQueryParams {
+                        page: None,
+                        page_size: None,
+                        state: None,
+                        has_incident: None,
+                        process_definition_id: Some(id),
+                        process_definition_version: version,
+                        process_definition_key: def_key,
+                        include: Some("archive".to_string()),
+                    },
+                )
+                .await
+                .unwrap()
+                {
+                    apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
+                        p,
+                    ) => p.total,
+                }
+            }
+        };
+        assert_eq!(by_definition("order", None, None).await, 1);
+        assert_eq!(by_definition("order", Some(2), None).await, 1);
+        assert_eq!(by_definition("order", Some(2), Some("4")).await, 1);
+        assert_eq!(by_definition("order", Some(1), None).await, 0);
+        assert_eq!(by_definition("order", None, Some("5")).await, 0);
+        assert_eq!(by_definition("invoice", None, None).await, 0);
 
         // An unreadable segment makes get-by-key undecidable: 503, not 404.
         let segment = std::fs::read_dir(&dir)
@@ -2270,6 +2385,9 @@ mod tests {
                     page_size: None,
                     state: None,
                     has_incident: None,
+                    process_definition_id: None,
+                    process_definition_version: None,
+                    process_definition_key: None,
                     include: Some("archive".to_string()),
                 },
             )
@@ -2313,6 +2431,9 @@ mod tests {
                     page_size: None,
                     state: None,
                     has_incident: None,
+                    process_definition_id: None,
+                    process_definition_version: None,
+                    process_definition_key: None,
                     include: Some("archive".to_string()),
                 },
             )
