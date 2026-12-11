@@ -100,7 +100,7 @@ pub struct DrainGuardCfg {
     /// A negative value (e.g. `i64::MIN`) disables the growth gate.
     pub meter_engage_min_growth: i64,
     /// Relative growth gate (#2865): a tick counts toward engaging only if the
-    /// backlog grew by at least this percentage of the tick's completion rate
+    /// backlog grew by at least this percentage of the completions counted in the same tick
     /// (intake exceeds drain by this margin), floored at
     /// [`Self::meter_engage_min_growth`]. Scale-invariant, so steady-state
     /// create/complete noise at high throughput never engages the servo.
@@ -587,6 +587,11 @@ pub struct DrainSample {
     /// Completion throughput this window (completes/s), derived from the delta of
     /// [`DrainGuard::completions`] over the tick's elapsed time.
     pub completes_per_sec: f64,
+    /// Completions counted in this same window (the raw [`DrainWindowDelta::completed`]).
+    /// The servo's growth gate compares the window's backlog growth against this,
+    /// not against [`Self::completes_per_sec`], so both sides of the comparison cover
+    /// the same (variable-length) window (#2865).
+    pub completed_in_window: u64,
     /// Active (non-terminal) instance backlog right now.
     pub backlog: i64,
     /// The live unified admission setpoint (the effective active-backlog cap the
@@ -700,7 +705,10 @@ pub fn demand_active(demand_this_tick: bool, idle_ticks: u32, hold: u32) -> (u32
 /// Pure servo-engage kernel (#2865). Whether one tick qualifies toward engaging
 /// the completion-paced servo: the backlog is at or above the engage level **and**
 /// intake is outrunning drain — the backlog grew since the previous tick by at
-/// least `max(min_growth, completes_per_sec * growth_pct / 100)`. A deep backlog
+/// least `max(min_growth, completed_in_window * growth_pct / 100)`, where
+/// `completed_in_window` is the completions counted over the *same* window the
+/// growth spans (so a longer-than-nominal tick cannot inflate growth against a
+/// per-second rate). A deep backlog
 /// that is flat or shrinking (a pre-load being drained, a healthy steady state) is
 /// not a drain problem, so pacing creates against it would only cost throughput.
 /// `prev_backlog == None` (first observation) cannot show growth and never
@@ -709,7 +717,7 @@ pub fn meter_engage_qualifies(
     backlog: i64,
     prev_backlog: Option<i64>,
     engage_level: i64,
-    completes_per_sec: i64,
+    completed_in_window: i64,
     min_growth: i64,
     growth_pct: u32,
 ) -> bool {
@@ -725,7 +733,7 @@ pub fn meter_engage_qualifies(
         None => return false,
     };
     let growth = backlog.saturating_sub(prev);
-    let relative = completes_per_sec.max(0).saturating_mul(growth_pct as i64) / 100;
+    let relative = completed_in_window.max(0).saturating_mul(growth_pct as i64) / 100;
     growth >= min_growth.max(relative)
 }
 
@@ -850,7 +858,7 @@ impl DrainStateMachine {
                 s.backlog,
                 prev_backlog,
                 engage_level,
-                s.completes_per_sec as i64,
+                i64::try_from(s.completed_in_window).unwrap_or(i64::MAX),
                 self.cfg.meter_engage_min_growth,
                 self.cfg.meter_engage_growth_pct,
             ) {
@@ -953,6 +961,7 @@ mod tests {
     fn healthy(backlog: i64) -> DrainSample {
         DrainSample {
             completes_per_sec: 800.0,
+            completed_in_window: 800,
             backlog,
             backlog_cap: 0,
             actor_alive: true,
@@ -965,6 +974,7 @@ mod tests {
     fn healthy_capped(backlog: i64, cap: i64) -> DrainSample {
         DrainSample {
             completes_per_sec: 800.0,
+            completed_in_window: 800,
             backlog,
             backlog_cap: cap,
             actor_alive: true,
@@ -1069,6 +1079,7 @@ mod tests {
 
         let stalled_at_cap = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: cap,
             backlog_cap: cap,
             actor_alive: true,
@@ -1082,6 +1093,7 @@ mod tests {
         // Blow past the arm multiple: now it is a genuine wedge and must halt.
         let wedged = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: cap * c.halt_arm_mult_pct as i64 / 100 + 1_000,
             backlog_cap: cap,
             actor_alive: true,
@@ -1103,6 +1115,7 @@ mod tests {
         let mut sm = DrainStateMachine::new(c);
         let stall = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: true,
@@ -1119,6 +1132,7 @@ mod tests {
         // Recovery: completes climb back above the recover rate for the dwell.
         let recover = DrainSample {
             completes_per_sec: c.recover_completes_rate + 50.0,
+            completed_in_window: (c.recover_completes_rate + 50.0) as u64,
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: true,
@@ -1136,6 +1150,7 @@ mod tests {
         let mut sm = DrainStateMachine::new(c);
         let dead = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: c.halt_min_backlog + 5_000,
             backlog_cap: 0,
             actor_alive: false,
@@ -1156,6 +1171,7 @@ mod tests {
         let mut sm = DrainStateMachine::new(c);
         let idle = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: c.halt_min_backlog - 1,
             backlog_cap: 0,
             actor_alive: true,
@@ -1174,6 +1190,7 @@ mod tests {
         let mut sm = DrainStateMachine::new(c);
         let stall = DrainSample {
             completes_per_sec: 0.0,
+            completed_in_window: 0,
             backlog: 1_000_000,
             backlog_cap: 0,
             actor_alive: true,
@@ -1416,6 +1433,7 @@ mod demand_tests {
     fn sample(completes_per_sec: f64, backlog: i64, cap: i64, demand: bool) -> DrainSample {
         DrainSample {
             completes_per_sec,
+            completed_in_window: completes_per_sec as u64,
             backlog,
             backlog_cap: cap,
             actor_alive: true,
@@ -1609,6 +1627,35 @@ mod demand_tests {
             d = sm.observe(sample(2_000.0, backlog, 0, true));
         }
         assert!(d.metering && !d.halted, "a growing flood must meter");
+    }
+
+    /// #2865 review: the growth gate must compare growth and completions over the
+    /// *same* window. With 2 s ticks at 16k completes/s and intake 5% above drain
+    /// (800 net/s → +1,600 per tick), growth is 5% of the window's 32k completions,
+    /// under the 10% margin, so the servo must not engage even though 1,600 is 10%
+    /// of the per-second rate.
+    #[test]
+    fn long_ticks_do_not_inflate_growth_against_a_per_second_rate() {
+        let c = DrainGuardCfg::default();
+        let mut sm = DrainStateMachine::new(c);
+        let mut backlog = 150_000;
+        let two_sec = |backlog| DrainSample {
+            completes_per_sec: 16_000.0,
+            completed_in_window: 32_000,
+            ..sample(16_000.0, backlog, 0, true)
+        };
+        let mut d = sm.observe(two_sec(backlog));
+        for _ in 0..=c.meter_engage_ticks {
+            backlog += 1_600;
+            d = sm.observe(two_sec(backlog));
+        }
+        assert!(!d.metering, "5% excess over a 2 s window must not engage");
+        // The same window with intake 15% above drain (+4,800) does engage.
+        for _ in 0..=c.meter_engage_ticks {
+            backlog += 4_800;
+            d = sm.observe(two_sec(backlog));
+        }
+        assert!(d.metering, "15% excess over a 2 s window must engage");
     }
 
     #[test]

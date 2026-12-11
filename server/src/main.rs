@@ -42121,6 +42121,7 @@ async fn main() {
 
                     let decision = drain_sm.observe(crate::drain_guard::DrainSample {
                         completes_per_sec,
+                        completed_in_window: completed,
                         backlog,
                         backlog_cap: effective_cap as i64,
                         actor_alive: any_actor_alive,
@@ -57370,6 +57371,7 @@ mod clustered_startup_tests {
             let w = window.advance(&guard);
             let d = sm.observe(DrainSample {
                 completes_per_sec: w.completed as f64,
+                completed_in_window: w.completed,
                 backlog,
                 backlog_cap: cap,
                 actor_alive: true,
