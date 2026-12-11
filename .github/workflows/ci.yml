@@ -649,6 +649,10 @@ jobs:
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
         # Releases outage cannot fail a required gate on a warm cache.
         run: node --test scripts/release-download-cache.test.mjs
+      - name: Release fetch and re-run verification survive transient failures (#2860)
+        # The generator JAR download honours Retry-After and falls back to a
+        # second CDN; verify-release-artifacts.sh reads only the current attempt.
+        run: node --test scripts/release-transient-fetch.test.mjs
       - name: Actions pinned to commit SHAs + workflow permissions (#2286)
         # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
         # comment) and every workflow must declare top-level `permissions:`.

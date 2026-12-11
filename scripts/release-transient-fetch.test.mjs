@@ -1,0 +1,151 @@
+// #2860: two defects in the v0.20.0 "Publish c8ctl binaries" run.
+//  1. verify-release-artifacts.sh listed jobs from EVERY attempt, so a re-run
+//     expected the earlier attempt's skipped, never-expanded placeholder
+//     `Build ${{ matrix.asset }}` and always failed.
+//  2. The openapi-generator JAR download (release jobs run cold, #2286) gave up
+//     on a Maven Central 429 instead of honouring Retry-After / another mirror.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+const job = (name, conclusion, run_attempt) => ({ name, conclusion, run_attempt });
+const ATTEMPT1 = [job('Prepare', 'failure', 1), job('Build ${{ matrix.asset }}', 'skipped', 1)];
+const ATTEMPT2 = [job('Prepare', 'success', 2), job('Build app-linux-x64', 'success', 2), job('Build app-darwin-arm64', 'success', 2)];
+
+/** A `gh` stub serving a 2-attempt run: `filter=all` returns both attempts, as the real API does. */
+function ghStub(bin) {
+  const fixture = join(bin, 'jobs');
+  mkdirSync(fixture, { recursive: true });
+  writeFileSync(join(fixture, 'all.json'), JSON.stringify({ jobs: [...ATTEMPT1, ...ATTEMPT2] }));
+  writeFileSync(join(fixture, '1.json'), JSON.stringify({ jobs: ATTEMPT1 }));
+  writeFileSync(join(fixture, '2.json'), JSON.stringify({ jobs: ATTEMPT2 }));
+  writeFileSync(join(fixture, 'latest.json'), JSON.stringify({ jobs: ATTEMPT2 }));
+  writeFileSync(
+    join(bin, 'gh'),
+    `#!/usr/bin/env bash
+set -euo pipefail
+url=""; filter="."
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api|--paginate) ;;
+    --jq) shift; filter="$1" ;;
+    *) url="$1" ;;
+  esac
+  shift
+done
+case "$url" in
+  */attempts/1/jobs*) f=1 ;;
+  */attempts/2/jobs*) f=2 ;;
+  *filter=latest*) f=latest ;;
+  *) f=all ;;
+esac
+jq -r "$filter" "${fixture}/$f.json"
+`,
+  );
+  chmodSync(join(bin, 'gh'), 0o755);
+}
+
+function verify(files) {
+  const tmp = mkdtempSync(join(tmpdir(), 'verify-artifacts-'));
+  try {
+    const bin = join(tmp, 'bin');
+    ghStub(bin);
+    const dist = join(tmp, 'dist');
+    mkdirSync(dist);
+    for (const f of files) writeFileSync(join(dist, f), 'x');
+    return spawnSync('bash', [join(root, 'scripts', 'verify-release-artifacts.sh'), dist], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2' },
+    });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+test('verify-release-artifacts passes a re-run whose earlier attempt left a skipped placeholder', () => {
+  const r = verify(['app-darwin-arm64', 'app-linux-x64']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /verified 2 artifacts/);
+});
+
+test('verify-release-artifacts still fails when a platform is missing', () => {
+  const r = verify(['app-linux-x64']);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /do not match the build matrix/);
+});
+
+test('verify-release-artifacts reads only the current attempt', () => {
+  const s = readFileSync(join(root, 'scripts', 'verify-release-artifacts.sh'), 'utf8');
+  assert.doesNotMatch(s, /gh api[^\n]*filter=all/);
+  assert.match(s, /attempts\/\$GITHUB_RUN_ATTEMPT\/jobs/);
+});
+
+/** Run ensure_openapi_generator_jar against a scripted `curl` (one response per call). */
+function fetchJar(responses) {
+  const tmp = mkdtempSync(join(tmpdir(), 'openapi-jar-'));
+  try {
+    const bin = join(tmp, 'bin');
+    mkdirSync(bin);
+    const jar = 'fake-jar-bytes';
+    const sha = spawnSync('bash', ['-c', `printf %s '${jar}' | sha256sum | cut -d' ' -f1`], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(join(tmp, 'responses'), responses.join('\n') + '\n');
+    // curl stub: pops a response "<code> [retry-after]"; writes headers (-D), body (-o), prints code (-w).
+    writeFileSync(
+      join(bin, 'curl'),
+      `#!/usr/bin/env bash
+hdr=""; out=""; url=""
+while [ $# -gt 0 ]; do case "$1" in -D) shift; hdr="$1";; -o) shift; out="$1";; -w|--connect-timeout|--max-time) shift;; -*) ;; *) url="$1";; esac; shift; done
+echo "$url" >> "${tmp}/calls"
+line="$(head -n1 "${tmp}/responses")"; sed -i 1d "${tmp}/responses"
+code="\${line%% *}"; ra="\${line#* }"; [ "$ra" = "$line" ] && ra=""
+{ printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && printf 'retry-after: %s\\r\\n' "$ra"; printf '\\r\\n'; } > "$hdr"
+if [ "\${code:0:1}" = 2 ]; then printf %s '${jar}' > "$out"; else : > "$out"; fi
+printf %s "$code"
+[ "\${code:0:1}" = 2 ]
+`,
+    );
+    writeFileSync(join(bin, 'sleep'), `#!/usr/bin/env bash\necho "$1" >> "${tmp}/sleeps"\n`);
+    chmodSync(join(bin, 'curl'), 0o755);
+    chmodSync(join(bin, 'sleep'), 0o755);
+    const r = spawnSync(
+      'bash',
+      ['-c', `PROJECT_ROOT="${tmp}"; source "${root}/scripts/lib-openapi-generator.sh"; ensure_openapi_generator_jar; echo "JAR=$JAR"`],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, OPENAPI_GENERATOR_SHA256: sha },
+      },
+    );
+    const read = (f) => {
+      try { return readFileSync(join(tmp, f), 'utf8').trim().split('\n').filter(Boolean); } catch { return []; }
+    };
+    return { ...r, calls: read('calls'), sleeps: read('sleeps') };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+test('a Maven Central 429 on every Central host falls through to the Google mirror', () => {
+  const r = fetchJar(['429 30', '429 30', '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls[2], /maven-central\.storage-download\.googleapis\.com/);
+  assert.deepEqual(r.sleeps, []);
+});
+
+test('a 429 on every mirror waits the Retry-After before the next round', () => {
+  const r = fetchJar(['429 45', '429 45', '429 45', '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.sleeps, ['45']);
+});
+
+test('Retry-After is clamped and the fetch eventually gives up', () => {
+  const r = fetchJar(Array(12).fill('429 99999'));
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls.length, 12);
+  assert.deepEqual(r.sleeps, ['120', '120', '120']);
+});

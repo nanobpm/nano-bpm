@@ -59,13 +59,48 @@ verify_openapi_generator_jar() {
   fi
 }
 
+# Longest Retry-After (seconds) we honour; a larger value is clamped.
+OPENAPI_GENERATOR_MAX_RETRY_AFTER="${OPENAPI_GENERATOR_MAX_RETRY_AFTER:-120}"
+
+# Fetch $1 into $2 once. Succeeds on HTTP 2xx. On failure, sets
+# _OPENAPI_FETCH_RETRY_AFTER to the server's Retry-After delay in seconds
+# (clamped; 0 when absent or not a delta-seconds value).
+_openapi_generator_fetch() {
+  _OPENAPI_FETCH_RETRY_AFTER=0
+  if command -v curl >/dev/null 2>&1; then
+    local headers code ra
+    headers="$(mktemp)"
+    code="$(curl -sSL --connect-timeout 20 --max-time 300 -D "${headers}" -o "$2" -w '%{http_code}' "$1" 2>/dev/null)" || code="${code:-000}"
+    if [[ "${code}" == 2?? ]]; then
+      rm -f "${headers}"
+      return 0
+    fi
+    ra="$(tr -d '\r' <"${headers}" | awk 'tolower($1)=="retry-after:"{v=$2} END{print v}')"
+    rm -f "${headers}"
+    if [[ "${ra}" =~ ^[0-9]+$ ]]; then
+      if [[ "${ra}" -gt "${OPENAPI_GENERATOR_MAX_RETRY_AFTER}" ]]; then ra="${OPENAPI_GENERATOR_MAX_RETRY_AFTER}"; fi
+      _OPENAPI_FETCH_RETRY_AFTER="${ra}"
+    fi
+    echo "warning: HTTP ${code} from $1" >&2
+    return 1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=1 -O "$2" "$1"
+  else
+    echo "error: neither 'curl' nor 'wget' is available to download the generator JAR." >&2
+    exit 1
+  fi
+}
+
 ensure_openapi_generator_jar() {
   local tools_dir="${PROJECT_ROOT}/build/tools"
   local jar_path="org/openapitools/openapi-generator-cli/${OPENAPI_GENERATOR_VERSION}/openapi-generator-cli-${OPENAPI_GENERATOR_VERSION}.jar"
-  # Primary Maven Central host, then its alternate hostname as a fallback.
+  # Maven Central, its alternate hostname, then Google's Maven Central mirror
+  # (a separate CDN, so a Central rate limit does not reach it). Every mirror is
+  # equally trusted only because the SHA-256 below is checked on every fetch.
   local mirrors=(
     "https://repo1.maven.org/maven2"
     "https://repo.maven.apache.org/maven2"
+    "https://maven-central.storage-download.googleapis.com/maven2"
   )
   JAR="${tools_dir}/openapi-generator-cli-${OPENAPI_GENERATOR_VERSION}.jar"
 
@@ -81,28 +116,16 @@ ensure_openapi_generator_jar() {
   echo "Downloading openapi-generator-cli ${OPENAPI_GENERATOR_VERSION} into build/tools"
   mkdir -p "${tools_dir}"
 
-  # Maven Central occasionally rate-limits (HTTP 429) or hiccups, which must not
-  # fail the whole build: try each mirror, retrying with backoff.
-  local fetch_jar
-  if command -v curl >/dev/null 2>&1; then
-    fetch_jar() {
-      curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-all-errors \
-        -o "${JAR}.tmp" "$1"
-    }
-  elif command -v wget >/dev/null 2>&1; then
-    fetch_jar() {
-      wget -q --tries=3 --waitretry=2 -O "${JAR}.tmp" "$1"
-    }
-  else
-    echo "error: neither 'curl' nor 'wget' is available to download the generator JAR." >&2
-    exit 1
-  fi
-
-  local attempts=3
-  local attempt mirror
+  # Maven Central rate-limits (HTTP 429) for minutes at a time, which killed the
+  # v0.20.0 release (#2860; release jobs run cold, never from the actions
+  # cache — #2286). Try each mirror per round; on 429/503 wait what the server
+  # asks for (Retry-After, capped), otherwise back off with a growing delay.
+  local attempts="${OPENAPI_GENERATOR_FETCH_ROUNDS:-4}"
+  local attempt mirror wait retry_after=0
   for attempt in $(seq 1 "${attempts}"); do
+    retry_after=0
     for mirror in "${mirrors[@]}"; do
-      if fetch_jar "${mirror}/${jar_path}"; then
+      if _openapi_generator_fetch "${mirror}/${jar_path}" "${JAR}.tmp"; then
         # A downloaded file with the wrong checksum is a hard failure, never retried.
         if ! verify_openapi_generator_jar "${JAR}.tmp"; then
           rm -f "${JAR}.tmp"
@@ -111,13 +134,19 @@ ensure_openapi_generator_jar() {
         mv "${JAR}.tmp" "${JAR}"
         return 0
       fi
-      echo "warning: download from ${mirror} failed (attempt ${attempt}/${attempts})." >&2
+      echo "warning: download from ${mirror} failed (round ${attempt}/${attempts}${_OPENAPI_FETCH_RETRY_AFTER:+, Retry-After ${_OPENAPI_FETCH_RETRY_AFTER}s})." >&2
       rm -f "${JAR}.tmp"
+      if [[ "${_OPENAPI_FETCH_RETRY_AFTER:-0}" -gt "${retry_after}" ]]; then
+        retry_after="${_OPENAPI_FETCH_RETRY_AFTER}"
+      fi
     done
     if [[ "${attempt}" -lt "${attempts}" ]]; then
-      sleep $(( attempt * 5 ))
+      wait=$(( attempt * 15 ))
+      if [[ "${retry_after}" -gt "${wait}" ]]; then wait="${retry_after}"; fi
+      echo "Retrying the generator JAR download in ${wait}s." >&2
+      sleep "${wait}"
     fi
   done
-  echo "error: failed to download the generator JAR after ${attempts} attempts across ${#mirrors[@]} mirrors." >&2
+  echo "error: failed to download the generator JAR after ${attempts} rounds across ${#mirrors[@]} mirrors." >&2
   exit 1
 }
