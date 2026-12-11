@@ -62,9 +62,22 @@ verify_openapi_generator_jar() {
 # Longest Retry-After (seconds) we honour; a larger value is clamped.
 OPENAPI_GENERATOR_MAX_RETRY_AFTER="${OPENAPI_GENERATOR_MAX_RETRY_AFTER:-120}"
 
+# Prints the seconds from now until HTTP-date $1 (0 if past), or nothing if
+# unparseable. GNU date first, then BSD/macOS date (IMF-fixdate form).
+_openapi_generator_http_date_delay() {
+  local target now
+  target="$(date -u -d "$1" +%s 2>/dev/null)" \
+    || target="$(date -u -j -f '%a, %d %b %Y %H:%M:%S GMT' "$1" +%s 2>/dev/null)" \
+    || return 0
+  [[ "${target}" =~ ^[0-9]+$ ]] || return 0
+  now="$(date -u +%s)"
+  if [[ "${target}" -gt "${now}" ]]; then echo $((target - now)); else echo 0; fi
+}
+
 # Fetch $1 into $2 once. Succeeds on HTTP 2xx with a clean curl exit. On failure, sets
 # _OPENAPI_FETCH_RETRY_AFTER to the server's Retry-After delay in seconds
-# (clamped; 0 when absent or not a delta-seconds value).
+# (clamped; 0 when absent, unparseable, or a date already past). Retry-After is
+# either delta-seconds or an HTTP-date (RFC 9110 §10.2.3); both are honoured.
 _openapi_generator_fetch() {
   _OPENAPI_FETCH_RETRY_AFTER=0
   if command -v curl >/dev/null 2>&1; then
@@ -78,8 +91,11 @@ _openapi_generator_fetch() {
       rm -f "${headers}"
       return 0
     fi
-    ra="$(tr -d '\r' <"${headers}" | awk 'tolower($1)=="retry-after:"{v=$2} END{print v}')"
+    ra="$(tr -d '\r' <"${headers}" | awk 'tolower($1)=="retry-after:"{sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); v=$0} END{print v}')"
     rm -f "${headers}"
+    if [[ -n "${ra}" && ! "${ra}" =~ ^[0-9]+$ ]]; then
+      ra="$(_openapi_generator_http_date_delay "${ra}")"
+    fi
     if [[ "${ra}" =~ ^[0-9]+$ ]]; then
       # Force base 10 (a leading-zero "08" is otherwise invalid octal); cap long values first.
       if [[ ${#ra} -gt 9 ]]; then ra="${OPENAPI_GENERATOR_MAX_RETRY_AFTER}"; else ra=$((10#${ra})); fi

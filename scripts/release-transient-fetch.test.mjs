@@ -171,3 +171,19 @@ test('a 200 with a truncated transfer (curl exit nonzero) falls through to the n
   assert.equal(r.calls.length, 2);
   assert.match(r.calls[1], /repo\.maven\.apache\.org/);
 });
+
+test('an HTTP-date Retry-After is converted to a delay in seconds', () => {
+  const when = new Date(Date.now() + 100_000).toUTCString();
+  const r = fetchJar([`429 ${when}`, `429 ${when}`, `429 ${when}`, '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.sleeps.length, 1);
+  const s = Number(r.sleeps[0]);
+  assert.ok(s >= 90 && s <= 101, `slept ${s}`);
+});
+
+test('a far-future HTTP-date Retry-After is clamped', () => {
+  const when = new Date(Date.now() + 86_400_000).toUTCString();
+  const r = fetchJar([`429 ${when}`, `429 ${when}`, `429 ${when}`, '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.sleeps, ['120']);
+});
