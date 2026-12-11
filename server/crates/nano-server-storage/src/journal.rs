@@ -3264,6 +3264,10 @@ impl Journal {
                     return ColdRehydration::Unreadable;
                 }
                 self.engine.rehydrate_instance(snapshot);
+                // A restored instance is a new resident spill candidate that may
+                // emit no event, and a same-command eviction can hide it from the
+                // net growth delta: charge it directly (#2866 review).
+                self.spill_charge = self.spill_charge.saturating_add(1);
                 if let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
                 }
@@ -5044,7 +5048,18 @@ impl Journal {
     /// events for one instance counts as one. Events naming no instance are
     /// charged one each (fail closed). Positive instance growth is a floor, so
     /// evicting terminal shells never masks additions.
+    ///
+    /// A no-op without a per-command spill cap: [`maybe_spill`] never consumes
+    /// the window then, so the event walk would be pure hot-path waste.
     fn charge_spill_window(&mut self, events: &[Event]) {
+        if self
+            .spill
+            .as_ref()
+            .and_then(|vs| vs.trigger.per_command_cap())
+            .is_none()
+        {
+            return;
+        }
         let now = self.engine.resident_instance_count();
         let growth = now.saturating_sub(self.spill_last_resident);
         self.spill_last_resident = now;
@@ -11496,6 +11511,33 @@ mod tests {
             journal.spill_charge >= 1,
             "growth after an eviction is still charged"
         );
+    }
+
+    #[test]
+    fn spill_window_charges_cold_restores_directly() {
+        // #2866 review: a cold restore adds a resident spill candidate without
+        // necessarily emitting an event, and a same-command eviction can hide
+        // it from the net growth delta. Each restore is charged on its own.
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let _ = journal.force_cold_spill_all();
+        journal.spill_charge = 0;
+        assert_eq!(journal.rehydrate_cold(key), ColdRehydration::Restored);
+        assert_eq!(journal.spill_charge, 1, "a cold restore charges the window");
+    }
+
+    #[test]
+    fn spill_window_is_not_charged_without_a_per_command_cap() {
+        // #2866 review: with no per-command spill cap the window is never
+        // consumed, so charging it (allocating and sorting event keys) is waste.
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", spill_payload()))
+            .unwrap();
+        assert_eq!(journal.spill_charge, 0);
     }
 
     #[test]
