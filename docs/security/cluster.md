@@ -111,7 +111,7 @@ The mode comes from `[cluster.mtls] mode`; when the file does not set it, from `
 mode = "auto"   # auto (default) | files | off
 ```
 
-In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ECDSA P-384** (the default in this release) or, opted in, **ML-DSA-65** (FIPS 204, post-quantum); never P-256 ([Signature algorithm](#signature-algorithm-ml-dsa-65), [No P-256](#no-p-256)).
+In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ML-DSA-65** (FIPS 204, post-quantum, the default) or **ECDSA P-384** (for classical peers); never P-256 ([Signature algorithm](#signature-algorithm-ml-dsa-65), [No P-256](#no-p-256)).
 
 ### Auto mode (default)
 
