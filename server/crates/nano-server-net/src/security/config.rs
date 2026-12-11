@@ -151,6 +151,57 @@ pub struct SecurityConfig {
     pub initialization: InitializationSection,
     #[serde(default)]
     pub caller_claims: CallerClaimsSection,
+    #[serde(default)]
+    pub console: ConsoleSection,
+}
+
+/// `[security.console]` (#2706): the console login sessions.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ConsoleSection {
+    /// Longest lifetime of a console session, in seconds (default 8 hours).
+    /// A Basic login session lasts this long; an OIDC session ends at its ID
+    /// token's `exp`, or after this, whichever is first.
+    #[serde(default)]
+    pub session_ttl_secs: Option<u64>,
+}
+
+/// `[security.oidc.console-login]` (#2706): marks its issuer as the
+/// console's login provider (authorization-code flow with PKCE).
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ConsoleLoginSection {
+    /// The OAuth2 client the console signs in as (the ID token's audience).
+    pub client_id: String,
+    /// The client secret, for a confidential client. Omit for a public client
+    /// (PKCE alone).
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// The redirect URI registered at the IdP. Default:
+    /// `<scheme>://<Host>/console/auth/oidc/callback` of the login request
+    /// (`http` only for a loopback host).
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    /// Requested scopes (default `openid profile email`; `openid` is always
+    /// added).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Overrides the discovered `authorization_endpoint`.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    /// Overrides the discovered `token_endpoint`.
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for ConsoleLoginSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleLoginSection")
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `[security.caller-claims]` (#2700): what of the caller's verified token
@@ -204,6 +255,9 @@ pub struct OidcIssuerSection {
     pub jwks_uri: Option<String>,
     #[serde(default)]
     pub additional_jwks_uris: Vec<String>,
+    /// Present: this issuer is the console's login provider (#2706).
+    #[serde(default)]
+    pub console_login: Option<ConsoleLoginSection>,
 }
 
 /// `[security.basic]`.
@@ -474,6 +528,30 @@ impl FileConfig {
                     o.name
                 )));
             }
+        }
+        let logins: Vec<_> = self
+            .security
+            .oidc
+            .iter()
+            .filter_map(|o| o.console_login.as_ref().map(|l| (o, l)))
+            .collect();
+        if logins.len() > 1 {
+            return Err(ConfigError::Invalid(
+                "only one `security.oidc` issuer may have a `console-login` table".into(),
+            ));
+        }
+        for (o, l) in logins {
+            if l.client_id.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "`security.oidc` `{}`: `console-login.client-id` must not be empty",
+                    o.name
+                )));
+            }
+        }
+        if self.security.console.session_ttl_secs == Some(0) {
+            return Err(ConfigError::Invalid(
+                "`security.console.session-ttl-secs` must be greater than zero".into(),
+            ));
         }
         for g in &self.security.authorizations.grants {
             if g.owner_type == OwnerType::Principal {

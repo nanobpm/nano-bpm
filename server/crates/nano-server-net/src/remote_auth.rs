@@ -6,9 +6,11 @@
 //! ([`API_TOKEN_ENV`]); every request that does not come straight from a
 //! loopback peer must then present `Authorization: Bearer <token>`.
 //!
-//! The decision is pure ([`decide`]) so it is unit-tested without a socket;
-//! [`apply_remote_auth`] is the one axum layer every serving entry point (the
-//! gateway, the standalone console) installs, so they cannot drift.
+//! The decision is pure ([`decide`]) so it is unit-tested without a socket.
+//! Every serving entry point (the gateway and, since #2706, the standalone
+//! console) installs the pluggable security gate (`security::gate`), whose
+//! default chain is [`RemoteAuth::chain`]'s; there is no separate legacy
+//! layer to drift from it.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -107,7 +109,7 @@ pub fn outbound_authorization() -> Option<String> {
         .map(|t| format!("Bearer {t}"))
 }
 
-/// Runtime configuration of the [`apply_remote_auth`] layer.
+/// The default (env-only) provider configuration; see [`RemoteAuth::chain`].
 #[derive(Clone)]
 pub struct RemoteAuth {
     /// The bearer token; `None` refuses every remote peer.
@@ -264,20 +266,6 @@ pub fn decide_with_authority(
 pub const UNAUTHORIZED_DETAIL: &str = "requests from beyond this host must send \
      `Authorization: Bearer <token>` with the token configured in NANOBPM_API_TOKEN";
 
-/// Installs the remote-peer authentication layer. The router must be served
-/// with `ConnectInfo<PeerAddr>`; without it every request is treated as remote.
-pub fn apply_remote_auth<S>(router: axum::Router<S>, auth: RemoteAuth) -> axum::Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    crate::security::gate::apply_gate(
-        router,
-        Arc::new(crate::security::gate::ChainGate {
-            chain: auth.chain(),
-        }),
-    )
-}
-
 impl RemoteAuth {
     /// The provider chain equivalent to this configuration (epic #2533), in
     /// today's order: the loopback exemption, exempt paths, the cluster secret
@@ -326,6 +314,15 @@ mod tests {
 
     fn hooks_exempt(p: &str) -> bool {
         p.starts_with("/hooks/")
+    }
+
+    fn gated(router: axum::Router, auth: RemoteAuth) -> axum::Router {
+        crate::security::gate::apply_gate(
+            router,
+            Arc::new(crate::security::gate::ChainGate {
+                chain: auth.chain(),
+            }),
+        )
     }
 
     fn auth(token: Option<&str>) -> RemoteAuth {
@@ -534,7 +531,7 @@ mod tests {
     /// never echoes the presented or configured token.
     #[tokio::test]
     async fn layer_refuses_remote_peer_without_leaking_tokens() {
-        let app = apply_remote_auth(
+        let app = gated(
             axum::Router::new().route("/v2/x", axum::routing::get(|| async { "ok" })),
             auth(Some(TOKEN)),
         );
@@ -746,7 +743,7 @@ mod tests {
 
     #[tokio::test]
     async fn layer_refuses_rebound_host_without_origin() {
-        let app = apply_remote_auth(
+        let app = gated(
             axum::Router::new().route("/v2/topology", axum::routing::get(|| async { "ok" })),
             auth(Some(TOKEN)),
         );

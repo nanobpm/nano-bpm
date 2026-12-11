@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use super::config::{ProviderName, SecurityConfig};
+use super::console_login::ConsoleLogin;
 use super::loopback::LoopbackProvider;
 use super::none::NoneProvider;
 use super::{AuthProvider, ConfigError, WatchedFileFactory, basic, oidc, static_tokens};
@@ -23,12 +24,32 @@ pub struct RegistryInputs {
     pub loopback: LoopbackProvider,
 }
 
+/// The chain plus the console login built from the same providers (#2706).
+pub struct BuiltChain {
+    /// The providers, in chain order.
+    pub providers: Vec<Arc<dyn AuthProvider>>,
+    /// The console login, when an active `basic` provider or an active `oidc`
+    /// issuer with `console-login` can sign a browser in. Its session
+    /// provider is first in `providers`.
+    pub console_login: Option<Arc<ConsoleLogin>>,
+}
+
 /// Builds the providers in `[security] providers` order.
 pub fn build_providers(
     cfg: &SecurityConfig,
     files: &WatchedFileFactory,
     inputs: &RegistryInputs,
 ) -> Result<Vec<Arc<dyn AuthProvider>>, ConfigError> {
+    build_chain(cfg, files, inputs).map(|c| c.providers)
+}
+
+/// Builds the providers in `[security] providers` order, preceded by the
+/// console session provider when console login is available.
+pub fn build_chain(
+    cfg: &SecurityConfig,
+    files: &WatchedFileFactory,
+    inputs: &RegistryInputs,
+) -> Result<BuiltChain, ConfigError> {
     // Construct every module first: present-but-unsupported sections fail here.
     let static_tokens = static_tokens::from_config_with_env(
         &cfg.static_tokens,
@@ -52,7 +73,7 @@ pub fn build_providers(
     }
 
     let mut out: Vec<Arc<dyn AuthProvider>> = Vec::with_capacity(order.len());
-    for name in order {
+    for name in order.iter().copied() {
         let p: Option<Arc<dyn AuthProvider>> = match name {
             ProviderName::Loopback => Some(Arc::new(inputs.loopback.clone())),
             ProviderName::StaticTokens => static_tokens.clone().map(|p| p as Arc<dyn AuthProvider>),
@@ -62,7 +83,19 @@ pub fn build_providers(
         };
         out.extend(p);
     }
-    Ok(out)
+    let console_login = ConsoleLogin::from_config(
+        cfg,
+        basic.filter(|_| order.contains(&ProviderName::Basic)),
+        oidc.filter(|_| order.contains(&ProviderName::Oidc)),
+        &inputs.loopback.allowed_origins,
+    )?;
+    if let Some(login) = &console_login {
+        out.insert(0, Arc::new(login.provider()));
+    }
+    Ok(BuiltChain {
+        providers: out,
+        console_login,
+    })
 }
 
 #[cfg(test)]

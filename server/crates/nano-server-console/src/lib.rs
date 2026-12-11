@@ -1463,9 +1463,19 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, String::new(), query, method, headers, ws, body).await
+    app_view_proxy_inner(
+        name,
+        String::new(),
+        query,
+        method,
+        headers,
+        (ws, session),
+        body,
+    )
+    .await
 }
 
 /// Wildcard (`/console/app-view/{name}/{*rest}`).
@@ -1475,9 +1485,10 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, rest, query, method, headers, ws, body).await
+    app_view_proxy_inner(name, rest, query, method, headers, (ws, session), body).await
 }
 
 /// An optional [`WebSocketUpgrade`] extractor: `Some` for a well-formed
@@ -1515,7 +1526,13 @@ async fn app_view_proxy_inner(
     query: Option<String>,
     method: axum::http::Method,
     headers: HeaderMap,
-    ws: Option<WebSocketUpgrade>,
+    // The upgrade (if any) and the console session the request rides on
+    // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
+    // end when the session does.
+    (ws, session): (
+        Option<WebSocketUpgrade>,
+        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    ),
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
@@ -1541,7 +1558,10 @@ async fn app_view_proxy_inner(
             .map(|v| v.eq_ignore_ascii_case("websocket"))
             .unwrap_or(false);
         return match (is_websocket, ws) {
-            (true, Some(ws)) => app_view_ws_tunnel(ws, name, rest, query, headers).await,
+            (true, Some(ws)) => {
+                let session = session.map(|axum::Extension(h)| h);
+                app_view_ws_tunnel(ws, session, name, rest, query, headers).await
+            }
             (true, None) => (
                 StatusCode::BAD_REQUEST,
                 "malformed WebSocket handshake for the app view",
@@ -1590,10 +1610,14 @@ async fn app_view_proxy_inner(
 
     let mut req = client.request(up_method, &url);
     for (k, v) in headers.iter() {
-        if app_view_strip_request_header(k.as_str()) {
+        // Cookies are forwarded below without the gateway's own (#2706).
+        if app_view_strip_request_header(k.as_str()) || k == header::COOKIE {
             continue;
         }
         req = req.header(k, v);
+    }
+    if let Some(cookie) = nano_server_net::security::console_login::app_cookie_header(&headers) {
+        req = req.header(header::COOKIE, cookie);
     }
     req = req.header(local_operator::PROXIED_HEADER, "1");
     req = req.header(APP_VIEW_PREFIX_HEADER, app_view_public_prefix(&name));
@@ -1614,7 +1638,10 @@ async fn app_view_proxy_inner(
     // Stream the upstream body rather than buffering it: a running app can emit
     // an arbitrarily large (or long-lived) response — e.g. a file download — and
     // buffering it whole in the console would be a memory-exhaustion hazard.
-    let body_stream = axum::body::Body::from_stream(upstream.bytes_stream());
+    // Session-bound (#2706): a long-lived response (SSE feed, download) must
+    // not keep flowing after the console session is logged out or expires.
+    let body_stream =
+        axum::body::Body::from_stream(session_bound(upstream.bytes_stream(), session));
 
     let mut out = Response::new(body_stream);
     *out.status_mut() = status;
@@ -1692,6 +1719,7 @@ async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
 /// be echoed back to the browser in the same 101 response.
 async fn app_view_ws_tunnel(
     ws: WebSocketUpgrade,
+    session: Option<nano_server_net::security::session::SessionHandle>,
     name: String,
     rest: String,
     query: Option<String>,
@@ -1732,10 +1760,15 @@ async fn app_view_ws_tunnel(
     // otherwise silently fail to authenticate its WebSocket. This forwards
     // credentials the browser already presented — it injects none — so the
     // "self-authenticates end-to-end, injects no credentials" posture holds.
-    for name in [header::COOKIE, header::AUTHORIZATION] {
-        if let Some(v) = headers.get(&name).cloned() {
-            request.headers_mut().insert(name, v);
-        }
+    // The gateway's own cookies (the console session) are removed (#2706): they
+    // are the gateway's credential, not the app's.
+    if let Some(v) = nano_server_net::security::console_login::app_cookie_header(&headers)
+        .and_then(|c| axum::http::HeaderValue::from_str(&c).ok())
+    {
+        request.headers_mut().insert(header::COOKIE, v);
+    }
+    if let Some(v) = headers.get(header::AUTHORIZATION).cloned() {
+        request.headers_mut().insert(header::AUTHORIZATION, v);
     }
     request.headers_mut().insert(
         local_operator::PROXIED_HEADER,
@@ -1768,7 +1801,7 @@ async fn app_view_ws_tunnel(
         None => ws,
     };
 
-    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream))
+    ws.on_upgrade(move |browser| app_view_ws_bridge(browser, upstream, session))
 }
 
 /// The upstream half of an app-view WebSocket tunnel: a client connection to the
@@ -1785,64 +1818,115 @@ type AppViewUpstream =
 /// socket relies on. When either side closes (a Close frame, EOF, or a transport
 /// error) the close is propagated to the peer and the loop tears both halves
 /// down, so a dead app can never leave a half-open browser socket spinning.
-async fn app_view_ws_bridge(browser: WebSocket, upstream: AppViewUpstream) {
-    let (mut browser_tx, mut browser_rx) = browser.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+/// A tunnel opened with a console session (#2706) also closes both sides when
+/// that session is logged out or expires.
+async fn app_view_ws_bridge(
+    browser: WebSocket,
+    upstream: AppViewUpstream,
+    session: Option<nano_server_net::security::session::SessionHandle>,
+) {
+    let (browser_tx, browser_rx) = browser.split();
+    let (upstream_tx, upstream_rx) = upstream.split();
+    ws_bridge_halves(
+        browser_tx,
+        browser_rx,
+        upstream_tx,
+        upstream_rx,
+        nano_server_net::security::session::ended(session),
+    )
+    .await;
+}
 
-    loop {
-        tokio::select! {
-            from_browser = browser_rx.next() => {
-                match from_browser {
-                    Some(Ok(msg)) => {
-                        let closing = matches!(msg, Message::Close(_));
-                        if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+/// Upper bound on every teardown write (the revocation close frame and the
+/// final socket closes): a peer that has stopped reading must never keep a
+/// revoked tunnel alive (#2706).
+const WS_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// The tunnel body, generic over the four socket halves so it is testable
+/// with a peer that stops reading. The whole forwarding loop is raced against
+/// `session_ended`, so a forwarding `send` blocked on a stalled peer cannot
+/// delay revocation; every teardown write is bounded by [`WS_CLOSE_GRACE`].
+async fn ws_bridge_halves<BTx, BRx, BErr, UTx, URx, UErr>(
+    mut browser_tx: BTx,
+    mut browser_rx: BRx,
+    mut upstream_tx: UTx,
+    mut upstream_rx: URx,
+    session_ended: impl std::future::Future<Output = ()>,
+) where
+    BTx: futures_util::Sink<Message> + Unpin,
+    BRx: Stream<Item = Result<Message, BErr>> + Unpin,
+    UTx: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+    URx: Stream<Item = Result<tokio_tungstenite::tungstenite::Message, UErr>> + Unpin,
+{
+    let relay = async {
+        loop {
+            tokio::select! {
+                from_browser = browser_rx.next() => {
+                    match from_browser {
+                        Some(Ok(msg)) => {
+                            let closing = matches!(msg, Message::Close(_));
+                            if upstream_tx.send(axum_to_tungstenite(msg)).await.is_err() {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // Browser closed or errored: signal the app and stop.
+                        _ => {
+                            let _ = upstream_tx
+                                .send(tokio_tungstenite::tungstenite::Message::Close(None))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // Browser closed or errored: signal the app and stop.
-                    _ => {
-                        let _ = upstream_tx
-                            .send(tokio_tungstenite::tungstenite::Message::Close(None))
-                            .await;
-                        break;
                     }
                 }
-            }
-            from_upstream = upstream_rx.next() => {
-                match from_upstream {
-                    Some(Ok(msg)) => {
-                        let closing =
-                            matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
-                        if let Some(msg) = tungstenite_to_axum(msg)
-                            && browser_tx.send(msg).await.is_err()
-                        {
+                from_upstream = upstream_rx.next() => {
+                    match from_upstream {
+                        Some(Ok(msg)) => {
+                            let closing =
+                                matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_));
+                            if let Some(msg) = tungstenite_to_axum(msg)
+                                && browser_tx.send(msg).await.is_err()
+                            {
+                                break;
+                            }
+                            if closing {
+                                break;
+                            }
+                        }
+                        // App gone (EOF or transport error) mid-session: close the
+                        // browser socket cleanly with a "going away" frame.
+                        _ => {
+                            let _ = browser_tx
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1001,
+                                    reason: Utf8Bytes::from_static("upstream app closed"),
+                                })))
+                                .await;
                             break;
                         }
-                        if closing {
-                            break;
-                        }
-                    }
-                    // App gone (EOF or transport error) mid-session: close the
-                    // browser socket cleanly with a "going away" frame.
-                    _ => {
-                        let _ = browser_tx
-                            .send(Message::Close(Some(CloseFrame {
-                                code: 1001,
-                                reason: Utf8Bytes::from_static("upstream app closed"),
-                            })))
-                            .await;
-                        break;
                     }
                 }
             }
         }
+    };
+    let revoked = tokio::select! {
+        () = relay => false,
+        () = session_ended => true,
+    };
+    if revoked {
+        let _ = tokio::time::timeout(
+            WS_CLOSE_GRACE,
+            browser_tx.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: Utf8Bytes::from_static("console session ended"),
+            }))),
+        )
+        .await;
     }
-
-    let _ = upstream_tx.close().await;
-    let _ = browser_tx.close().await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, upstream_tx.close()).await;
+    let _ = tokio::time::timeout(WS_CLOSE_GRACE, browser_tx.close()).await;
 }
 
 /// Convert a browser (axum) frame into its upstream (tungstenite) equivalent.
@@ -3763,6 +3847,7 @@ pub fn set_trace_config(
 /// intermediaries from dropping an idle connection.
 async fn stream(
     State(server): State<ConsoleServerRef>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let store = server.store().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
@@ -3779,7 +3864,20 @@ async fn stream(
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     });
-    Sse::new(s).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(s, session)).keep_alive(KeepAlive::default())
+}
+
+/// Ends `s` once the console session that opened it is logged out or expires
+/// (#2706), so a session-authenticated SSE stream cannot outlive its session.
+/// Streams admitted by another credential (no session) are unaffected. Every
+/// long-lived console SSE response is wrapped in this.
+fn session_bound<S: Stream>(
+    s: S,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+) -> impl Stream<Item = S::Item> {
+    s.take_until(Box::pin(nano_server_net::security::session::ended(
+        session.map(|axum::Extension(h)| h),
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -4422,6 +4520,7 @@ enum LogStreamState {
 /// Replays the recent buffer on connect, then streams live lines.
 async fn worker_logs(
     Path(name): Path<String>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let sup = workers::supervisor();
     let history = sup.log_history(&name).await;
@@ -4439,7 +4538,7 @@ async fn worker_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
 }
 
 fn log_event(line: &workers::LogLine) -> Event {
@@ -5827,6 +5926,64 @@ mod app_view_ws_tests {
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
+    /// #2706: a tunnel opened with a console session closes both sides when
+    /// that session is logged out, instead of outliving it.
+    #[tokio::test]
+    async fn logout_closes_a_session_bound_tunnel() {
+        use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+        let _g = glock();
+        let name = "ws_logout";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = start_echo_upstream(Some(tx)).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let store = std::sync::Arc::new(SessionStore::new(std::time::Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let handle = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let app = Router::new()
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::Extension(handle));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = connect(console, name, "agentic", &[]).await.unwrap();
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(WsMessage::Text(_)))));
+        store.remove(&n.id);
+        let closed = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(frame))) => break frame.map(|f| f.reason.to_string()),
+                    None | Some(Err(_)) => break None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            closed.ok().flatten().as_deref(),
+            Some("console session ended"),
+            "logout must close the browser socket"
+        );
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK, rx.recv())
+                .await
+                .is_ok(),
+            "and the upstream app's"
+        );
+
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
     #[tokio::test]
     async fn upstream_close_reaches_the_browser() {
         let _g = glock();
@@ -5893,9 +6050,14 @@ mod app_view_ws_tests {
         // can assert the tunnel forwards whatever end-to-end auth arrived.
         let url = format!("ws://127.0.0.1:{console}/console/app-view/{name}/agentic");
         let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("cookie", HeaderValue::from_static("session=abc123"));
+        // The gateway's own cookies (#2706: the console session and the login
+        // binding) are a gateway credential and never reach the app.
+        request.headers_mut().insert(
+            "cookie",
+            HeaderValue::from_static(
+                "__Host-nano_session=sid; session=abc123; __Host-nano_login=bind",
+            ),
+        );
         request
             .headers_mut()
             .insert("authorization", HeaderValue::from_static("Bearer tok-42"));
@@ -5912,6 +6074,58 @@ mod app_view_ws_tests {
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
         assert_eq!(authorization.as_deref(), Some("Bearer tok-42"));
 
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    /// #2706: the HTTP app-view proxy forwards app cookies but never the
+    /// gateway's console session or login-binding cookie.
+    #[tokio::test]
+    async fn http_proxy_strips_gateway_cookies() {
+        let _g = glock();
+        let name = "http_cookie_strip";
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        super::projects::supervisor()
+            .test_force_running(name, port)
+            .await;
+        let console = start_console().await;
+        let resp = nano_tls::reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{console}/console/app-view/{name}/x"
+            ))
+            .header(
+                "cookie",
+                "__Host-nano_session=sid; app=1; __Host-nano_login=bind",
+            )
+            .header("cookie", "other=2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let head = server.await.unwrap();
+        assert!(head.contains("cookie: app=1; other=2"), "{head}");
+        assert!(!head.contains("nano_session"), "{head}");
+        assert!(!head.contains("nano_login"), "{head}");
         super::projects::supervisor().test_force_stopped(name).await;
     }
 
@@ -7244,6 +7458,7 @@ enum ProjLogState {
 /// `GET /console/api/projects/{name}/logs` — SSE stream of run/compile output.
 async fn project_logs(
     Path(name): Path<String>,
+    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let sup = projects::supervisor();
     let history = sup.log_history(&name).await;
@@ -7260,7 +7475,7 @@ async fn project_logs(
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
 }
 
 fn proj_log_event(line: &projects::LogLine) -> Event {
@@ -7931,5 +8146,157 @@ mod peer_probe_credential_tests {
             );
         }
         assert_eq!(super::probe_base_url("http://h:65000", true, true), None);
+    }
+}
+
+#[cfg(test)]
+mod session_bound_sse_tests {
+    use nano_server_net::security::session::{SESSION_RECHECK, SessionHandle, SessionStore};
+
+    use super::*;
+
+    fn session() -> (Arc<SessionStore>, String, SessionHandle) {
+        let store = Arc::new(SessionStore::new(Duration::from_secs(600)));
+        let alice = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(alice, None).unwrap();
+        let h = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        (store, n.id, h)
+    }
+
+    /// #2706: logout ends a session-bound SSE stream that would otherwise
+    /// deliver forever.
+    #[tokio::test]
+    async fn logout_ends_a_session_bound_stream() {
+        let (store, id, h) = session();
+        let mut s = Box::pin(session_bound(
+            futures_util::stream::repeat(1u8).then(|x| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                x
+            }),
+            Some(axum::Extension(h)),
+        ));
+        assert_eq!(s.next().await, Some(1));
+        store.remove(&id);
+        let ended = tokio::time::timeout(SESSION_RECHECK * 3, async {
+            while s.next().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "stream must end after logout");
+    }
+
+    /// A sink whose peer has stopped reading: never ready.
+    struct Stalled;
+    impl<T> futures_util::Sink<T> for Stalled {
+        type Error = ();
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: T) -> Result<(), ()> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// #2706: revocation tears a WS tunnel down even when both peers have
+    /// stopped reading (forwarding sends, the close frame and the final
+    /// closes all block).
+    #[tokio::test]
+    async fn ws_tunnel_revocation_is_bounded_when_peers_stop_reading() {
+        type T = tokio_tungstenite::tungstenite::Message;
+        let browser_rx =
+            futures_util::stream::repeat_with(|| Ok::<_, ()>(Message::Text("b".into())));
+        let upstream_rx = futures_util::stream::repeat_with(|| Ok::<_, ()>(T::Text("u".into())));
+        let done = tokio::time::timeout(
+            WS_CLOSE_GRACE * 5,
+            ws_bridge_halves(
+                Stalled,
+                browser_rx,
+                Stalled,
+                upstream_rx,
+                tokio::time::sleep(Duration::from_millis(20)),
+            ),
+        )
+        .await;
+        assert!(
+            done.is_ok(),
+            "revoked tunnel must shut down despite stalled peers"
+        );
+    }
+
+    /// A stream admitted without a session is not cut off.
+    #[tokio::test]
+    async fn sessionless_stream_is_unaffected() {
+        let mut s = Box::pin(session_bound(futures_util::stream::iter([1u8, 2]), None));
+        assert_eq!(s.next().await, Some(1));
+        assert_eq!(s.next().await, Some(2));
+        assert_eq!(s.next().await, None);
+    }
+
+    /// Class guard: every long-lived streaming response (SSE or a streamed
+    /// body) in any source file of this crate is session-bound.
+    #[test]
+    fn every_streaming_response_is_session_bound() {
+        let sources: &[(&str, &str)] = &[
+            ("lib.rs", include_str!("lib.rs")),
+            ("agent_brief.rs", include_str!("agent_brief.rs")),
+            ("app_log.rs", include_str!("app_log.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("connectors.rs", include_str!("connectors.rs")),
+            ("extensions.rs", include_str!("extensions.rs")),
+            ("history.rs", include_str!("history.rs")),
+            ("local_operator.rs", include_str!("local_operator.rs")),
+            ("projects.rs", include_str!("projects.rs")),
+            ("pty.rs", include_str!("pty.rs")),
+            ("server_update.rs", include_str!("server_update.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+            ("terminal_settings.rs", include_str!("terminal_settings.rs")),
+            ("trigger_sources.rs", include_str!("trigger_sources.rs")),
+            ("triggers.rs", include_str!("triggers.rs")),
+            ("urban.rs", include_str!("urban.rs")),
+            ("worker_export.rs", include_str!("worker_export.rs")),
+            ("workers.rs", include_str!("workers.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+        ];
+        // The list above must cover every top-level source file.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            if n.ends_with(".rs") {
+                assert!(
+                    sources.iter().any(|(f, _)| *f == n),
+                    "{n} is not scanned by this guard"
+                );
+            }
+        }
+        let needles = [concat!("Sse::", "new("), concat!("Body::", "from_stream(")];
+        for (file, src) in sources {
+            for (i, line) in src.lines().enumerate() {
+                if needles.iter().any(|n| line.contains(n)) {
+                    assert!(
+                        line.contains("session_bound("),
+                        "{file}:{}: streaming response not wrapped in session_bound",
+                        i + 1
+                    );
+                }
+            }
+        }
     }
 }

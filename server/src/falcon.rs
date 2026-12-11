@@ -819,15 +819,25 @@ fn reaper_interval_ms() -> u64 {
         .unwrap_or(REAPER_INTERVAL_MS)
 }
 
+/// How often a console-session socket re-checks that its session is live.
+const SESSION_RECHECK: std::time::Duration = nano_server_net::security::session::SESSION_RECHECK;
+
 async fn ws_handler(
     State(state): State<CsState>,
     Query(params): Query<ConnectParams>,
     principal: Option<axum::Extension<nano_server_net::security::Principal>>,
+    captured: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // The principal the security gate admitted on the upgrade (epic #2533) is
     // kept for the session; each frame is authorized against it.
     let principal = principal.map(|axum::Extension(p)| p);
+    // A console session (#2706) stays revocable for the socket's life: the
+    // connection ends when the session is logged out or expires.
+    let session = crate::security_gate::session_handle(
+        principal.as_ref(),
+        captured.map(|axum::Extension(h)| h),
+    );
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
     let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
@@ -843,7 +853,7 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal).await
+        handle_socket(socket, state, worker, principal, session).await
     })
 }
 
@@ -921,7 +931,8 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None));
+    let mut response =
+        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -950,6 +961,7 @@ async fn handle_socket(
     state: CsState,
     default_worker: String,
     principal: Option<nano_server_net::security::Principal>,
+    session: Option<nano_server_net::security::session::SessionHandle>,
 ) {
     let CsState {
         server,
@@ -993,7 +1005,15 @@ async fn handle_socket(
         sink,
         rx,
         server.dispatch_wake_handle(),
+        conn.disconnected.subscribe(),
     ));
+    // A console-session socket (#2706) is revoked independently of the reader:
+    // a command the reader is awaiting, or a writer stalled on a peer that
+    // stops reading, must not keep the connection registered (and receiving
+    // dispatched jobs) after logout or expiry.
+    if let Some(s) = session.clone() {
+        tokio::spawn(session_watchdog(s, registry.clone(), conn.clone()));
+    }
 
     // Announce the connection parameters. `Welcome.submission_credits` IS the
     // initial grant (already counted in `submission_outstanding`); no separate
@@ -1008,7 +1028,10 @@ async fn handle_socket(
         &conn,
         &default_worker,
         channel,
-        principal.as_ref(),
+        ClientAuth {
+            principal: principal.as_ref(),
+            session: session.as_ref(),
+        },
     )
     .await;
 
@@ -1022,12 +1045,35 @@ async fn handle_socket(
 /// every sender (the [`Connection`] and any await tasks) is dropped or the socket
 /// errors. When a frame drains and the dispatcher had stalled on a full buffer
 /// (`wants_redispatch`), wakes it so re-dispatch is push-driven, not tick-driven.
-async fn writer_task(
+async fn writer_task<S>(
     wants_redispatch: Arc<AtomicBool>,
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
-    mut rx: mpsc::Receiver<ServerFrame>,
+    mut sink: S,
+    rx: mpsc::Receiver<ServerFrame>,
     dispatch_wake: Arc<Notify>,
-) {
+    mut disconnected: tokio::sync::watch::Receiver<bool>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    // Race the WHOLE drain loop (including a send blocked on a peer that
+    // stopped reading) against the connection's unregistration, so a revoked
+    // or reaped connection stops writing at once (#2706).
+    let drained = tokio::select! {
+        () = drain_outbound(&wants_redispatch, &mut sink, rx, &dispatch_wake) => true,
+        _ = disconnected.wait_for(|gone| *gone) => false,
+    };
+    if drained {
+        let _ = sink.close().await;
+    }
+}
+
+async fn drain_outbound<S>(
+    wants_redispatch: &AtomicBool,
+    sink: &mut S,
+    mut rx: mpsc::Receiver<ServerFrame>,
+    dispatch_wake: &Notify,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
     let mut heartbeat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1051,7 +1097,27 @@ async fn writer_task(
             dispatch_wake.notify_one();
         }
     }
-    let _ = sink.close().await;
+}
+
+/// Ends a console-session connection when its session is revoked or expires
+/// (#2706), whatever the reader and writer are doing: unregisters it (no more
+/// dispatched jobs; the writer stops on the disconnect signal) and wakes the
+/// reader to stop after any in-flight command, so already-submitted command
+/// follow-up work is not abandoned mid-way. Exits when the connection goes.
+async fn session_watchdog(
+    session: nano_server_net::security::session::SessionHandle,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+) {
+    let mut disconnected = conn.disconnected.subscribe();
+    tokio::select! {
+        _ = disconnected.wait_for(|gone| *gone) => {}
+        () = nano_server_net::security::session::ended(Some(session)) => {
+            crate::metrics::record_stream_frame("session_ended");
+            registry.unregister(conn.id);
+            conn.shutdown.notify_one();
+        }
+    }
 }
 
 /// The 403 for a parsed frame refused before dispatch. Keeps the frame's
@@ -1065,6 +1131,14 @@ fn reject_frame(frame: &ClientFrame, reason: &str) -> ServerFrame {
     }
 }
 
+/// Who a client connection acts as: the principal the gate admitted on the
+/// upgrade, and the console session it rides on, if any (#2706).
+#[derive(Clone, Copy)]
+struct ClientAuth<'a> {
+    principal: Option<&'a nano_server_net::security::Principal>,
+    session: Option<&'a nano_server_net::security::session::SessionHandle>,
+}
+
 async fn reader_loop(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
     server: &ServerImpl,
@@ -1072,12 +1146,24 @@ async fn reader_loop(
     conn: &Arc<Connection>,
     default_worker: &str,
     channel: Channel,
-    principal: Option<&nano_server_net::security::Principal>,
+    auth: ClientAuth<'_>,
 ) {
+    let ClientAuth { principal, session } = auth;
+    // A console-session socket (#2706) re-checks its session periodically, so
+    // an idle socket also ends after logout or expiry, not just at its next frame.
+    let mut session_check = tokio::time::interval(SESSION_RECHECK);
+    session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
             // Reaped as a phantom: stop reading so the connection tears down.
             _ = conn.shutdown.notified() => break,
+            _ = session_check.tick(), if session.is_some() => {
+                if session.is_some_and(|s| !s.is_live()) {
+                    crate::metrics::record_stream_frame("session_ended");
+                    break;
+                }
+                continue;
+            }
             next = stream.next() => match next {
                 Some(Ok(message)) => message,
                 // Stream ended or errored (clean close, FIN/RST): disconnect.
@@ -1111,6 +1197,10 @@ async fn reader_loop(
                         "frame type not permitted on the client channel",
                     ));
                     continue;
+                }
+                if session.is_some_and(|s| !s.is_live()) {
+                    crate::metrics::record_stream_frame("session_ended");
+                    break;
                 }
                 if let Some(p) = principal
                     && !crate::security_gate::authorize_frame(p, &frame)
@@ -4317,6 +4407,62 @@ mod registry_tests {
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_watchdog_unregisters_a_revoked_connection_while_the_reader_is_busy() {
+        // #2706: revocation must not depend on the reader reaching its next
+        // select (it may be awaiting a command), so the watchdog alone ends it.
+        use nano_server_net::security::session::{SessionHandle, SessionStore};
+        let store = Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let principal = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(principal, None).unwrap();
+        let handle = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let registry = Registry::new();
+        let conn = test_connection(41);
+        registry.register(conn.clone());
+        let watchdog = tokio::spawn(session_watchdog(handle, registry.clone(), conn.clone()));
+        tokio::time::sleep(SESSION_RECHECK * 2).await;
+        assert!(!conn.closed.load(Ordering::Relaxed), "live session stays");
+        store.remove(&n.id);
+        tokio::time::timeout(SESSION_RECHECK * 3, watchdog)
+            .await
+            .expect("watchdog ends after logout")
+            .unwrap();
+        assert!(conn.closed.load(Ordering::Relaxed));
+        assert!(*conn.disconnected.subscribe().borrow());
+        assert!(!registry.unregister(41), "already unregistered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_stops_on_disconnect_even_when_the_send_is_stalled() {
+        // #2706: a peer that stops reading must not keep the writer draining
+        // buffered jobs after the connection is unregistered.
+        let sink = Box::pin(futures_util::sink::unfold((), |(), _m: Message| {
+            std::future::pending::<Result<(), ()>>()
+        }));
+        let (tx, rx) = mpsc::channel::<ServerFrame>(4);
+        tx.try_send(ServerFrame::Heartbeat).unwrap();
+        let (gone, gone_rx) = tokio::sync::watch::channel(false);
+        let writer = tokio::spawn(writer_task(
+            Arc::new(AtomicBool::new(false)),
+            sink,
+            rx,
+            Arc::new(Notify::new()),
+            gone_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writer.is_finished(), "the send is stalled");
+        gone.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stops on disconnect")
+            .unwrap();
+        drop(tx);
     }
 
     /// Falcon frames have no generated request validator, so an out-of-range

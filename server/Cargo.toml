@@ -151,6 +151,8 @@ tracing-test = "0.2"
 rcgen = "0.14"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 tempfile = "3"
+# The mock IdP checks the console login's PKCE `code_verifier` (#2706).
+sha2 = "0.10"
 
 # The self-contained single-node distribution: bundle the web console (cluster
 # console, BPMN modeler, process-instance explorer, embedded workers) into the

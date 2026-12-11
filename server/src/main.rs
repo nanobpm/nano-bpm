@@ -40116,15 +40116,18 @@ async fn main() {
             );
             std::process::exit(2);
         }
-        // A security config file applies here too: build (and validate) the
-        // configured gate before branching, or its providers would be
-        // silently bypassed. Env-only keeps the console's own remote auth.
-        let gate = security_config.path.is_some().then(|| {
-            build_security_gate_or_exit(&security_config, listen_ip_or_exit())
-                as std::sync::Arc<dyn nano_server_net::security::gate::RequestGate>
-        });
-        nano_server_console::standalone::run(obs_config.standalone_console_peers.clone(), gate)
-            .await;
+        // The standalone console sits behind the same pluggable security gate
+        // as the gateway (#2706): built from the config file or the
+        // environment alone, so loopback, tokens, Basic, OIDC and the console
+        // login behave identically on both.
+        let gate = build_security_gate_or_exit(&security_config, listen_ip_or_exit());
+        let login = gate.console_login.clone();
+        nano_server_console::standalone::run(
+            obs_config.standalone_console_peers.clone(),
+            gate as std::sync::Arc<dyn nano_server_net::security::gate::RequestGate>,
+            login,
+        )
+        .await;
         return;
     }
     // Enable jemalloc's background page-decay thread where supported (Linux), so
@@ -41465,6 +41468,14 @@ async fn main() {
     {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
+        // Console login (#2706): the sign-in routes (exempt in the gate) and,
+        // outermost, the signed-out-browser redirect to the login page.
+        let console_login = gate.console_login.clone();
+        if let Some(login) = &console_login {
+            app = app.merge(nano_server_net::security::console_login::router(
+                std::sync::Arc::clone(login),
+            ));
+        }
         crate::security_gate::install_token_claims(
             security_config
                 .file
@@ -41478,6 +41489,9 @@ async fn main() {
             crate::security_gate::scope_rest_caller,
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
+        if let Some(login) = console_login {
+            app = nano_server_net::security::console_login::apply_login_redirect(app, login);
+        }
     }
 
     // CORS (issue #2299): OFF by default — browsers apply the same-origin

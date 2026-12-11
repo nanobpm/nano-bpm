@@ -132,8 +132,9 @@ fn claim_holds(json: &str, value: &str) -> bool {
     }
 }
 
-/// `GET /authentication/me`. `canLogout` is always false: Nano has no
-/// gateway login session to end (credentials travel on every request).
+/// `GET /authentication/me`. `canLogout` is false here: a per-request
+/// credential has no session to end. The gateway sets it for a request that
+/// carries a console login session (#2706).
 pub fn current_user(s: &IdentityState, caller: Option<&CallerClaims>) -> models::CamundaUserResult {
     let all = vec![nanobpmn_engine_core::identity::WILDCARD.to_string()];
     let (Some(c), false) = (caller, is_anonymous(caller)) else {
