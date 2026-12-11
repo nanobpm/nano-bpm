@@ -14057,8 +14057,9 @@ fn drain_guard_gates_admission_when_engaged() {
 
 /// #2839 server-level: a pre-load with no workers past 75% of the backlog cap
 /// must never be paced to zero by the drain-stall guard; once a worker
-/// connects, activation demand re-arms the guard and the drain works. Drives
-/// the guard exactly as the ~1 Hz monitor does (the shared `DrainWindow`
+/// connects, activation demand re-arms the guard, the drain works, and a
+/// shrinking backlog is not paced (#2865). Drives the guard exactly as the
+/// ~1 Hz monitor does (the shared `DrainWindow`
 /// sampler + `DrainStateMachine`), one tick per batch.
 #[tokio::test]
 async fn drain_guard_admits_a_no_worker_preload_then_drains() {
@@ -14098,6 +14099,7 @@ async fn drain_guard_admits_a_no_worker_preload_then_drains() {
         let w = window.advance(&guard);
         let d = sm.observe(DrainSample {
             completes_per_sec: w.completed as f64,
+            completed_in_window: w.completed,
             backlog,
             backlog_cap: cap,
             actor_alive: true,
@@ -14125,8 +14127,8 @@ async fn drain_guard_admits_a_no_worker_preload_then_drains() {
     }
     assert_eq!(guard.paced(), 0, "nothing held back during the pre-load");
 
-    // A worker connects: activation demand re-arms the guard, which now
-    // meters against the real drain, and the backlog drains.
+    // A worker connects and drains the pre-load. The backlog only shrinks, so
+    // intake is not outrunning drain and the servo must not pace (#2865).
     let mut drained = 0i64;
     let mut metered = false;
     while drained < created {
@@ -14150,8 +14152,8 @@ async fn drain_guard_admits_a_no_worker_preload_then_drains() {
         metered |= d.metering;
     }
     assert!(
-        metered,
-        "with a consumer present the servo engages over the cap band"
+        !metered,
+        "a healthy drain of a shrinking pre-load must not be paced (#2865)"
     );
 }
 
