@@ -816,7 +816,7 @@ test('verify-release-artifacts: the downloaded set must equal the run\'s Build l
     writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash\nprintf '%s\\n' ${jobs.map((j) => JSON.stringify(j)).join(' ')} | sed -n 's/^Build //p'\n`, { mode: 0o755 });
     for (const f of files) writeFileSync(join(dist, f), f);
     const r = spawnSync('bash', [join(dirname(fileURLToPath(import.meta.url)), 'verify-release-artifacts.sh'), dist],
-      { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1' }, encoding: 'utf8' });
+      { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1', GITHUB_RUN_ATTEMPT: '1' }, encoding: 'utf8' });
     rmSync(tmp, { recursive: true, force: true });
     return r.status;
   };
