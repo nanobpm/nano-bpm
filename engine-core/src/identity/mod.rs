@@ -33,6 +33,7 @@
 pub mod authz;
 pub mod authz_kernel;
 mod permissions;
+mod policy_transition;
 mod validate;
 
 #[cfg(test)]
@@ -365,6 +366,14 @@ pub enum IdentityCommand {
     /// is initialized, a later `Initialize` emits nothing. Fails closed: if
     /// any configured entity is rejected, nothing is written.
     Initialize(IdentityInitialization),
+    /// Sets the replicated engine authorization enforcement policy (ADR 0071
+    /// rule 4, #2827): whether the engine checks authorizations and tenants.
+    /// Off by default. Roll forward only: a flag that is on cannot be
+    /// switched off (`INVALID_STATE`); requesting the policy already in force
+    /// emits nothing. Entries carrying it are stamped with the
+    /// `CLUSTER_VERSION` that introduced it, so an older binary refuses the
+    /// log instead of deciding without the policy.
+    SetEnforcementPolicy(authz::AuthorizationPolicy),
 }
 
 impl IdentityCommand {
@@ -392,6 +401,7 @@ impl IdentityCommand {
             IdentityCommand::AddMember(_) => "add_member",
             IdentityCommand::RemoveMember(_) => "remove_member",
             IdentityCommand::Initialize(_) => "initialize_identity",
+            IdentityCommand::SetEnforcementPolicy(_) => "set_enforcement_policy",
         }
     }
 
@@ -421,9 +431,9 @@ impl IdentityCommand {
             | IdentityCommand::UpdateAuthorization { spec, .. } => {
                 vec![spec.owner_type.as_str(), &spec.owner_id]
             }
-            IdentityCommand::DeleteAuthorization { .. } | IdentityCommand::Initialize(_) => {
-                Vec::new()
-            }
+            IdentityCommand::DeleteAuthorization { .. }
+            | IdentityCommand::Initialize(_)
+            | IdentityCommand::SetEnforcementPolicy(_) => Vec::new(),
             IdentityCommand::AddMember(m) | IdentityCommand::RemoveMember(m) => {
                 vec![m.target.noun(), &m.target_id, &m.entity_id]
             }
@@ -558,9 +568,24 @@ pub enum IdentityRecord {
     /// under the deployment pipeline, so a late one re-applied after a sync
     /// ends at partition 0's state.
     Synced(Box<IdentityState>),
+    /// The enforcement policy now in force (#2827): the full post-change
+    /// policy, so re-applying it is idempotent. Additive new variant.
+    EnforcementPolicySet(authz::AuthorizationPolicy),
 }
 
 impl IdentityRecord {
+    /// Whether this record carries a non-default enforcement policy
+    /// (#2827), directly or inside a whole-state sync: the content an older
+    /// binary would drop or misread, so the transport stamps its entry with
+    /// the enforcement-policy cluster version.
+    pub fn carries_enforcement_policy(&self) -> bool {
+        match self {
+            IdentityRecord::EnforcementPolicySet(_) => true,
+            IdentityRecord::Synced(state) => !state.enforcement.is_off(),
+            _ => false,
+        }
+    }
+
     /// The entity key this record carries (0 for keyless records).
     pub fn key(&self) -> Key {
         match self {
@@ -584,7 +609,8 @@ impl IdentityRecord {
             | IdentityRecord::AuthorizationDeleted(a) => a.key,
             IdentityRecord::MemberAdded(_)
             | IdentityRecord::MemberRemoved(_)
-            | IdentityRecord::Initialized => 0,
+            | IdentityRecord::Initialized
+            | IdentityRecord::EnforcementPolicySet(_) => 0,
             // The highest key the state carries, so a replica's allocator
             // never reissues one.
             IdentityRecord::Synced(state) => state.max_key(),
@@ -642,7 +668,7 @@ impl IdentityRecord {
             IdentityRecord::MemberAdded(m) | IdentityRecord::MemberRemoved(m) => {
                 s(&m.target_id) + s(&m.entity_id)
             }
-            IdentityRecord::Initialized => 0,
+            IdentityRecord::Initialized | IdentityRecord::EnforcementPolicySet(_) => 0,
             IdentityRecord::Synced(state) => state.approx_bytes(),
         }
     }
@@ -676,6 +702,13 @@ pub struct IdentityState {
     /// Every membership.
     #[cfg_attr(feature = "serde", serde(default))]
     pub memberships: BTreeSet<Membership>,
+    /// The replicated enforcement policy (#2827). Off by default, and
+    /// omitted when off so states written before it keep their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "authz::AuthorizationPolicy::is_off")
+    )]
+    pub enforcement: authz::AuthorizationPolicy,
 }
 
 impl IdentityState {
@@ -780,8 +813,33 @@ impl IdentityState {
                 self.memberships.remove(m);
             }
             IdentityRecord::Initialized => self.initialized = true,
-            IdentityRecord::Synced(state) => *self = (**state).clone(),
+            // The policy never rolls back, so a sync joins it rather than
+            // replacing it (#2827).
+            IdentityRecord::Synced(state) => {
+                let enforcement = self.enforcement.join(state.enforcement);
+                *self = (**state).clone();
+                self.enforcement = enforcement;
+            }
+            IdentityRecord::EnforcementPolicySet(p) => {
+                self.enforcement = self.enforcement.join(*p);
+            }
         }
+    }
+
+    /// The records that bring another partition to this state: a whole-state
+    /// [`IdentityRecord::Synced`] WITHOUT the enforcement policy, then the
+    /// policy as its own [`IdentityRecord::EnforcementPolicySet`] when it is
+    /// on (#2827). The policy rides a dedicated variant so a binary that
+    /// predates it fails closed on the unknown variant rather than silently
+    /// dropping an unknown field of the synced state.
+    pub fn sync_records(&self) -> Vec<IdentityRecord> {
+        let mut synced = self.clone();
+        synced.enforcement = authz::AuthorizationPolicy::default();
+        let mut out = vec![IdentityRecord::Synced(Box::new(synced))];
+        if !self.enforcement.is_off() {
+            out.push(IdentityRecord::EnforcementPolicySet(self.enforcement));
+        }
+        out
     }
 
     /// Whether `id` can be a member of `target` as an `entity` (Camunda's

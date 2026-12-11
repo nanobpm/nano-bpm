@@ -2984,6 +2984,22 @@ pub enum Event {
 }
 
 impl Event {
+    /// Whether this record carries the replicated authorization enforcement
+    /// policy (#2827): an `IdentityChanged` whose record carries it, or a
+    /// staged install batch holding such a record (at any nesting). The
+    /// single record-level derivation behind
+    /// [`crate::Command::carries_enforcement_policy`], the policy latch and
+    /// the install chunk sizing.
+    pub fn carries_enforcement_policy(&self) -> bool {
+        match self {
+            Event::IdentityChanged { record } => record.carries_enforcement_policy(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_enforcement_policy)
+            }
+            _ => false,
+        }
+    }
+
     /// A cheap estimate of this record's payload inside an install command:
     /// the verbatim source a deployment record carries, else a small
     /// constant. The single estimate behind

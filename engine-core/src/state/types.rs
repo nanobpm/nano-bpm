@@ -3552,6 +3552,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub fanout_continuations_latched: bool,
+    /// Whether this partition has EVER applied or staged a record carrying
+    /// the replicated authorization enforcement policy (#2827). Never
+    /// cleared, so a staged-but-uncommitted policy record is covered too. A
+    /// snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 8 (under the `policy_control`
+    /// streaming key), which a pre-#2827 reader refuses instead of silently
+    /// dropping the policy; the host also re-derives the
+    /// `authz-enforcement-policy-v1` peer requirement from it after a
+    /// restart. Read through [`Self::enforcement_policy_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub enforcement_policy_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a

@@ -325,6 +325,7 @@ impl Serialize for ReplicatedCommand {
                 self.stored_value_bounds_v2,
                 self.fanout_bounds,
                 self.caller.is_some(),
+                self.command.carries_enforcement_policy(),
             ),
             entry_version: self.entry_version,
         }
@@ -481,7 +482,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CALLER_ATTRIBUTION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -496,6 +497,19 @@ pub const CLUSTER_VERSION_FANOUT_BOUNDS: u32 = 5;
 /// diverge. Stamping it past that release makes the old decoder fail closed
 /// on log reload (the outbound capability gate protects only replication).
 pub const CLUSTER_VERSION_CALLER_ATTRIBUTION: u32 = 6;
+/// The cluster version of an entry carrying the replicated authorization
+/// enforcement policy (#2827, ADR 0071 rule 4): an
+/// `IdentityCommand::SetEnforcementPolicy`, or an install whose records carry
+/// an `IdentityRecord::EnforcementPolicySet` (derived by
+/// `Command::carries_enforcement_policy`). This is the `CLUSTER_VERSION`
+/// cutover the policy is versioned through: a binary supporting at most
+/// [`CLUSTER_VERSION_CALLER_ATTRIBUTION`] refuses the entry on log reload, so
+/// once the policy is committed the cluster can only roll forward and a
+/// downgraded node refuses to start on that log.
+pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY: u32 = 7;
+/// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
+/// entry carries the policy, an upper bound whatever other latch is set.
+const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// Serialized size of `,"cluster_version":6` plus `,"caller":` (#2700): the
 /// fixed part of an attributed entry's charge; the claims are measured.
 const CALLER_FIELD_BYTES: u64 = 20 + 10;
@@ -514,8 +528,11 @@ pub fn cluster_version_for(
     stored_value_bounds_v2: bool,
     fanout_bounds: bool,
     caller_attributed: bool,
+    enforcement_policy: bool,
 ) -> u32 {
-    if caller_attributed {
+    if enforcement_policy {
+        CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
+    } else if caller_attributed {
         CLUSTER_VERSION_CALLER_ATTRIBUTION
     } else if fanout_bounds {
         CLUSTER_VERSION_FANOUT_BOUNDS
@@ -610,11 +627,17 @@ impl ReplicatedCommand {
         } else {
             CALL_TREE_COMMAND_KEY_EXTRA_BYTES
         };
+        let policy = if self.command.carries_enforcement_policy() {
+            AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         let caller = self.caller.as_ref().map_or(0, |caller| {
             CALLER_FIELD_BYTES + serde_json::to_vec(caller).map_or(0, |bytes| bytes.len() as u64)
         });
         self.command.approx_bytes()
             + caller
+            + policy
             + stamps
             + remote
             + gateway
@@ -860,6 +883,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.stored_value_bounds_v2,
             wire.fanout_bounds,
             wire.caller.is_some(),
+            legacy_command.command.carries_enforcement_policy(),
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -4781,7 +4805,17 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
         fragment: None,
     }
     .approx_bytes();
-    (exact, approx)
+    // #2827: a batch holding a policy record is stamped with the
+    // enforcement-policy cluster version, which neither the empty envelope
+    // nor the bare record measures. Charge it to the record (once per
+    // carrying record, an upper bound) in both measures, so a batch that
+    // passes chunk sizing also passes Raft admission.
+    let stamp = if event.carries_enforcement_policy() {
+        AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
+    };
+    (exact.saturating_add(stamp), approx.saturating_add(stamp))
 }
 
 /// The bound of a deployment that could never be installed into another
@@ -7643,6 +7677,98 @@ mod tests {
         );
         for batch in &batches {
             assert!(batch_bytes(batch) <= limit);
+        }
+    }
+
+    /// #2827 review: a reconcile batch holding the enforcement policy is
+    /// stamped with its cluster version, so chunk sizing must budget that
+    /// stamp. Swept across the boundary, every batch the chunker cuts from a
+    /// `Synced` + policy seed passes Raft admission at the same limit.
+    #[test]
+    fn chunk_install_deployment_budgets_the_enforcement_policy_stamp() {
+        use nanobpmn_engine_core::identity::{
+            IdentityRecord, IdentityState, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let state = IdentityState {
+            enforcement: policy,
+            ..Default::default()
+        };
+        let seed: Vec<Event> = state
+            .sync_records()
+            .into_iter()
+            .map(|record| Event::IdentityChanged { record })
+            .collect();
+        assert!(matches!(
+            seed.last(),
+            Some(Event::IdentityChanged {
+                record: IdentityRecord::EnforcementPolicySet(_)
+            })
+        ));
+        let admits = |batch: &InstallBatch, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(batch.command(), u64::MAX);
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        let whole = submission_bytes(&ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: seed.clone(),
+                stage: nanobpmn_engine_core::InstallStage::Publish,
+                fragment: None,
+            },
+            u64::MAX,
+        ));
+        // The per-record charge covers everything the record adds to an
+        // admitted entry, stamp included, in both measures (red without the
+        // stamp reservation: the bare record undercounts by the stamp).
+        for event in &seed {
+            let (rec_exact, rec_approx) = install_record_bytes(event);
+            for stage in [
+                nanobpmn_engine_core::InstallStage::Publish,
+                nanobpmn_engine_core::InstallStage::Begin { unit: u64::MAX },
+            ] {
+                let entry = |events: Vec<Event>| {
+                    ReplicatedCommand::new(
+                        Command::InstallDeployment {
+                            events,
+                            stage,
+                            fragment: None,
+                        },
+                        u64::MAX,
+                    )
+                };
+                let (empty, with) = (entry(Vec::new()), entry(vec![event.clone()]));
+                assert!(
+                    serialized_len(&with) <= serialized_len(&empty) + rec_exact,
+                    "{event:?}: exact charge covers the record and its stamp"
+                );
+                assert!(
+                    with.approx_bytes() <= empty.approx_bytes() + rec_approx,
+                    "{event:?}: approx charge covers the record and its stamp"
+                );
+            }
+        }
+        for (staging, marker) in [(false, false), (true, false), (true, true)] {
+            for limit in whole.saturating_sub(64)..whole + 64 {
+                let batches =
+                    chunk_install_deployment_for(seed.clone(), limit, staging, marker, false);
+                // Only limits that admit each record alone are meaningful.
+                let single_ok = seed.iter().all(|e| {
+                    chunk_install_deployment_for(vec![e.clone()], limit, staging, marker, false)
+                        .iter()
+                        .all(|b| admits(b, limit))
+                });
+                if !single_ok {
+                    continue;
+                }
+                assert!(
+                    batches.iter().all(|b| admits(b, limit)),
+                    "staging={staging} marker={marker} limit {limit}: every batch is admitted"
+                );
+            }
         }
     }
 
@@ -16594,6 +16720,92 @@ mod tests {
         }
     }
 
+    /// #2827 previous-release decoder regression: an entry carrying the
+    /// replicated authorization enforcement policy (the command itself, or
+    /// an install of its record) is stamped
+    /// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` whatever latch or caller is
+    /// also set, so a release supporting at most
+    /// `CLUSTER_VERSION_CALLER_ATTRIBUTION` refuses it on log reload (roll
+    /// forward only), and this build round-trips it and refuses a stripped
+    /// stamp.
+    #[test]
+    fn enforcement_policy_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
+        };
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CALLER_ATTRIBUTION;
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let carriers = [
+            Command::Identity {
+                command: IdentityCommand::SetEnforcementPolicy(policy),
+                local_users_enabled: false,
+            },
+            Command::InstallDeployment {
+                events: vec![Event::IdentityChanged {
+                    record: IdentityRecord::EnforcementPolicySet(policy),
+                }],
+                stage: Default::default(),
+                fragment: None,
+            },
+        ];
+        for command in carriers {
+            for mask in 0u8..64 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                entry.start_dispatch_ack = mask & 1 != 0;
+                entry.stored_value_bounds = mask & 2 != 0;
+                entry.start_admission_shed = mask & 4 != 0;
+                if mask & 8 != 0 {
+                    entry.enable_stored_value_bounds_v2();
+                }
+                if mask & 16 != 0 {
+                    entry.enable_fanout_bounds();
+                }
+                if mask & 32 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                let json = serde_json::to_string(&entry).unwrap();
+                assert_eq!(
+                    cluster_version(&json),
+                    CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY,
+                    "{json}"
+                );
+                assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.command, entry.command);
+                let forged = json.replace(
+                    &format!(r#","cluster_version":{CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY}"#),
+                    "",
+                );
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+        }
+        // Identity content without the policy keeps its previous stamp.
+        let plain = ReplicatedCommand::new(
+            Command::Identity {
+                command: IdentityCommand::Initialize(Default::default()),
+                local_users_enabled: false,
+            },
+            1,
+        );
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(
+            cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+            "{json}"
+        );
+    }
+
     /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
     /// of 3, broadcasts a signal to 8 waiting instances and returns the
     /// correlations the broadcast entry produced, each replica's pending
@@ -16734,9 +16946,20 @@ mod tests {
         ];
         let newest_earlier = earlier.iter().copied().max().unwrap();
         assert_eq!(CLUSTER_VERSION_FANOUT_BOUNDS, newest_earlier + 1);
-        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_FANOUT_BOUNDS + 1);
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false),
+            CLUSTER_VERSION_CALLER_ATTRIBUTION,
+            CLUSTER_VERSION_FANOUT_BOUNDS + 1
+        );
+        assert_eq!(
+            SUPPORTED_CLUSTER_VERSION,
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
+        );
+        assert_eq!(
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY,
+            CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
+        );
+        assert_eq!(
+            cluster_version_for(false, false, false, false, true, false, false),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
