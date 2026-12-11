@@ -5618,6 +5618,11 @@ impl Journal {
         self.arm_local_start_admission(&Command::TriggerTimers { now });
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events)?;
+        // Fired timers can release waiters into spill candidates without
+        // instance growth: charge the backstop window like any applied
+        // command (#2866 review).
+        self.charge_spill_window(&events);
+        self.maybe_spill();
         Ok((events, commit))
     }
 
@@ -6208,8 +6213,14 @@ impl Journal {
                 // The incident's durability is carried by the writer's ordered
                 // group commit (any later barrier covers it); nothing here waits
                 // on it, so abandon the receipt explicitly (#1855).
-                match self.persist(&Arc::new(events)) {
-                    Ok(commit) => commit.detach(),
+                let events = Arc::new(events);
+                match self.persist(&events) {
+                    Ok(commit) => {
+                        commit.detach();
+                        // Every persisted batch charges the spill window
+                        // (#2866 review).
+                        self.charge_spill_window(&events);
+                    }
                     Err(error) => {
                         // The incident's own write fenced the journal: the
                         // partition is out of service; leave the index as is.
@@ -11372,6 +11383,50 @@ mod tests {
             nanobpmn_engine_core::Value::Str("payload".to_string()),
         );
         vars
+    }
+
+    #[test]
+    fn spill_backstop_charges_released_timer_waiters() {
+        // #2866 review: a standalone timer tick (`Journal::trigger_timers`)
+        // releases waiters into spillable service tasks without instance
+        // growth; it must charge the skip window like an applied command.
+        const CAP: usize = 1024;
+        const WAITERS: usize = 4 * CAP;
+        let waiter = ProcessBuilder::new("timer_waiter")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 5)
+            .service_task("work", "timer-work")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let mut journal = spill_backstop_journal(CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(waiter))
+            .unwrap();
+        let vars = spill_payload();
+        for _ in 0..WAITERS {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("timer_waiter", vars.clone()))
+                .unwrap();
+        }
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let (fired, _commit) = journal.trigger_timers(u64::MAX / 2).unwrap();
+        assert!(!fired.is_empty(), "the tick fired the waiters' timers");
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", vars.clone()))
+            .unwrap();
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after a timer tick released {WAITERS} waiters"
+        );
     }
 
     #[test]
