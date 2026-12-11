@@ -18,7 +18,7 @@ mod support;
 use std::path::Path;
 
 use nano_server_net::security::basic::hash_secret;
-use support::mock_idp::MockIdp;
+use support::mock_idp::{IdTokenTamper, MockIdp};
 use support::security_parity::{Gateway, ServerCfg};
 
 const AUD: &str = "nano-api";
@@ -234,6 +234,56 @@ async fn oidc_session_expires_with_the_id_token() {
     let r = get(&http, &base, "/v2/authentication/me", &session).await;
     assert_eq!(r.status(), 401, "expired with the token");
     assert_socket_ends(&mut ws).await;
+    // An expired session on a console page goes back to the login page,
+    // keeping where the user was.
+    let r = http
+        .get(format!("{base}/console/instances?x=1"))
+        .header("cookie", &session)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "navigate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 303, "expired session: back to login");
+    assert_eq!(
+        location(&r),
+        "/console/auth/login?return=/console/instances%3Fx%3D1"
+    );
+}
+
+/// The ID token the callback receives must be for this client (`aud`) and
+/// carry the nonce this login sent: a wrong audience, a missing or foreign
+/// nonce, and a nonce replayed from an earlier login are each refused with
+/// `401` and no session cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_login_rejects_wrong_audience_and_bad_or_replayed_nonce() {
+    let idp = MockIdp::start(AUD, &[]);
+    let toml = format!(
+        "[security]\nproviders = [\"oidc\"]\n{}\n[security.oidc.console-login]\nclient-id = \"{CLIENT}\"\n",
+        idp.oidc_toml("idp", "")
+    );
+    let gw = tokio::task::block_in_place(|| Gateway::boot(&cfg(toml)));
+    let http = http();
+    let base = format!("http://127.0.0.1:{}", gw.port);
+    // A correct first login: its nonce is the one replayed below.
+    let (r, _) = oidc_login(&http, &base, true).await;
+    assert_eq!(r.status(), 200, "control login");
+    assert!(set_cookie(&r, SESSION).is_some());
+    for tamper in [
+        IdTokenTamper::WrongAudience,
+        IdTokenTamper::MissingNonce,
+        IdTokenTamper::WrongNonce,
+        IdTokenTamper::ReplayNonce,
+    ] {
+        idp.set_id_token_tamper(tamper.clone());
+        let (r, _) = oidc_login(&http, &base, true).await;
+        assert_eq!(r.status(), 401, "{tamper:?}");
+        assert!(set_cookie(&r, SESSION).is_none(), "{tamper:?}: no session");
+    }
+    // The checks are what refused them: a correct token still signs in.
+    idp.set_id_token_tamper(IdTokenTamper::None);
+    let (r, _) = oidc_login(&http, &base, true).await;
+    assert_eq!(r.status(), 200, "control login after");
 }
 
 /// A confidential client authenticates at the token endpoint the way the

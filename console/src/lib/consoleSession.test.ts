@@ -169,3 +169,36 @@ describe("console session (#2706)", () => {
     }
   });
 });
+
+describe("expired console session (#2706)", () => {
+  it("a generated-client 401 sends the browser to login with the return path", async () => {
+    const { installApiErrorInterceptor } = await import("./apiError");
+    let handler:
+      ((error: unknown, response: Response | undefined) => unknown) | undefined;
+    const client = {
+      interceptors: { error: { use: (fn: typeof handler) => (handler = fn) } },
+    };
+    installApiErrorInterceptor(client);
+    const l = loc("/console/instances/42", "?tab=vars");
+    l.hash = "#top";
+    const g = globalThis as { window?: unknown };
+    const savedWindow = g.window;
+    g.window = { location: l };
+    try {
+      await initConsoleSession(() =>
+        json(200, { loginEnabled: true, basic: false, oidc: "idp" }),
+      );
+      // The session expired: the next API call comes back 401.
+      const expired = new Response(null, { status: 401 });
+      handler!({ status: 401 }, expired);
+      assert.deepEqual(l.assign.mock.calls.at(-1)?.arguments, [
+        "/console/auth/login?return=%2Fconsole%2Finstances%2F42%3Ftab%3Dvars%23top",
+      ]);
+      // Concurrent failures of the same expiry redirect once, not per call.
+      handler!({ status: 401 }, new Response(null, { status: 401 }));
+      assert.equal(l.assign.mock.callCount(), 1);
+    } finally {
+      g.window = savedWindow;
+    }
+  });
+});

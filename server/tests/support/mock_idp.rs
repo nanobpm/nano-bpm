@@ -98,6 +98,26 @@ struct Shared {
     codes: std::sync::Mutex<HashMap<String, PendingCode>>,
     /// The advertised `token_endpoint_auth_methods_supported` (`None`: absent).
     token_auth_methods: std::sync::Mutex<Option<Vec<String>>>,
+    /// How the next ID tokens deviate from a correct one (tests of the
+    /// relying party's checks).
+    id_token_tamper: std::sync::Mutex<IdTokenTamper>,
+    /// The nonce of the first ID token minted (for [`IdTokenTamper::ReplayNonce`]).
+    first_nonce: std::sync::Mutex<Option<String>>,
+}
+
+/// A deliberate defect in the ID tokens the mock mints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdTokenTamper {
+    /// A correct ID token.
+    None,
+    /// `aud` names another client.
+    WrongAudience,
+    /// No `nonce` claim.
+    MissingNonce,
+    /// A `nonce` the login never sent.
+    WrongNonce,
+    /// The nonce of the first login this IdP served (a replayed ID token's).
+    ReplayNonce,
 }
 
 #[derive(Clone)]
@@ -136,6 +156,8 @@ impl MockIdp {
             id_token_ttl: std::sync::atomic::AtomicU64::new(300),
             codes: std::sync::Mutex::new(HashMap::new()),
             token_auth_methods: std::sync::Mutex::new(None),
+            id_token_tamper: std::sync::Mutex::new(IdTokenTamper::None),
+            first_nonce: std::sync::Mutex::new(None),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -191,6 +213,11 @@ impl MockIdp {
     pub fn set_token_auth_methods(&self, methods: &[&str]) {
         *self.shared.token_auth_methods.lock().unwrap() =
             Some(methods.iter().map(|m| m.to_string()).collect());
+    }
+
+    /// Makes the ID tokens minted from now on defective in this way.
+    pub fn set_id_token_tamper(&self, t: IdTokenTamper) {
+        *self.shared.id_token_tamper.lock().unwrap() = t;
     }
 
     /// How many times `/jwks` was fetched.
@@ -451,10 +478,26 @@ fn authorization_code(
             .into_response();
     }
     let ttl = s.id_token_ttl.load(Ordering::SeqCst);
-    let id_token = s.key.sign(&json!({
+    let first = s
+        .first_nonce
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| p.nonce.clone())
+        .clone();
+    let mut claims = json!({
         "iss": s.issuer, "aud": p.client_id, "sub": p.sub, "nonce": p.nonce,
         "iat": now(), "exp": now() + ttl, "name": "Alice Example",
-    }));
+    });
+    match *s.id_token_tamper.lock().unwrap() {
+        IdTokenTamper::None => {}
+        IdTokenTamper::WrongAudience => claims["aud"] = json!("another-client"),
+        IdTokenTamper::MissingNonce => {
+            claims.as_object_mut().unwrap().remove("nonce");
+        }
+        IdTokenTamper::WrongNonce => claims["nonce"] = json!("not-the-login-nonce"),
+        IdTokenTamper::ReplayNonce => claims["nonce"] = json!(first),
+    }
+    let id_token = s.key.sign(&claims);
     Json(json!({
         "access_token": s.key.sign(&json!({
             "iss": s.issuer, "aud": s.audience, "sub": p.sub, "iat": now(), "exp": now() + ttl,
