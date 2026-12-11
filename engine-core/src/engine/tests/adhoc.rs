@@ -6217,3 +6217,136 @@ fn adhoc_cancel_remaining_tears_down_incident_parked_tool_boundary() {
         "nothing of the parked boundary path survives the container: {leftover:?}"
     );
 }
+
+/// #632 review (human): an interrupting tool boundary completes, then the
+/// container's evaluation (here: a null completion condition) raises an
+/// incident. Resolving it must leave the interrupted tool out of
+/// `adhoc.active`, re-activate no stale tool, and let the container complete.
+fn adhoc_boundary_incident_resolution_releases_interrupted_tool(tool: &str, done: bool) {
+    let tool_xml = match tool {
+        "subprocess" => {
+            r#"<bpmn:subProcess id="a">
+              <bpmn:startEvent id="as" />
+              <bpmn:serviceTask id="aw">
+                <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+              </bpmn:serviceTask>
+              <bpmn:endEvent id="ae" />
+              <bpmn:sequenceFlow id="af1" sourceRef="as" targetRef="aw" />
+              <bpmn:sequenceFlow id="af2" sourceRef="aw" targetRef="ae" />
+            </bpmn:subProcess>"#
+        }
+        _ => {
+            r#"<bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>"#
+        }
+    };
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:completionCondition>=done</bpmn:completionCondition>
+            {tool_xml}
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#
+    );
+    let (mut engine, inst) = start_adhoc_turn(&xml, &["a"]);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the container evaluation parks: {tool}");
+    let incident_key = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: inst,
+            variables: vars(&[("done", Value::Bool(done))]),
+            local: false,
+        })
+        .unwrap();
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(
+        !resolved
+            .iter()
+            .any(|e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "a-type")),
+        "no stale tool is re-activated ({tool}): {resolved:?}"
+    );
+    assert!(
+        engine.active_incidents().is_empty(),
+        "incident resolved ({tool})"
+    );
+    let stale: Vec<_> = engine
+        .instance(inst)
+        .map(|i| {
+            i.adhoc_instances
+                .values()
+                .flat_map(|a| a.active.iter().copied())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        stale.is_empty(),
+        "interrupted tool released ({tool}): {stale:?}"
+    );
+    if !done {
+        // The turn drained: the agent is re-driven exactly once, and answering
+        // it with completion lets the container complete.
+        assert_eq!(agent_job_count(&resolved), 1, "agent re-driven ({tool})");
+        engine
+            .apply_command(Command::SetVariables {
+                scope_key: inst,
+                variables: vars(&[("done", Value::Bool(true))]),
+                local: false,
+            })
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .next()
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job(agent.key))
+            .unwrap();
+    }
+    let leftover: Vec<String> = engine
+        .instance(inst)
+        .map(|i| i.active.values().map(|e| e.to_string()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftover.is_empty(),
+        "the container completes ({tool}, done={done}): {leftover:?}"
+    );
+}
+
+#[test]
+fn adhoc_boundary_incident_resolution_releases_interrupted_service_tool() {
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("service", true);
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("service", false);
+}
+
+#[test]
+fn adhoc_boundary_incident_resolution_releases_interrupted_subprocess_tool() {
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", true);
+    adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", false);
+}
