@@ -6034,3 +6034,186 @@ fn adhoc_tool_boundary_legacy_outgoing_flow_still_runs_handler() {
         );
     }
 }
+
+/// Shared driver for the #632 round-4 boundary regressions: deploys `xml`,
+/// starts `p`, and has the agent activate `tools` in one turn.
+fn start_adhoc_turn(xml: &str, tools: &[&str]) -> (Engine, u64) {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("instance created");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: tools.iter().map(|t| activate_element(t)).collect(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    (engine, inst)
+}
+
+fn agent_job_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "agent-worker"))
+        .count()
+}
+
+/// #632 review: one signal fires both a non-interrupting boundary (`na`,
+/// continuing into `fallback`) and an interrupting leaf boundary (`ib`) on the
+/// same tool. Whichever path runs (the interrupting boundary takes precedence
+/// for one trigger), the agent is re-driven exactly once — never while a
+/// spawned fallback is outstanding.
+#[test]
+fn adhoc_mixed_tool_boundaries_count_queued_non_interrupting_fallback() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="a" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="nf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, _inst) = start_adhoc_turn(xml, &["a"]);
+    let fired = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    // Whichever boundary path runs, the turn re-drives the agent exactly once:
+    // never early (while a spawned fallback is outstanding) and never twice.
+    let mut total = agent_job_count(&fired);
+    if let Some(fallback) = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+    {
+        assert_eq!(
+            total, 0,
+            "no agent job while the fallback is outstanding: {fired:?}"
+        );
+        total += agent_job_count(
+            &engine
+                .apply_command(Command::complete_job(fallback.key))
+                .unwrap(),
+        );
+    }
+    assert_eq!(total, 1, "exactly one agent re-drive once the turn drains");
+}
+
+/// #632 review: an interrupting tool boundary whose completion is parked on an
+/// incident (here: a null completion condition) keeps the dead tool in the
+/// active set while its scope mapping is gone. A sibling then satisfies the
+/// condition with `cancelRemainingInstances=true`: the container's teardown
+/// must reach the parked boundary path — the boundary, its `#innerInstance`
+/// and its incident — instead of orphaning them.
+#[test]
+fn adhoc_cancel_remaining_tears_down_incident_parked_tool_boundary() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent" cancelRemainingInstances="true">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:completionCondition>=done</bpmn:completionCondition>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="b">
+              <bpmn:extensionElements><zeebe:taskDefinition type="b-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="ib" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["a", "b"]);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        engine.active_incidents().len(),
+        1,
+        "the boundary completion parks on the null completion condition"
+    );
+    let b = engine
+        .activate_jobs("b-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("b job");
+    engine
+        .apply_command(Command::complete_job_with(
+            b.key,
+            vars(&[("done", Value::Bool(true))]),
+        ))
+        .unwrap();
+    assert!(
+        engine.active_incidents().is_empty(),
+        "the parked boundary's incident is resolved by the teardown: {:?}",
+        engine.active_incidents()
+    );
+    let leftover: Vec<String> = engine
+        .instance(inst)
+        .map(|i| i.active.values().map(|e| e.to_string()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftover.is_empty(),
+        "nothing of the parked boundary path survives the container: {leftover:?}"
+    );
+}

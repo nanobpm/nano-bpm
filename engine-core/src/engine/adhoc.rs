@@ -35,6 +35,7 @@ impl Engine {
         teardown_idx: Option<&boundary::TeardownIndex<'_>>,
     ) -> Vec<Event> {
         let mut events = Vec::new();
+        let parked_inner = self.adhoc_dead_member_inner(instance_key, container_key, child);
         // Is this active child itself a nested ad-hoc container (#631)? If so it
         // has its own runtime scope + active descendants to tear down first.
         let nested = self
@@ -97,6 +98,17 @@ impl Engine {
                 container_key: child,
                 cancelled: true,
             });
+        } else if let Some(parked_inner) = parked_inner {
+            // An interrupted tool whose interrupting boundary's completion is
+            // parked on an incident (#632 review): the tool itself is already
+            // terminated (its scope mapping gone), but the boundary that took
+            // over its execution path still runs under the tool's
+            // `#innerInstance`. Cancel that path — the boundary, its jobs,
+            // subscriptions and incident — so the container's teardown leaves
+            // nothing orphaned.
+            for d in self.direct_scope_children(instance_key, parked_inner) {
+                events.extend(self.cancel_scope_tree_events(instance_key, d, teardown_idx));
+            }
         } else {
             // A leaf tool (service/user task) has no body scope, so
             // `cancel_mi_child_events` alone tears it down. An embedded-subProcess
@@ -132,7 +144,7 @@ impl Engine {
         // if it is already gone there is nothing to tear down, and emitting a
         // completion with an empty element_id would corrupt downstream element
         // aggregates (mirrors the defensive skip in ModifyInstance termination).
-        let inner = self.scope_of(instance_key, child);
+        let inner = parked_inner.unwrap_or_else(|| self.scope_of(instance_key, child));
         if inner != 0 && inner != container_key {
             if let Some(inner_element_id) = self.element_id_of_instance(instance_key, inner) {
                 events.push(Event::ElementCompleting {
@@ -148,6 +160,53 @@ impl Engine {
             }
         }
         events
+    }
+
+    /// The `#innerInstance` of a DEAD member of `container_key`'s active set: a
+    /// tool terminated by an interrupting boundary whose path completion is
+    /// still pending (#632). The tool's own scope mapping is gone, so resolve
+    /// its inner instance by key order: a tool child is minted immediately
+    /// before its own inner instance, so the smallest active inner instance of
+    /// the container keyed above `child` is the one it ran in. `None` for a
+    /// live member (whose scope mapping resolves normally).
+    fn adhoc_dead_member_inner(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        child: Key,
+    ) -> Option<Key> {
+        let instance = self.state.instances.get(&instance_key)?;
+        if instance.active.contains_key(&child) {
+            return None;
+        }
+        instance
+            .scopes
+            .iter()
+            .filter(|(k, parent)| {
+                **parent == container_key
+                    && **k > child
+                    && instance
+                        .active
+                        .get(k)
+                        .is_some_and(|id| id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+            })
+            .map(|(k, _)| *k)
+            .min()
+    }
+
+    /// The element instances whose flow scope is directly `scope`.
+    fn direct_scope_children(&self, instance_key: Key, scope: Key) -> Vec<Key> {
+        self.state
+            .instances
+            .get(&instance_key)
+            .map(|i| {
+                i.scopes
+                    .iter()
+                    .filter(|(_, p)| **p == scope)
+                    .map(|(k, _)| *k)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The ad-hoc catalog entry for `element_id` in `instance_key`'s definition,
@@ -1388,6 +1447,13 @@ impl Engine {
                 element_id: element_id.to_string(),
             },
         ];
+        // The spawned paths join the active set IN THIS STEP's batch (activated
+        // inline, not queued as `Step::ActivateAdHocTool`): a sibling
+        // interrupting boundary on the same tool, completing later in the same
+        // command, must see them as outstanding work rather than a drained
+        // container (#632 review — a queued activation is invisible to the
+        // drain check). Activation reads only the container scope and the
+        // catalog, neither of which this boundary's completion touches.
         let mut followups = Vec::new();
         for target in targets {
             events.push(Event::SequenceFlowTaken {
@@ -1395,12 +1461,10 @@ impl Engine {
                 from: element_id.to_string(),
                 to: target.clone(),
             });
-            followups.push(Step::ActivateAdHocTool {
-                instance_key,
-                container_key,
-                element_id: target,
-                variables: BTreeMap::new(),
-            });
+            let (more, steps) =
+                self.activate_adhoc_tool(instance_key, container_key, target, BTreeMap::new());
+            events.extend(more);
+            followups.extend(steps);
         }
         Some((events, followups))
     }
