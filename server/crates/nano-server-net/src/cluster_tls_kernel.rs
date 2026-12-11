@@ -209,21 +209,23 @@ pub fn should_rotate(secrets_changed: bool, age_secs: u64, lifetime_secs: u64) -
 }
 
 /// The signature algorithm of auto-mode and `cluster-tls` material (issue
-/// #2454): ECDSA P-384 by default in this release, ML-DSA-65 (FIPS 204, NIST
-/// category 3) opt-in for a post-quantum cluster.
+/// #2454, #2745): ML-DSA-65 (FIPS 204, NIST category 3) by default, for a
+/// post-quantum cluster; ECDSA P-384 (CNSA 1.0) for interop with a classical
+/// peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SigAlg {
-    MlDsa65,
     #[default]
+    MlDsa65,
     EcdsaP384,
 }
 
-/// The default signature algorithm. ECDSA P-384 in this release, so a rolling
-/// upgrade from the previous, ECDSA-only release links with no configuration;
-/// ML-DSA-65 is opt-in (`NANOBPMN_CLUSTER_TLS_SIG=mldsa65`). A later release
-/// switches the default to ML-DSA-65 once a release that understands it has
-/// shipped. A guard test pins the value so it cannot change silently.
-pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::EcdsaP384;
+/// The default signature algorithm: ML-DSA-65 (#2745). A node of the previous
+/// release (default `ecdsa-p384`) trusts the ML-DSA-65 CA, so it verifies this
+/// node; this node accepts the previous release's P-384 leaf only with
+/// `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` during a rolling upgrade, or with
+/// `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`. A guard test pins the value so it
+/// cannot change silently.
+pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::MlDsa65;
 
 /// Parses `NANOBPMN_CLUSTER_TLS_SIG` / `cluster-tls --alg` (ASCII
 /// case-insensitive, surrounding blanks ignored). `None` for anything else:
@@ -251,8 +253,7 @@ pub fn parse_sig_alg(v: &[u8]) -> Option<SigAlg> {
 /// `ca` (issue #2454). An `mldsa65` node trusts only ML-DSA-65 CAs unless the
 /// operator sets `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` for a rolling upgrade:
 /// trusting a P-384 CA alongside would leave a classical authentication path
-/// and cancel the post-quantum claim. An `ecdsa-p384` node (the default)
-/// trusts both, unchanged.
+/// and cancel the post-quantum claim. An `ecdsa-p384` node trusts both.
 pub fn trusts_ca_alg(node: SigAlg, ca: SigAlg, trust_legacy: bool) -> bool {
     match (node, ca) {
         (SigAlg::MlDsa65, SigAlg::EcdsaP384) => trust_legacy,
@@ -473,8 +474,8 @@ mod tests {
     }
 
     #[test]
-    fn default_signature_algorithm_is_ecdsa_p384_for_rolling_upgrades() {
-        assert_eq!(DEFAULT_SIG_ALG, SigAlg::EcdsaP384);
+    fn default_signature_algorithm_is_mldsa65() {
+        assert_eq!(DEFAULT_SIG_ALG, SigAlg::MlDsa65);
         assert_eq!(SigAlg::default(), DEFAULT_SIG_ALG);
     }
 
