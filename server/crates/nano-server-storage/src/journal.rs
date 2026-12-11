@@ -774,7 +774,7 @@ const SPILL_CHECK_INTERVAL: u32 = 256;
 /// [`SPILL_CHECK_INTERVAL`] commands to shed just that many instances, so each
 /// create paid O(N / 256) instance visits: create throughput collapsed once the
 /// backlog passed the default 262,144 hard cap. The skip is then the headroom
-/// left under the cap (each create adds at most one candidate), at least
+/// left under the cap, clamped to `cap/8`, at least
 /// [`SPILL_CHECK_INTERVAL`], so a scan runs once per ~cap/8 commands and the
 /// per-create share stays bounded by `N / (cap/8)`.
 fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
@@ -782,7 +782,10 @@ fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
     let target = if resident > cap { low } else { cap };
     let after = resident.min(target);
     let headroom = cap.saturating_sub(after);
-    let skip = u32::try_from(headroom)
+    // Clamp to cap/8 as well (#2866 review): the skip is a window, so a far-under
+    // scan (many guarded instances, few candidates) must not open a ~cap-sized
+    // blind window that a mass async-token release could overshoot.
+    let skip = u32::try_from(headroom.min(cap / 8))
         .unwrap_or(u32::MAX)
         .max(SPILL_CHECK_INTERVAL);
     (target, skip)
@@ -4663,6 +4666,10 @@ impl Journal {
             buffer
                 .1
                 .extend(std::iter::repeat_n(operation_reference, events.len()));
+            // Charge the spill backstop's skip window per command even though
+            // the entry checks once at commit: a batched entry can create many
+            // spill candidates (#2866 review).
+            self.spill_check_skip = self.spill_check_skip.saturating_sub(1);
             return Ok((events, Commit::ready()));
         }
         // An eventless success (an idempotent settlement replay, #1181) has
@@ -4912,6 +4919,9 @@ impl Journal {
         self.engine.resident_variable_bytes()
     }
 
+    /// The skip window counts commands: buffered Raft-entry commands charge it
+    /// as they apply, so a batched entry cannot slip many new candidates past
+    /// one check (#2866 review).
     fn maybe_spill(&mut self) {
         if self.fenced {
             return;
@@ -11049,10 +11059,44 @@ mod tests {
     }
 
     #[test]
+    fn spill_backstop_holds_the_cap_under_raft_batched_creates() {
+        // #2866 review: one Raft entry batches many creates but triggers one
+        // backstop check, so a skip counted per check (not per command) let
+        // resident candidates run far past the cap. Check after every entry.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 1024;
+        const BATCH: usize = 64;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for index in 1..=200u64 {
+            journal.begin_raft_entry();
+            for _ in 0..BATCH {
+                let _ = journal
+                    .apply_command_at(Command::create_instance_with("demo", vars.clone()), 0)
+                    .unwrap();
+            }
+            let _ = journal.commit_raft_entry(index, String::new()).unwrap();
+            let resident = journal.engine.resident_spillable_count();
+            assert!(
+                resident <= CAP + super::SPILL_CHECK_INTERVAL as usize + BATCH,
+                "entry {index}: {resident} resident spill candidates over a {CAP} cap"
+            );
+        }
+    }
+
+    #[test]
     fn spill_backstop_plan_sheds_to_low_water_with_headroom_skip() {
         assert_eq!(super::spill_backstop_plan(800, 900), (700, 256));
         assert_eq!(super::spill_backstop_plan(8000, 9000), (7000, 1000));
-        assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 7900));
+        // Far under the cap the skip is still clamped to cap/8 (#2866 review).
+        assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 1000));
         assert_eq!(super::spill_backstop_plan(1, 3), (1, 256));
         assert_eq!(super::spill_backstop_plan(0, 5), (0, 256));
     }
