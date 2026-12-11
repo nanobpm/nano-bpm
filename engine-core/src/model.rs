@@ -1403,6 +1403,22 @@ impl ElementKind {
         }
     }
 
+    /// Whether a boundary event interrupts the activity it is attached to, or
+    /// `None` if this kind is not a boundary event. Error and compensation
+    /// boundaries carry no `cancelActivity` flag (an error boundary always
+    /// interrupts; a compensation boundary is never "fired" as an interrupt and
+    /// is classified interrupting only for parity with `attached_to`).
+    pub fn boundary_interrupting(&self) -> Option<bool> {
+        match self {
+            ElementKind::TimerBoundaryEvent { interrupting, .. }
+            | ElementKind::MessageBoundaryEvent { interrupting, .. }
+            | ElementKind::SignalBoundaryEvent { interrupting, .. }
+            | ElementKind::ConditionalBoundaryEvent { interrupting, .. }
+            | ElementKind::EscalationBoundaryEvent { interrupting, .. } => Some(*interrupting),
+            _ => self.attached_to().map(|_| true),
+        }
+    }
+
     /// Whether this element is an *activity* (task / sub-process / call
     /// activity) — the only category a BPMN boundary event's `attachedToRef`
     /// may legally resolve against. Gateways and events are not activities.

@@ -173,16 +173,6 @@ pub(crate) fn migration_flow_scope(def: &ProcessDefinition, id: &str) -> Option<
     }
 }
 
-fn boundary_interrupting(kind: &ElementKind) -> Option<bool> {
-    match kind {
-        ElementKind::TimerBoundaryEvent { interrupting, .. }
-        | ElementKind::MessageBoundaryEvent { interrupting, .. }
-        | ElementKind::SignalBoundaryEvent { interrupting, .. }
-        | ElementKind::ConditionalBoundaryEvent { interrupting, .. } => Some(*interrupting),
-        _ => kind.attached_to().map(|_| true),
-    }
-}
-
 fn boundary_id_of(kind: &state::MessageSubscriptionKind) -> Option<(ElementId, bool)> {
     match kind {
         state::MessageSubscriptionKind::InterruptingBoundary {
@@ -916,7 +906,7 @@ impl Engine {
                 };
                 covered.push(target_catch.id.clone());
                 let target_interrupting = match armed.interrupting {
-                    Some(_) => boundary_interrupting(&target_catch.kind),
+                    Some(_) => target_catch.kind.boundary_interrupting(),
                     None => None,
                 };
                 let unchanged = self

@@ -2228,6 +2228,18 @@ impl Engine {
         }
     }
 
+    /// Disarms every boundary event armed on `element_instance_key` — timers,
+    /// message, signal and conditional subscriptions — for an activity leaving
+    /// the flow normally. The one place that enumerates the four boundary
+    /// trigger kinds for a normal completion.
+    pub(crate) fn disarm_boundaries_on(&self, element_instance_key: Key) -> Vec<Event> {
+        let mut events = self.cancel_boundary_timers_on(element_instance_key);
+        events.extend(self.cancel_boundary_message_subscriptions_on(element_instance_key));
+        events.extend(self.cancel_boundary_signal_subscriptions_on(element_instance_key));
+        events.extend(self.cancel_boundary_conditional_subscriptions_on(element_instance_key));
+        events
+    }
+
     /// Cancels every armed (`Created`) boundary timer resting on
     /// `element_instance_key` (interrupting or non-interrupting), returning the
     /// `TimerCanceled` events. Called when the guarded activity leaves the flow

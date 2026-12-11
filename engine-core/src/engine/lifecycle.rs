@@ -1763,6 +1763,20 @@ impl Engine {
                     None,
                 );
             }
+            // A boundary event attached to an ad-hoc tool (#632) runs in the
+            // tool's `#innerInstance`: its completion continues that inner
+            // execution path through the container's structured-sequence flows
+            // (it is not itself in the active set, and its outgoing flows are
+            // pruned from the executable graph like every inner flow).
+            if let Some(routed) = self.complete_adhoc_tool_boundary(
+                instance_key,
+                element_instance_key,
+                &element_id,
+                container,
+                scope,
+            ) {
+                return routed;
+            }
         }
 
         if matches!(
@@ -2057,10 +2071,7 @@ impl Engine {
         }
         // If this element was an activity guarded by interrupting boundary timers,
         // completing it normally disarms them (and any boundary message subs).
-        events.extend(self.cancel_boundary_timers_on(element_instance_key));
-        events.extend(self.cancel_boundary_message_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_signal_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_conditional_subscriptions_on(element_instance_key));
+        events.extend(self.disarm_boundaries_on(element_instance_key));
         // LEGACY event-based gateway deferred choice (#1676, pre-latch #2004):
         // when this completing element is a catch that won a legacy race
         // downstream of an event-based gateway, withdraw the losing sibling
