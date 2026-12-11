@@ -5278,6 +5278,15 @@ fn adhoc_output_element_is_bounded_by_the_composed_collection_depth() {
 /// selects `cancelActivity`. The boundary routes to `fallback`, a service task
 /// inside the container (so the boundary path runs under the inner instance).
 fn adhoc_tool_with_message_boundary(interrupting: bool, tool_kind: &str) -> ProcessDefinition {
+    crate::bpmn::parse_bpmn(&adhoc_tool_with_message_boundary_xml(
+        interrupting,
+        tool_kind,
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+fn adhoc_tool_with_message_boundary_xml(interrupting: bool, tool_kind: &str) -> String {
     let tool = match tool_kind {
         "subprocess" => r#"<bpmn:subProcess id="review">
               <bpmn:startEvent id="r_s" />
@@ -5292,7 +5301,7 @@ fn adhoc_tool_with_message_boundary(interrupting: bool, tool_kind: &str) -> Proc
             </bpmn:serviceTask>"#
             .to_string(),
     };
-    let xml = format!(
+    format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                         xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -5320,8 +5329,7 @@ fn adhoc_tool_with_message_boundary(interrupting: bool, tool_kind: &str) -> Proc
           <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
         </bpmn:message>
       </bpmn:definitions>"#
-    );
-    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+    )
 }
 
 /// Drive #632: activate `review`, fire the boundary, run `fallback`, then let
@@ -5698,4 +5706,157 @@ fn error_boundary_on_a_service_tool_catches_the_tool_error() {
         adhoc.iterations, 1,
         "the agent is re-driven once the path drains"
     );
+}
+
+/// #632 review: a `tool -> boundary` flow inside an ad-hoc container must be
+/// rejected at deploy (pre-pruning), not captured as an inner flow that would
+/// run the boundary's handler without its trigger firing.
+#[test]
+fn flow_into_a_boundary_on_an_adhoc_tool_is_rejected_at_deploy() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bad" sourceRef="review" targetRef="tmo" />
+            <bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="m">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let err = crate::bpmn::parse_bpmn(xml).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("tmo must not be the target of a sequenceFlow"),
+        "{err}"
+    );
+}
+
+/// #632 review: a tool boundary's arming expression (here the message
+/// correlation key) resolves against the ad-hoc container's local scope, not
+/// the process root — a container-local `cid` shadows the root `cid`.
+#[test]
+fn adhoc_tool_boundary_arms_against_container_local_variables() {
+    for kind in ["subprocess", "service"] {
+        let mut engine = Engine::new();
+        let def = adhoc_tool_with_message_boundary_local_cid(kind);
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[("cid", Value::Str("ROOT".into()))]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let fired = engine.correlate_message("tool-timeout", "LOCAL", BTreeMap::new(), 0);
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[{kind}] the boundary correlates on the container-local key, got {fired:?}"
+        );
+    }
+}
+
+fn adhoc_tool_with_message_boundary_local_cid(tool_kind: &str) -> ProcessDefinition {
+    let base = adhoc_tool_with_message_boundary_xml(true, tool_kind);
+    let xml = base.replace(
+        r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />"#,
+        r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />
+              <zeebe:ioMapping><zeebe:input source="=&quot;LOCAL&quot;" target="cid" /></zeebe:ioMapping>"#,
+    );
+    assert_ne!(xml, base);
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+/// #632 review: a tool boundary's outgoing-flow condition is evaluated in the
+/// container's local scope (the boundary runs in the tool's `#innerInstance`,
+/// which is not itself a variable scope and must be walked through, not fall
+/// back to root).
+#[test]
+fn adhoc_tool_boundary_flow_condition_sees_container_local_variables() {
+    for interrupting in [true, false] {
+        let base = adhoc_tool_with_message_boundary_xml(interrupting, "service");
+        let xml = base
+            .replace(
+                r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />"#,
+                r#"<zeebe:adHoc outputCollection="results" outputElement="=result" />
+              <zeebe:ioMapping><zeebe:input source="=&quot;LOCAL&quot;" target="flag" /></zeebe:ioMapping>"#,
+            )
+            .replace(
+                r#"<bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />"#,
+                r#"<bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback"><bpmn:conditionExpression>=flag = "LOCAL"</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+            );
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployProcess(
+                crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[
+                    ("cid", Value::Str("C1".into())),
+                    ("flag", Value::Str("ROOT".into())),
+                ]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+        assert!(
+            fired.iter().any(|e| matches!(
+                e,
+                Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
+            )),
+            "[interrupting={interrupting}] the guarded flow sees the local flag, got {fired:?}"
+        );
+    }
 }

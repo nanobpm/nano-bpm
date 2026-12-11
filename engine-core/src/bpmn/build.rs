@@ -1326,6 +1326,23 @@ impl ProcessAcc {
             // captured; a flow inside an embedded-`subProcess` tool's body (parent
             // is the subProcess, not the container) is left to run by ordinary
             // token flow.
+            // A boundary event is never a valid flow TARGET (it is reached only
+            // when its trigger fires). The general check runs after pruning, by
+            // which time a `tool -> boundary` flow inside an ad-hoc container is
+            // already gone — captured as an inner flow that would run the handler
+            // without the trigger firing (#632). Reject it here, pre-pruning.
+            if let Some(target) = self.flows.iter().find_map(|f| {
+                f.target
+                    .as_deref()
+                    .filter(|t| self.boundaries.iter().any(|b| b.id == *t))
+            }) {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {target} must not be the target of a sequenceFlow (a boundary event is reached only when its trigger fires)"
+                    ),
+                });
+            }
             for f in &self.flows {
                 let (Some(src), Some(tgt)) = (f.source.as_deref(), f.target.as_deref()) else {
                     continue;

@@ -925,7 +925,9 @@ impl Engine {
         // called child exists, exactly like a normal activity; an arming
         // expression failure is the same clean-retry incident as the
         // embedded-subProcess tool's below. Embedded-subProcess tools arm in
-        // their own arm (with their event sub-processes).
+        // their own arm (with their event sub-processes). Arming expressions
+        // resolve against the CONTAINER's scope: the tool's inner instance is
+        // only queued here, not yet a registered variable scope.
         if matches!(
             tool_kind,
             Some(
@@ -934,7 +936,7 @@ impl Engine {
                     | crate::model::AdHocToolKind::CallActivity { .. }
             )
         ) {
-            match self.arm_boundary_events(instance_key, child_key, inner_key, &element_id) {
+            match self.arm_boundary_events(instance_key, child_key, container_key, &element_id) {
                 Ok(armed) => events.extend(armed),
                 Err(failure) => {
                     return self.adhoc_tool_incident(
@@ -1021,7 +1023,8 @@ impl Engine {
             // down the inner instance, re-emit the agent job). Boundary events on
             // the subProcess tool arm exactly like a normal embedded sub-process.
             Some(crate::model::AdHocToolKind::SubProcess { start_event }) => {
-                match self.arm_boundary_events(instance_key, child_key, inner_key, &element_id) {
+                match self.arm_boundary_events(instance_key, child_key, container_key, &element_id)
+                {
                     Ok(armed) => events.extend(armed),
                     Err(failure) => {
                         return self.adhoc_tool_incident(
