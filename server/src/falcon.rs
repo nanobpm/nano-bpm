@@ -1005,7 +1005,15 @@ async fn handle_socket(
         sink,
         rx,
         server.dispatch_wake_handle(),
+        conn.disconnected.subscribe(),
     ));
+    // A console-session socket (#2706) is revoked independently of the reader:
+    // a command the reader is awaiting, or a writer stalled on a peer that
+    // stops reading, must not keep the connection registered (and receiving
+    // dispatched jobs) after logout or expiry.
+    if let Some(s) = session.clone() {
+        tokio::spawn(session_watchdog(s, registry.clone(), conn.clone()));
+    }
 
     // Announce the connection parameters. `Welcome.submission_credits` IS the
     // initial grant (already counted in `submission_outstanding`); no separate
@@ -1037,12 +1045,35 @@ async fn handle_socket(
 /// every sender (the [`Connection`] and any await tasks) is dropped or the socket
 /// errors. When a frame drains and the dispatcher had stalled on a full buffer
 /// (`wants_redispatch`), wakes it so re-dispatch is push-driven, not tick-driven.
-async fn writer_task(
+async fn writer_task<S>(
     wants_redispatch: Arc<AtomicBool>,
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
-    mut rx: mpsc::Receiver<ServerFrame>,
+    mut sink: S,
+    rx: mpsc::Receiver<ServerFrame>,
     dispatch_wake: Arc<Notify>,
-) {
+    mut disconnected: tokio::sync::watch::Receiver<bool>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    // Race the WHOLE drain loop (including a send blocked on a peer that
+    // stopped reading) against the connection's unregistration, so a revoked
+    // or reaped connection stops writing at once (#2706).
+    let drained = tokio::select! {
+        () = drain_outbound(&wants_redispatch, &mut sink, rx, &dispatch_wake) => true,
+        _ = disconnected.wait_for(|gone| *gone) => false,
+    };
+    if drained {
+        let _ = sink.close().await;
+    }
+}
+
+async fn drain_outbound<S>(
+    wants_redispatch: &AtomicBool,
+    sink: &mut S,
+    mut rx: mpsc::Receiver<ServerFrame>,
+    dispatch_wake: &Notify,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
     let mut heartbeat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1066,7 +1097,27 @@ async fn writer_task(
             dispatch_wake.notify_one();
         }
     }
-    let _ = sink.close().await;
+}
+
+/// Ends a console-session connection when its session is revoked or expires
+/// (#2706), whatever the reader and writer are doing: unregisters it (no more
+/// dispatched jobs; the writer stops on the disconnect signal) and wakes the
+/// reader to stop after any in-flight command, so already-submitted command
+/// follow-up work is not abandoned mid-way. Exits when the connection goes.
+async fn session_watchdog(
+    session: nano_server_net::security::session::SessionHandle,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+) {
+    let mut disconnected = conn.disconnected.subscribe();
+    tokio::select! {
+        _ = disconnected.wait_for(|gone| *gone) => {}
+        () = nano_server_net::security::session::ended(Some(session)) => {
+            crate::metrics::record_stream_frame("session_ended");
+            registry.unregister(conn.id);
+            conn.shutdown.notify_one();
+        }
+    }
 }
 
 /// The 403 for a parsed frame refused before dispatch. Keeps the frame's
@@ -4303,6 +4354,62 @@ mod registry_tests {
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_watchdog_unregisters_a_revoked_connection_while_the_reader_is_busy() {
+        // #2706: revocation must not depend on the reader reaching its next
+        // select (it may be awaiting a command), so the watchdog alone ends it.
+        use nano_server_net::security::session::{SessionHandle, SessionStore};
+        let store = Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let principal = nano_server_net::security::Principal::new(
+            "alice",
+            nano_server_net::security::PrincipalKind::User,
+            "basic",
+        );
+        let n = store.create(principal, None).unwrap();
+        let handle = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let registry = Registry::new();
+        let conn = test_connection(41);
+        registry.register(conn.clone());
+        let watchdog = tokio::spawn(session_watchdog(handle, registry.clone(), conn.clone()));
+        tokio::time::sleep(SESSION_RECHECK * 2).await;
+        assert!(!conn.closed.load(Ordering::Relaxed), "live session stays");
+        store.remove(&n.id);
+        tokio::time::timeout(SESSION_RECHECK * 3, watchdog)
+            .await
+            .expect("watchdog ends after logout")
+            .unwrap();
+        assert!(conn.closed.load(Ordering::Relaxed));
+        assert!(*conn.disconnected.subscribe().borrow());
+        assert!(!registry.unregister(41), "already unregistered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_stops_on_disconnect_even_when_the_send_is_stalled() {
+        // #2706: a peer that stops reading must not keep the writer draining
+        // buffered jobs after the connection is unregistered.
+        let sink = Box::pin(futures_util::sink::unfold((), |(), _m: Message| {
+            std::future::pending::<Result<(), ()>>()
+        }));
+        let (tx, rx) = mpsc::channel::<ServerFrame>(4);
+        tx.try_send(ServerFrame::Heartbeat).unwrap();
+        let (gone, gone_rx) = tokio::sync::watch::channel(false);
+        let writer = tokio::spawn(writer_task(
+            Arc::new(AtomicBool::new(false)),
+            sink,
+            rx,
+            Arc::new(Notify::new()),
+            gone_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writer.is_finished(), "the send is stalled");
+        gone.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stops on disconnect")
+            .unwrap();
+        drop(tx);
     }
 
     /// Falcon frames have no generated request validator, so an out-of-range

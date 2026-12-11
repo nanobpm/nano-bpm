@@ -320,6 +320,16 @@ impl AuthProvider for SessionProvider {
         }
         Some(Ok(principal))
     }
+
+    /// Never claims in the cost preflight (#2706): a live session can be
+    /// revoked or expire between the preflight and `authenticate`, and if this
+    /// provider then abstains a later expensive provider (Basic, OIDC) would
+    /// verify a supplied header on the async worker, bypassing the blocking
+    /// pool. Not claiming keeps the preflight conservative: it reports
+    /// expensive whenever any later provider could be.
+    fn claims(&self, _req: &RequestParts<'_>) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -329,6 +339,27 @@ mod tests {
 
     fn alice() -> Principal {
         Principal::new("alice", PrincipalKind::User, "basic").with_namespace("basic")
+    }
+
+    #[test]
+    fn session_provider_never_claims_in_the_cost_preflight() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let n = store.create(alice(), None).unwrap();
+        let p = SessionProvider {
+            store,
+            allowed_origins: vec![],
+        };
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::COOKIE,
+            format!("{SESSION_COOKIE}={}", n.id).parse().unwrap(),
+        );
+        let parts = RequestParts::new(&h, None, "/v2/topology", None);
+        assert!(p.authenticate(&parts).is_some(), "the session is live");
+        assert!(
+            !p.claims(&parts),
+            "a live session must not hide a later expensive provider"
+        );
     }
 
     #[test]
