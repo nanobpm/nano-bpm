@@ -777,12 +777,7 @@ pub fn match_process_instance_group(
     state_ok
         && hierarchy_ok
         && query::match_process_instance_key(&f.process_instance_key, &inst.key.to_string())
-        && query::match_process_definition_key(
-            &f.process_definition_key,
-            &inst.process_definition_key,
-        )
-        && query::match_string(&f.process_definition_id, &inst.process_definition_id)
-        && query::match_integer(&f.process_definition_version, Some(i64::from(inst.version)))
+        && match_process_instance_definition(f, inst)
         && f.has_incident.is_none_or(|want| want == inst.has_incident)
         && query::match_date_time_ms(&f.start_date, Some(inst.start_date_ms as i64))
         // No projected completion timestamp: `endDate` matches an absent value
@@ -804,6 +799,20 @@ pub fn match_process_instance_group(
         && match_instance_tags(&f.tags, &inst.tags)
         // Inherited element / job / incident / batch-operation filters.
         && match_instance_cross_entity_filters(f, inst.key, &idx.cross)
+}
+
+/// Matches the filter's process-definition fields (`processDefinitionKey`,
+/// `processDefinitionId`, `processDefinitionVersion`) against an instance row.
+/// The one definition matcher: [`match_process_instance_group`] uses it, and the
+/// console's archived-history list (`include=archive`) applies it to cold rows,
+/// so the hot and cold sides of a definition-filtered list cannot drift.
+pub fn match_process_instance_definition(
+    f: &models::ProcessInstanceFilter,
+    inst: &readstore::ProcessInstanceRow,
+) -> bool {
+    query::match_process_definition_key(&f.process_definition_key, &inst.process_definition_key)
+        && query::match_string(&f.process_definition_id, &inst.process_definition_id)
+        && query::match_integer(&f.process_definition_version, Some(i64::from(inst.version)))
 }
 
 /// Matches the `tags` filter against an instance's carried tags. Every
@@ -939,15 +948,19 @@ mod rows_page_tests {
     use super::{models, process_instance_rows_page, readstore::ReadStore};
 
     fn created(instance_key: Key) -> Event {
+        created_of(instance_key, "p", 0, 0)
+    }
+
+    fn created_of(instance_key: Key, process_id: &str, definition_key: Key, version: i32) -> Event {
         Event::ProcessInstanceCreated {
             instance_key,
-            process_id: "p".to_string(),
+            process_id: process_id.to_string(),
             variables: std::collections::BTreeMap::new(),
             created_at: 0,
             tags: Vec::new(),
             business_id: None,
-            process_definition_key: 0,
-            version: 0,
+            process_definition_key: definition_key,
+            version,
             parent_process_instance_key: None,
             parent_element_instance_key: None,
         }
@@ -1064,5 +1077,69 @@ mod rows_page_tests {
             .unwrap();
         assert_eq!(at(S::Active), (vec![3, 2, 1], 3));
         assert_eq!(at(S::Suspended), (vec![], 0));
+    }
+
+    /// The definition dimensions (#2874): key, id and version, alone and
+    /// combined with state / incident, with a pager total over the filtered set.
+    #[test]
+    fn applies_definition_filters_combined_with_state_and_incident() {
+        use models::ProcessInstanceStateEnum as S;
+        let store = ReadStore::open(None).unwrap();
+        // (key, process id, definition key, version)
+        for (k, pid, dk, v) in [
+            (1, "order", 10, 1),
+            (2, "order", 11, 2),
+            (3, "invoice", 20, 1),
+            (4, "order", 11, 2),
+            (5, "order", 10, 1),
+        ] {
+            store.export(&[&created_of(k, pid, dk, v)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 4 }])
+            .unwrap();
+        let def = |id: Option<&str>, version: Option<i32>, key: Option<&str>| {
+            models::ProcessInstanceFilter {
+                process_definition_id: id
+                    .map(|s| models::StringFilterProperty::String(s.to_string())),
+                process_definition_version: version.map(models::IntegerFilterProperty::I32),
+                process_definition_key: key.map(|k| {
+                    models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey(
+                        models::ProcessDefinitionKey(k.to_string()),
+                    )
+                }),
+                ..models::ProcessInstanceFilter::new()
+            }
+        };
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), None, None)), 0, 50),
+            (vec![5, 4, 2, 1], 4)
+        );
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), Some(2), None)), 0, 50),
+            (vec![4, 2], 2)
+        );
+        assert_eq!(
+            page(&store, Some(&def(None, None, Some("10"))), 0, 50),
+            (vec![5, 1], 2)
+        );
+        assert_eq!(
+            page(&store, Some(&def(Some("invoice"), Some(2), None)), 0, 50),
+            (vec![], 0)
+        );
+        // Combined with state: order v2 and Active leaves only 2.
+        let mut active = def(Some("order"), Some(2), None);
+        active.state =
+            Some(models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(S::Active));
+        assert_eq!(page(&store, Some(&active), 0, 50), (vec![2], 1));
+        // Combined with incident: no order instance carries one.
+        let mut incident = def(Some("order"), None, None);
+        incident.has_incident = Some(true);
+        assert_eq!(page(&store, Some(&incident), 0, 50), (vec![], 0));
+        // Paging stays offset-correct over the filtered set.
+        assert_eq!(
+            page(&store, Some(&def(Some("order"), None, None)), 1, 2),
+            (vec![4, 2], 4)
+        );
     }
 }

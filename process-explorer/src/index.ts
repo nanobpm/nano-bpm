@@ -8,7 +8,17 @@ export {
   useLiveInvalidation,
   type ExplorerDataSource,
   type InstanceListQuery,
+  type ProcessListQuery,
+  type ProcessVersionListQuery,
 } from "./dataSource.tsx";
+export {
+  ProcessDefinitionsList,
+  ProcessDefinitionsTable,
+  ProcessFilterControls,
+  ProcessFilterFields,
+  type ProcessFilterFieldsProps,
+  DEFINITIONS_PAGE_SIZE,
+} from "./DefinitionFilters.tsx";
 export { default as Explorer, type ExplorerProps } from "./Explorer.tsx";
 export { default as InstanceDetail } from "./InstanceDetail.tsx";
 

@@ -3287,10 +3287,7 @@ pub fn instances(
         usize,
     ),
 ) -> InstancePage {
-    let page = page.max(0);
-    let page_size = page_size.clamp(1, 500);
-    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let limit = usize::try_from(page_size).unwrap_or(0);
+    let (page, page_size, offset, limit) = page_window(page, page_size);
     let (rows, total) = fetch(offset, limit);
     InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
@@ -3298,6 +3295,254 @@ pub fn instances(
         page,
         page_size,
         archive: None,
+    }
+}
+
+/// One deployed BPMN process summarised over its versions (#2874).
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionGroupDto {
+    process_definition_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    latest_version: i32,
+    latest_key: String,
+    version_count: i32,
+}
+
+/// `GET /console/api/process-definitions` — one page of processes.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionGroupPage {
+    items: Vec<ProcessDefinitionGroupDto>,
+    total: i64,
+    page: i64,
+    page_size: i64,
+}
+
+/// One deployed version of a process (#2874).
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionVersionDto {
+    key: String,
+    version: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// `GET /console/api/process-definition-versions` — one page of versions.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDefinitionVersionPage {
+    items: Vec<ProcessDefinitionVersionDto>,
+    total: i64,
+    page: i64,
+    page_size: i64,
+}
+
+/// The clamped `(page, page_size, offset)` of a console page request, shared by
+/// every paged console list so they clamp identically.
+pub(crate) fn page_window(page: i64, page_size: i64) -> (i64, i64, usize, usize) {
+    let page = page.max(0);
+    let page_size = page_size.clamp(1, 500);
+    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(page_size).unwrap_or(0);
+    (page, page_size, offset, limit)
+}
+
+/// Groups deployed definitions by BPMN process id (ordered by id), filters by a
+/// case-insensitive substring of the id or latest name, and returns one page.
+/// `total` counts process ids. Pure, for unit tests.
+pub fn process_definition_groups(
+    rows: &[nano_server_storage::readstore::ProcessDefinitionRow],
+    page: i64,
+    page_size: i64,
+    search: Option<&str>,
+) -> ProcessDefinitionGroupPage {
+    let (page, page_size, offset, limit) = page_window(page, page_size);
+    let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupDto> =
+        std::collections::BTreeMap::new();
+    for r in rows {
+        let g = groups
+            .entry(r.process_id.as_str())
+            .or_insert_with(|| ProcessDefinitionGroupDto {
+                process_definition_id: r.process_id.clone(),
+                name: r.name.clone(),
+                latest_version: r.version,
+                latest_key: r.key.to_string(),
+                version_count: 0,
+            });
+        g.version_count = g.version_count.saturating_add(1);
+        if r.version > g.latest_version {
+            g.latest_version = r.version;
+            g.latest_key = r.key.to_string();
+            g.name = r.name.clone();
+        }
+    }
+    let needle = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let matched: Vec<ProcessDefinitionGroupDto> = groups
+        .into_values()
+        .filter(|g| match &needle {
+            None => true,
+            Some(n) => {
+                g.process_definition_id.to_lowercase().contains(n)
+                    || g.name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(n))
+            }
+        })
+        .collect();
+    let total = i64::try_from(matched.len()).unwrap_or(i64::MAX);
+    ProcessDefinitionGroupPage {
+        items: matched.into_iter().skip(offset).take(limit).collect(),
+        total,
+        page,
+        page_size,
+    }
+}
+
+/// The deployed versions of one process id, newest first, one page. An unknown
+/// id yields an empty page. Pure, for unit tests.
+pub fn process_definition_versions(
+    rows: &[nano_server_storage::readstore::ProcessDefinitionRow],
+    process_definition_id: &str,
+    page: i64,
+    page_size: i64,
+) -> ProcessDefinitionVersionPage {
+    let (page, page_size, offset, limit) = page_window(page, page_size);
+    let mut versions: Vec<&nano_server_storage::readstore::ProcessDefinitionRow> = rows
+        .iter()
+        .filter(|r| r.process_id == process_definition_id)
+        .collect();
+    versions.sort_by(|a, b| b.version.cmp(&a.version).then(b.key.cmp(&a.key)));
+    let total = i64::try_from(versions.len()).unwrap_or(i64::MAX);
+    ProcessDefinitionVersionPage {
+        items: versions
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| ProcessDefinitionVersionDto {
+                key: r.key.to_string(),
+                version: r.version,
+                name: r.name.clone(),
+            })
+            .collect(),
+        total,
+        page,
+        page_size,
+    }
+}
+
+#[cfg(test)]
+mod process_definition_list_tests {
+    use nano_server_storage::readstore::ProcessDefinitionRow;
+
+    use super::*;
+
+    fn def(key: u64, id: &str, version: i32, name: Option<&str>) -> ProcessDefinitionRow {
+        ProcessDefinitionRow {
+            key,
+            process_id: id.to_string(),
+            version,
+            name: name.map(str::to_string),
+            is_latest: false,
+            suspended: false,
+        }
+    }
+
+    /// 7 processes, `p0`..`p6`, where `pN` has N+1 versions.
+    fn corpus() -> Vec<ProcessDefinitionRow> {
+        let mut rows = Vec::new();
+        let mut key = 100;
+        for n in 0..7 {
+            for v in 1..=(n + 1) {
+                key += 1;
+                rows.push(def(
+                    key,
+                    &format!("p{n}"),
+                    v,
+                    Some(&format!("Proc {n} v{v}")),
+                ));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn groups_by_process_id_with_latest_version_and_count() {
+        let page = process_definition_groups(&corpus(), 0, 50, None);
+        assert_eq!(page.total, 7);
+        let p3 = &page.items[3];
+        assert_eq!(p3.process_definition_id, "p3");
+        assert_eq!(p3.latest_version, 4);
+        assert_eq!(p3.version_count, 4);
+        assert_eq!(p3.name.as_deref(), Some("Proc 3 v4"));
+    }
+
+    #[test]
+    fn pages_over_more_than_one_page_of_processes() {
+        let rows = corpus();
+        let ids = |p: &ProcessDefinitionGroupPage| -> Vec<String> {
+            p.items
+                .iter()
+                .map(|g| g.process_definition_id.clone())
+                .collect()
+        };
+        let first = process_definition_groups(&rows, 0, 3, None);
+        let second = process_definition_groups(&rows, 1, 3, None);
+        let third = process_definition_groups(&rows, 2, 3, None);
+        let past = process_definition_groups(&rows, 3, 3, None);
+        assert_eq!(ids(&first), ["p0", "p1", "p2"]);
+        assert_eq!(ids(&second), ["p3", "p4", "p5"]);
+        assert_eq!(ids(&third), ["p6"]);
+        assert!(past.items.is_empty());
+        for p in [&first, &second, &third, &past] {
+            assert_eq!(p.total, 7);
+            assert_eq!(p.page_size, 3);
+        }
+    }
+
+    #[test]
+    fn search_matches_id_or_latest_name_case_insensitively() {
+        let rows = vec![
+            def(1, "order-flow", 1, Some("Old title")),
+            def(2, "order-flow", 2, Some("Checkout")),
+            def(3, "invoice", 1, None),
+        ];
+        let ids = |q: &str| -> Vec<String> {
+            process_definition_groups(&rows, 0, 50, Some(q))
+                .items
+                .into_iter()
+                .map(|g| g.process_definition_id)
+                .collect()
+        };
+        assert_eq!(ids("ORDER"), ["order-flow"]);
+        assert_eq!(ids("checkout"), ["order-flow"]);
+        // Only the latest version's name counts.
+        assert!(ids("old title").is_empty());
+        assert_eq!(ids("  "), ["invoice", "order-flow"]);
+        assert_eq!(
+            process_definition_groups(&rows, 0, 50, Some("voi")).total,
+            1
+        );
+    }
+
+    #[test]
+    fn versions_are_newest_first_and_paged() {
+        let rows = corpus();
+        let page = process_definition_versions(&rows, "p4", 0, 2);
+        assert_eq!(page.total, 5);
+        let vs: Vec<i32> = page.items.iter().map(|v| v.version).collect();
+        assert_eq!(vs, [5, 4]);
+        let last = process_definition_versions(&rows, "p4", 2, 2);
+        assert_eq!(
+            last.items.iter().map(|v| v.version).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(process_definition_versions(&rows, "nope", 0, 50).total, 0);
     }
 }
 
