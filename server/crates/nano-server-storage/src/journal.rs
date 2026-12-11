@@ -5013,10 +5013,7 @@ impl Journal {
             .resident_instance_count()
             .saturating_add(allowance);
     }
-    /// Sheds the oldest spill-candidate instances' variables to disk until the
-    /// resident spill-candidate count is back down to `target`. Returns how many
-    /// instances were shed. Shared by the per-command cap check and the adaptive
-    /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
+
     /// Rehydrates `key`'s spilled variables and charges the backstop window
     /// (see `spill_restored`). Every rehydrate outside the shed loop's own
     /// failed-write rollback goes through here.
@@ -5025,6 +5022,10 @@ impl Journal {
         self.spill_restored = self.spill_restored.saturating_add(1);
     }
 
+    /// Sheds the oldest spill-candidate instances' variables to disk until the
+    /// resident spill-candidate count is back down to `target`. Returns how many
+    /// instances were shed. Shared by the per-command cap check and the adaptive
+    /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.resident_spillable_count();
         self.shed_variables_from(resident, target)
