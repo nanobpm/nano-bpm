@@ -15,7 +15,7 @@ const gate = (extra = '') => [
   '      security-events: read',
   '    uses: ./.github/workflows/security-gate.yml',
   '    with:',
-  '      mode: report',
+  '      mode: enforce',
   '      ref: refs/heads/main',
   '      sha: ${{ github.sha }}',
   '      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}',
@@ -110,6 +110,21 @@ test('the gate call must pass mode, overrides, key, permissions and the main ref
   for (const want of [/mode/, /override-reason/, /override-expires/, /RELEASE_APP_PRIVATE_KEY/, /security-events/, /refs\/heads\/main/, /github\.sha/]) {
     assert.match(v, want);
   }
+});
+
+test('a gate call in report mode is flagged (#2682: publishes are enforced)', () => {
+  const v = violations('x.yml', wf(gate().map((l) => l.replace('mode: enforce', 'mode: report')), publish('security-gate')));
+  assert.equal(v.length, 1);
+  assert.match(v[0], /mode/);
+});
+
+test('the dispatch-input mode is only allowed in the manual check (#2682)', () => {
+  const dispatch = gate().map((l) => l.replace('mode: enforce', "mode: ${{ inputs.mode || 'report' }}"));
+  const v = violations('release.yml', wf(dispatch, publish('security-gate')));
+  assert.equal(v.length, 1);
+  assert.match(v[0], /mode/);
+  const m = violations('.github/workflows/security-gate-check.yml', wf(dispatch));
+  assert.deepEqual(m.filter((x) => /mode/.test(x)), []);
 });
 
 test('every publishing job in every workflow passes the security gate', () => {

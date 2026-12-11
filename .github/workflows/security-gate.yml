@@ -71,7 +71,7 @@
 #         security-events: read
 #       uses: ./.github/workflows/security-gate.yml
 #       with:
-#         mode: report
+#         mode: enforce
 #         ref: refs/heads/main
 #         sha: ${{ github.sha }}
 #         override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }}

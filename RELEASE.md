@@ -51,7 +51,7 @@ Every workflow that publishes calls [`.github/workflows/security-gate.yml`](.git
 
 The run summary of the `security-gate` job shows each type and every finding.
 
-**Mode.** The gate runs in **report mode**: findings and gate errors are warnings and the release proceeds. It switches to **enforce** (findings block the publish) once the open alerts are triaged: https://github.com/nanobpm/nano-bpm/issues/2682.
+**Mode.** The gate runs in **enforce mode** (https://github.com/nanobpm/nano-bpm/issues/2682): findings and gate errors block the publish. `scripts/security-gate-wiring.mjs` fails CI if a publishing workflow calls it in any other mode. Report mode remains only for the manual check, `.github/workflows/security-gate-check.yml` (`gh workflow run security-gate-check.yml -f mode=enforce` previews what a release would see).
 
 **Failures.** A token that cannot be minted, or a 401/403/404 from the alert APIs, is our own configuration (the `RELEASE_APP_ID` variable, the `RELEASE_APP_PRIVATE_KEY` secret, or the `nanobpm-release` App's Dependabot / secret scanning read permissions) and counts as a gate error, which blocks in enforce mode. Only a GitHub outage (5xx, 429, timeout) fails open, listed as "Not checked (GitHub outage)" in the summary; check those types by hand. Rationale: [ADR 0069](docs/adr/0069-security-gate-fork.md).
 
