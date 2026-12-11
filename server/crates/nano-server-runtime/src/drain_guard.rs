@@ -782,8 +782,9 @@ impl DrainStateMachine {
     /// Folds one sample into the guard state and returns the decision to publish.
     ///
     /// Design notes:
-    /// * The servo engages/releases on the backlog *level* with a wide hysteresis
-    ///   band. Unlike a hard shed at a level, engaging does not stop intake — it
+    /// * The servo engages when the backlog *level* is high AND the backlog grew
+    ///   this tick (intake outruns drain, see `meter_engage_qualifies`, #2865), and
+    ///   releases on the backlog level (low) — a wide hysteresis band. Unlike a hard shed at a level, engaging does not stop intake — it
     ///   switches admission onto the completion-fed token bucket, which paces the
     ///   *rate* and therefore settles rather than oscillates.
     /// * The hard valve is a strict superset action of the servo: whenever it
