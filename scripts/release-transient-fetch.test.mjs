@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -93,7 +94,7 @@ function fetchJar(responses) {
     const bin = join(tmp, 'bin');
     mkdirSync(bin);
     const jar = 'fake-jar-bytes';
-    const sha = spawnSync('bash', ['-c', `printf %s '${jar}' | sha256sum | cut -d' ' -f1`], { encoding: 'utf8' }).stdout.trim();
+    const sha = createHash('sha256').update(jar).digest('hex');
     writeFileSync(join(tmp, 'responses'), responses.join('\n') + '\n');
     // curl stub: pops a response "<code> [retry-after]"; writes headers (-D), body (-o), prints code (-w).
     writeFileSync(
@@ -102,7 +103,7 @@ function fetchJar(responses) {
 hdr=""; out=""; url=""
 while [ $# -gt 0 ]; do case "$1" in -D) shift; hdr="$1";; -o) shift; out="$1";; -w|--connect-timeout|--max-time) shift;; -*) ;; *) url="$1";; esac; shift; done
 echo "$url" >> "${tmp}/calls"
-line="$(head -n1 "${tmp}/responses")"; sed -i 1d "${tmp}/responses"
+line="$(head -n1 "${tmp}/responses")"; tail -n +2 "${tmp}/responses" > "${tmp}/responses.new" && mv "${tmp}/responses.new" "${tmp}/responses"
 code="\${line%% *}"; ra="\${line#* }"; [ "$ra" = "$line" ] && ra=""
 { printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && printf 'retry-after: %s\\r\\n' "$ra"; printf '\\r\\n'; } > "$hdr"
 if [ "\${code:0:1}" = 2 ]; then printf %s '${jar}' > "$out"; else : > "$out"; fi
@@ -148,4 +149,10 @@ test('Retry-After is clamped and the fetch eventually gives up', () => {
   assert.notEqual(r.status, 0);
   assert.equal(r.calls.length, 12);
   assert.deepEqual(r.sleeps, ['120', '120', '120']);
+});
+
+test('a leading-zero Retry-After is read as decimal, not invalid octal', () => {
+  const r = fetchJar(['429 080', '429 090', '429 080', '200']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.sleeps, ['90']);
 });

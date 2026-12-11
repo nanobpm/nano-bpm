@@ -78,6 +78,8 @@ _openapi_generator_fetch() {
     ra="$(tr -d '\r' <"${headers}" | awk 'tolower($1)=="retry-after:"{v=$2} END{print v}')"
     rm -f "${headers}"
     if [[ "${ra}" =~ ^[0-9]+$ ]]; then
+      # Force base 10 (a leading-zero "08" is otherwise invalid octal); cap long values first.
+      if [[ ${#ra} -gt 9 ]]; then ra="${OPENAPI_GENERATOR_MAX_RETRY_AFTER}"; else ra=$((10#${ra})); fi
       if [[ "${ra}" -gt "${OPENAPI_GENERATOR_MAX_RETRY_AFTER}" ]]; then ra="${OPENAPI_GENERATOR_MAX_RETRY_AFTER}"; fi
       _OPENAPI_FETCH_RETRY_AFTER="${ra}"
     fi
