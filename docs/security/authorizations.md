@@ -140,3 +140,31 @@ groups' roles. The pure kernel is `identity/authz_kernel.rs` (Kani harness
 `engine_authz_decide_sound_and_complete`, equivalence proptest
 `kernel_path_matches_reference`). Wiring the check into each engine command
 and reducing the gateway mapping is the remaining part of #2703.
+
+### Replicated enforcement policy (ADR 0071 rule 4, #2827)
+
+Whether the engine enforces authorizations and tenant checks is cluster state,
+not node config: `IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy)`
+is written on partition 0 and recorded as
+`IdentityRecord::EnforcementPolicySet`, which every partition installs in its
+own log like other identity records and folds into `IdentityState::enforcement`.
+
+- **Off by default.** A fresh or pre-#2827 state decodes with both flags off,
+  and the field is omitted from snapshots while off.
+- **Roll forward only.** A request that would switch off a flag that is on is
+  rejected `INVALID_STATE`; requesting the policy already in force emits
+  nothing. Folding is a per-flag OR, so a late copy or a whole-state sync can
+  never switch a check off. A reconcile seed carries the policy as its own
+  `EnforcementPolicySet` record after the `Synced` state
+  (`IdentityState::sync_records`), never as a field a previous binary would
+  silently drop.
+- **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
+  command, or an install of its record, as `Command::carries_enforcement_policy`
+  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), so a
+  previous release refuses it on log reload (downgrade refused). The command is
+  refused 503 until every peer advertises `authz-enforcement-policy-v1`, and
+  such an entry never replicates to a peer that does not.
+
+The per-command checks that read this policy are
+https://github.com/nanobpm/nano-bpm/issues/2828; seeding it from the config
+flags is slice F.

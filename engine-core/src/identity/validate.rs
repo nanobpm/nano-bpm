@@ -699,7 +699,8 @@ pub(crate) fn enforcement_transition(
     requested: AuthorizationPolicy,
 ) -> PolicyTransition {
     let off_authz = current.authorizations_enabled && !requested.authorizations_enabled;
-    let off_tenant = current.multi_tenancy_checks_enabled && !requested.multi_tenancy_checks_enabled;
+    let off_tenant =
+        current.multi_tenancy_checks_enabled && !requested.multi_tenancy_checks_enabled;
     if off_authz || off_tenant {
         PolicyTransition::Downgrade
     } else if current == requested {
@@ -712,8 +713,16 @@ pub(crate) fn enforcement_transition(
 fn describe_policy(p: AuthorizationPolicy) -> String {
     format!(
         "authorizations {}, tenant checks {}",
-        if p.authorizations_enabled { "enabled" } else { "disabled" },
-        if p.multi_tenancy_checks_enabled { "enabled" } else { "disabled" }
+        if p.authorizations_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if p.multi_tenancy_checks_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
     )
 }
 

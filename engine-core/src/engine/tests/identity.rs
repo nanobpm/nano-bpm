@@ -1622,7 +1622,11 @@ mod enforcement_policy {
         let mut p1 = Engine::with_partition(1);
         install(&mut p1, copy.clone());
         install(&mut p1, sync[..1].to_vec());
-        assert_eq!(p1.state().identity.enforcement, BOTH, "sync never rolls back");
+        assert_eq!(
+            p1.state().identity.enforcement,
+            BOTH,
+            "sync never rolls back"
+        );
         // Sync then copy.
         let mut p2 = Engine::with_partition(2);
         install(&mut p2, sync.clone());
@@ -1649,8 +1653,10 @@ mod enforcement_policy {
             stage: Default::default(),
             fragment: None,
         };
-        assert!(installs(vec![record(IdentityRecord::EnforcementPolicySet(AUTHZ))])
-            .carries_enforcement_policy());
+        assert!(
+            installs(vec![record(IdentityRecord::EnforcementPolicySet(AUTHZ))])
+                .carries_enforcement_policy()
+        );
         assert!(installs(vec![Event::DeploymentInstallStaged {
             unit: 1,
             seq: 0,
@@ -1664,8 +1670,10 @@ mod enforcement_policy {
         };
         assert!(installs(vec![record(IdentityRecord::Synced(Box::new(on)))])
             .carries_enforcement_policy());
-        assert!(!installs(vec![record(IdentityRecord::Synced(Box::default()))])
-            .carries_enforcement_policy());
+        assert!(
+            !installs(vec![record(IdentityRecord::Synced(Box::default()))])
+                .carries_enforcement_policy()
+        );
         assert!(!installs(vec![record(IdentityRecord::Initialized)]).carries_enforcement_policy());
     }
 }

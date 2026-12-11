@@ -5980,12 +5980,17 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // on the persisted ever-used latch, not current emptiness: a create then
     // delete leaves the state looking unused, yet a partition that missed the
     // delete still needs the empty-state sync to drop its stale entity.
+    // The enforcement policy (#2827) rides its own record after the sync
+    // (`IdentityState::sync_records`), so the seed reaches a binary that
+    // predates it as an unknown variant (fail closed), never a dropped field.
     if state.staged_identity_ever_used || !state.identity.is_unused() {
-        seeded.push(Event::IdentityChanged {
-            record: nanobpmn_engine_core::identity::IdentityRecord::Synced(Box::new(
-                state.identity.clone(),
-            )),
-        });
+        seeded.extend(
+            state
+                .identity
+                .sync_records()
+                .into_iter()
+                .map(|record| Event::IdentityChanged { record }),
+        );
     }
     seeded
 }
@@ -24077,7 +24082,7 @@ impl ServerImpl {
         if self.deploy_target_node() == self.engine.topology().node_id {
             return self.apply_identity_command_local(command).await;
         }
-        self.identity_cluster_ready()
+        self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
         let caller = nano_server_storage::caller_scope::current();
@@ -24126,7 +24131,7 @@ impl ServerImpl {
         &self,
         command: nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<Arc<Vec<Event>>, Refusal> {
-        self.identity_cluster_ready()
+        self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
         let owner = self.clone();
@@ -24197,21 +24202,40 @@ impl ServerImpl {
     /// [`FEATURE_IDENTITY`](nano_falcon_protocol::cluster_join::FEATURE_IDENTITY),
     /// because an older binary cannot deserialize `Command::Identity` in the
     /// log nor `IdentityChanged` in an install, and would diverge. Trivially
-    /// ready on a single node.
-    pub(crate) async fn identity_cluster_ready(&self) -> Result<(), (u16, String)> {
-        if self
+    /// ready on a single node. The enforcement-policy command (#2827)
+    /// additionally needs every peer to advertise
+    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY).
+    pub(crate) async fn identity_cluster_ready(
+        &self,
+        command: &nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<(), (u16, String)> {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_IDENTITY,
+        };
+        if !self.peers.all_peers_support(FEATURE_IDENTITY).await {
+            return Err((
+                503,
+                "identity unavailable: a peer does not support it yet (rolling upgrade in \
+                 progress) or is unreachable"
+                    .to_string(),
+            ));
+        }
+        if matches!(
+            command,
+            nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(_)
+        ) && !self
             .peers
-            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY)
+            .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY)
             .await
         {
-            return Ok(());
+            return Err((
+                503,
+                "authorization enforcement policy unavailable: a peer does not support it yet \
+                 (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            ));
         }
-        Err((
-            503,
-            "identity unavailable: a peer does not support it yet (rolling upgrade in \
-             progress) or is unreachable"
-                .to_string(),
-        ))
+        Ok(())
     }
 
     /// Whether this node is where partition 0 accepts writes: its Raft
@@ -44811,8 +44835,9 @@ mod clustered_startup_tests {
         for node in [1, 2] {
             server.peers.seed_link_with_features(node, &[]).await;
         }
+        let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
         let err = server
-            .identity_cluster_ready()
+            .identity_cluster_ready(&init)
             .await
             .expect_err("legacy peers must refuse identity");
         assert_eq!(err.0, 503, "{err:?}");
@@ -44820,8 +44845,7 @@ mod clustered_startup_tests {
             identity_init::bootstrap_retryable(err.0),
             "the bootstrap waits"
         );
-        let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
-        match server.apply_identity_command(init).await {
+        match server.apply_identity_command(init.clone()).await {
             Err((status, detail, _)) => assert_eq!(status, 503, "{detail}"),
             Ok(_) => panic!("the identity write path is gated"),
         }
@@ -44839,7 +44863,33 @@ mod clustered_startup_tests {
         for node in [1, 2] {
             server.peers.seed_link_with_features(node, &[F]).await;
         }
-        assert!(server.identity_cluster_ready().await.is_ok());
+        assert!(server.identity_cluster_ready(&init).await.is_ok());
+        // #2827: the enforcement policy also needs every peer to support it.
+        let policy = nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+            nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: false,
+            },
+        );
+        let err = server
+            .identity_cluster_ready(&policy)
+            .await
+            .expect_err("identity-only peers must refuse the policy");
+        assert_eq!(err.0, 503, "{err:?}");
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server
+                .peers
+                .seed_link_with_features(
+                    node,
+                    &[
+                        F,
+                        nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                    ],
+                )
+                .await;
+        }
+        assert!(server.identity_cluster_ready(&policy).await.is_ok());
     }
 
     /// Applies `command` on this server's partition `p`.
