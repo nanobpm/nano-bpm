@@ -576,7 +576,7 @@ pub struct Journal {
     /// Monotonic upper bound on spill candidates added since the last backstop
     /// scan (#2866 review). Charged by instance growth (positive deltas only, so
     /// evicting terminal shells never masks additions), by rehydrated payloads,
-    /// and by event fan-out beyond what the growth accounts for (released
+    /// and by the distinct instances each command's events touch (released
     /// async waiters become candidates without growing the instance count).
     spill_charge: usize,
     /// Resident-instance count at the last charge; growth is measured from it.
@@ -777,11 +777,21 @@ const MAX_GROUP_BATCH: usize = 8192;
 /// spillable variables.
 const SPILL_CHECK_INTERVAL: u32 = 256;
 
-/// Events one created instance may account for before the rest of a command's
-/// events are charged to the spill skip window as fan-out (see
-/// `Journal::charge_spill_window`). Each released async waiter emits at least
-/// one event, so fan-out beyond this budget bounds waiter releases.
-const SPILL_EVENTS_PER_CREATE: usize = 32;
+/// Upper bound on spill candidates one command's events can add: the number of
+/// distinct instances they name, plus one per event naming no instance (#2866).
+fn spill_touched_instances(events: &[Event]) -> usize {
+    let mut keys: Vec<Key> = Vec::with_capacity(events.len());
+    let mut unkeyed = 0usize;
+    for event in events {
+        match event.instance_key() {
+            Some(key) => keys.push(key),
+            None => unkeyed = unkeyed.saturating_add(1),
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len().saturating_add(unkeyed)
+}
 
 /// Plans one per-command backstop scan (#2840): given the spill cap and the
 /// measured spill-candidate count, returns `(target, skip)` — the count to shed
@@ -4720,7 +4730,7 @@ impl Journal {
             // the entry checks once at commit: a batched entry can create many
             // spill candidates (#2866 review).
             self.spill_check_skip = self.spill_check_skip.saturating_sub(1);
-            self.charge_spill_window(events.len());
+            self.charge_spill_window(&events);
             return Ok((events, Commit::ready()));
         }
         // An eventless success (an idempotent settlement replay, #1181) has
@@ -4742,7 +4752,7 @@ impl Journal {
             // events that were never journaled.
             self.persist_with(&events, operation_reference)?
         };
-        self.charge_spill_window(events.len());
+        self.charge_spill_window(&events);
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4927,7 +4937,7 @@ impl Journal {
                 .apply_command_attributed(command, caller.as_ref())?,
         );
         let commit = self.persist(&events)?;
-        self.charge_spill_window(events.len());
+        self.charge_spill_window(&events);
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -5026,16 +5036,20 @@ impl Journal {
     }
 
     /// Charges one applied command against the backstop skip window (see
-    /// `spill_charge`). Growth counts only positive instance deltas; events a
-    /// command emits beyond [`SPILL_EVENTS_PER_CREATE`] per created instance are
-    /// charged one each, so a fan-out that releases many async waiters (a
-    /// broadcast signal) ends the window instead of hiding inside it.
-    fn charge_spill_window(&mut self, events: usize) {
+    /// `spill_charge`). An instance can only become a spill candidate through
+    /// a state change, and every such change emits an event naming it, so the
+    /// count of distinct instances the command's events touch bounds the
+    /// candidates it added (#2866 review): a released waiter and the child it
+    /// creates count as two, while a create emitting hundreds of lifecycle
+    /// events for one instance counts as one. Events naming no instance are
+    /// charged one each (fail closed). Positive instance growth is a floor, so
+    /// evicting terminal shells never masks additions.
+    fn charge_spill_window(&mut self, events: &[Event]) {
         let now = self.engine.resident_instance_count();
         let growth = now.saturating_sub(self.spill_last_resident);
         self.spill_last_resident = now;
-        let fanout = events.saturating_sub(growth.saturating_mul(SPILL_EVENTS_PER_CREATE));
-        self.spill_charge = self.spill_charge.saturating_add(growth.max(fanout));
+        let touched = spill_touched_instances(events);
+        self.spill_charge = self.spill_charge.saturating_add(growth.max(touched));
     }
 
     /// Ends the backstop skip window so the next command runs a full scan.
@@ -11328,6 +11342,19 @@ mod tests {
         );
     }
 
+    /// #2866 review: the per-command charge counts distinct touched instances,
+    /// not raw events — a released waiter plus the child it creates is two, and
+    /// a create emitting hundreds of events for one instance is one.
+    #[test]
+    fn spill_touched_instances_counts_distinct_instances() {
+        let created = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        let one_instance: Vec<Event> = (0..500).map(|_| created(7)).collect();
+        assert_eq!(spill_touched_instances(&one_instance), 1);
+        let waiter_and_child = vec![created(7), created(8), created(7), created(8)];
+        assert_eq!(spill_touched_instances(&waiter_and_child), 2);
+        assert_eq!(spill_touched_instances(&[]), 0);
+    }
+
     fn spill_backstop_journal(cap: usize) -> Journal {
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
@@ -11405,7 +11432,7 @@ mod tests {
         journal.spill_charge = 0;
         // As if 100 shells were evicted since the last charge.
         journal.spill_last_resident = resident + 100;
-        journal.charge_spill_window(0);
+        journal.charge_spill_window(&[]);
         assert_eq!(journal.spill_charge, 0);
         let _ = journal
             .apply_synced(Command::create_instance_with("demo", spill_payload()))
