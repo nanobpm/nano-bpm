@@ -12,6 +12,7 @@ import {
   ProcessFilterControls,
   ProcessFilterFields,
   type ProcessFilterFieldsProps,
+  versionPageFor,
 } from "../../node_modules/@nanobpm/process-explorer/src/DefinitionFilters.tsx";
 import { ExplorerDataProvider } from "../../node_modules/@nanobpm/process-explorer/src/dataSource.tsx";
 import type { ExplorerDataSource } from "../../node_modules/@nanobpm/process-explorer/src/dataSource.tsx";
@@ -216,4 +217,29 @@ test("a source without definitions renders no selectors and an explicit error fo
     ),
     /cannot list process definitions/,
   );
+});
+
+test("the version page resets whenever the selected process changes, from any source", () => {
+  const paging = { processDefinitionId: "order", page: 2 };
+  assert.equal(versionPageFor(paging, "order"), 2);
+  assert.equal(versionPageFor(paging, "invoice"), 0);
+  assert.equal(versionPageFor(paging, undefined), 0);
+});
+
+test("process and version load errors are shown beside the selectors", () => {
+  const html = renderToStaticMarkup(
+    createElement(
+      ProcessFilterFields,
+      fields("process=order", {
+        processError: new Error("boom-p"),
+        versionError: new Error("boom-v"),
+      }),
+    ),
+  );
+  assert.match(html, /Failed to load processes: Error: boom-p/);
+  assert.match(html, /Failed to load versions: Error: boom-v/);
+  const none = renderToStaticMarkup(
+    createElement(ProcessFilterFields, fields("process=order")),
+  );
+  assert.doesNotMatch(none, /Failed to load/);
 });

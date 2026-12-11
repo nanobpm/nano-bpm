@@ -188,7 +188,9 @@ export default function Explorer({
     // Keep the current page visible while the next one loads, so paging and the
     // live SSE refetch don't flash an empty list.
     placeholderData: keepPreviousData,
-    enabled: unsupported.length === 0,
+    // Only the Instances view shows this list: don't fetch (or live-refetch) an
+    // invisible page, or run a filtered scan, from the Processes view.
+    enabled: unsupported.length === 0 && view === "instances",
   });
 
   const total = data?.total ?? 0;

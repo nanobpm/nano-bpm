@@ -80,6 +80,27 @@ export interface ProcessFilterFieldsProps {
   versionPage: number;
   onVersionPage: (page: number) => void;
   onChange: (change: FilterChange) => void;
+  /** Load errors of the process / version queries, shown beside the controls. */
+  processError?: unknown;
+  versionError?: unknown;
+}
+
+/** A page number remembered for one selected process. */
+export interface ScopedPage {
+  processDefinitionId: string | undefined;
+  page: number;
+}
+
+/**
+ * The version page to show for `selectedId`: the remembered page only when it
+ * belongs to that process, else 0 — so a process change from ANY source (this
+ * selector, URL navigation, the processes list) never carries a stale page.
+ */
+export function versionPageFor(
+  paging: ScopedPage,
+  selectedId: string | undefined,
+): number {
+  return paging.processDefinitionId === selectedId ? paging.page : 0;
 }
 
 /**
@@ -177,6 +198,16 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
           />
         </>
       )}
+      {props.processError != null && (
+        <span role="alert" className="text-xs text-danger">
+          Failed to load processes: {String(props.processError)}
+        </span>
+      )}
+      {selectedId !== undefined && props.versionError != null && (
+        <span role="alert" className="text-xs text-danger">
+          Failed to load versions: {String(props.versionError)}
+        </span>
+      )}
     </div>
   );
 }
@@ -195,8 +226,12 @@ export function ProcessFilterControls({
   const definitions = useExplorerData().definitions;
   const [processSearch, setProcessSearch] = useState("");
   const [processPage, setProcessPage] = useState(0);
-  const [versionPage, setVersionPage] = useState(0);
   const selectedId = filters.processDefinitionId;
+  const [versionPaging, setVersionPaging] = useState<ScopedPage>({
+    processDefinitionId: selectedId,
+    page: 0,
+  });
+  const versionPage = versionPageFor(versionPaging, selectedId);
   const processes = useQuery({
     queryKey: [PROCESSES_QUERY_KEY, processPage, processSearch],
     queryFn: () =>
@@ -239,11 +274,12 @@ export function ProcessFilterControls({
       versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
       versionTotal={versions.data?.total ?? 0}
       versionPage={versionPage}
-      onVersionPage={setVersionPage}
-      onChange={(change) => {
-        if (change.kind === "process") setVersionPage(0);
-        onChange(change);
-      }}
+      onVersionPage={(page) =>
+        setVersionPaging({ processDefinitionId: selectedId, page })
+      }
+      processError={processes.error ?? undefined}
+      versionError={versions.error ?? undefined}
+      onChange={onChange}
     />
   );
 }
