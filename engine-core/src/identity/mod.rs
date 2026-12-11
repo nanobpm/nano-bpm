@@ -33,6 +33,7 @@
 pub mod authz;
 pub mod authz_kernel;
 mod permissions;
+mod policy_transition;
 mod validate;
 
 #[cfg(test)]

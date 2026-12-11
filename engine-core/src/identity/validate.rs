@@ -3,6 +3,7 @@
 //! identity state and the command.
 
 use super::authz::AuthorizationPolicy;
+use super::policy_transition::{self, PolicyTransition};
 use super::Key;
 use super::{
     Authorization, AuthorizationSpec, EntityType, IdentityCommand, IdentityInitialization,
@@ -682,32 +683,22 @@ pub(super) fn decide(
     }
 }
 
-/// The outcome of a requested enforcement-policy change (#2827).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PolicyTransition {
-    /// The requested policy is already in force.
-    Unchanged,
-    /// Every flag stays on or turns on, and at least one turns on.
-    Forward,
-    /// Some flag that is on would turn off: refused (roll forward only).
-    Downgrade,
-}
-
-/// The pure roll-forward-only decision: total, no state, no allocation.
+/// The roll-forward-only decision: the collector for the pure kernel
+/// [`policy_transition::decide`].
 pub(crate) fn enforcement_transition(
     current: AuthorizationPolicy,
     requested: AuthorizationPolicy,
 ) -> PolicyTransition {
-    let off_authz = current.authorizations_enabled && !requested.authorizations_enabled;
-    let off_tenant =
-        current.multi_tenancy_checks_enabled && !requested.multi_tenancy_checks_enabled;
-    if off_authz || off_tenant {
-        PolicyTransition::Downgrade
-    } else if current == requested {
-        PolicyTransition::Unchanged
-    } else {
-        PolicyTransition::Forward
-    }
+    policy_transition::decide(
+        (
+            current.authorizations_enabled,
+            current.multi_tenancy_checks_enabled,
+        ),
+        (
+            requested.authorizations_enabled,
+            requested.multi_tenancy_checks_enabled,
+        ),
+    )
 }
 
 fn describe_policy(p: AuthorizationPolicy) -> String {
