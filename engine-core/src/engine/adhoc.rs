@@ -230,14 +230,35 @@ impl Engine {
         // fails to evaluate (or is non-boolean) is treated as not taken,
         // mirroring the conservative "don't route on a broken guard" stance.
         let vars = self.variables_for_element(instance_key, child_eik);
-        def.inner_flows
+        let taken = |cond: &Option<crate::model::Condition>| match cond {
+            None => true,
+            Some(cond) => matches!(cond.eval(&vars), Ok(true)),
+        };
+        if def.inner_flows.iter().any(|fl| fl.from == tool_element_id) {
+            return def
+                .inner_flows
+                .iter()
+                .filter(|fl| fl.from == tool_element_id && taken(&fl.condition))
+                .map(|fl| fl.to.clone())
+                .collect();
+        }
+        // Legacy representation (#632 review): a definition deployed before
+        // tool boundaries were captured as inner flows keeps a boundary's flows
+        // into a retained (subProcess) tool in the executable graph instead —
+        // and snapshot restore / deployment replay preserve that shape. Fall
+        // back to those flows (targets restricted to this container's tools,
+        // document order) so the handler is never silently skipped.
+        let Some(source) = self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(tool_element_id))
+        else {
+            return Vec::new();
+        };
+        source
+            .outgoing
             .iter()
-            .filter(|fl| fl.from == tool_element_id)
-            .filter(|fl| match &fl.condition {
-                None => true,
-                Some(cond) => matches!(cond.eval(&vars), Ok(true)),
-            })
-            .map(|fl| fl.to.clone())
+            .filter(|f| def.tools.iter().any(|t| t.element_id == f.to) && taken(&f.condition))
+            .map(|f| f.to.clone())
             .collect()
     }
 
@@ -1306,13 +1327,7 @@ impl Engine {
                 .copied()
                 .filter(|k| *k < inner_key && !instance.active.contains_key(k))
                 .max()?;
-            let mut events = vec![Event::AdHocToolCompleted {
-                instance_key,
-                container_key,
-                child_key: dead,
-                output: None,
-            }];
-            let (more, steps) = self.complete_adhoc_tool(
+            let (more, mut steps) = self.complete_adhoc_tool(
                 instance_key,
                 element_instance_key,
                 element_id.to_string(),
@@ -1328,6 +1343,29 @@ impl Engine {
             {
                 return Some((more, steps));
             }
+            // A path that continues into replacement tools releases the dead
+            // tool only AFTER they join the active set (queued behind their
+            // activations), so a sibling boundary completing in the same
+            // command never sees the container drained (#632 review). A leaf
+            // (or a completing container) releases it now, ahead of the
+            // completion events, as before.
+            if steps
+                .iter()
+                .any(|s| matches!(s, Step::ActivateAdHocTool { .. }))
+            {
+                steps.push(Step::ReleaseAdHocTool {
+                    instance_key,
+                    container_key,
+                    child_key: dead,
+                });
+                return Some((more, steps));
+            }
+            let mut events = vec![Event::AdHocToolCompleted {
+                instance_key,
+                container_key,
+                child_key: dead,
+                output: None,
+            }];
             events.extend(more);
             return Some((events, steps));
         }
@@ -1365,6 +1403,32 @@ impl Engine {
             });
         }
         Some((events, followups))
+    }
+
+    /// Drops `child_key` from the container's active set without output
+    /// ([`Step::ReleaseAdHocTool`], #632). A no-op when the container or the
+    /// member is already gone.
+    pub(super) fn release_adhoc_tool(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        child_key: Key,
+    ) -> Vec<Event> {
+        let member = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.active.contains(&child_key));
+        if !member {
+            return Vec::new();
+        }
+        vec![Event::AdHocToolCompleted {
+            instance_key,
+            container_key,
+            child_key,
+            output: None,
+        }]
     }
 
     pub(super) fn complete_adhoc_tool(

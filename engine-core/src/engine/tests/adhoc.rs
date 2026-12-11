@@ -5808,7 +5808,10 @@ fn adhoc_tool_with_message_boundary_local_cid(tool_kind: &str) -> ProcessDefinit
 /// back to root).
 #[test]
 fn adhoc_tool_boundary_flow_condition_sees_container_local_variables() {
-    for interrupting in [true, false] {
+    // `with_payload`: a nonempty message payload registers the boundary's own
+    // scope; its parent must still be the container scope (#632 review).
+    for (interrupting, with_payload) in [(true, false), (false, false), (true, true), (false, true)]
+    {
         let base = adhoc_tool_with_message_boundary_xml(interrupting, "service");
         let xml = base
             .replace(
@@ -5850,13 +5853,184 @@ fn adhoc_tool_boundary_flow_condition_sees_container_local_variables() {
                 },
             ))
             .unwrap();
-        let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+        let payload = if with_payload {
+            vars(&[("unrelated", Value::Int(1))])
+        } else {
+            BTreeMap::new()
+        };
+        let fired = engine.correlate_message("tool-timeout", "C1", payload, 0);
         assert!(
             fired.iter().any(|e| matches!(
                 e,
                 Event::SequenceFlowTaken { from, to, .. } if from == "tmo" && to == "fallback"
             )),
-            "[interrupting={interrupting}] the guarded flow sees the local flag, got {fired:?}"
+            "[interrupting={interrupting}, payload={with_payload}] the guarded flow sees the local flag, got {fired:?}"
+        );
+    }
+}
+
+/// #632 review: one signal interrupts two tools; `a`'s boundary continues
+/// into `fallback`, `b`'s boundary is a leaf. Both boundary completions run in
+/// the same command before `fallback` activates, so releasing `a` before
+/// `fallback` joins the active set would let `b`'s leaf see the container
+/// drained and re-emit the agent job early — and `fallback`'s completion would
+/// then emit a second one. Exactly one agent job may exist after the signal,
+/// and only once `fallback` completes.
+#[test]
+fn adhoc_broadcast_interrupting_tool_boundaries_count_queued_fallback() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=1" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="a">
+              <bpmn:extensionElements><zeebe:taskDefinition type="a-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:serviceTask id="b">
+              <bpmn:extensionElements><zeebe:taskDefinition type="b-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="ba" attachedToRef="a">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:boundaryEvent id="bb" attachedToRef="b">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="ba" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let agent_jobs = |events: &[Event]| {
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, Event::JobCreated { job_type, .. } if job_type == "agent-worker"),
+            )
+            .count()
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance_with("p", BTreeMap::new()))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("a"), activate_element("b")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let fired = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        agent_jobs(&fired),
+        0,
+        "the queued fallback is outstanding work: no agent job before it completes"
+    );
+    let fallback = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("fallback job");
+    let drained = engine
+        .apply_command(Command::complete_job(fallback.key))
+        .unwrap();
+    assert_eq!(
+        agent_jobs(&drained),
+        1,
+        "exactly one agent re-drive once drained"
+    );
+}
+
+/// #632 review: a definition deployed before tool boundaries were captured as
+/// inner flows keeps the boundary -> tool flow in the boundary's executable
+/// `outgoing` (snapshot restore / deployment replay preserve it). The boundary
+/// handler must still run through that legacy representation.
+#[test]
+fn adhoc_tool_boundary_legacy_outgoing_flow_still_runs_handler() {
+    for interrupting in [true, false] {
+        let mut def = adhoc_tool_with_message_boundary(interrupting, "subprocess");
+        let flow = {
+            let ad = def
+                .adhoc
+                .iter_mut()
+                .find(|d| d.container_id == "agent")
+                .expect("container catalog");
+            let i = ad
+                .inner_flows
+                .iter()
+                .position(|f| f.from == "tmo")
+                .expect("boundary inner flow");
+            ad.inner_flows.remove(i)
+        };
+        let tmo = def
+            .elements
+            .get_mut("tmo")
+            .expect("retained boundary element");
+        assert!(tmo.outgoing.is_empty());
+        tmo.outgoing.push(crate::model::SequenceFlow {
+            to: flow.to.clone(),
+            condition: flow.condition.clone(),
+            is_default: false,
+        });
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "p",
+                vars(&[("cid", Value::Str("C1".into()))]),
+            ))
+            .unwrap();
+        let agent = engine
+            .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+            .into_iter()
+            .find(|j| j.element_id == "agent")
+            .expect("agent job");
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+        assert!(
+            engine
+                .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+                .iter()
+                .any(|j| j.element_id == "fallback"),
+            "[interrupting={interrupting}] the legacy boundary flow runs the handler"
         );
     }
 }

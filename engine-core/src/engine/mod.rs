@@ -689,6 +689,17 @@ enum Step {
         element_id: String,
         variables: BTreeMap<String, Value>,
     },
+    /// Drop an interrupted ad-hoc tool from its container's active set (#632).
+    /// Queued by an interrupting tool boundary whose inner flows continue the
+    /// execution path, AFTER the replacement tools' [`Step::ActivateAdHocTool`]s,
+    /// so the path is never momentarily empty: a sibling completing in the same
+    /// command (a broadcast signal) cannot see the container drained and
+    /// re-emit the agent job before the replacement work is counted.
+    ReleaseAdHocTool {
+        instance_key: Key,
+        container_key: Key,
+        child_key: Key,
+    },
     /// Complete an ad-hoc container: write its aggregated `outputCollection`,
     /// (when `cancel`) cancel any tool children still running, drop its runtime
     /// state and take the container's outgoing flow. Driven by the agent

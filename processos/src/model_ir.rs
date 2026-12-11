@@ -57,6 +57,18 @@ use nanobpmn_engine_core::{
 pub fn definition_to_ir(def: &ProcessDefinition, names: &BTreeMap<String, String>) -> String {
     let mut normalized = def.clone();
     normalized.normalize_legacy_agent_tasks();
+    // A boundary attached to a catalog-backed ad-hoc tool (#632) is kept in the
+    // executable graph while its host lives only in the container's tool
+    // catalog, which this IR does not represent. Emitting it would declare a
+    // boundary on an undeclared host that `ir_to_definition` rejects, so drop
+    // it with the rest of the catalog (its flows are catalog inner flows too).
+    let declared: std::collections::BTreeSet<String> =
+        normalized.elements.keys().cloned().collect();
+    normalized.elements.retain(|_, el| {
+        el.kind
+            .attached_to()
+            .is_none_or(|host| declared.contains(host))
+    });
     let def = &normalized;
     let mut out = String::new();
     out.push_str(&format!("process {} {{\n", quote(&def.id)));
@@ -1887,6 +1899,42 @@ mod tests {
         assert!(!approve.is_default);
         assert!(manual.is_default);
         assert!(manual.condition.is_none());
+    }
+
+    #[test]
+    fn round_trips_a_boundary_on_a_catalog_backed_adhoc_tool() {
+        // #632 review: the service-task tool `review` is pruned into the
+        // container's catalog while its boundary `tmo` is retained; the compact
+        // IR must still read back.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:adHocSubProcess id="agent">
+                <bpmn:extensionElements><zeebe:taskDefinition type="agent-worker" /></bpmn:extensionElements>
+                <bpmn:serviceTask id="review">
+                  <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+                </bpmn:serviceTask>
+                <bpmn:boundaryEvent id="tmo" attachedToRef="review">
+                  <bpmn:messageEventDefinition messageRef="M" />
+                </bpmn:boundaryEvent>
+                <bpmn:serviceTask id="fallback">
+                  <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+                </bpmn:serviceTask>
+                <bpmn:sequenceFlow id="bf" sourceRef="tmo" targetRef="fallback" />
+              </bpmn:adHocSubProcess>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+              <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+            </bpmn:process>
+            <bpmn:message id="M" name="m">
+              <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+            </bpmn:message>
+          </bpmn:definitions>"#;
+        let def = parse_bpmn(xml).unwrap().remove(0);
+        assert!(def.elements.contains_key("tmo") && !def.elements.contains_key("review"));
+        let ir = definition_to_ir(&def, &BTreeMap::new());
+        ir_to_definition(&ir).unwrap_or_else(|e| panic!("IR must read back: {e}\n{ir}"));
     }
 
     #[test]

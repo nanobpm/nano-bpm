@@ -540,11 +540,21 @@ impl Engine {
         // end chain see the same registered scope.
         let has_listeners =
             kind.is_some() && self.has_execution_listeners(instance_key, &element_id);
+        // The registered variable scope enclosing `scope`: a non-scope
+        // enclosing instance (an ad-hoc tool's `#innerInstance`, #632) is
+        // walked through, so a new scope's parent is never an unregistered key
+        // that would cut `visible_variables` off from the container's locals.
+        let parent_variable_scope = self
+            .state
+            .instances
+            .get(&instance_key)
+            .filter(|i| scope != 0 && scope != i.key && !i.scope_parents.contains_key(&scope))
+            .map_or(scope, |i| self.variable_scope_of(i, scope));
         if is_sub_process || is_adhoc_container || has_listeners {
             events.push(Event::VariableScopeCreated {
                 instance_key,
                 scope_key: element_instance_key,
-                parent_scope_key: scope,
+                parent_scope_key: parent_variable_scope,
             });
         }
 
@@ -610,7 +620,7 @@ impl Engine {
                 events.push(Event::VariableScopeCreated {
                     instance_key,
                     scope_key: element_instance_key,
-                    parent_scope_key: scope,
+                    parent_scope_key: parent_variable_scope,
                 });
             }
             events.push(Event::ScopedVariablesUpdated {
