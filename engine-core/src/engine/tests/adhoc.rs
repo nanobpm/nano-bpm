@@ -577,11 +577,9 @@ fn top_level_terminate_end_clears_an_adhoc_container() {
     assert_eq!(engine.instance(key).unwrap().adhoc_instances.len(), 1);
 
     let events = complete_one(&mut engine, "trigger-job");
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
-    );
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
     assert!(
         engine.instance(key).unwrap().adhoc_instances.is_empty(),
         "terminal teardown must clear the ad-hoc container runtime record"
@@ -2653,12 +2651,10 @@ fn plain_job_completion_ignores_absent_adhoc_result() {
         .apply_command(Command::complete_job(job.key))
         .unwrap();
     assert!(engine.is_completed(inst));
-    assert!(
-        engine
-            .instance(inst)
-            .map(|i| i.adhoc_instances.is_empty())
-            .unwrap_or(true)
-    );
+    assert!(engine
+        .instance(inst)
+        .map(|i| i.adhoc_instances.is_empty())
+        .unwrap_or(true));
 }
 
 #[test]
