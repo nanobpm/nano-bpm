@@ -42121,6 +42121,7 @@ async fn main() {
 
                     let decision = drain_sm.observe(crate::drain_guard::DrainSample {
                         completes_per_sec,
+                        completed_in_window: completed,
                         backlog,
                         backlog_cap: effective_cap as i64,
                         actor_alive: any_actor_alive,
