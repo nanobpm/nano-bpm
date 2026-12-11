@@ -294,7 +294,7 @@ async fn ecdsa_p384_fallback_links_with_a_trust_legacy_ml_dsa_node() {
 
 /// Without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`, an `mldsa65` node trusts
 /// only ML-DSA-65 CAs: a P-384 peer is refused in both directions, while an
-/// `ecdsa-p384` node (default behaviour, unchanged) still trusts both.
+/// `ecdsa-p384` node still trusts both.
 #[tokio::test]
 async fn ml_dsa_node_refuses_a_p384_peer_without_trust_legacy() {
     let pq = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
@@ -643,15 +643,15 @@ async fn dial_auto_name(
     .ok()
 }
 
-/// A node of this version with **no configuration** (the default
-/// `ecdsa-p384`) and a node of the previous ECDSA-only release form a
-/// cluster: each dials the other and both directions authenticate with ECDSA
-/// P-384. A rolling upgrade needs no configuration.
+/// A node of this version with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` and a
+/// node of the ECDSA-only release form a cluster: each dials the other and
+/// both directions authenticate with ECDSA P-384. Since #2745 the default is
+/// `mldsa65`, so this is the escape hatch for a cluster still on that release.
 #[tokio::test]
-async fn default_node_links_with_the_previous_release_both_ways() {
+async fn ecdsa_p384_node_links_with_the_ecdsa_only_release_both_ways() {
     let old = previous_release(b"pq-secret");
-    let new = AutoTls::from_secret(b"pq-secret", "1").unwrap();
-    assert_eq!(new.alg(), SigAlg::EcdsaP384, "default signature algorithm");
+    let new = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    assert_eq!(new.alg(), SigAlg::EcdsaP384);
     // previous release -> this version
     let (addr, mut listener) = cluster_listener(
         new.server_config(PqMode::Prefer).unwrap(),
@@ -686,4 +686,15 @@ async fn default_node_links_with_the_previous_release_both_ways() {
     assert!(echo(&mut tls).await);
     assert_eq!(saw.peer_signature, "ECDSA_NISTP384_SHA384");
     server.await.unwrap();
+}
+
+/// Since #2745 a node with no configuration signs with ML-DSA-65.
+#[test]
+fn default_node_signs_with_ml_dsa_65() {
+    let n = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    assert_eq!(n.alg(), SigAlg::MlDsa65);
+    assert_eq!(
+        cluster_ca::cert_sig_alg(&n.current_leaf()).unwrap(),
+        Some(SigAlg::MlDsa65)
+    );
 }

@@ -747,18 +747,17 @@ recorded traffic against "harvest now, decrypt later".
   outbound HTTPS to a third-party server that supports *only* P-256 key
   exchange fails the handshake. This should be very rare, since X25519 is
   supported by every modern TLS stack.
-- **Post-quantum signatures on the cluster channel (opt-in).** With
-  `NANOBPMN_CLUSTER_TLS_SIG=mldsa65`, cluster peers (auto mode) authenticate
-  each other with **ML-DSA-65** (FIPS 204) certificates derived from the
-  cluster secret, so the peer channel is post-quantum for both key exchange
-  and authentication. The default in this release is `ecdsa-p384`, so a
-  rolling upgrade from the previous release needs no configuration; a later
-  release will make `mldsa65` the default. The post-quantum authentication
-  claim holds only when every node has opted in and
-  `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is off: an `mldsa65` node then trusts
-  only the ML-DSA CA. To roll a cluster from P-384 to ML-DSA, run each node
-  with `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then remove the
-  flag once every node has rotated. See
+- **Post-quantum signatures on the cluster channel.** Cluster peers (auto
+  mode) authenticate each other with **ML-DSA-65** (FIPS 204) certificates
+  derived from the cluster secret by default (`NANOBPMN_CLUSTER_TLS_SIG`,
+  default `mldsa65`), so the peer channel is post-quantum for both key
+  exchange and authentication. `ecdsa-p384` remains available for classical
+  peers. The post-quantum authentication claim holds only when every node
+  runs `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is off: an `mldsa65`
+  node then trusts only the ML-DSA CA. To roll a cluster from P-384 to
+  ML-DSA, run each node with `mldsa65` and
+  `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then remove the flag once every
+  node has rotated. See
   [`docs/security/cluster.md`](docs/security/cluster.md#rolling-to-ml-dsa).
 - **The public API listener stays classical.** Browsers and SDK TLS stacks
   cannot verify ML-DSA certificates yet, so client-facing certificates (at

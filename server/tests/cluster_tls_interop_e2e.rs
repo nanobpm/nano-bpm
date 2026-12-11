@@ -6,13 +6,12 @@
 //! release tag) next to a node built from HEAD, as a 2-node cluster, and
 //! asserts they link over mutual TLS and replicate:
 //!
-//! 1. **default config** — HEAD with `NANOBPMN_CLUSTER_TLS_SIG` unset (so
-//!    `ecdsa-p384`): both directions authenticate with ECDSA P-384;
-//! 2. **`mldsa65` + `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`** — the rolling
-//!    step of docs/security/cluster.md "Rolling to ML-DSA": HEAD signs with
-//!    ML-DSA-65 and the old (default, P-384) node must verify it, while HEAD
-//!    accepts the old node's P-384 leaf. This is the property switching the
-//!    default to `mldsa65` in a later release depends on.
+//! 1. **`NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`** — the classical escape
+//!    hatch: both directions authenticate with ECDSA P-384;
+//! 2. **default config + `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`** — the
+//!    rolling upgrade of docs/upgrading.md: HEAD signs with its default
+//!    ML-DSA-65 (#2745) and the old (default, P-384) node must verify it, while
+//!    HEAD accepts the old node's P-384 leaf.
 //!
 //! Ignored by default: it needs the old binary. Nightly workflow
 //! `upgrade-harness-nightly.yml`, job `cluster-tls-interop`.
@@ -89,11 +88,11 @@ fn scratch(name: &str) -> (Option<tempfile::TempDir>, PathBuf) {
 
 #[test]
 #[ignore = "needs the previous release binary: scripts/upgrade-harness.sh tls-run <outdir>"]
-fn old_release_links_and_replicates_with_head_default_config() {
-    let (_tmp, dir) = scratch("default");
-    let (old, new) = mixed_cluster(&dir, &[]);
+fn old_release_links_and_replicates_with_head_ecdsa_p384() {
+    let (_tmp, dir) = scratch("ecdsa-p384");
+    let (old, new) = mixed_cluster(&dir, &[("NANOBPMN_CLUSTER_TLS_SIG", "ecdsa-p384")]);
     assert_link_and_replicate(&old, &new);
-    // HEAD (default ecdsa-p384) saw the old node authenticate with P-384 on
+    // HEAD (ecdsa-p384) saw the old node authenticate with P-384 on
     // both the link it dialled and the link it accepted.
     new.wait_for_link("outbound", ECDSA);
     new.wait_for_link("inbound", ECDSA);
@@ -101,15 +100,10 @@ fn old_release_links_and_replicates_with_head_default_config() {
 
 #[test]
 #[ignore = "needs the previous release binary: scripts/upgrade-harness.sh tls-run <outdir>"]
-fn old_release_links_and_replicates_with_head_mldsa65_trust_legacy() {
-    let (_tmp, dir) = scratch("mldsa65-trust-legacy");
-    let (old, new) = mixed_cluster(
-        &dir,
-        &[
-            ("NANOBPMN_CLUSTER_TLS_SIG", "mldsa65"),
-            ("NANOBPMN_CLUSTER_TLS_TRUST_LEGACY", "true"),
-        ],
-    );
+fn old_release_links_and_replicates_with_head_default_trust_legacy() {
+    let (_tmp, dir) = scratch("default-trust-legacy");
+    // No NANOBPMN_CLUSTER_TLS_SIG: the default is mldsa65 (#2745).
+    let (old, new) = mixed_cluster(&dir, &[("NANOBPMN_CLUSTER_TLS_TRUST_LEGACY", "true")]);
     assert_link_and_replicate(&old, &new);
     // HEAD accepted the old node's P-384 leaf in both directions …
     new.wait_for_link("outbound", ECDSA);
