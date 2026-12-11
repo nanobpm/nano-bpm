@@ -1,0 +1,983 @@
+use apis::resource::DeleteResourceResponse as Resp;
+
+use super::*;
+
+async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..3000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+async fn deploy(server: &ServerImpl, proc: ProcessDefinition) {
+    let id = proc.id.clone();
+    let mut names = std::collections::HashMap::new();
+    names.insert(id.clone(), format!("{id}.bpmn"));
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+}
+
+async fn create(server: &ServerImpl, id: &str) -> u64 {
+    server
+        .create_for_stream(Some(id.into()), None, std::collections::BTreeMap::new())
+        .await
+        .expect("create the instance")
+        .0
+}
+
+fn model(id: &str, user_task: bool, end: &str) -> ProcessDefinition {
+    let b = ProcessBuilder::new(id).start_event("s");
+    let b = if user_task {
+        b.user_task("wait")
+            .end_event(end)
+            .connect("s", "wait")
+            .connect("wait", end)
+    } else {
+        b.end_event(end).connect("s", end)
+    };
+    b.build().expect("valid process")
+}
+
+/// The key of the (only) deployed version `version` of `id`, once the
+/// asynchronous read-model projection has caught up with the deploy (a
+/// bare read right after the deploy races the exporter).
+async fn definition_key(server: &ServerImpl, id: &str, version: i32) -> u64 {
+    let find = || {
+        server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == id && d.version == version)
+            .map(|d| d.key)
+    };
+    eventually("definition projects", || find().is_some()).await;
+    find().expect("definition projected")
+}
+
+async fn delete(server: &ServerImpl, key: &str, delete_history: bool) -> Resp {
+    let mut body = models::DeleteResourceRequest::new();
+    body.delete_history = Some(delete_history);
+    server
+        .delete_resource_impl(
+            &models::DeleteResourcePathParams {
+                resource_key: key.to_string(),
+            },
+            &Some(body),
+        )
+        .await
+        .expect("handler returns a response")
+}
+
+#[tokio::test]
+async fn bounded_deletion_copy_times_out_a_stalled_local_proposal() {
+    let stalled = std::future::pending::<Result<(), (u16, String)>>();
+    let err = bounded_deletion_copy(3, std::time::Duration::from_millis(20), stalled)
+        .await
+        .expect_err("a stalled proposal must not wait forever");
+    assert_eq!(err.0, 503);
+    assert!(route_tries_next_candidate(err.0));
+    assert_eq!(
+        bounded_deletion_copy::<_, ()>(3, std::time::Duration::from_secs(5), async {
+            Err((409, "live".to_string()))
+        })
+        .await,
+        Err((409, "live".to_string()))
+    );
+}
+
+/// #2279: the cluster-wide live check must not depend on the read model,
+/// which is not synchronized with creates on other partitions. An
+/// instance committed on partition 1 is invisible to the read-model
+/// preflight here (the owner path is called directly), yet the deletion
+/// is still rejected 409, because the owner first fences partition 1
+/// through its own log, and that fence counts partition 1's live
+/// instances at its log position. The rejection lifts every fence, so
+/// the definition stays startable everywhere; a later deletion of a
+/// definition with no live instance completes and leaves no fence behind.
+#[tokio::test]
+async fn deletion_fence_rejects_live_instance_on_another_partition() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    deploy(&server, model("fenced", true, "e")).await;
+    let def = definition_key(&server, "fenced", 1).await;
+    let create_on_p1 = || Command::CreateInstance {
+        process_id: String::new(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: Some(def),
+        version: None,
+    };
+    let p1 = nanobpmn_engine_core::compose_key(1, 0);
+    server
+        .apply_partition_command_ref(p1, create_on_p1(), None)
+        .await
+        .map(|_| ())
+        .expect("a live instance on partition 1");
+
+    let err = server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect_err("a live instance on partition 1 rejects the deletion");
+    assert_eq!(err.0, 409, "{err:?}");
+    let fences = || async {
+        let mut fenced = Vec::new();
+        for p in 0..4u64 {
+            let handle = server.engine_handle_for(p).expect("single node hosts all");
+            if handle
+                .with(move |j| j.engine().state().deletion_fenced_resources.contains(&def))
+                .await
+            {
+                fenced.push(p);
+            }
+        }
+        fenced
+    };
+    assert!(fences().await.is_empty(), "the rejection lifts every fence");
+    server
+        .apply_partition_command_ref(p1, create_on_p1(), None)
+        .await
+        .map(|_| ())
+        .expect("the definition stays startable on partition 1");
+
+    // A definition with no live instance deletes and leaves no fence.
+    deploy(&server, model("unfenced", false, "e")).await;
+    let other = definition_key(&server, "unfenced", 1).await;
+    server
+        .delete_resource_local(other, None, false)
+        .await
+        .expect("no live instance: the deletion commits");
+    for p in 0..4u64 {
+        let handle = server.engine_handle_for(p).expect("single node hosts all");
+        let (fenced, deleted) = handle
+            .with(move |j| {
+                let s = j.engine().state();
+                (
+                    s.deletion_fenced_resources.contains(&other),
+                    s.deleted_resources.contains_key(&other),
+                )
+            })
+            .await;
+        assert!(
+            !fenced && deleted,
+            "partition {p}: fenced={fenced} deleted={deleted}"
+        );
+    }
+}
+
+/// #2447 review: a deletion-protocol write that never became durable
+/// (the journal writer is gone) must FAIL, never report success.
+/// `Commit::wait` resolves either way, so a funnel that waited with it
+/// would let an abort release other partitions' fences, or a target
+/// release drop its outbox entry, ahead of a write a restart loses.
+/// Covers every deletion funnel: the deployment partition (abort/ack),
+/// the target fence/release copy, and the target delete copy.
+#[tokio::test]
+async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-2447-nondurable-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    deploy(&server, model("nondurable", false, "e")).await;
+    let def = definition_key(&server, "nondurable", 1).await;
+    for p in 0..2u64 {
+        server
+            .engine_handle_for(p)
+            .expect("single node hosts all")
+            .with(|j| j.kill_writer())
+            .await;
+    }
+    let err = server
+        .apply_resource_deletion_fence_local(1, def, false, 1, None)
+        .await
+        .expect_err("a non-durable fence must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = server
+        .apply_resource_deletion_fence_local(1, def, true, 1, None)
+        .await
+        .expect_err("a non-durable release must not be acknowledged");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = server
+        .apply_resource_deletion_local(
+            1,
+            def,
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+            None,
+        )
+        .await
+        .expect_err("a non-durable delete copy must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = server
+        .apply_on_deploy_partition(Command::BeginResourceDeletion { resource_key: def }, None)
+        .await
+        .expect_err("a non-durable deployment-partition write must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deadline for local resource-deletion proposals in tests on a real
+/// fsync-backed log (#2657): generous enough that suite load cannot trip
+/// it, still finite so a genuine hang fails rather than parks.
+const TEST_DURABLE_PROPOSAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// #2657: production keeps the fast-forward deadline for local deletion
+/// proposals; only tests widen it through the field.
+#[test]
+fn resource_deletion_proposal_limit_defaults_to_write_forward_timeout() {
+    let server = ServerImpl::default();
+    assert_eq!(
+        server.resource_deletion_proposal_limit,
+        write_forward_timeout()
+    );
+    assert!(TEST_DURABLE_PROPOSAL_LIMIT > write_forward_timeout());
+}
+
+/// #1954 review: the request's `operationReference` is stamped on the
+/// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
+/// request produces carries it). Disk-backed: asserts the persisted
+/// envelope, so a regression back to `None` turns this red.
+#[tokio::test]
+async fn resource_deletion_stamps_operation_reference() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-1954-delete-resource-ref-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 4, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let mut server = build_server_in_memory(journals, topology);
+    // #2657: this log fsyncs for real, so the production 2.5s proposal
+    // deadline is a race against host fsync latency under suite load.
+    // The test asserts the journaled reference, not the deadline.
+    server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
+    deploy(&server, model("refd", false, "e")).await;
+    let def = definition_key(&server, "refd", 1).await;
+
+    const DELETE_REF: i64 = 0x0019_5401;
+    let mut body = models::DeleteResourceRequest::new();
+    body.operation_reference = Some(DELETE_REF);
+    let resp = server
+        .delete_resource_impl(
+            &models::DeleteResourcePathParams {
+                resource_key: def.to_string(),
+            },
+            &Some(body),
+        )
+        .await
+        .expect("handler returns a response");
+    assert!(
+        matches!(resp, Resp::Status200_TheResourceIsDeleted(_)),
+        "delete must succeed: {resp:?}"
+    );
+
+    drop(server);
+    let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("journal") && n.ends_with(".jsonl"))
+        })
+        .flat_map(|p| seglog::read_segment_records(&p).unwrap())
+        .collect();
+    let refs: Vec<Option<i64>> = records
+            .iter()
+            .filter(|r| {
+                matches!(&r.event, Event::ResourceDeleted { resource_key, .. } if *resource_key == def)
+            })
+            .map(|r| r.operation_reference)
+            .collect();
+    assert!(
+        !refs.is_empty(),
+        "no ResourceDeleted journaled: {records:?}"
+    );
+    assert!(
+        refs.iter().all(|r| *r == Some(DELETE_REF)),
+        "the deletion record carries the request's reference: {refs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A definition with a live instance is rejected 409 and stays deployed;
+/// once the instance ended it is deleted (200, no batch), the read model
+/// drops it, no new instance can be created from it, and a second
+/// deletion is 404. A malformed key is 400.
+#[tokio::test]
+async fn rejects_live_definition_then_deletes_it() {
+    let server = ServerImpl::default();
+    deploy(&server, model("waiting", true, "e")).await;
+    let def = definition_key(&server, "waiting", 1).await;
+    let key = create(&server, "waiting").await;
+    eventually("instance projects", || {
+        server.store.process_instance(key).is_some()
+    })
+    .await;
+
+    let live = delete(&server, &def.to_string(), false).await;
+    assert!(
+        matches!(
+            live,
+            Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+        ),
+        "live definition must be 409, got {live:?}"
+    );
+    assert!(server.store.process_definition_by_key(def).is_some());
+
+    assert!(matches!(
+        server.cancel_instance_core(key, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    eventually("instance terminates", || {
+        server
+            .store
+            .process_instance(key)
+            .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
+    })
+    .await;
+
+    match delete(&server, &def.to_string(), false).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert_eq!(r.resource_key.0, def.to_string());
+            assert_eq!(r.batch_operation, types::Nullable::Null);
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    eventually("definition leaves the read model", || {
+        server.store.process_definition_by_key(def).is_none()
+    })
+    .await;
+    assert!(
+        server
+            .create_for_stream(Some("waiting".into()), None, Default::default())
+            .await
+            .is_err(),
+        "a deleted definition cannot start instances"
+    );
+    // History is kept without deleteHistory.
+    assert!(server.store.process_instance(key).is_some());
+
+    let again = delete(&server, &def.to_string(), false).await;
+    assert!(
+        matches!(again, Resp::Status404_TheResourceIsNotFound(_)),
+        "a deleted resource is 404, got {again:?}"
+    );
+    let bad = delete(&server, "not-a-key", false).await;
+    assert!(
+        matches!(bad, Resp::Status400_TheProvidedDataIsNotValid(_)),
+        "got {bad:?}"
+    );
+}
+
+/// Deleting the latest version re-resolves `latest` to the previous one:
+/// a create by id then starts the older version.
+#[tokio::test]
+async fn deleting_latest_version_re_resolves_latest() {
+    let server = ServerImpl::default();
+    deploy(&server, model("versioned", false, "e1")).await;
+    deploy(&server, model("versioned", false, "e2")).await;
+    let v1 = definition_key(&server, "versioned", 1).await;
+    let v2 = definition_key(&server, "versioned", 2).await;
+    assert!(matches!(
+        delete(&server, &v2.to_string(), false).await,
+        Resp::Status200_TheResourceIsDeleted(_)
+    ));
+    let key = create(&server, "versioned").await;
+    eventually("instance projects on v1", || {
+        server
+            .store
+            .process_instance(key)
+            .is_some_and(|r| r.process_definition_key == v1.to_string())
+    })
+    .await;
+}
+
+/// https://github.com/nanobpm/nano-bpm/issues/2381: the whole
+/// `deleteResource` handler (not just the DRD classifier) on a gateway
+/// that does not host partition 0 must never touch partition 0's remote
+/// handle (`deploy_partition()` → the router's remote-partition
+/// `debug_assert!`). With the deploy-partition owner unreachable it fails
+/// closed with a typed 503, for both `deleteHistory` values, instead of
+/// panicking a debug server; the owner-only entry point refuses too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicking() {
+    let topology = cluster::Topology {
+        node_id: 1,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    assert!(!topology.is_local(0), "node 1 does not host partition 0");
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    for delete_history in [false, true] {
+        let resp = delete(&server, "4242", delete_history).await;
+        assert!(
+            matches!(resp, Resp::Status503_TheServiceIsCurrentlyUnavailable(_)),
+            "deleteHistory={delete_history}: expected 503, got {resp:?}"
+        );
+    }
+    let local = server.delete_resource_local(4242, None, false).await;
+    assert!(matches!(local, Err((503, _))), "got {local:?}");
+}
+
+/// #2306 (Camunda parity): `deleteHistory: true` on a decision
+/// requirements definition deletes the DRD and mints a
+/// `DELETE_DECISION_INSTANCE` batch, returned in `batchOperation`, that
+/// deletes every decision instance evaluated from it — one item per
+/// evaluation, with no `processInstanceKey` — and leaves the history of
+/// other DRDs alone. A DRD deleted without the flag keeps its history and
+/// returns no batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_on_a_drd_mints_a_decision_instance_batch() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+    let server = ServerImpl::default();
+    let dmn = |drg: &str, decision: &str| {
+        format!(
+            r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="{drg}" name="{drg}">
+          <decision id="{decision}" name="{decision}">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##
+        )
+    };
+    for (drg_id, decision) in [("greeting-drg", "greeting"), ("other-drg", "other")] {
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(&dmn(drg_id, decision)).expect("valid DMN");
+        let mut drg_names = std::collections::HashMap::new();
+        drg_names.insert(drg.id.clone(), format!("{drg_id}.dmn"));
+        server
+            .deploy_resources_locally(
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                vec![drg],
+                &drg_names,
+                "<default>",
+            )
+            .await
+            .expect("dmn deploy succeeds");
+    }
+    let drd_key = |drg_id: &'static str| {
+        server
+            .store
+            .decision_requirements()
+            .into_iter()
+            .find(|d| d.drg_id == drg_id)
+            .map(|d| d.drg_key)
+    };
+    eventually("drds project", || {
+        drd_key("greeting-drg").is_some() && drd_key("other-drg").is_some()
+    })
+    .await;
+    let drd = drd_key("greeting-drg").expect("drd projected");
+    let other = drd_key("other-drg").expect("drd projected");
+    let evaluate = |decision: &'static str| {
+        let server = server.clone();
+        async move {
+            let mut variables = std::collections::HashMap::new();
+            variables.insert(
+                "lang".to_string(),
+                nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+            );
+            let mut by_id = models::DecisionEvaluationById::new(decision.to_string());
+            by_id.variables = Some(variables);
+            let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+            match server
+                .evaluate_decision_impl(&body)
+                .await
+                .expect("response")
+            {
+                EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+                other => panic!("expected 200 evaluation, got {other:?}"),
+            }
+        }
+    };
+    evaluate("greeting").await;
+    evaluate("greeting").await;
+    evaluate("other").await;
+    let instances_of = |key: u64| {
+        server
+            .store
+            .decision_instances()
+            .into_iter()
+            .filter(|r| r.decision_requirements_key == key)
+            .count()
+    };
+    eventually("decision instances project", || {
+        instances_of(drd) == 2 && instances_of(other) == 1
+    })
+    .await;
+
+    let batch = match delete(&server, &drd.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert_eq!(r.resource_key.0, drd.to_string());
+            match r.batch_operation {
+                types::Nullable::Present(b) => b,
+                types::Nullable::Null => panic!("deleteHistory on a DRD returns a batch"),
+            }
+        }
+        other => panic!("expected 200, got {other:?}"),
+    };
+    assert_eq!(
+        batch.batch_operation_type,
+        models::BatchOperationTypeEnum::DeleteDecisionInstance
+    );
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+    assert_eq!(settled.operations_total_count, 2, "one item per evaluation");
+    assert_eq!(settled.operations_failed_count, 0);
+    eventually("the DRD's decision history is gone", || {
+        instances_of(drd) == 0
+    })
+    .await;
+    assert_eq!(instances_of(other), 1, "another DRD's history is kept");
+
+    // Without the flag: deleted, no batch, history kept.
+    match delete(&server, &other.to_string(), false).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert!(matches!(r.batch_operation, types::Nullable::Null));
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    assert_eq!(
+        instances_of(other),
+        1,
+        "history is kept without deleteHistory"
+    );
+}
+
+/// `deleteHistory` on a process definition mints a
+/// `DELETE_PROCESS_INSTANCE` batch that deletes every ended instance's
+/// history (#1948 seam) and returns it in `batchOperation`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_mints_a_batch_deleting_ended_instances() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    let server = ServerImpl::default();
+    deploy(&server, model("straight", false, "e")).await;
+    let def = definition_key(&server, "straight", 1).await;
+    let a = create(&server, "straight").await;
+    let b = create(&server, "straight").await;
+    eventually("both instances complete", || {
+        [a, b].iter().all(|k| {
+            server
+                .store
+                .process_instance(*k)
+                .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+        })
+    })
+    .await;
+    let batch = match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+            types::Nullable::Present(b) => b,
+            types::Nullable::Null => panic!("deleteHistory must return a batch"),
+        },
+        other => panic!("expected 200, got {other:?}"),
+    };
+    assert_eq!(
+        batch.batch_operation_type,
+        models::BatchOperationTypeEnum::DeleteProcessInstance
+    );
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+    assert_eq!(settled.operations_total_count, 2);
+    eventually("history is gone", || {
+        server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
+    })
+    .await;
+}
+
+/// #2280 RED/GREEN: a `deleteHistory` deletion whose handler was cancelled
+/// (or whose forwarded reply was lost) after the deletion committed but
+/// before it scheduled the cleanup batch must not strand the history: the
+/// cleanup intent is durable with the deletion, so a retry re-drives the
+/// batch instead of answering 404. Without the intent (a plain deletion,
+/// or a retry without `deleteHistory`) the retry stays a 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
+    let server = ServerImpl::default();
+    deploy(&server, model("straight", false, "e")).await;
+    deploy(&server, model("plain", false, "e")).await;
+    let def = definition_key(&server, "straight", 1).await;
+    let plain = definition_key(&server, "plain", 1).await;
+    let a = create(&server, "straight").await;
+    eventually("the instance completes", || {
+        server
+            .store
+            .process_instance(a)
+            .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+    })
+    .await;
+    // The deletion commits, but the handler that would schedule the
+    // cleanup batch is gone (cancelled / lost reply).
+    assert_eq!(
+        server.apply_resource_deletion(def, None, true).await,
+        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+    );
+    assert!(
+        server.store.process_instance(a).is_some(),
+        "no cleanup was scheduled yet"
+    );
+    // A retry without deleteHistory does not re-drive anything.
+    assert!(matches!(
+        delete(&server, &def.to_string(), false).await,
+        Resp::Status404_TheResourceIsNotFound(_)
+    ));
+    // The deleteHistory retry finds the durable intent.
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Present(_)),
+            "the retry must return the cleanup batch"
+        ),
+        other => panic!("retry must re-drive the cleanup, got {other:?}"),
+    }
+    eventually("history is gone", || {
+        server.store.process_instance(a).is_none()
+    })
+    .await;
+    // A plain deletion records no intent: a deleteHistory retry is 404.
+    assert_eq!(
+        server.apply_resource_deletion(plain, None, false).await,
+        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+    );
+    assert!(matches!(
+        delete(&server, &plain.to_string(), true).await,
+        Resp::Status404_TheResourceIsNotFound(_)
+    ));
+}
+
+/// #2306 + #2280 RED/GREEN: a `deleteHistory` deletion of a DRD whose
+/// cleanup batch was never scheduled (cancelled handler / lost reply) is
+/// re-driven by a retry, as a DRD deletion minting a decision-instance
+/// batch, instead of answering 404 forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_retry_on_a_drd_redrives_the_decision_batch() {
+    use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+    let server = ServerImpl::default();
+    let xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="retry-drg" name="retry-drg">
+          <decision id="retried" name="retried">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+    let drg = nanobpmn_engine_core::dmn::parse_dmn(xml).expect("valid DMN");
+    let mut drg_names = std::collections::HashMap::new();
+    drg_names.insert(drg.id.clone(), "retry-drg.dmn".to_string());
+    server
+        .deploy_resources_locally(
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            vec![drg],
+            &drg_names,
+            "<default>",
+        )
+        .await
+        .expect("dmn deploy succeeds");
+    let drd_key = || {
+        server
+            .store
+            .decision_requirements()
+            .into_iter()
+            .find(|d| d.drg_id == "retry-drg")
+            .map(|d| d.drg_key)
+    };
+    eventually("drd projects", || drd_key().is_some()).await;
+    let drd = drd_key().expect("drd projected");
+    let mut variables = std::collections::HashMap::new();
+    variables.insert(
+        "lang".to_string(),
+        nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+    );
+    let mut by_id = models::DecisionEvaluationById::new("retried".to_string());
+    by_id.variables = Some(variables);
+    let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+    match server
+        .evaluate_decision_impl(&body)
+        .await
+        .expect("response")
+    {
+        EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+        other => panic!("expected 200 evaluation, got {other:?}"),
+    }
+    let instances = || {
+        server
+            .store
+            .decision_instances()
+            .into_iter()
+            .filter(|r| r.decision_requirements_key == drd)
+            .count()
+    };
+    eventually("decision instance projects", || instances() == 1).await;
+    // The deletion commits, but its cleanup batch is never scheduled.
+    assert_eq!(
+        server.apply_resource_deletion(drd, None, true).await,
+        Ok(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+    );
+    assert_eq!(instances(), 1, "no cleanup was scheduled yet");
+    match delete(&server, &drd.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Present(_)),
+            "the retry must return the decision-instance cleanup batch"
+        ),
+        other => panic!("retry must re-drive the DRD cleanup, got {other:?}"),
+    }
+    eventually("decision history is gone", || instances() == 0).await;
+}
+
+/// The pure retry decision (#2280): only a recorded intent turns the
+/// rejection into a deletion, of the tombstone's recorded kind (#2306).
+#[test]
+fn history_cleanup_retry_outcome_needs_the_recorded_intent() {
+    use nanobpmn_engine_core::DeletedResourceKind as K;
+    let rejection = (404u16, "gone".to_string());
+    for kind in [K::Process, K::DecisionRequirements] {
+        assert_eq!(
+            super::history_cleanup_retry_outcome(Some(kind), rejection.clone()),
+            Ok(kind)
+        );
+    }
+    assert_eq!(
+        super::history_cleanup_retry_outcome(None, rejection.clone()),
+        Err(rejection)
+    );
+}
+
+/// Holds partition 0's read-model projection back: re-wires its exporter
+/// to a channel the test owns ("paused exporter"). Returns that channel
+/// and the original exporter, for [`resume_exporter`].
+async fn pause_exporter(
+    server: &ServerImpl,
+) -> (
+    std::sync::mpsc::Receiver<ExportBatch>,
+    (mpsc::Sender<ExportBatch>, Arc<AtomicU64>),
+) {
+    let (held_tx, held_rx) = mpsc::channel::<ExportBatch>();
+    let original = server.engine.all()[0]
+        .with(move |journal: &mut Journal| {
+            let original = journal.exporter_sender().expect("an exporter is wired");
+            journal.set_exporter(held_tx, Arc::new(AtomicU64::new(0)));
+            original
+        })
+        .await;
+    (held_rx, original)
+}
+
+/// Re-wires the original exporter and replays every held batch into it,
+/// in order.
+async fn resume_exporter(
+    server: &ServerImpl,
+    held: std::sync::mpsc::Receiver<ExportBatch>,
+    (tx, queued): (mpsc::Sender<ExportBatch>, Arc<AtomicU64>),
+) {
+    let replay = tx.clone();
+    server.engine.all()[0]
+        .with(move |journal: &mut Journal| {
+            while let Ok(batch) = held.try_recv() {
+                let _ = replay.send(batch);
+            }
+            journal.set_exporter(tx, queued);
+        })
+        .await;
+}
+
+/// #2395 RED/GREEN: with the exporter paused, an ended instance whose
+/// completion is committed but not projected must still have its history
+/// deleted by `deleteHistory`. The deletion waits on the read-model
+/// barrier instead of enumerating a stale read model (which used to leave
+/// the instance out, after which a retry was 404 and the history
+/// unrecoverable).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_waits_for_a_paused_exporter() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    let server = ServerImpl::default();
+    deploy(&server, model("lagging", false, "e")).await;
+    let def = definition_key(&server, "lagging", 1).await;
+    let (held, original) = pause_exporter(&server).await;
+    let ended = create(&server, "lagging").await;
+    assert!(
+        server.store.process_instance(ended).is_none(),
+        "the paused exporter has not projected the ended instance"
+    );
+
+    let deleting = {
+        let server = server.clone();
+        tokio::spawn(async move { delete(&server, &def.to_string(), true).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !deleting.is_finished(),
+        "deleteHistory must wait for the read model to project the ended instance"
+    );
+    resume_exporter(&server, held, original).await;
+
+    let batch = match deleting.await.expect("the deletion task") {
+        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+            types::Nullable::Present(b) => b,
+            types::Nullable::Null => panic!("deleteHistory must return a batch"),
+        },
+        other => panic!("expected 200, got {other:?}"),
+    };
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+    assert_eq!(
+        settled.operations_total_count, 1,
+        "the ended-but-unprojected instance is in the batch"
+    );
+    eventually("history is gone", || {
+        server.store.process_instance(ended).is_none()
+    })
+    .await;
+}
+
+/// #2395: the read-model barrier is bounded — while the exporter stays
+/// paused it gives up with a retryable 503 instead of hanging, and
+/// resolves once the projection caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_model_barrier_is_bounded_and_resolves_once_projected() {
+    let server = ServerImpl::default();
+    deploy(&server, model("stalled", false, "e")).await;
+    let (held, original) = pause_exporter(&server).await;
+    let ended = create(&server, "stalled").await;
+    let timeout = std::time::Duration::from_millis(100);
+    match server.await_read_model_projection(timeout).await {
+        Err((503, _)) => {}
+        other => panic!("a paused exporter must time the barrier out with 503, got {other:?}"),
+    }
+    resume_exporter(&server, held, original).await;
+    server
+        .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect("the barrier resolves once the exporter resumed");
+    assert!(
+        server.store.process_instance(ended).is_some(),
+        "past the barrier the read model reflects the committed instance"
+    );
+}
