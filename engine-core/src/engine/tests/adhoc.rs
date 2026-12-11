@@ -5363,7 +5363,7 @@ fn run_adhoc_tool_boundary(interrupting: bool, tool_kind: &str) -> (Engine, u64,
     (engine, inst, container, fired)
 }
 
-fn complete_fallback_and_finish_agent(engine: &mut Engine) {
+fn complete_fallback_job(engine: &mut Engine) {
     let fb = engine
         .activate_jobs("fallback-type", "W", 10, 1_000, 0)
         .into_iter()
@@ -5375,7 +5375,7 @@ fn complete_fallback_and_finish_agent(engine: &mut Engine) {
             vars(&[("result", Value::Str("fallback".into()))]),
             Default::default(),
         ))
-        .ok();
+        .unwrap();
 }
 
 #[test]
@@ -5400,7 +5400,7 @@ fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_contain
             )),
             "[{kind}] an interrupted tool contributes no output"
         );
-        complete_fallback_and_finish_agent(&mut engine);
+        complete_fallback_job(&mut engine);
         let adhoc = engine
             .instance(inst)
             .unwrap()
@@ -5410,6 +5410,11 @@ fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_contain
         assert!(
             adhoc.active.is_empty(),
             "[{kind}] the interrupted tool and its boundary path drained the active set"
+        );
+        assert_eq!(
+            container_output_collection(&engine, inst, container, "results"),
+            Some(Value::List(vec![Value::Str("fallback".into())])),
+            "[{kind}] only the boundary path's output is collected"
         );
         // The agent is re-driven and can complete the container.
         let agent = engine
@@ -5431,8 +5436,6 @@ fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_contain
             engine.is_completed(inst),
             "[{kind}] the container (and instance) completes"
         );
-        let results = container_output_collection(&engine, inst, container, "results");
-        let _ = results;
     }
 }
 
@@ -5447,7 +5450,7 @@ fn non_interrupting_boundary_on_an_adhoc_tool_spawns_a_path_while_the_tool_conti
             )),
             "[{kind}] the non-interrupting boundary fires, got {fired:?}"
         );
-        complete_fallback_and_finish_agent(&mut engine);
+        complete_fallback_job(&mut engine);
         // The tool is still running; finish it.
         if kind == "subprocess" {
             let ut = engine
