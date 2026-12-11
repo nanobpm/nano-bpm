@@ -5391,9 +5391,13 @@ fn interrupting_boundary_on_an_adhoc_tool_releases_the_tool_and_lets_the_contain
         );
         // The interrupted tool appended nothing to the outputCollection.
         assert!(
-            !fired
-                .iter()
-                .any(|e| matches!(e, Event::AdHocToolCompleted { output: Some(_), .. })),
+            !fired.iter().any(|e| matches!(
+                e,
+                Event::AdHocToolCompleted {
+                    output: Some(_),
+                    ..
+                }
+            )),
             "[{kind}] an interrupted tool contributes no output"
         );
         complete_fallback_and_finish_agent(&mut engine);
@@ -5556,10 +5560,9 @@ fn interrupting_timer_boundary_on_a_subprocess_tool_does_not_hang_the_container(
         .apply_command(Command::TriggerTimers { now: 1_000_000 })
         .unwrap();
     assert!(
-        fired.iter().any(|e| matches!(
-            e,
-            Event::AdHocToolCompleted { output: None, .. }
-        )),
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::AdHocToolCompleted { output: None, .. })),
         "the interrupted tool leaves the active set with no output, got {fired:?}"
     );
     assert!(
@@ -5576,7 +5579,10 @@ fn interrupting_timer_boundary_on_a_subprocess_tool_does_not_hang_the_container(
         .adhoc_instances
         .get(&container)
         .unwrap();
-    assert!(adhoc.active.is_empty(), "the container's active set drained");
+    assert!(
+        adhoc.active.is_empty(),
+        "the container's active set drained"
+    );
     assert_eq!(adhoc.iterations, 1, "the agent is re-driven");
     let agent = engine
         .activate_jobs("agent-worker", "W", 10, 1_000, 0)
@@ -5593,7 +5599,10 @@ fn interrupting_timer_boundary_on_a_subprocess_tool_does_not_hang_the_container(
             },
         ))
         .unwrap();
-    assert!(engine.is_completed(inst), "the container completes, no hang");
+    assert!(
+        engine.is_completed(inst),
+        "the container completes, no hang"
+    );
 }
 
 /// #632: an ERROR boundary attached to a service-task tool catches the tool's
@@ -5682,5 +5691,8 @@ fn error_boundary_on_a_service_tool_catches_the_tool_error() {
         .get(&container)
         .unwrap();
     assert!(adhoc.active.is_empty());
-    assert_eq!(adhoc.iterations, 1, "the agent is re-driven once the path drains");
+    assert_eq!(
+        adhoc.iterations, 1,
+        "the agent is re-driven once the path drains"
+    );
 }

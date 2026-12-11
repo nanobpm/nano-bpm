@@ -1319,7 +1319,10 @@ impl Engine {
             );
             // An incident (nothing but the incident event) must not release the
             // dead tool yet: resolution re-drives this completion.
-            if more.iter().any(|e| matches!(e, Event::IncidentRaised { .. })) {
+            if more
+                .iter()
+                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+            {
                 return Some((more, steps));
             }
             events.extend(more);
