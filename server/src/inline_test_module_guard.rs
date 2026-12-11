@@ -18,6 +18,20 @@ struct InlineTestModule {
     len: usize,
 }
 
+/// Whether `line` is a `#[cfg(...)]` attribute whose predicate mentions the
+/// `test` token — `cfg(test)`, `cfg(all(test, ...))`, `cfg(any(..., test))`.
+fn is_test_cfg(line: &str) -> bool {
+    let Some(pred) = line
+        .trim()
+        .strip_prefix("#[cfg(")
+        .and_then(|r| r.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    pred.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|tok| tok == "test")
+}
+
 /// Every inline (`mod name {`) module annotated `#[cfg(test)]` in `src`, at
 /// any nesting depth. The module ends at the first `}` line with the same
 /// indentation as its header (rustfmt-formatted source).
@@ -26,7 +40,7 @@ fn inline_test_modules(src: &str) -> Vec<InlineTestModule> {
     let mut found = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
-        if lines[i].trim() != "#[cfg(test)]" {
+        if !is_test_cfg(lines[i]) {
             i += 1;
             continue;
         }
@@ -131,4 +145,16 @@ fn guard_ignores_out_of_line_modules_and_flags_nested_ones() {
     assert_eq!(found[0].name, "tests");
     assert_eq!(found[0].line, 7);
     assert_eq!(found[0].len, MAX_INLINE_TEST_MODULE_LINES + 2);
+}
+
+#[test]
+fn guard_recognises_compound_test_cfgs() {
+    assert!(is_test_cfg("#[cfg(test)]"));
+    assert!(is_test_cfg("    #[cfg(all(test, feature = \"console\"))]"));
+    assert!(is_test_cfg("#[cfg(any(unix, test))]"));
+    assert!(!is_test_cfg("#[cfg(feature = \"test_utils\")]"));
+    assert!(!is_test_cfg("#[cfg(feature = \"console\")]"));
+    let src = module_of(MAX_INLINE_TEST_MODULE_LINES + 1)
+        .replace("#[cfg(test)]", "#[cfg(all(test, feature = \"console\"))]");
+    assert_eq!(oversized_inline_test_modules(&src).len(), 1);
 }
