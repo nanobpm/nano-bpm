@@ -109,13 +109,19 @@ export function requiresSuccess(cond, gate) {
   return splitTop(e, '&&').some((c) => want.test(unwrap(c)));
 }
 
+/** The manual check, the one workflow that may choose report mode via its dispatch input. */
+const MANUAL_CHECK_WORKFLOW = 'security-gate-check.yml';
+const MANUAL_CHECK_MODE = "${{ inputs.mode || 'report' }}";
+
 /** Violations of the gate call itself. */
-export function gateCallViolations(doc, id, job) {
+export function gateCallViolations(doc, id, job, file = '') {
   const why = [];
+  const manualCheck = file.split('/').pop() === MANUAL_CHECK_WORKFLOW;
   const w = job.with ?? {};
   // Enforce since #2682: a publish must not silently fall back to report mode.
   // Only the manual check (security-gate-check.yml) may pick report, via its input.
-  if (!['enforce', "${{ inputs.mode || 'report' }}"].includes(w.mode)) why.push(`${id}: \`with.mode\` must be enforce (or the manual check's dispatch input) (got ${JSON.stringify(w.mode)})`);
+  const allowed = manualCheck ? ['enforce', MANUAL_CHECK_MODE] : ['enforce'];
+  if (!allowed.includes(w.mode)) why.push(`${id}: \`with.mode\` must be enforce (or the manual check's dispatch input) (got ${JSON.stringify(w.mode)})`);
   if (w['override-reason'] !== '${{ vars.SECURITY_GATE_OVERRIDE_REASON }}') why.push(`${id}: must pass override-reason: \${{ vars.SECURITY_GATE_OVERRIDE_REASON }}`);
   if (w['override-expires'] !== '${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}') why.push(`${id}: must pass override-expires: \${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }}`);
   if (job.secrets?.RELEASE_APP_PRIVATE_KEY !== '${{ secrets.RELEASE_APP_PRIVATE_KEY }}') why.push(`${id}: must pass the RELEASE_APP_PRIVATE_KEY secret`);
@@ -133,7 +139,7 @@ export function violations(file, text) {
   const jobs = doc.jobs ?? {};
   const gates = new Set(Object.keys(jobs).filter((id) => jobs[id]?.uses === GATE_WORKFLOW));
   const why = [];
-  for (const id of gates) why.push(...gateCallViolations(doc, id, jobs[id]).map((w) => `${file}:${w}`));
+  for (const id of gates) why.push(...gateCallViolations(doc, id, jobs[id], file).map((w) => `${file}:${w}`));
   for (const job of jobsOf(text)) {
     if (!publishes(job)) continue;
     const key = `${file}:${job.id}`;
