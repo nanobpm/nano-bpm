@@ -1070,5 +1070,15 @@
         }
       }
     }
+  },
+  {
+    "IdentityChanged": {
+      "record": {
+        "EnforcementPolicySet": {
+          "authorizations_enabled": true,
+          "multi_tenancy_checks_enabled": false
+        }
+      }
+    }
   }
 ]
