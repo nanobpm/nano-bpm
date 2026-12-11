@@ -91,6 +91,7 @@ ALL_HARNESSES=(
   chain_decide_first_non_abstain
   authorizer_decide_sound_and_complete
   engine_authz_decide_sound_and_complete
+  policy_transition_rolls_forward_only
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total

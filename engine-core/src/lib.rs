@@ -127,7 +127,8 @@ pub use engine::resource_deletion::{fence_frame_command, DeletedResourceKind, Re
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
 pub use engine::{
-    snapshot_format_version, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;

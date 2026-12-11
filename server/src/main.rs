@@ -3806,12 +3806,17 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // on the persisted ever-used latch, not current emptiness: a create then
     // delete leaves the state looking unused, yet a partition that missed the
     // delete still needs the empty-state sync to drop its stale entity.
+    // The enforcement policy (#2827) rides its own record after the sync
+    // (`IdentityState::sync_records`), so the seed reaches a binary that
+    // predates it as an unknown variant (fail closed), never a dropped field.
     if state.staged_identity_ever_used || !state.identity.is_unused() {
-        seeded.push(Event::IdentityChanged {
-            record: nanobpmn_engine_core::identity::IdentityRecord::Synced(Box::new(
-                state.identity.clone(),
-            )),
-        });
+        seeded.extend(
+            state
+                .identity
+                .sync_records()
+                .into_iter()
+                .map(|record| Event::IdentityChanged { record }),
+        );
     }
     seeded
 }
@@ -21307,7 +21312,7 @@ impl ServerImpl {
         if self.deploy_target_node() == self.engine.topology().node_id {
             return self.apply_identity_command_local(command).await;
         }
-        self.identity_cluster_ready()
+        self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
         let caller = nano_server_storage::caller_scope::current();
@@ -21356,7 +21361,7 @@ impl ServerImpl {
         &self,
         command: nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<Arc<Vec<Event>>, Refusal> {
-        self.identity_cluster_ready()
+        self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
         let owner = self.clone();
@@ -21427,21 +21432,40 @@ impl ServerImpl {
     /// [`FEATURE_IDENTITY`](nano_falcon_protocol::cluster_join::FEATURE_IDENTITY),
     /// because an older binary cannot deserialize `Command::Identity` in the
     /// log nor `IdentityChanged` in an install, and would diverge. Trivially
-    /// ready on a single node.
-    pub(crate) async fn identity_cluster_ready(&self) -> Result<(), (u16, String)> {
-        if self
+    /// ready on a single node. The enforcement-policy command (#2827)
+    /// additionally needs every peer to advertise
+    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY).
+    pub(crate) async fn identity_cluster_ready(
+        &self,
+        command: &nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<(), (u16, String)> {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_IDENTITY,
+        };
+        if !self.peers.all_peers_support(FEATURE_IDENTITY).await {
+            return Err((
+                503,
+                "identity unavailable: a peer does not support it yet (rolling upgrade in \
+                 progress) or is unreachable"
+                    .to_string(),
+            ));
+        }
+        if matches!(
+            command,
+            nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(_)
+        ) && !self
             .peers
-            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY)
+            .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY)
             .await
         {
-            return Ok(());
+            return Err((
+                503,
+                "authorization enforcement policy unavailable: a peer does not support it yet \
+                 (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            ));
         }
-        Err((
-            503,
-            "identity unavailable: a peer does not support it yet (rolling upgrade in \
-             progress) or is unreachable"
-                .to_string(),
-        ))
+        Ok(())
     }
 
     /// Whether this node is where partition 0 accepts writes: its Raft
@@ -26540,7 +26564,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_CLUSTER_VARIABLES as CV,
+            FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
@@ -26556,8 +26581,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 15] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB,
+        const FEATURES: [&str; 16] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -26608,6 +26633,12 @@ impl ServerImpl {
                         // sticky, so it survives the continuation clearing,
                         // compaction and restart.
                         engine.fanout_continuations_required(),
+                        // #2827: a (possibly retained) snapshot holding the
+                        // enforcement policy, applied or only staged, is
+                        // refused or misread by a pre-#2827 peer; sticky, so
+                        // a snapshot-only recovery (policy entries purged)
+                        // still requires it before Raft starts.
+                        engine.enforcement_policy_required(),
                     ]
                 }),
             )

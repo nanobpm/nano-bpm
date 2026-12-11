@@ -38,10 +38,37 @@ use crate::caller::CallerClaims;
 /// `camunda.security.authorizations.enabled` and
 /// `camunda.security.multiTenancy.checksEnabled`). Both off is Nano's
 /// zero-config default, where every check passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// This is also the replicated enforcement policy (#2827): partition 0
+/// writes it with [`super::IdentityCommand::SetEnforcementPolicy`], every
+/// partition folds it into [`IdentityState::enforcement`] from its own log,
+/// and it only rolls forward (a flag once on is never switched off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AuthorizationPolicy {
+    #[cfg_attr(feature = "serde", serde(default))]
     pub authorizations_enabled: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub multi_tenancy_checks_enabled: bool,
+}
+
+impl AuthorizationPolicy {
+    /// Whether this is the default (everything off) policy.
+    pub fn is_off(&self) -> bool {
+        *self == AuthorizationPolicy::default()
+    }
+
+    /// The per-flag OR of two policies. The policy only rolls forward, so
+    /// folding is this join: idempotent, commutative and monotone, and the
+    /// order in which copies and syncs reach a partition cannot switch a
+    /// check off.
+    pub fn join(self, other: AuthorizationPolicy) -> AuthorizationPolicy {
+        AuthorizationPolicy {
+            authorizations_enabled: self.authorizations_enabled || other.authorizations_enabled,
+            multi_tenancy_checks_enabled: self.multi_tenancy_checks_enabled
+                || other.multi_tenancy_checks_enabled,
+        }
+    }
 }
 
 /// Who issued the command being checked.

@@ -901,7 +901,8 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
+        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
@@ -1012,6 +1013,13 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // undecodable on a peer without identity.
             if command_carries_identity(&item.command) && !required.contains(&FEATURE_IDENTITY) {
                 required.push(FEATURE_IDENTITY);
+            }
+            // #2827: the enforcement policy (command or installed record) is
+            // undecodable on a peer without it.
+            if item.command.carries_enforcement_policy()
+                && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY);
             }
             // #2700: a peer without it ignores the caller and journals no
             // `CallerAttributed` record, so its digest chain would diverge.
@@ -1807,6 +1815,47 @@ mod codec_tests {
                 }),
             );
             assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
+            // #2827: the enforcement policy, as a command or an installed
+            // record (top-level or nested), also needs the policy feature;
+            // other identity content does not.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP;
+                let policy = nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                };
+                let policy_event = Event::IdentityChanged {
+                    record: IdentityRecord::EnforcementPolicySet(policy),
+                };
+                for command in [
+                    Command::Identity {
+                        command: IdentityCommand::SetEnforcementPolicy(policy),
+                        local_users_enabled: false,
+                    },
+                    install(vec![policy_event.clone()], None),
+                    install(
+                        vec![Event::DeploymentInstallStaged {
+                            records: vec![policy_event.clone()],
+                            unit: 1,
+                            seq: 0,
+                            marked: true,
+                        }],
+                        None,
+                    ),
+                ] {
+                    assert_eq!(
+                        required_features_for(&req(vec![entry(command)])),
+                        vec![ID, EP]
+                    );
+                }
+                assert!(
+                    !required_features_for(&req(vec![entry(install(
+                        vec![id_event.clone()],
+                        None
+                    ))]))
+                    .contains(&EP)
+                );
+            }
             assert!(
                 !required_features_for(&req(vec![entry(install(Vec::new(), None))])).contains(&ID)
             );

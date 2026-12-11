@@ -2,6 +2,8 @@
 //! Camunda's identity processors' rejections, as one pure function of the
 //! identity state and the command.
 
+use super::authz::AuthorizationPolicy;
+use super::policy_transition::{self, PolicyTransition};
 use super::Key;
 use super::{
     Authorization, AuthorizationSpec, EntityType, IdentityCommand, IdentityInitialization,
@@ -664,7 +666,55 @@ pub(super) fn decide(
             Ok(vec![IdentityRecord::MemberRemoved(m.clone())])
         }
         IdentityCommand::Initialize(init) => initialize(state, init, local_users, mint),
+        IdentityCommand::SetEnforcementPolicy(requested) => {
+            match enforcement_transition(state.enforcement, *requested) {
+                PolicyTransition::Unchanged => Ok(Vec::new()),
+                PolicyTransition::Forward => {
+                    Ok(vec![IdentityRecord::EnforcementPolicySet(*requested)])
+                }
+                PolicyTransition::Downgrade => Err(IdentityRejection::invalid_state(format!(
+                    "Expected to set the authorization enforcement policy to {}, but it would \
+                     disable a check that is enabled ({}); the policy only rolls forward.",
+                    describe_policy(*requested),
+                    describe_policy(state.enforcement)
+                ))),
+            }
+        }
     }
+}
+
+/// The roll-forward-only decision: the collector for the pure kernel
+/// [`policy_transition::decide`].
+pub(crate) fn enforcement_transition(
+    current: AuthorizationPolicy,
+    requested: AuthorizationPolicy,
+) -> PolicyTransition {
+    policy_transition::decide(
+        (
+            current.authorizations_enabled,
+            current.multi_tenancy_checks_enabled,
+        ),
+        (
+            requested.authorizations_enabled,
+            requested.multi_tenancy_checks_enabled,
+        ),
+    )
+}
+
+fn describe_policy(p: AuthorizationPolicy) -> String {
+    format!(
+        "authorizations {}, tenant checks {}",
+        if p.authorizations_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if p.multi_tenancy_checks_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    )
 }
 
 /// `MappingRuleCreateProcessor` / `MappingRuleUpdateProcessor`: every field
@@ -833,4 +883,40 @@ fn initialize(
     }
     out.push(IdentityRecord::Initialized);
     Ok(out)
+}
+
+#[cfg(test)]
+mod enforcement_transition_tests {
+    use super::*;
+
+    /// The roll-forward decision over every pair of policies: a downgrade
+    /// exactly when the join with the current policy is not the request.
+    #[test]
+    fn exhaustive_over_every_pair() {
+        let mut all = Vec::new();
+        for a in [false, true] {
+            for t in [false, true] {
+                all.push(AuthorizationPolicy {
+                    authorizations_enabled: a,
+                    multi_tenancy_checks_enabled: t,
+                });
+            }
+        }
+        for &current in &all {
+            for &requested in &all {
+                let expected = if current.join(requested) != requested {
+                    PolicyTransition::Downgrade
+                } else if current == requested {
+                    PolicyTransition::Unchanged
+                } else {
+                    PolicyTransition::Forward
+                };
+                assert_eq!(
+                    enforcement_transition(current, requested),
+                    expected,
+                    "{current:?} -> {requested:?}"
+                );
+            }
+        }
+    }
 }

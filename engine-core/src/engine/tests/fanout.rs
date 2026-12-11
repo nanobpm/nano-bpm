@@ -1531,7 +1531,7 @@ fn fanout_latch_is_sticky_and_fences_the_snapshot_format() {
     assert!(engine.fanout_continuations_required());
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     );
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
         log.extend(
@@ -1546,7 +1546,7 @@ fn fanout_latch_is_sticky_and_fences_the_snapshot_format() {
     assert!(engine.fanout_continuations_required(), "one-way");
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     );
     // Snapshot-only restart and journal replay both restore it.
     let json = serde_json::to_string(&engine.snapshot()).unwrap();
@@ -1597,23 +1597,34 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
     assert!(restored.fanout_continuations_required(), "sticky");
     assert_eq!(
         restored.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     );
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the fan-out latch alone reaches the current format.
+/// them; the enforcement-policy latch (#2827) alone reaches the current
+/// format, the fan-out latch alone the one before it.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
-        snapshot_format_version as v, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V7,
+        snapshot_format_version as v, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
+        PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V8,
     };
-    assert_eq!(v(false, false), V5);
-    assert_eq!(v(true, false), V6);
-    assert_eq!(v(false, true), V7);
-    assert_eq!(v(true, true), V7);
-    const { assert!(V5 < V6 && V6 < V7) };
+    for mask in 0u8..8 {
+        let (sda, fanout, policy) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        let expected = if policy {
+            V8
+        } else if fanout {
+            V7
+        } else if sda {
+            V6
+        } else {
+            V5
+        };
+        assert_eq!(v(sda, fanout, policy), expected, "{mask:03b}");
+    }
+    const { assert!(V5 < V6 && V6 < V7 && V7 < V8) };
 }
 
 /// #2663: the capped cancel collectors read each phase in key order and stop

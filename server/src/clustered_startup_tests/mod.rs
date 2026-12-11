@@ -1581,8 +1581,9 @@ async fn identity_gates_on_peer_capability() {
     for node in [1, 2] {
         server.peers.seed_link_with_features(node, &[]).await;
     }
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
     let err = server
-        .identity_cluster_ready()
+        .identity_cluster_ready(&init)
         .await
         .expect_err("legacy peers must refuse identity");
     assert_eq!(err.0, 503, "{err:?}");
@@ -1590,8 +1591,7 @@ async fn identity_gates_on_peer_capability() {
         identity_init::bootstrap_retryable(err.0),
         "the bootstrap waits"
     );
-    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
-    match server.apply_identity_command(init).await {
+    match server.apply_identity_command(init.clone()).await {
         Err((status, detail, _)) => assert_eq!(status, 503, "{detail}"),
         Ok(_) => panic!("the identity write path is gated"),
     }
@@ -1609,7 +1609,33 @@ async fn identity_gates_on_peer_capability() {
     for node in [1, 2] {
         server.peers.seed_link_with_features(node, &[F]).await;
     }
-    assert!(server.identity_cluster_ready().await.is_ok());
+    assert!(server.identity_cluster_ready(&init).await.is_ok());
+    // #2827: the enforcement policy also needs every peer to support it.
+    let policy = nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        },
+    );
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("identity-only peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                ],
+            )
+            .await;
+    }
+    assert!(server.identity_cluster_ready(&policy).await.is_ok());
 }
 
 /// Applies `command` on this server's partition `p`.
@@ -2365,6 +2391,51 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(F));
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
+/// #2827 review: a node restarted from a snapshot whose policy-bearing
+/// entries were compacted away re-establishes the sticky
+/// `authz-enforcement-policy-v1` requirement (from the policy in the
+/// recovered state) before Raft start / peer admission, so an older
+/// identity-capable peer is never admitted and handed a snapshot whose
+/// enforcement policy it would silently drop.
+#[tokio::test]
+async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_IDENTITY as ID,
+    };
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::IdentityChanged {
+            record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
+                nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                },
+            ),
+        }],
+    );
+    // Snapshot-only restart: compaction covered the policy entry.
+    let mut restarted = Journal::in_memory();
+    restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+    assert!(
+        restarted.engine().enforcement_policy_required(),
+        "precondition: the policy survives the snapshot"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let server = build_server_in_memory(vec![restarted], topology);
+    assert!(!server.peers.requires_feature(EP), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(EP));
+    assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
 }
 
 /// #1661 review finding: the requirement probe runs on the partition-recovery

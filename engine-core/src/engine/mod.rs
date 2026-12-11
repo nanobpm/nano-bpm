@@ -97,7 +97,8 @@ pub use limits::{
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
-    snapshot_format_version, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
