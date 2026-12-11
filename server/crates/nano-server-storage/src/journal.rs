@@ -574,6 +574,11 @@ pub struct Journal {
     /// instance growth (a create can add several spill candidates) cannot push
     /// the candidate count past the cap within one window.
     spill_instance_limit: usize,
+    /// Spilled payloads rehydrated into RAM since the last backstop scan (job
+    /// activation, reads). A rehydrate makes an instance a resident candidate
+    /// again without growing the instance count, so it is charged against the
+    /// same window allowance as instance growth (#2866 review).
+    spill_restored: usize,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -1606,6 +1611,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         }
@@ -1652,6 +1658,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -1993,6 +2000,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2048,6 +2056,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2111,6 +2120,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2168,6 +2178,7 @@ impl Journal {
             spill_check_skip: 0,
             spill_scans: 0,
             spill_instance_limit: 0,
+            spill_restored: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -4965,7 +4976,11 @@ impl Journal {
         // Over the cheap bound: amortise the precise scan/shed across commands,
         // unless instance growth has already used up the window's headroom.
         if self.spill_check_skip > 0
-            && self.engine.resident_instance_count() <= self.spill_instance_limit
+            && self
+                .engine
+                .resident_instance_count()
+                .saturating_add(self.spill_restored)
+                <= self.spill_instance_limit
         {
             self.spill_check_skip -= 1;
             return;
@@ -4976,6 +4991,7 @@ impl Journal {
         let shed = self.shed_variables_from(resident, target);
         let skip = spill_backstop_skip_after(target, resident, skip, shed);
         self.spill_check_skip = skip;
+        self.spill_restored = 0;
         // Charge the window by instance growth too (#2866 review): one create can
         // add several candidates (parent + called child), so a count of commands
         // alone could let candidates outrun the cap. New instances may consume at
@@ -4983,11 +4999,15 @@ impl Journal {
         // A short shed (store writes failed) leaves no headroom to measure; it
         // keeps the plain short retry window rather than rescanning every command.
         let remaining = resident.saturating_sub(shed);
+        // Floored at SPILL_CHECK_INTERVAL (#2866 review): a small or exhausted
+        // headroom (zero budget, or a cap's worth of candidates plus empty-variable
+        // creates that shed nothing) must not force a full scan on every create.
         let allowance = if remaining > target {
             skip as usize
         } else {
             cap.saturating_sub(remaining)
-        };
+        }
+        .max(SPILL_CHECK_INTERVAL as usize);
         self.spill_instance_limit = self
             .engine
             .resident_instance_count()
@@ -4997,6 +5017,14 @@ impl Journal {
     /// resident spill-candidate count is back down to `target`. Returns how many
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
+    /// Rehydrates `key`'s spilled variables and charges the backstop window
+    /// (see `spill_restored`). Every rehydrate outside the shed loop's own
+    /// failed-write rollback goes through here.
+    fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
+        self.engine.rehydrate_variables(key, variables);
+        self.spill_restored = self.spill_restored.saturating_add(1);
+    }
+
     fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.resident_spillable_count();
         self.shed_variables_from(resident, target)
@@ -5458,8 +5486,7 @@ impl Journal {
         // tier is wired and also has no row; otherwise it fails closed.
         match self.peek_spilled_variables(instance_key)? {
             Some(vars) => {
-                self.engine
-                    .rehydrate_variables(instance_key, Arc::new(vars));
+                self.rehydrate_variables(instance_key, Arc::new(vars));
                 if !lean {
                     // Classic: the payload is resident again — only now is the
                     // destructive cache row dead (#1388).
@@ -5491,7 +5518,7 @@ impl Journal {
                     .instance(instance_key)
                     .map(|i| Arc::clone(&i.variables))
                     .unwrap_or_default();
-                self.engine.rehydrate_variables(instance_key, resident);
+                self.rehydrate_variables(instance_key, resident);
                 // Under replicated (Raft) application this path runs inside the
                 // state machine: raising the incident here would mint a
                 // replica-local key and stamp wall-clock time, diverging replicas
@@ -6082,7 +6109,7 @@ impl Journal {
             // A cold orphan (#1481) is not resident — nothing to rehydrate; its
             // incident is recorded by `raise_quarantine_incident`'s cold arm.
             if let Some(resident) = self.engine.instance(key).map(|i| Arc::clone(&i.variables)) {
-                self.engine.rehydrate_variables(key, resident);
+                self.rehydrate_variables(key, resident);
             }
             // Idempotent: an orphan already carrying an active incident is a no-op.
             self.raise_quarantine_incident(key, "snapshot");
@@ -6397,7 +6424,7 @@ impl Journal {
                     .get(&key)
                     .map(|i| Arc::clone(&i.variables))
                     .unwrap_or_default();
-                self.engine.rehydrate_variables(key, current);
+                self.rehydrate_variables(key, current);
                 self.quarantined
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -6962,7 +6989,7 @@ impl Journal {
                 .instance(key)
                 .map(|i| Arc::clone(&i.variables))
                 .unwrap_or_default();
-            self.engine.rehydrate_variables(key, resident);
+            self.rehydrate_variables(key, resident);
             self.raise_quarantine_incident(key, "snapshot");
         }
         Some(absent_cold)
@@ -11183,6 +11210,86 @@ mod tests {
         assert!(
             worst <= CAP + 2,
             "{worst} resident spill candidates over a {CAP} cap under two-candidate creates"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_keeps_the_min_interval_at_zero_headroom() {
+        // #2866 review: a cap's worth of candidates followed by empty-variable
+        // creates leaves zero headroom and sheds nothing; the growth guard must
+        // still wait SPILL_CHECK_INTERVAL creates, not rescan on every create.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 1024;
+        const EMPTY: usize = 4096;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let before = journal.spill_scan_count();
+        for _ in 0..EMPTY {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let scans = journal.spill_scan_count() - before;
+        let bound = (EMPTY / super::SPILL_CHECK_INTERVAL as usize) as u64 + 1;
+        assert!(
+            scans <= bound,
+            "{scans} scans for {EMPTY} empty creates (bound {bound})"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_charges_rehydrates_against_the_window() {
+        // #2866 review: rehydrating spilled payloads (job activation) makes
+        // instances resident candidates without growing the instance count, so
+        // it must end the skip window like instance growth does.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 8192;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..2 * CAP {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let spilled: Vec<_> = journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .filter(|(_, i)| i.variables_spilled)
+            .map(|(k, _)| *k)
+            .collect();
+        assert!(spilled.len() > CAP / 2, "the backstop spilled the backlog");
+        let payload = Arc::new(vars.clone());
+        for key in spilled {
+            journal.rehydrate_variables(key, Arc::clone(&payload));
+        }
+        let _ = journal
+            .apply_synced(Command::create_instance_with("demo", vars.clone()))
+            .unwrap();
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident candidates over a {CAP} cap after rehydrates"
         );
     }
 
