@@ -565,6 +565,10 @@ pub struct Journal {
     /// resident set drops back within budget so the next overflow is caught
     /// immediately.
     spill_check_skip: u32,
+    /// How many precise O(N) spillable scans [`maybe_spill`] has run. Read only by
+    /// the scan-count ratchet (#2840): the per-create share of these scans is the
+    /// cost that grew with backlog depth.
+    spill_scans: u64,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -760,6 +764,29 @@ const MAX_GROUP_BATCH: usize = 8192;
 /// bounding memory overshoot to at most this many commands' worth of newly
 /// spillable variables.
 const SPILL_CHECK_INTERVAL: u32 = 256;
+
+/// Plans one per-command backstop scan (#2840): given the spill cap and the
+/// measured spill-candidate count, returns `(target, skip)` — the count to shed
+/// down to, and how many commands to skip before the next precise scan.
+///
+/// Over the cap it sheds to a low-water mark `cap - cap/8`, not to `cap`. Without
+/// that hysteresis a create flood above the cap re-ran the O(N) scan every
+/// [`SPILL_CHECK_INTERVAL`] commands to shed just that many instances, so each
+/// create paid O(N / 256) instance visits: create throughput collapsed once the
+/// backlog passed the default 262,144 hard cap. The skip is then the headroom
+/// left under the cap (each create adds at most one candidate), at least
+/// [`SPILL_CHECK_INTERVAL`], so a scan runs once per ~cap/8 commands and the
+/// per-create share stays bounded by `N / (cap/8)`.
+fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
+    let low = cap.saturating_sub(cap / 8);
+    let target = if resident > cap { low } else { cap };
+    let after = resident.min(target);
+    let headroom = cap.saturating_sub(after);
+    let skip = u32::try_from(headroom)
+        .unwrap_or(u32::MAX)
+        .max(SPILL_CHECK_INTERVAL);
+    (target, skip)
+}
 
 /// How many instances' variables the adaptive RAM-pressure sweep sheds per batch
 /// before re-measuring resident bytes. Keeps the shed responsive to the
@@ -1557,6 +1584,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         }
@@ -1601,6 +1629,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -1940,6 +1969,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -1993,6 +2023,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2054,6 +2085,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2109,6 +2141,7 @@ impl Journal {
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
+            spill_scans: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -4901,16 +4934,26 @@ impl Journal {
             self.spill_check_skip -= 1;
             return;
         }
-        self.spill_check_skip = SPILL_CHECK_INTERVAL;
-        self.shed_variables(cap);
+        self.spill_scans = self.spill_scans.saturating_add(1);
+        let resident = self.engine.resident_spillable_count();
+        let (target, skip) = spill_backstop_plan(cap, resident);
+        if resident > target {
+            self.shed_variables_from(resident, target);
+        }
+        self.spill_check_skip = skip;
     }
-
     /// Sheds the oldest spill-candidate instances' variables to disk until the
     /// resident spill-candidate count is back down to `target`. Returns how many
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.resident_spillable_count();
+        self.shed_variables_from(resident, target)
+    }
+
+    /// [`shed_variables`](Self::shed_variables) with the spill-candidate count
+    /// already measured, so a caller that just counted does not scan twice.
+    fn shed_variables_from(&mut self, resident: usize, target: usize) -> usize {
         if resident <= target {
             return 0;
         }
@@ -5056,6 +5099,12 @@ impl Journal {
                 target_low / (1024 * 1024),
             );
         }
+    }
+
+    /// Test hook: how many precise spillable scans the per-command backstop ran.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_scan_count(&self) -> u64 {
+        self.spill_scans
     }
 
     /// Test hook: force an immediate, un-throttled spill scan. Production spills
@@ -10959,6 +11008,53 @@ mod tests {
              routing index, so no later command can rehydrate_cold a superseded row \
              over the freshly installed resident state"
         );
+    }
+
+    #[test]
+    fn spill_backstop_scans_stay_rare_over_the_cap() {
+        // #2840 ratchet: a create flood far past the per-command spill cap must
+        // not re-run the O(N) spillable scan every SPILL_CHECK_INTERVAL creates.
+        // Count the precise scans (deterministic, no wall clock): with the
+        // low-water hysteresis they run about once per cap/8 creates.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 8192;
+        const CREATES: usize = 40_000;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        for _ in 0..CREATES {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
+        let scans = journal.spill_scan_count();
+        // Before the fix: ~(CREATES - CAP) / 256 ≈ 124 scans.
+        // Now ≈ (CREATES - CAP) / (CAP / 8) ≈ 31.
+        let bound = (CREATES / (CAP / 8)) as u64 + CREATES as u64 / CAP as u64 + 2;
+        assert!(
+            scans <= bound,
+            "{scans} spillable scans for {CREATES} creates over a {CAP} cap (bound {bound}): \
+             the per-create scan share grows with backlog again"
+        );
+        assert!(
+            journal.engine.resident_spillable_count() <= CAP + super::SPILL_CHECK_INTERVAL as usize,
+            "the backstop still bounds resident spill candidates near the cap"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_plan_sheds_to_low_water_with_headroom_skip() {
+        assert_eq!(super::spill_backstop_plan(800, 900), (700, 256));
+        assert_eq!(super::spill_backstop_plan(8000, 9000), (7000, 1000));
+        assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 7900));
+        assert_eq!(super::spill_backstop_plan(1, 3), (1, 256));
+        assert_eq!(super::spill_backstop_plan(0, 5), (0, 256));
     }
 
     #[test]
