@@ -10,7 +10,7 @@
 //! Include with `#[path = "support/tls_cluster.rs"] mod tls_cluster;` next to
 //! `mod common;` and the `ports` module.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -22,12 +22,16 @@ pub const SECRET: &str = "cluster-tls-e2e-secret";
 pub const PARTITIONS: u64 = 4;
 
 /// Prepares a server `cmd` (from `common::server_command` /
-/// `common::server_command_for`) for a cluster node: stderr redirected to
-/// `log`, the
-/// shared cluster secret, and every inherited cluster TLS / config setting
+/// `common::server_command_for`) for a cluster node: stdout (where the
+/// server writes its tracing) and stderr both redirected to `log`, so failure
+/// diagnostics and uploaded node logs carry the TLS handshake and replication
+/// tracing; the shared cluster secret, and every inherited cluster TLS / config setting
 /// cleared, so a test sets exactly the TLS configuration it exercises.
 pub fn node_command(mut cmd: Command, log: &Path) -> Command {
-    cmd.stderr(std::fs::File::create(log).expect("create node log"))
+    let file = std::fs::File::create(log).expect("create node log");
+    let out = file.try_clone().expect("clone node log handle");
+    cmd.stdout(out)
+        .stderr(file)
         .env("NANOBPMN_CLUSTER_SECRET", SECRET);
     for var in [
         "NANOBPM_CONFIG",
@@ -50,7 +54,6 @@ pub struct Node {
     child: Child,
     pub port: u16,
     pub log: PathBuf,
-    stdout: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Node {
@@ -75,21 +78,8 @@ impl Node {
             .env("NANOBPMN_METRICS", "on")
             .env("PORT", port.to_string())
             .env("RUST_LOG", "info");
-        let mut child = cmd.spawn().expect("spawn server binary");
-        let out = child.stdout.take().expect("stdout is piped");
-        let stdout = std::thread::spawn(move || {
-            let mut reader = BufReader::new(out);
-            let mut line = String::new();
-            while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
-                line.clear();
-            }
-        });
-        let node = Self {
-            child,
-            port,
-            log,
-            stdout: Some(stdout),
-        };
+        let child = cmd.spawn().expect("spawn server binary");
+        let node = Self { child, port, log };
         node.wait_until_ready();
         node
     }
@@ -109,7 +99,7 @@ impl Node {
         );
     }
 
-    /// The node's stderr log so far (for failure messages).
+    /// The node's stdout + stderr log so far (for failure messages).
     pub fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
@@ -175,9 +165,6 @@ impl Drop for Node {
         #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(t) = self.stdout.take() {
-            let _ = t.join();
-        }
     }
 }
 
