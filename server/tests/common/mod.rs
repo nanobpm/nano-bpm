@@ -54,7 +54,13 @@ pub fn resolve_server_bin(nextest: Option<std::ffi::OsString>) -> std::path::Pat
 ///
 /// Callers layer their env vars on top, then `.spawn()`.
 pub fn server_command() -> Command {
-    let mut command = Command::new(server_bin());
+    server_command_for(&server_bin())
+}
+
+/// [`server_command`] for another server binary `bin` (for example a previous
+/// release, in the mixed-binary harnesses), with the same spawn defaults.
+pub fn server_command_for(bin: &std::path::Path) -> Command {
+    let mut command = Command::new(bin);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

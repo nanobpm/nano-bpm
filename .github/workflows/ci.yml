@@ -1924,8 +1924,9 @@ jobs:
         env:
           NANOBPMN_TEST_S3_ENDPOINT: http://127.0.0.1:9000
         # Run with nextest so the heavy, timing-sensitive integration tests
-        # (`clustered_startup_tests` spin up multi-node Raft clusters on a
-        # worker_threads=4 runtime; `seglog::tests` — now in the
+        # (`clustered_startup_tests` — in server/src/clustered_startup_tests/,
+        # still the bin's unit-test binary, ADR 0064 phase 4 — spin up
+        # multi-node Raft clusters on a worker_threads=4 runtime; `seglog::tests` — now in the
         # nano-server-storage lib test binary — drive snapshot+tail recovery)
         # run in a single-threaded group that reserves the whole test-thread
         # pool — see .config/nextest.toml. This eliminates the cross-test CPU

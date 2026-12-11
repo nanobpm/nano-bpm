@@ -1853,6 +1853,15 @@ fn identity_witnesses() -> Vec<Event> {
     out.push(Event::IdentityChanged {
         record: IdentityRecord::Synced(Box::new(state)),
     });
+    // #2827: the replicated enforcement policy record.
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::EnforcementPolicySet(
+            nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                authorizations_enabled: true,
+                multi_tenancy_checks_enabled: false,
+            },
+        ),
+    });
     out
 }
 

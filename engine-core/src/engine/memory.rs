@@ -1279,7 +1279,21 @@ impl Engine {
 /// snapshots unchanged. Before the latch the snapshot keeps the version
 /// [`snapshot_format_version`] picks from the earlier latches, so an old
 /// member of a mixed-version cluster can install it mid-roll.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
+///
+/// Version `8` is written once the partition has applied or staged the
+/// replicated authorization enforcement policy
+/// (`State::enforcement_policy_required`, #2827). A pre-#2827 build would
+/// silently drop `IdentityState::enforcement` (an unknown field) and decide
+/// without the policy; writing v8 makes it refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the unknown
+/// `EnforcementPolicySet` record (fail closed). Before the policy the
+/// snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+
+/// The snapshot format version written once a fan-out continuation was
+/// recorded but the enforcement policy never was (#2827): the newest format
+/// a pre-#2827 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION: u32 = 7;
 
 /// The snapshot format version written while the `start-dispatch-ack-v1` latch
 /// is not recorded (#2404): the newest format a pre-#2404 build reads. See
@@ -1292,7 +1306,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a fan-out
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// policy was ever applied or staged (#2827), else
+/// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
 /// [`PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION`] once
 /// `start-dispatch-ack-v1` is latched (#2404), else
@@ -1304,9 +1320,12 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
     fanout_continuations_latched: bool,
+    enforcement_policy_latched: bool,
 ) -> u32 {
-    if fanout_continuations_latched {
+    if enforcement_policy_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if fanout_continuations_latched {
+        PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION
     } else {
@@ -1322,7 +1341,16 @@ impl State {
         snapshot_format_version(
             self.start_dispatch_ack_latched,
             self.fanout_continuations_latched,
+            self.enforcement_policy_required(),
         )
+    }
+
+    /// Whether this state depends on the replicated enforcement policy
+    /// (#2827): the sticky latch, or a policy in force (covers a state
+    /// restored from a snapshot written before the latch existed). One-way,
+    /// since the policy only rolls forward.
+    pub fn enforcement_policy_required(&self) -> bool {
+        self.enforcement_policy_latched || !self.identity.enforcement.is_off()
     }
 }
 

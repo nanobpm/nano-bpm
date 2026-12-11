@@ -1499,3 +1499,230 @@ mod camunda_parity {
         );
     }
 }
+
+/// The replicated authorization enforcement policy (#2827, ADR 0071 rule 4).
+mod enforcement_policy {
+    use super::*;
+    use crate::identity::authz::AuthorizationPolicy;
+
+    const AUTHZ: AuthorizationPolicy = AuthorizationPolicy {
+        authorizations_enabled: true,
+        multi_tenancy_checks_enabled: false,
+    };
+    const BOTH: AuthorizationPolicy = AuthorizationPolicy {
+        authorizations_enabled: true,
+        multi_tenancy_checks_enabled: true,
+    };
+    const TENANT: AuthorizationPolicy = AuthorizationPolicy {
+        authorizations_enabled: false,
+        multi_tenancy_checks_enabled: true,
+    };
+
+    fn set(policy: AuthorizationPolicy) -> IdentityCommand {
+        IdentityCommand::SetEnforcementPolicy(policy)
+    }
+
+    fn install(p: &mut Engine, events: Vec<Event>) {
+        p.apply_command(Command::InstallDeployment {
+            events,
+            stage: Default::default(),
+            fragment: None,
+        })
+        .expect("an install is never rejected");
+    }
+
+    #[test]
+    fn off_by_default() {
+        let engine = Engine::new();
+        assert!(engine.state().identity.enforcement.is_off());
+        assert_eq!(
+            engine.state().identity.enforcement,
+            AuthorizationPolicy::default()
+        );
+    }
+
+    #[test]
+    fn enabling_records_the_policy_and_replays() {
+        let mut engine = Engine::new();
+        let mut journal = ok(&mut engine, set(AUTHZ));
+        let events = journal.clone();
+        assert_eq!(
+            events,
+            vec![Event::IdentityChanged {
+                record: IdentityRecord::EnforcementPolicySet(AUTHZ)
+            }]
+        );
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+        journal.extend(ok(&mut engine, set(BOTH)));
+        assert_eq!(engine.state().identity.enforcement, BOTH);
+        let replayed = Engine::replay(journal);
+        assert_eq!(replayed.state().identity.enforcement, BOTH);
+        #[cfg(feature = "serde")]
+        {
+            let restored = Engine::from_snapshot(engine.snapshot());
+            assert_eq!(restored.state().identity.enforcement, BOTH);
+        }
+    }
+
+    /// #2827 review: the policy is a one-way snapshot fence. A state that
+    /// ever applied OR merely staged (uncommitted install unit) the policy
+    /// writes the current snapshot format, which a pre-#2827 reader refuses
+    /// instead of dropping `enforcement`; a policy-free state keeps the
+    /// earlier format, and the latch survives snapshot restore.
+    #[test]
+    fn the_policy_fences_the_snapshot_format() {
+        let fresh = Engine::new();
+        assert!(!fresh.enforcement_policy_required());
+        assert!(fresh.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+
+        let mut applied = Engine::new();
+        ok(&mut applied, set(AUTHZ));
+        assert!(applied.enforcement_policy_required());
+        assert_eq!(
+            applied.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+
+        let mut staged = Engine::new();
+        staged
+            .apply_command(Command::InstallDeployment {
+                events: vec![Event::IdentityChanged {
+                    record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                }],
+                stage: crate::InstallStage::Begin { unit: 7 },
+                fragment: None,
+            })
+            .expect("staging is never rejected");
+        assert!(
+            staged.state().identity.enforcement.is_off(),
+            "not yet published"
+        );
+        assert!(staged.enforcement_policy_required());
+        assert_eq!(
+            staged.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+        #[cfg(feature = "serde")]
+        {
+            let restored = Engine::from_snapshot(staged.snapshot());
+            assert!(restored.enforcement_policy_required());
+            assert_eq!(
+                restored.state().snapshot_format_version(),
+                crate::SNAPSHOT_FORMAT_VERSION
+            );
+        }
+    }
+
+    #[test]
+    fn the_policy_in_force_is_a_no_op() {
+        let mut engine = Engine::new();
+        assert!(ok(&mut engine, set(AuthorizationPolicy::default())).is_empty());
+        ok(&mut engine, set(AUTHZ));
+        assert!(ok(&mut engine, set(AUTHZ)).is_empty());
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+    }
+
+    /// Roll forward only: no flag that is on can be switched off.
+    #[test]
+    fn disabling_after_enabling_is_refused() {
+        let mut engine = Engine::new();
+        ok(&mut engine, set(BOTH));
+        for downgrade in [AuthorizationPolicy::default(), AUTHZ, TENANT] {
+            assert_rejected(
+                &mut engine,
+                set(downgrade),
+                ProblemKind::InvalidState,
+                "only rolls forward",
+            );
+        }
+        let mut engine = Engine::new();
+        ok(&mut engine, set(AUTHZ));
+        // Swapping one flag for the other also disables one.
+        assert_rejected(
+            &mut engine,
+            set(TENANT),
+            ProblemKind::InvalidState,
+            "only rolls forward",
+        );
+    }
+
+    /// Every partition folds the policy from its own log; a whole-state
+    /// sync carries it as its own record and never rolls it back, in
+    /// whichever order the sync and the live copy arrive.
+    #[test]
+    fn distributed_copies_and_syncs_converge_and_never_roll_back() {
+        let mut p0 = Engine::new();
+        let copy = ok(&mut p0, set(BOTH));
+        let sync: Vec<Event> = p0
+            .state()
+            .identity
+            .sync_records()
+            .into_iter()
+            .map(|record| Event::IdentityChanged { record })
+            .collect();
+        assert_eq!(sync.len(), 2, "sync then the policy record");
+        match &sync[0] {
+            Event::IdentityChanged {
+                record: IdentityRecord::Synced(s),
+            } => assert!(s.enforcement.is_off(), "the sync omits the policy"),
+            other => panic!("{other:?}"),
+        }
+        // Copy then sync.
+        let mut p1 = Engine::with_partition(1);
+        install(&mut p1, copy.clone());
+        install(&mut p1, sync[..1].to_vec());
+        assert_eq!(
+            p1.state().identity.enforcement,
+            BOTH,
+            "sync never rolls back"
+        );
+        // Sync then copy.
+        let mut p2 = Engine::with_partition(2);
+        install(&mut p2, sync.clone());
+        install(&mut p2, copy);
+        assert_eq!(p2.state().identity, p0.state().identity);
+        assert_eq!(p1.state().identity, p0.state().identity);
+    }
+
+    #[test]
+    fn commands_and_installs_carrying_the_policy_are_classified() {
+        let set_cmd = Command::Identity {
+            command: set(AUTHZ),
+            local_users_enabled: false,
+        };
+        assert!(set_cmd.carries_enforcement_policy());
+        let other = Command::Identity {
+            command: user("x"),
+            local_users_enabled: false,
+        };
+        assert!(!other.carries_enforcement_policy());
+        let record = |record| Event::IdentityChanged { record };
+        let installs = |events: Vec<Event>| Command::InstallDeployment {
+            events,
+            stage: Default::default(),
+            fragment: None,
+        };
+        assert!(
+            installs(vec![record(IdentityRecord::EnforcementPolicySet(AUTHZ))])
+                .carries_enforcement_policy()
+        );
+        assert!(installs(vec![Event::DeploymentInstallStaged {
+            unit: 1,
+            seq: 0,
+            marked: false,
+            records: vec![record(IdentityRecord::EnforcementPolicySet(AUTHZ))],
+        }])
+        .carries_enforcement_policy());
+        let on = crate::identity::IdentityState {
+            enforcement: AUTHZ,
+            ..Default::default()
+        };
+        assert!(installs(vec![record(IdentityRecord::Synced(Box::new(on)))])
+            .carries_enforcement_policy());
+        assert!(
+            !installs(vec![record(IdentityRecord::Synced(Box::default()))])
+                .carries_enforcement_policy()
+        );
+        assert!(!installs(vec![record(IdentityRecord::Initialized)]).carries_enforcement_policy());
+    }
+}

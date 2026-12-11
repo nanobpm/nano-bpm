@@ -1530,6 +1530,27 @@ impl UserTaskChangeset {
 }
 
 impl Command {
+    /// Whether this command carries the replicated authorization enforcement
+    /// policy (#2827): a [`crate::identity::IdentityCommand::SetEnforcementPolicy`],
+    /// or an install whose records (nested staged ones included) hold an
+    /// [`crate::identity::IdentityRecord`] that carries it. The single
+    /// derivation the transport stamps the enforcement-policy cluster version
+    /// and peer requirement from. A record fragment is never classified: the
+    /// policy rides its own small record ([`crate::identity::IdentityState::sync_records`]),
+    /// and a binary predating it fails closed on that unknown variant.
+    pub fn carries_enforcement_policy(&self) -> bool {
+        match self {
+            Command::Identity {
+                command: crate::identity::IdentityCommand::SetEnforcementPolicy(_),
+                ..
+            } => true,
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_enforcement_policy)
+            }
+            _ => false,
+        }
+    }
+
     /// The [`Command::OpenMessageSubscription`] a routed
     /// [`crate::Event::MessageSubscriptionOpening`] becomes on the message
     /// partition — the single canonical mapping (#2198), so a field added to

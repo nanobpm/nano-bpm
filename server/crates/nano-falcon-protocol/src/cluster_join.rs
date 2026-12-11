@@ -293,6 +293,15 @@ pub const FEATURE_FAIL_JOB_VARIABLES: &str = "fail-job-variables-v1";
 /// without it can no longer join.
 pub const FEATURE_IDENTITY: &str = "identity-v1";
 
+/// The replicated authorization enforcement policy (#2827, ADR 0071 rule 4):
+/// this binary decodes `IdentityCommand::SetEnforcementPolicy` and
+/// `IdentityRecord::EnforcementPolicySet`. A previous identity-capable
+/// release cannot, so the policy command is refused until every peer
+/// advertises this, an entry or install carrying the policy never ships to a
+/// peer that does not, and such an entry carries a cluster version a
+/// previous release refuses on log reload (roll forward only).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -327,6 +336,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

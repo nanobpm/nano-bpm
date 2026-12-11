@@ -1534,7 +1534,9 @@ pub fn multi_snapshot_format_version<'a>(
         .into_iter()
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
-        .unwrap_or(nanobpmn_engine_core::snapshot_format_version(false, false))
+        .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
+            false, false, false,
+        ))
 }
 
 /// Reads (or, on first use, generates and durably persists) this data
@@ -4224,7 +4226,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use nanobpmn_engine_core::{
-        Command, PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+        Command, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+        PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -7393,14 +7396,18 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
+                    > PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION
                     > PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 3] = [
+        let cases: [(&str, Latch, u32); 5] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -7409,7 +7416,7 @@ mod tests {
             (
                 "fanout",
                 |s| s.state.fanout_continuations_latched = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "both",
@@ -7417,6 +7424,19 @@ mod tests {
                     s.state.start_dispatch_ack_latched = true;
                     s.state.fanout_continuations_latched = true;
                 },
+                PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #2827: the enforcement policy (latched, or merely in force as
+            // after a snapshot-only recovery) selects the current format,
+            // which a pre-#2827 build refuses instead of dropping it.
+            (
+                "policy-latch",
+                |s| s.state.enforcement_policy_latched = true,
+                SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "policy-in-force",
+                |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];
