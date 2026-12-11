@@ -1,0 +1,65 @@
+# Console login
+
+This page covers signing in to the web console (https://github.com/nanobpm/nano-bpm/issues/2706). It is part of the pluggable security provider epic (https://github.com/nanobpm/nano-bpm/issues/2533); see [README.md](README.md) for the gate and its providers.
+
+## When it is on
+
+Console login is on when the provider chain can sign in a person:
+
+- `basic` is in `providers`: the console shows a username/password form (never the browser's Basic prompt).
+- An `oidc` issuer has a `[security.oidc.console-login]` table: the console offers "Sign in with <issuer>", an OpenID Connect authorization-code flow with PKCE (S256), `state` and `nonce`.
+
+At most one issuer can be the console login provider. Without either, nothing changes: no `/console/auth/*` routes exist, and loopback works as before.
+
+```toml
+[security]
+providers = ["loopback", "oidc", "basic"]
+
+[security.console]
+session-ttl-secs = 28800        # upper bound on a session; default 8 h
+
+[[security.oidc]]
+name = "corp"
+issuer = "https://login.example.com/realms/corp"
+audiences = ["nano-api"]
+
+[security.oidc.console-login]
+client-id = "nano-console"
+# client-secret = "..."         # only for a confidential client
+# redirect-uri = "https://nano.example.com/console/auth/oidc/callback"
+# scopes = ["openid", "profile", "email"]
+```
+
+`redirect-uri` defaults to `<scheme>://<Host>/console/auth/oidc/callback`, with `http` only for a loopback host. Register that URI with the IdP. The authorization and token endpoints come from the issuer's discovery document unless `authorization-endpoint` / `token-endpoint` are set.
+
+## Sessions
+
+A successful login creates a server-side session. The browser holds only its random id, in the cookie `__Host-nano_session` (`HttpOnly; Secure; SameSite=Lax; Path=/`). The gateway stores a SHA-256 hash of the id, never the id itself.
+
+- The session carries the signed-in user's principal: `basic` users as their username, OIDC users as `oidc:<issuer>:<sub>`. Every console and `/v2` request from the browser runs as that principal, so authorization and the audit record see the user, not the console.
+- An OIDC session ends when its ID token expires; a Basic session after `session-ttl-secs`. Both are capped by `session-ttl-secs`.
+- The cookie is refused on a cross-site request (`Sec-Fetch-Site: cross-site`), and login and logout require a same-origin `POST`.
+- `POST /console/auth/logout` deletes the session on the server and clears the cookie.
+- Sessions live in memory: a gateway restart signs everyone out.
+- A Falcon WebSocket opened with the session cookie ends when the session is logged out or expires (re-checked on every frame and every 5 s).
+- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`) to an app; the app's own cookies pass through.
+
+The console reads the user from `GET /v2/authentication/me` (the standalone console, which has no `/v2`, from `GET /console/auth/session`) and shows a "Sign out" button when `canLogout` is true. When a request comes back `401` (the session ended), it returns to the login page and then to where the user was.
+
+## Routes
+
+| route | what it does |
+|---|---|
+| `GET /console/auth/login` | Login page (form and/or "Sign in with ..."). |
+| `POST /console/auth/login` | Basic form login (`username`, `password`, `return`). |
+| `GET /console/auth/oidc/start` | Starts the OIDC flow; binds `state` to the browser with a short-lived cookie. |
+| `GET /console/auth/oidc/callback` | Exchanges the code (with the PKCE verifier) and verifies the ID token (signature, `iss`, `aud` = client id, `exp`, `nonce`). |
+| `POST /console/auth/logout` | Ends the session. |
+| `GET /console/auth/session` | The session's user (`username`, `canLogout`); `401` without a live session. |
+| `GET /console/auth/config` | What the console needs to know (which login methods exist). |
+
+These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.
+
+## Standalone console
+
+The standalone console (`--console-standalone`) uses the same security gate and console login as the gateway, built from the same config file. It no longer has its own token check.

@@ -1,0 +1,501 @@
+//! Console login sessions (#2706).
+//!
+//! A successful console login (the Basic login form, or the OIDC
+//! authorization-code flow) creates a **server-side** session holding the
+//! signed-in [`Principal`]. The browser only holds an opaque, random session
+//! id in the [`SESSION_COOKIE`] cookie (`HttpOnly`, `Secure`,
+//! `SameSite=Lax`, `Path=/`, the `__Host-` prefix). The store keeps a SHA-256
+//! of the id, never the id itself.
+//!
+//! A session ends at logout, at its expiry (the ID token's `exp` for an OIDC
+//! login, capped by `[security.console] session-ttl-secs`), or when the store
+//! is full and it is the session closest to expiry.
+//!
+//! [`SessionProvider`] is the chain provider that admits a request carrying a
+//! live session cookie as that session's principal, so every API call the
+//! console makes runs as the signed-in user (engine authorization, the audit
+//! log, `/v2/authentication/me`). A request without the cookie, or with an
+//! unknown or expired one, is not its credential: the next provider is asked.
+//! A cookie-authenticated request with cross-site browser provenance is
+//! rejected, the same rule as Basic (see `basic::browser_origin_permitted`).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use super::{AuthError, AuthFailureReason, AuthProvider, Principal, RequestParts};
+
+/// The provider name (logs and metrics).
+pub const NAME: &str = "console-session";
+/// The session cookie. The `__Host-` prefix makes the browser refuse it
+/// unless it is `Secure`, has `Path=/` and no `Domain`.
+pub const SESSION_COOKIE: &str = "__Host-nano_session";
+/// Default longest session lifetime: 8 hours.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+/// At most this many live sessions; the one closest to expiry is evicted.
+pub const MAX_SESSIONS: usize = 10_000;
+
+/// Seconds since the epoch.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `n` random bytes from the system CSPRNG, base64url (no padding).
+pub fn random_token(n: usize) -> Option<String> {
+    use aws_lc_rs::rand::SecureRandom as _;
+    use base64::Engine as _;
+    let mut buf = vec![0u8; n];
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut buf).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn digest(id: &str) -> [u8; 32] {
+    Sha256::digest(id.as_bytes()).into()
+}
+
+#[derive(Debug, Clone)]
+struct Session {
+    principal: Principal,
+    expires_at: u64,
+}
+
+/// The server-side session table.
+#[derive(Debug)]
+pub struct SessionStore {
+    ttl: Duration,
+    capacity: usize,
+    sessions: Mutex<HashMap<[u8; 32], Session>>,
+}
+
+/// A created session: the cookie value and when it expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub id: String,
+    pub expires_at: u64,
+}
+
+impl SessionStore {
+    /// A store whose sessions last at most `ttl`.
+    pub fn new(ttl: Duration) -> Self {
+        Self::with_capacity(ttl, MAX_SESSIONS)
+    }
+
+    /// A store holding at most `capacity` live sessions (tests).
+    pub fn with_capacity(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The longest session lifetime.
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Creates a session for `principal` that ends at `token_exp` (the token's
+    /// lifetime) or after the TTL, whichever is first, as of `now`. `None`
+    /// when the CSPRNG fails or the session would already be expired.
+    pub fn create_at(
+        &self,
+        principal: Principal,
+        token_exp: Option<u64>,
+        now: u64,
+    ) -> Option<NewSession> {
+        let cap = now.saturating_add(self.ttl.as_secs());
+        let expires_at = token_exp.map_or(cap, |e| e.min(cap));
+        if expires_at <= now {
+            return None;
+        }
+        let id = random_token(32)?;
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| s.expires_at > now);
+        while map.len() >= self.capacity {
+            let Some(victim) = map
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            map.remove(&victim);
+        }
+        map.insert(
+            digest(&id),
+            Session {
+                principal,
+                expires_at,
+            },
+        );
+        Some(NewSession { id, expires_at })
+    }
+
+    /// [`Self::create_at`] now.
+    pub fn create(&self, principal: Principal, token_exp: Option<u64>) -> Option<NewSession> {
+        self.create_at(principal, token_exp, now_secs())
+    }
+
+    /// The principal of the live session `id` as of `now`; an expired session
+    /// is removed.
+    pub fn lookup_at(&self, id: &str, now: u64) -> Option<Principal> {
+        let key = digest(id);
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(s) if s.expires_at > now => Some(s.principal.clone()),
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// [`Self::lookup_at`] now.
+    pub fn lookup(&self, id: &str) -> Option<Principal> {
+        self.lookup_at(id, now_secs())
+    }
+
+    /// Ends the session `id` (logout). `true` when it existed.
+    pub fn remove(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&digest(id))
+            .is_some()
+    }
+
+    /// Live and expired-but-unswept sessions (tests, metrics).
+    pub fn len(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// No sessions at all.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A revocable reference to one session, for a connection that outlives the
+/// request that opened it (a Falcon WebSocket, the local terminal or an
+/// app-view WebSocket upgraded with the session cookie). The connection
+/// re-checks [`Self::is_live`] (see [`ended`]) and ends when the session is
+/// logged out or expires.
+///
+/// It is captured once, by [`super::console_login::login_redirect`], before
+/// the security gate authenticates the request, and travels in the request
+/// extensions. A connection never re-discovers its session after admission,
+/// so a logout racing the upgrade cannot leave the connection without a
+/// handle (and so unrevocable): the captured handle is simply already dead.
+#[derive(Debug, Clone)]
+pub struct SessionHandle {
+    store: std::sync::Arc<SessionStore>,
+    id: String,
+    principal: Principal,
+}
+
+impl SessionHandle {
+    /// A handle on session `id` in `store` as of `now`: `None` unless it is
+    /// live then.
+    pub fn capture_at(store: std::sync::Arc<SessionStore>, id: &str, now: u64) -> Option<Self> {
+        let principal = store.lookup_at(id, now)?;
+        Some(Self {
+            store,
+            id: id.to_owned(),
+            principal,
+        })
+    }
+
+    /// [`Self::capture_at`] now.
+    pub fn capture(store: std::sync::Arc<SessionStore>, id: &str) -> Option<Self> {
+        Self::capture_at(store, id, now_secs())
+    }
+
+    /// The session's principal when it was captured.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    /// Whether the session is still live as of `now`.
+    pub fn is_live_at(&self, now: u64) -> bool {
+        self.store.lookup_at(&self.id, now).is_some()
+    }
+
+    /// [`Self::is_live_at`] now.
+    pub fn is_live(&self) -> bool {
+        self.is_live_at(now_secs())
+    }
+}
+
+/// How often a session-bound connection re-checks that its session is live.
+pub const SESSION_RECHECK: Duration = Duration::from_secs(5);
+
+/// Resolves when `session` has ended (logout or expiry), re-checking every
+/// [`SESSION_RECHECK`]; never resolves for `None` (a connection admitted by
+/// another credential). The one revocation check every session-bound
+/// long-lived connection selects on.
+pub async fn ended(session: Option<SessionHandle>) {
+    let Some(session) = session else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval(SESSION_RECHECK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !session.is_live() {
+            return;
+        }
+    }
+}
+
+/// The value of cookie `name` in the request's `Cookie` headers.
+pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+/// The `Set-Cookie` value that stores session `id` until `expires_at`.
+pub fn session_cookie(id: &str, expires_at: u64, now: u64) -> String {
+    format!(
+        "{SESSION_COOKIE}={id}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
+        expires_at.saturating_sub(now)
+    )
+}
+
+/// The `Set-Cookie` value that clears the session cookie.
+pub fn clear_session_cookie() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
+}
+
+tokio::task_local! {
+    static IN_CONSOLE_SESSION: bool;
+}
+
+/// Runs `fut` marked as (not) carrying a live console session.
+pub async fn scope_console_session<F: std::future::Future>(in_session: bool, fut: F) -> F::Output {
+    IN_CONSOLE_SESSION.scope(in_session, fut).await
+}
+
+/// Whether the current request carries a live console session (Camunda's
+/// `canLogout`).
+pub fn in_console_session() -> bool {
+    IN_CONSOLE_SESSION.try_with(|b| *b).unwrap_or(false)
+}
+
+/// Admits a request carrying a live console session cookie.
+#[derive(Debug)]
+pub struct SessionProvider {
+    pub store: std::sync::Arc<SessionStore>,
+    /// Operator-allowed cross-origin browser origins (as for Basic).
+    pub allowed_origins: Vec<String>,
+}
+
+impl AuthProvider for SessionProvider {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
+        let id = cookie_value(req.headers, SESSION_COOKIE)?;
+        let principal = self.store.lookup(id)?;
+        if !super::basic::browser_origin_permitted(req, &self.allowed_origins) {
+            return Some(Err(AuthError::new(
+                NAME,
+                AuthFailureReason::InvalidCredential,
+            )));
+        }
+        Some(Ok(principal))
+    }
+
+    /// Never claims in the cost preflight (#2706): a live session can be
+    /// revoked or expire between the preflight and `authenticate`, and if this
+    /// provider then abstains a later expensive provider (Basic, OIDC) would
+    /// verify a supplied header on the async worker, bypassing the blocking
+    /// pool. Not claiming keeps the preflight conservative: it reports
+    /// expensive whenever any later provider could be.
+    fn claims(&self, _req: &RequestParts<'_>) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::PrincipalKind;
+
+    fn alice() -> Principal {
+        Principal::new("alice", PrincipalKind::User, "basic").with_namespace("basic")
+    }
+
+    #[test]
+    fn session_provider_never_claims_in_the_cost_preflight() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let n = store.create(alice(), None).unwrap();
+        let p = SessionProvider {
+            store,
+            allowed_origins: vec![],
+        };
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::COOKIE,
+            format!("{SESSION_COOKIE}={}", n.id).parse().unwrap(),
+        );
+        let parts = RequestParts::new(&h, None, "/v2/topology", None);
+        assert!(p.authenticate(&parts).is_some(), "the session is live");
+        assert!(
+            !p.claims(&parts),
+            "a live session must not hide a later expensive provider"
+        );
+    }
+
+    #[test]
+    fn session_lifecycle() {
+        let s = SessionStore::new(Duration::from_secs(100));
+        let n = s.create_at(alice(), None, 1_000).unwrap();
+        assert_eq!(n.expires_at, 1_100, "basic sessions last the TTL");
+        assert_eq!(s.lookup_at(&n.id, 1_099), Some(alice()));
+        assert_eq!(s.lookup_at(&n.id, 1_100), None, "expired at the deadline");
+        assert!(s.is_empty(), "an expired session is removed on lookup");
+
+        let n = s.create_at(alice(), Some(1_050), 1_000).unwrap();
+        assert_eq!(n.expires_at, 1_050, "ends with the token");
+        let n2 = s.create_at(alice(), Some(5_000), 1_000).unwrap();
+        assert_eq!(n2.expires_at, 1_100, "capped by the TTL");
+        assert_ne!(n.id, n2.id);
+        assert!(s.remove(&n.id), "logout");
+        assert_eq!(s.lookup_at(&n.id, 1_001), None);
+        assert!(!s.remove(&n.id));
+        assert_eq!(s.lookup_at("forged", 1_001), None);
+        assert!(
+            s.create_at(alice(), Some(999), 1_000).is_none(),
+            "already expired"
+        );
+    }
+
+    #[test]
+    fn full_store_evicts_the_session_closest_to_expiry() {
+        let s = SessionStore::with_capacity(Duration::from_secs(1_000), 2);
+        let a = s.create_at(alice(), Some(1_010), 1_000).unwrap();
+        let b = s.create_at(alice(), Some(1_500), 1_000).unwrap();
+        let c = s.create_at(alice(), Some(1_200), 1_000).unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(s.lookup_at(&a.id, 1_001).is_none());
+        assert!(s.lookup_at(&b.id, 1_001).is_some());
+        assert!(s.lookup_at(&c.id, 1_001).is_some());
+    }
+
+    #[test]
+    fn handle_ends_with_logout_and_expiry() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(100)));
+        let n = store.create_at(alice(), None, 1_000).unwrap();
+        let h = SessionHandle::capture_at(store.clone(), &n.id, 1_000).unwrap();
+        assert_eq!(h.principal(), &alice());
+        assert!(h.is_live_at(1_050));
+        assert!(!h.is_live_at(1_100), "expired");
+        let n = store.create_at(alice(), None, 1_000).unwrap();
+        let h = SessionHandle::capture_at(store.clone(), &n.id, 1_000).unwrap();
+        assert!(h.is_live_at(1_001));
+        store.remove(&n.id);
+        assert!(!h.is_live_at(1_001), "logged out");
+        assert!(
+            SessionHandle::capture_at(store.clone(), &n.id, 1_001).is_none(),
+            "a dead session yields no handle"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_resolves_after_logout_and_never_without_a_session() {
+        let store = std::sync::Arc::new(SessionStore::new(Duration::from_secs(3_600)));
+        let n = store.create(alice(), None).unwrap();
+        let h = SessionHandle::capture(store.clone(), &n.id).unwrap();
+        let fut = ended(Some(h));
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 3, &mut fut)
+                .await
+                .is_err(),
+            "a live session does not end"
+        );
+        store.remove(&n.id);
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 2, &mut fut)
+                .await
+                .is_ok(),
+            "logout ends it within one re-check"
+        );
+        assert!(
+            tokio::time::timeout(SESSION_RECHECK * 3, ended(None))
+                .await
+                .is_err(),
+            "no session: never ends"
+        );
+    }
+
+    #[test]
+    fn cookies() {
+        let mut h = axum::http::HeaderMap::new();
+        h.append(
+            "cookie",
+            "a=1; __Host-nano_session=abc ; b=2".parse().unwrap(),
+        );
+        assert_eq!(cookie_value(&h, SESSION_COOKIE), Some("abc"));
+        assert_eq!(cookie_value(&h, "b"), Some("2"));
+        assert_eq!(cookie_value(&h, "c"), None);
+        let c = session_cookie("abc", 1_100, 1_000);
+        for attr in [
+            "Path=/",
+            "Max-Age=100",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+        ] {
+            assert!(c.contains(attr), "{c} lacks {attr}");
+        }
+        assert!(clear_session_cookie().contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn provider_admits_live_sessions_only() {
+        let store = std::sync::Arc::new(SessionStore::new(DEFAULT_SESSION_TTL));
+        let p = SessionProvider {
+            store: store.clone(),
+            allowed_origins: vec![],
+        };
+        let n = store.create(alice(), None).unwrap();
+        let mut h = axum::http::HeaderMap::new();
+        let auth = |h: &axum::http::HeaderMap| {
+            p.authenticate(&RequestParts::new(h, None, "/v2/topology", None))
+        };
+        assert!(auth(&h).is_none(), "no cookie: not ours");
+        h.insert("cookie", format!("{SESSION_COOKIE}=nope").parse().unwrap());
+        assert!(auth(&h).is_none(), "unknown session: not ours");
+        h.insert(
+            "cookie",
+            format!("{SESSION_COOKIE}={}", n.id).parse().unwrap(),
+        );
+        assert_eq!(auth(&h).unwrap().unwrap(), alice());
+        h.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert_eq!(
+            auth(&h).unwrap().unwrap_err().reason,
+            AuthFailureReason::InvalidCredential,
+            "cross-site use of the cookie is refused"
+        );
+        h.remove("sec-fetch-site");
+        store.remove(&n.id);
+        assert!(auth(&h).is_none(), "after logout");
+    }
+}

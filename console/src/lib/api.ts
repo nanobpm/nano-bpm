@@ -5,6 +5,7 @@
 // else now goes through the generated SDK in `../gen`.
 
 import { debug } from "./debugBus";
+import { consoleFetch } from "./consoleSession";
 
 /**
  * Build a link to the equivalent console page on another cluster node.
@@ -38,7 +39,7 @@ export interface ProjectFile {
 /// Kept hand-written because the generated JSON/text client can't model the
 /// header-driven binary/text branch.
 async function getProjectFile(path: string): Promise<ProjectFile> {
-  const res = await fetch(`/console/api${path}`);
+  const res = await consoleFetch(`/console/api${path}`);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `${path} → HTTP ${res.status}`);
@@ -101,7 +102,7 @@ export function isLocalhost(): boolean {
 /// the server's error text (e.g. a bad path, or 403 off localhost).
 export async function browseFilesystem(path?: string): Promise<BrowseResult> {
   const qs = path ? `?path=${encodeURIComponent(path)}` : "";
-  const res = await fetch(`/console/api/fs/browse${qs}`);
+  const res = await consoleFetch(`/console/api/fs/browse${qs}`);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `browse → HTTP ${res.status}`);
@@ -126,7 +127,7 @@ export interface TerminalConfig {
 /// Reads the integrated terminal's enablement. Informational (ungated); used by
 /// the Config toggle and the terminal pane to render the right state.
 export async function getTerminalConfig(): Promise<TerminalConfig> {
-  const res = await fetch("/console/api/config/terminal");
+  const res = await consoleFetch("/console/api/config/terminal");
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `terminal config → HTTP ${res.status}`);
@@ -140,7 +141,7 @@ export async function getTerminalConfig(): Promise<TerminalConfig> {
 export async function setTerminalConfig(
   enabled: boolean,
 ): Promise<TerminalConfig> {
-  const res = await fetch("/console/api/config/terminal", {
+  const res = await consoleFetch("/console/api/config/terminal", {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ enabled }),
@@ -168,7 +169,7 @@ export interface WorkerLogLine {
 /// `node.json` start task, and a README. Throws with the server's error text on
 /// failure (e.g. no workers selected).
 export async function exportWorkersApp(workers: string[]): Promise<void> {
-  const res = await fetch("/console/api/export-workers-app", {
+  const res = await consoleFetch("/console/api/export-workers-app", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ workers }),
@@ -340,20 +341,23 @@ function gatewayFetch(
   init?: RequestInit,
 ): Promise<Response> {
   const normalisedPath = path.startsWith("/") ? path : `/${path}`;
-  if (!baseUrl) return fetch(normalisedPath, init);
+  if (!baseUrl) return consoleFetch(normalisedPath, init);
   let target: URL;
   try {
     target = new URL(baseUrl, window.location.href);
   } catch {
+    // consoleFetch-guard: cross-origin — an unparseable base is not this origin.
     return fetch(joinBase(baseUrl, normalisedPath), init);
   }
   if (target.origin === window.location.origin) {
-    return fetch(joinBase(baseUrl, normalisedPath), init);
+    // This gateway's own API: a 401 means the console session ended (#2706).
+    return consoleFetch(joinBase(baseUrl, normalisedPath), init);
   }
   const proxyPath = `/console/api/gateway-proxy${normalisedPath}`;
   const upstreamBase = `${target.origin}${target.pathname.replace(/\/+$/, "")}`;
   const headers = new Headers(init?.headers);
   headers.set("X-Gateway-Target", upstreamBase);
+  // consoleFetch-guard: cross-origin — the proxy relays the upstream's own 401s.
   return fetch(proxyPath, { ...init, headers });
 }
 
@@ -436,7 +440,7 @@ export async function fetchDeployedXmlByProcessId(
 export async function fetchProcessXml(
   processDefinitionKey: string,
 ): Promise<string | null> {
-  const res = await fetch(
+  const res = await consoleFetch(
     `/v2/process-definitions/${processDefinitionKey}/xml`,
   );
   if (res.status === 200) {
@@ -463,7 +467,7 @@ export interface DerivedModel {
 export async function projectDerivedModels(
   name: string,
 ): Promise<DerivedModel[]> {
-  const res = await fetch(
+  const res = await consoleFetch(
     `/console/api/projects/${encodeURIComponent(name)}/derived-models`,
   );
   if (!res.ok) {
@@ -482,7 +486,7 @@ export function projectExportUrl(name: string, dist = false): string {
 
 /// Triggers a browser download of a project's export zip.
 export async function exportProject(name: string, dist = false): Promise<void> {
-  const res = await fetch(projectExportUrl(name, dist));
+  const res = await consoleFetch(projectExportUrl(name, dist));
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `export → HTTP ${res.status}`);
@@ -563,7 +567,7 @@ export interface ConsumersResponse {
 /// spec-first) because it reads a gateway-level engine endpoint, not the
 /// console's own CRUD API.
 export async function getConsumers(): Promise<ConsumersResponse> {
-  const res = await fetch("/console/api/consumers");
+  const res = await consoleFetch("/console/api/consumers");
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `consumers → HTTP ${res.status}`);
@@ -627,7 +631,7 @@ export interface ProvisioningAdvice {
 /// spec-first) for the same reason as `getConsumers`: it reads a gateway-level
 /// engine endpoint, not the console's own CRUD API.
 export async function getProvisioning(): Promise<ProvisioningAdvice> {
-  const res = await fetch("/console/api/provisioning");
+  const res = await consoleFetch("/console/api/provisioning");
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(detail || `provisioning → HTTP ${res.status}`);

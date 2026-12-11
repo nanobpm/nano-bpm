@@ -46,6 +46,8 @@ import StartupJourneyPanel from "./components/StartupJourneyPanel";
 import ChangelogPanel from "./components/ChangelogPanel";
 import type { ChangelogDoc } from "./lib/changelog";
 import { hasUnseenSince, gatewayLabel } from "./lib/changelog";
+import { SignedInUser } from "./components/SignedInUser";
+import { initConsoleSession } from "./lib/consoleSession";
 import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
 import { lazyImport } from "./lib/lazyWithReload";
 import { PersistentAppViews } from "./views/PersistentAppViews";
@@ -478,6 +480,12 @@ export default function App() {
     }
   }, [location.pathname]);
 
+  // Console login (#2706): turn on the 401-to-login redirect from the
+  // always-mounted shell, not from SignedInUser, which a collapsed rail hides.
+  useEffect(() => {
+    void initConsoleSession();
+  }, []);
+
   // Collapsible left rail (#511). Persist the collapsed/expanded choice in
   // localStorage — same convention as `nano.projectsRoute` above — so it
   // survives reloads.
@@ -899,6 +907,7 @@ export default function App() {
             >
               nano BPM
             </a>
+            <SignedInUser compact />
           </header>
         ) : (
           <aside
@@ -966,6 +975,7 @@ export default function App() {
                     )}
                   </button>
                 )}
+              {!railCollapsed && <SignedInUser />}
             </div>
             <nav className="flex flex-col gap-1 px-3">
               {navItems.map((item) => {

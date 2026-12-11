@@ -11,7 +11,7 @@ All inbound traffic passes through one choke point, `server/src/security_gate.rs
 - REST requests.
 - The Falcon WebSocket upgrade (`/falcon`). The principal admitted at the upgrade is kept for the session, and each frame is authorized against it.
 - `/metrics`, which can be made exempt.
-- The console, which is merged into the same router.
+- The console, which is merged into the same router. People sign in to it with a login form or OIDC, and their session carries their principal: see [console-login.md](console-login.md).
 
 The gate does two things:
 
