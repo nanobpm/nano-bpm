@@ -24,6 +24,9 @@
 #                                                     # (empty: none can roll to HEAD)
 #   scripts/upgrade-harness.sh build-old OUTDIR [REF] # build REF's server into OUTDIR/bin
 #   scripts/upgrade-harness.sh run OUTDIR [REF]       # build-old + run the scenarios
+#   scripts/upgrade-harness.sh tls-ref                # newest rolling-upgradable v* tag
+#   scripts/upgrade-harness.sh tls-run OUTDIR [REF]   # build-old + /cluster TLS interop
+#                                                     # (server/tests/cluster_tls_interop_e2e.rs, #2742)
 #
 # REF is a release tag or a commit. With NANO_UPGRADE_ALLOW_UNRELEASED=1,
 # `old-ref` falls back to the newest base-branch commit in HEAD lacking
@@ -256,9 +259,47 @@ cmd_run() {
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The previous release for the /cluster TLS interop scenarios (#2742): the
+# newest v* release tag in HEAD's history that can roll onto HEAD. Unlike a
+# capability latch there is no feature to predate: the interop contract is
+# "the release operators run today links with this build". Prints nothing
+# (with a notice) when the newest release cannot roll onto HEAD.
+cmd_tls_ref() {
+  local tag boundary rc
+  git -C "$ROOT" fetch --quiet --tags origin 2>/dev/null || true
+  for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
+    git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
+    rc=0
+    boundary=$(check_straddle "$tag") || rc=$?
+    case "$rc" in
+      0) echo "$tag" ;;
+      10) echo "::notice::newest release $tag -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); no rolling-upgradable release, skipping" >&2 ;;
+      *) return 1 ;;
+    esac
+    return 0
+  done
+  echo "::error::no release tag in HEAD's history" >&2
+  return 1
+}
+
+cmd_tls_run() {
+  local out="$1" tag="${2:-}"
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_tls_ref); fi
+  if [ -z "$tag" ]; then
+    echo "::notice::cluster TLS interop skipped: no release can roll to v$NEW_VERSION" >&2
+    return 0
+  fi
+  echo "old release for cluster TLS interop: $tag" >&2
+  local old; old=$(cmd_build_old "$out" "$tag")
+  (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
+    cargo test --test cluster_tls_interop_e2e -- --include-ignored --test-threads=1 --nocapture)
+}
+
 case "${1:-}" in
+  tls-ref) cmd_tls_ref ;;
+  tls-run) shift; cmd_tls_run "$@" ;;
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,42p' "$0"; exit 2 ;;
+  *) sed -n '2,45p' "$0"; exit 2 ;;
 esac

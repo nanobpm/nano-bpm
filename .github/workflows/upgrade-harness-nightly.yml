@@ -35,6 +35,12 @@ on:
       - 'engine-core/src/state/**'
       - 'engine-core/src/event.rs'
       - 'server/crates/nano-server-storage/src/**'
+      # /cluster TLS interop (#2742).
+      - 'server/tests/cluster_tls_interop_e2e.rs'
+      - 'server/tests/support/tls_cluster.rs'
+      - 'server/crates/nano-server-net/src/cluster_tls*.rs'
+      - 'server/crates/nano-server-net/src/cluster_ca.rs'
+      - 'server/crates/nano-server-net/src/cluster_link.rs'
 
 permissions:
   contents: read
@@ -109,5 +115,60 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upgrade-harness-logs-${{ matrix.feature }}
+          path: ${{ runner.temp }}/upgrade/runs/**/*.log
+          if-no-files-found: ignore
+
+  # /cluster TLS interop with the previous release (#2742): the newest
+  # rolling-upgradable release next to HEAD, HEAD with the default config
+  # (ecdsa-p384) and with mldsa65 + NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true.
+  # Blocks switching the default to mldsa65 in a later release.
+  cluster-tls-interop:
+    name: cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the old release is resolved and built from its tag
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv, also used for the old tag's build)
+        uses: ./.github/actions/rest-codegen
+      - name: Resolve the old release tag
+        id: old
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh tls-ref)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Cache the old release binary
+        if: steps.old.outputs.tag != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/upgrade/bin
+          key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the cluster TLS interop scenarios
+        env:
+          NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh tls-run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-tls-interop-logs
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore
