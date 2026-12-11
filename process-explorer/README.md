@@ -32,6 +32,12 @@ when its method is absent:
   Without it, views refresh only on navigation or reload.
 - `agents` (`listAgentInstances`, `getAgentHistory`) powers the agent-session
   badges and scrubber.
+- `definitions` (`listProcesses`, `listVersions`) powers the processes view
+  (`?view=processes`) and the process / version selectors on the instance list
+  (`?process=<bpmnProcessId>&version=<n>`). Providing it also declares that
+  `listInstances` honours `processDefinitionId` / `processDefinitionVersion`.
+  Without it the selectors and the view are hidden, and a `?process=` deep link
+  shows an error instead of an unfiltered list.
 
 The wire types are generated from `spec-console/console-api.yaml` and
 `spec/rest-api.yaml` into `src/gen` and `src/gen-c8`. This happens as part of

@@ -142,6 +142,46 @@ export type InstancePage = {
 };
 
 /**
+ * One deployed BPMN process, summarised over all its versions.
+ */
+export type ProcessDefinitionGroup = {
+    /**
+     * The BPMN process id.
+     */
+    processDefinitionId: string;
+    /**
+     * The latest version's display name
+     */
+    name?: string;
+    latestVersion: number;
+    /**
+     * The latest version's process definition key.
+     */
+    latestKey: string;
+    versionCount: number;
+};
+
+export type ProcessDefinitionGroupPage = {
+    items: Array<ProcessDefinitionGroup>;
+    total: number;
+    page: number;
+    pageSize: number;
+};
+
+export type ProcessDefinitionVersion = {
+    key: string;
+    version: number;
+    name?: string;
+};
+
+export type ProcessDefinitionVersionPage = {
+    items: Array<ProcessDefinitionVersion>;
+    total: number;
+    page: number;
+    pageSize: number;
+};
+
+/**
  * Where an archived (evicted) instance was read from (#1783).
  */
 export type ArchiveLocation = {
@@ -1754,6 +1794,18 @@ export type ListInstancesData = {
          */
         hasIncident?: boolean;
         /**
+         * Restrict the list to instances of this BPMN process id (every version, unless `processDefinitionVersion` narrows it). Matched by the same definition matcher as `POST /v2/process-instances/search`.
+         */
+        processDefinitionId?: string;
+        /**
+         * Restrict the list to instances of this process definition version. Usually paired with `processDefinitionId`.
+         */
+        processDefinitionVersion?: number;
+        /**
+         * Restrict the list to instances of the process definition with this key (one deployed version).
+         */
+        processDefinitionKey?: string;
+        /**
          * `archive` extends the list to archived (evicted) history (#1783): hot and cold rows are merged newest first, de-duplicated by key with the hot row winning, and the page carries an `archive` completeness notice. Cold reads are bounded (segments, bytes, records and time per request); a bounded or degraded read is reported, never presented as complete. Omit for hot-only (never touches the archive).
          */
         include?: 'archive';
@@ -1769,6 +1821,49 @@ export type ListInstancesResponses = {
 };
 
 export type ListInstancesResponse = ListInstancesResponses[keyof ListInstancesResponses];
+
+export type ListProcessDefinitionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        page?: number;
+        pageSize?: number;
+        /**
+         * Case-insensitive substring matched against the process id and the latest version's name. Omit or leave blank for no constraint.
+         */
+        search?: string;
+    };
+    url: '/process-definitions';
+};
+
+export type ListProcessDefinitionsResponses = {
+    /**
+     * One page of processes
+     */
+    200: ProcessDefinitionGroupPage;
+};
+
+export type ListProcessDefinitionsResponse = ListProcessDefinitionsResponses[keyof ListProcessDefinitionsResponses];
+
+export type ListProcessDefinitionVersionsData = {
+    body?: never;
+    path?: never;
+    query: {
+        processDefinitionId: string;
+        page?: number;
+        pageSize?: number;
+    };
+    url: '/process-definition-versions';
+};
+
+export type ListProcessDefinitionVersionsResponses = {
+    /**
+     * One page of versions (empty for an unknown process id)
+     */
+    200: ProcessDefinitionVersionPage;
+};
+
+export type ListProcessDefinitionVersionsResponse = ListProcessDefinitionVersionsResponses[keyof ListProcessDefinitionVersionsResponses];
 
 export type GetInstanceData = {
     body?: never;

@@ -1,0 +1,372 @@
+// Process definitions in the Explorer (#2874): the paged processes list, and
+// the process / version selectors that filter the instance list.
+//
+// Both read through the data source's optional `definitions` capability and
+// page server-side: the Explorer never fetches every definition. The pure
+// presentational pieces (`ProcessFilterFields`, `ProcessDefinitionsTable`) take
+// plain props so they can be rendered in unit tests without a data source.
+import { useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import type { ProcessDefinitionGroup, ProcessDefinitionVersion } from "./gen";
+import { useExplorerData } from "./dataSource.tsx";
+import type { ExplorerFilters, FilterChange } from "./explorerFilters";
+import { Button, inputClass } from "./ui";
+
+/** Page size of the processes list and of the selectors' option lists. */
+export const DEFINITIONS_PAGE_SIZE = 50;
+
+const selectClass =
+  "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
+
+/** Page-number pager shared by the processes list and the version selector. */
+function MiniPager({
+  page,
+  total,
+  pageSize,
+  onPage,
+  label,
+}: {
+  page: number;
+  total: number;
+  pageSize: number;
+  onPage: (page: number) => void;
+  label: string;
+}) {
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  if (pageCount <= 1) return null;
+  return (
+    <span className="inline-flex items-center gap-1" aria-label={label}>
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-label={`${label}: previous page`}
+        disabled={page === 0}
+        onClick={() => onPage(Math.max(0, page - 1))}
+      >
+        ‹
+      </Button>
+      <span className="text-xs text-fg-faint">
+        {page + 1}/{pageCount}
+      </span>
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-label={`${label}: next page`}
+        disabled={page >= pageCount - 1}
+        onClick={() => onPage(Math.min(pageCount - 1, page + 1))}
+      >
+        ›
+      </Button>
+    </span>
+  );
+}
+
+/** Props of the pure process / version selector fields. */
+export interface ProcessFilterFieldsProps {
+  filters: ExplorerFilters;
+  /** The page of processes matching `processSearch`. */
+  processes: ProcessDefinitionGroup[];
+  processTotal: number;
+  processPage: number;
+  onProcessPage: (page: number) => void;
+  processSearch: string;
+  onProcessSearch: (search: string) => void;
+  /** The page of versions of the selected process (empty when none). */
+  versions: ProcessDefinitionVersion[];
+  versionTotal: number;
+  versionPage: number;
+  onVersionPage: (page: number) => void;
+  onChange: (change: FilterChange) => void;
+}
+
+/**
+ * The process selector (searchable, paged) and the version selector ("All
+ * versions" by default, paged). Selecting a process clears the version.
+ */
+export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
+  const { filters, onChange } = props;
+  const selectedId = filters.processDefinitionId;
+  // A deep-linked process may be outside the current page or search: always
+  // keep it selectable so the select shows what the list is filtered to.
+  const processOptions = props.processes.map((p) => p.processDefinitionId);
+  if (selectedId !== undefined && !processOptions.includes(selectedId)) {
+    processOptions.unshift(selectedId);
+  }
+  const names = new Map(
+    props.processes.map((p) => [p.processDefinitionId, p.name]),
+  );
+  const versionOptions = props.versions.map((v) => v.version);
+  const selectedVersion = filters.processDefinitionVersion;
+  if (
+    selectedVersion !== undefined &&
+    !versionOptions.includes(selectedVersion)
+  ) {
+    versionOptions.unshift(selectedVersion);
+  }
+  return (
+    <div
+      role="group"
+      aria-label="Filter by process"
+      className="flex flex-wrap items-center gap-2"
+    >
+      <input
+        type="search"
+        aria-label="Search processes"
+        placeholder="Search processes…"
+        value={props.processSearch}
+        onChange={(e) => props.onProcessSearch(e.target.value)}
+        className={`${inputClass} w-36 px-2 py-1 text-xs`}
+      />
+      <select
+        aria-label="Process"
+        className={selectClass}
+        value={selectedId ?? ""}
+        onChange={(e) =>
+          onChange({
+            kind: "process",
+            processDefinitionId: e.target.value || undefined,
+          })
+        }
+      >
+        <option value="">All processes</option>
+        {processOptions.map((id) => {
+          const name = names.get(id);
+          return (
+            <option key={id} value={id}>
+              {name && name !== id ? `${name} (${id})` : id}
+            </option>
+          );
+        })}
+      </select>
+      <MiniPager
+        label="Processes"
+        page={props.processPage}
+        total={props.processTotal}
+        pageSize={DEFINITIONS_PAGE_SIZE}
+        onPage={props.onProcessPage}
+      />
+      {selectedId !== undefined && (
+        <>
+          <select
+            aria-label="Version"
+            className={selectClass}
+            value={selectedVersion === undefined ? "" : String(selectedVersion)}
+            onChange={(e) =>
+              onChange({
+                kind: "version",
+                version: e.target.value ? Number(e.target.value) : undefined,
+              })
+            }
+          >
+            <option value="">All versions</option>
+            {versionOptions.map((v) => (
+              <option key={v} value={String(v)}>
+                Version {v}
+              </option>
+            ))}
+          </select>
+          <MiniPager
+            label="Versions"
+            page={props.versionPage}
+            total={props.versionTotal}
+            pageSize={DEFINITIONS_PAGE_SIZE}
+            onPage={props.onVersionPage}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The process / version selectors over the data source. Renders nothing when
+ * the source has no `definitions` capability.
+ */
+export function ProcessFilterControls({
+  filters,
+  onChange,
+}: {
+  filters: ExplorerFilters;
+  onChange: (change: FilterChange) => void;
+}) {
+  const definitions = useExplorerData().definitions;
+  const [processSearch, setProcessSearch] = useState("");
+  const [processPage, setProcessPage] = useState(0);
+  const [versionPage, setVersionPage] = useState(0);
+  const selectedId = filters.processDefinitionId;
+  const processes = useQuery({
+    queryKey: ["process-definitions", processPage, processSearch],
+    queryFn: () =>
+      definitions!.listProcesses({
+        page: processPage,
+        pageSize: DEFINITIONS_PAGE_SIZE,
+        ...(processSearch.trim() ? { search: processSearch.trim() } : {}),
+      }),
+    enabled: definitions != null,
+    placeholderData: keepPreviousData,
+  });
+  const versions = useQuery({
+    queryKey: ["process-definition-versions", selectedId, versionPage],
+    queryFn: () =>
+      definitions!.listVersions({
+        processDefinitionId: selectedId!,
+        page: versionPage,
+        pageSize: DEFINITIONS_PAGE_SIZE,
+      }),
+    enabled: definitions != null && selectedId !== undefined,
+    placeholderData: keepPreviousData,
+  });
+  if (!definitions) return null;
+  return (
+    <ProcessFilterFields
+      filters={filters}
+      processes={processes.data?.items ?? []}
+      processTotal={processes.data?.total ?? 0}
+      processPage={processPage}
+      onProcessPage={setProcessPage}
+      processSearch={processSearch}
+      onProcessSearch={(s) => {
+        setProcessSearch(s);
+        setProcessPage(0);
+      }}
+      versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
+      versionTotal={versions.data?.total ?? 0}
+      versionPage={versionPage}
+      onVersionPage={setVersionPage}
+      onChange={(change) => {
+        if (change.kind === "process") setVersionPage(0);
+        onChange(change);
+      }}
+    />
+  );
+}
+
+/** The pure processes table: one row per BPMN process id. */
+export function ProcessDefinitionsTable({
+  items,
+  onSelect,
+}: {
+  items: ProcessDefinitionGroup[];
+  onSelect: (processDefinitionId: string) => void;
+}) {
+  return (
+    <ul>
+      {items.map((p) => (
+        <li key={p.processDefinitionId}>
+          <button
+            type="button"
+            onClick={() => onSelect(p.processDefinitionId)}
+            title={`Show the instances of ${p.processDefinitionId}`}
+            className="flex w-full items-center justify-between gap-3 border-b border-edge px-5 py-3 text-left hover:bg-hover"
+          >
+            <span className="min-w-0">
+              <span className="block truncate text-sm font-medium text-fg">
+                {p.name || p.processDefinitionId}
+              </span>
+              <span className="block truncate font-mono text-xs text-fg-faint">
+                {p.processDefinitionId}
+              </span>
+            </span>
+            <span className="shrink-0 text-right text-xs text-fg-muted">
+              <span className="block">Version {p.latestVersion}</span>
+              <span className="block text-fg-faint">
+                {p.versionCount} version{p.versionCount === 1 ? "" : "s"}
+              </span>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * The paged, searchable processes list. Selecting a process calls `onSelect`
+ * (the Explorer opens the instance list filtered to it).
+ */
+export function ProcessDefinitionsList({
+  onSelect,
+}: {
+  onSelect: (processDefinitionId: string) => void;
+}) {
+  const definitions = useExplorerData().definitions;
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(0);
+  const { data, isLoading, error } = useQuery({
+    queryKey: ["process-definitions", page, search],
+    queryFn: () =>
+      definitions!.listProcesses({
+        page,
+        pageSize: DEFINITIONS_PAGE_SIZE,
+        ...(search.trim() ? { search: search.trim() } : {}),
+      }),
+    enabled: definitions != null,
+    placeholderData: keepPreviousData,
+  });
+  if (!definitions) {
+    return (
+      <p className="p-5 text-danger">
+        This engine connection cannot list process definitions.
+      </p>
+    );
+  }
+  const total = data?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / DEFINITIONS_PAGE_SIZE));
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="border-b border-edge px-5 py-3">
+        <input
+          type="search"
+          aria-label="Filter processes by id or name"
+          placeholder="Filter by id or name…"
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(0);
+          }}
+          className={`${inputClass} w-full px-2 py-1 text-xs`}
+        />
+        <p className="mt-1 text-xs text-fg-faint">
+          {data ? `${total} process${total === 1 ? "" : "es"}` : " "}
+        </p>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        {isLoading && <p className="p-5 text-fg-muted">Loading…</p>}
+        {error && (
+          <p className="p-5 text-danger">Failed to load: {String(error)}</p>
+        )}
+        {data && data.items.length === 0 && (
+          <p className="p-5 text-fg-faint">
+            {search.trim()
+              ? "No processes match the filter."
+              : "No processes deployed yet."}
+          </p>
+        )}
+        {data && (
+          <ProcessDefinitionsTable items={data.items} onSelect={onSelect} />
+        )}
+      </div>
+      {pageCount > 1 && (
+        <footer className="flex shrink-0 items-center justify-between border-t border-edge px-5 py-3 text-xs">
+          <Button
+            size="sm"
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            disabled={page === 0}
+          >
+            ← Prev
+          </Button>
+          <span className="text-fg-faint">
+            Page {page + 1} of {pageCount}
+          </span>
+          <Button
+            size="sm"
+            onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+            disabled={page >= pageCount - 1}
+          >
+            Next →
+          </Button>
+        </footer>
+      )}
+    </div>
+  );
+}
