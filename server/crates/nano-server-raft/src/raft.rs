@@ -7680,9 +7680,6 @@ mod tests {
         }
     }
 
-    /// #2284 round 10: interleaved deployments must not be reordered — a
-    /// caller published before its callee would let a create between batches
-    /// raise a called-element incident.
     /// #2827 review: a reconcile batch holding the enforcement policy is
     /// stamped with its cluster version, so chunk sizing must budget that
     /// stamp. Swept across the boundary, every batch the chunker cuts from a
@@ -7775,6 +7772,9 @@ mod tests {
         }
     }
 
+    /// #2284 round 10: interleaved deployments must not be reordered — a
+    /// caller published before its callee would let a create between batches
+    /// raise a called-element incident.
     #[test]
     fn chunk_install_deployment_keeps_seed_order_across_interleaved_deployments() {
         use nanobpmn_engine_core::Event as E;
