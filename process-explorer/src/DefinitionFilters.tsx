@@ -14,14 +14,18 @@ import { Button, inputClass } from "./ui";
 
 /** Page size of the processes list and of the selectors' option lists. */
 export const DEFINITIONS_PAGE_SIZE = 50;
-import { PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY } from "./queryKeys.ts";
+import {
+  PROCESSES_QUERY_KEY,
+  SELECTED_VERSION_QUERY_KEY,
+  VERSIONS_QUERY_KEY,
+} from "./queryKeys.ts";
 import {
   DeleteDefinitionButton,
   DeleteDefinitionDialog,
   type DeletionTarget,
 } from "./DeleteDefinition.tsx";
 
-export { PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY };
+export { PROCESSES_QUERY_KEY, SELECTED_VERSION_QUERY_KEY, VERSIONS_QUERY_KEY };
 
 const selectClass =
   "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
@@ -304,9 +308,12 @@ export function ProcessFilterControls({
       : versions.data?.items.find((v) => v.version === selectedNumber);
   // The delete action needs the selected version's key. A deep link can
   // select a version outside the loaded options page, so resolve it on its
-  // own rather than only from the page the selector shows.
+  // own rather than only from the page the selector shows. Its own key, kept
+  // out of live invalidation and never stale: an existing version's identity
+  // cannot change, so only a deletion (DELETION_REFRESH_KEYS) refetches it.
   const resolvedSelected = useQuery({
-    queryKey: [VERSIONS_QUERY_KEY, selectedId, "selected", selectedNumber],
+    queryKey: [SELECTED_VERSION_QUERY_KEY, selectedId, selectedNumber],
+    staleTime: Infinity,
     queryFn: () =>
       findVersion(
         (page) =>

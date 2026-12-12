@@ -9,9 +9,7 @@ import { InstanceRow } from "./InstanceRow";
 import { Button, useIsNarrow } from "./ui";
 import {
   ProcessDefinitionsList,
-  PROCESSES_QUERY_KEY,
   ProcessFilterControls,
-  VERSIONS_QUERY_KEY,
 } from "./DefinitionFilters";
 import {
   applyFilterChange,
@@ -31,7 +29,7 @@ import {
   type InstanceStateFilter,
 } from "./explorerFilters";
 import { INSTANCES_QUERY_KEY } from "./queryKeys.ts";
-import { RUNNING_COUNT_QUERY_KEY } from "./DeleteDefinition.tsx";
+import { LIVE_REFRESH_KEYS } from "./DeleteDefinition.tsx";
 
 const PAGE_SIZE = 50;
 
@@ -136,12 +134,7 @@ export default function Explorer({
   // Live: the SSE feed invalidates the list whenever the read model advances.
   // The prefix `["instances"]` invalidates every page query.
   // Definition lists go stale on deploy too, so invalidate them as well.
-  useLiveInvalidation([
-    INSTANCES_QUERY_KEY,
-    PROCESSES_QUERY_KEY,
-    VERSIONS_QUERY_KEY,
-    RUNNING_COUNT_QUERY_KEY,
-  ]);
+  useLiveInvalidation([...LIVE_REFRESH_KEYS]);
 
   // Active filters are sourced from the URL so a filtered view is
   // deep-linkable / reload-stable (cf. the `?instance=` deep-link above).

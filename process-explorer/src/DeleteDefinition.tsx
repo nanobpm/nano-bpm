@@ -24,6 +24,7 @@ import {
 import {
   INSTANCES_QUERY_KEY,
   PROCESSES_QUERY_KEY,
+  SELECTED_VERSION_QUERY_KEY,
   VERSIONS_QUERY_KEY,
 } from "./queryKeys.ts";
 import { Button, Modal } from "./ui";
@@ -221,12 +222,20 @@ export function DeleteDefinitionDialogView(
   );
 }
 
-/** Query-key prefixes refreshed after a deletion. */
-export const DELETION_REFRESH_KEYS = [
+/** Query-key prefixes the Explorer's live feed invalidates on every
+ *  read-model change. Excludes `SELECTED_VERSION_QUERY_KEY` (see its doc). */
+export const LIVE_REFRESH_KEYS = [
   INSTANCES_QUERY_KEY,
   PROCESSES_QUERY_KEY,
   VERSIONS_QUERY_KEY,
   RUNNING_COUNT_QUERY_KEY,
+] as const;
+
+/** Query-key prefixes refreshed after a deletion: the live keys plus the
+ *  resolved selected-version identity, which a deletion can invalidate. */
+export const DELETION_REFRESH_KEYS = [
+  ...LIVE_REFRESH_KEYS,
+  SELECTED_VERSION_QUERY_KEY,
 ] as const;
 
 /** The version a delete dialog is open for, captured when it opened, so the

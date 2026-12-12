@@ -13,6 +13,7 @@ import {
   type DeleteDefinitionDialogViewProps,
   DELETION_REFRESH_KEYS,
   dismissHandler,
+  LIVE_REFRESH_KEYS,
   RUNNING_COUNT_QUERY_KEY,
   RUNNING_INSTANCES_REASON,
   runDefinitionDeletion,
@@ -252,14 +253,35 @@ test("a successful deletion refreshes the lists; a 409 is returned and does not"
     error: "Insufficient permissions",
   });
   // The refresh covers the instance list, both definition lists and the
-  // running counts.
+  // running counts, plus the resolved selected-version identity.
   assert.deepEqual([...DELETION_REFRESH_KEYS].sort(), [
+    "definition-running-count",
+    "instances",
+    "process-definition-selected-version",
+    "process-definition-versions",
+    "process-definitions",
+  ]);
+  assert.equal(RUNNING_COUNT_QUERY_KEY, "definition-running-count");
+});
+
+// nano-bpm#2887 review: the selected-version lookup walks version pages, so a
+// live (per read-model change) invalidation of it would re-walk every page on
+// every unrelated instance update. Only a deletion may invalidate it.
+test("live invalidation excludes the selected-version lookup; deletion includes it", () => {
+  assert.ok(
+    !(LIVE_REFRESH_KEYS as readonly string[]).includes(
+      "process-definition-selected-version",
+    ),
+  );
+  assert.deepEqual([...LIVE_REFRESH_KEYS].sort(), [
     "definition-running-count",
     "instances",
     "process-definition-versions",
     "process-definitions",
   ]);
-  assert.equal(RUNNING_COUNT_QUERY_KEY, "definition-running-count");
+  for (const key of LIVE_REFRESH_KEYS) {
+    assert.ok((DELETION_REFRESH_KEYS as readonly string[]).includes(key));
+  }
 });
 
 test("the console client posts deleteHistory: true to the resource deletion endpoint", async () => {
