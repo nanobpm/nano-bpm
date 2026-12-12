@@ -1536,9 +1536,18 @@ impl Engine {
         // down the inner instance and release the host. Any spawned path
         // joined the active set in this batch, ahead of the release, so the
         // container drains only when nothing was spawned.
-        let spawned = events
-            .iter()
-            .any(|e| matches!(e, Event::AdHocToolActivated { .. }));
+        // A spawned path whose activation FAILED (e.g. an unresolvable job
+        // type) parks a container incident instead of `AdHocToolActivated`;
+        // that buffered, not-yet-applied incident is outstanding work too, so
+        // it must also keep the container from draining (#632 review).
+        let spawned = events.iter().any(|e| match e {
+            Event::AdHocToolActivated { .. } => true,
+            Event::IncidentRaised {
+                element_instance_key,
+                ..
+            } => *element_instance_key == container_key,
+            _ => false,
+        });
         events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
         events.push(Event::AdHocToolCompleted {
             instance_key,

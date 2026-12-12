@@ -6756,3 +6756,100 @@ fn adhoc_parked_non_interrupting_boundary_keeps_its_leaf_host_path() {
 fn adhoc_parked_non_interrupting_boundary_keeps_its_chained_host_path() {
     adhoc_parked_non_interrupting_boundary_keeps_its_path(true);
 }
+
+/// #632 review: a parked non-interrupting boundary resumed AFTER its host
+/// completed, whose handler activation itself fails (an unresolvable job
+/// type), raises a container incident instead of `AdHocToolActivated`. That
+/// incident is outstanding work in the same batch: the agent must not be
+/// re-driven until the repaired handler drains, and then exactly once.
+#[test]
+fn adhoc_resumed_boundary_failed_handler_does_not_redrive_agent_early() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="=fbType" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incident_key = engine.active_incidents()[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    let j = engine
+        .activate_jobs("review-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("tool job");
+    let done = engine
+        .apply_command(Command::complete_job_with_result(
+            j.key,
+            vars(&[("result", Value::Str("tool".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&done), 0, "{done:?}");
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert_eq!(
+        agent_job_count(&resolved),
+        0,
+        "a failed handler activation is outstanding work: {resolved:?}"
+    );
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the handler activation parks");
+    let handler_incident = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: inst,
+            variables: vars(&[("fbType", Value::Str("fallback-type".into()))]),
+            local: false,
+        })
+        .unwrap();
+    let repaired = engine
+        .apply_command(Command::ResolveIncident {
+            incident_key: handler_incident,
+        })
+        .unwrap();
+    assert_eq!(agent_job_count(&repaired), 0, "{repaired:?}");
+    let fb = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("the repaired handler runs");
+    let drained = engine
+        .apply_command(Command::complete_job_with_result(
+            fb.key,
+            vars(&[("result", Value::Str("fallback".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&drained), 1, "agent re-driven exactly once");
+}
