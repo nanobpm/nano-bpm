@@ -6903,7 +6903,6 @@ fn cancel_remaining_live_host_parked_sibling(adhoc_tool_boundaries: bool) {
       </bpmn:definitions>"#;
     let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
     engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
-    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
     engine.set_activation_budget_for_test(0);
     engine
         .apply_command(Command::BroadcastSignal {
