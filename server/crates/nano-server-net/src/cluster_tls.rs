@@ -1055,14 +1055,14 @@ impl RotatingIdentity {
             }
             if !kernel::may_retry_rotation(attempts) {
                 tracing::warn!(
-                    "cluster TLS: every fresh auto-mode leaf was exhausted before this                      handshake could sign; refusing it"
+                    "cluster TLS: every fresh auto-mode leaf was exhausted before this handshake could sign; refusing it"
                 );
                 return None;
             }
             attempts = attempts.saturating_add(1);
             if let Err(e) = self.rotate_exhausted(&slot) {
                 tracing::error!(
-                    "cluster TLS: could not replace the auto-mode leaf at its signature cap;                      refusing the handshake: {e}"
+                    "cluster TLS: could not replace the auto-mode leaf at its signature cap; refusing the handshake: {e}"
                 );
                 return None;
             }
