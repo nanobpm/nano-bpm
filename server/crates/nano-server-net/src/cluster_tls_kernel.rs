@@ -306,17 +306,6 @@ pub fn leaf_decision(index: u64, cap: u64, can_rotate: bool) -> LeafDecision {
     }
 }
 
-/// How many times one handshake may rotate an exhausted auto-mode leaf
-/// before it gives up and fails (closed: no signature). Only reachable when
-/// other handshakes exhaust every fresh leaf first, i.e. under a flood far
-/// beyond the handshake rate limit with a tiny cap.
-pub const MAX_ROTATION_ATTEMPTS: u32 = 8;
-
-/// Whether a handshake that already rotated `attempts` times may try again.
-pub fn may_retry_rotation(attempts: u32) -> bool {
-    attempts < MAX_ROTATION_ATTEMPTS
-}
-
 /// A bucket's balance after `elapsed_ms` of refill, before any token is taken,
 /// capped at `burst * 1000`.
 pub fn refill(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> u64 {
@@ -566,8 +555,6 @@ mod tests {
             leaf_decision(u64::MAX, u64::MAX, true),
             LeafDecision::Rotate
         );
-        assert!(may_retry_rotation(0));
-        assert!(!may_retry_rotation(MAX_ROTATION_ATTEMPTS));
     }
 
     /// Exhaustive up to a bound: with rotation, the indices that sign on one

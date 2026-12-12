@@ -1037,45 +1037,41 @@ impl RotatingIdentity {
     }
 
     /// The key for one handshake signature. Reserves a slot on the current
-    /// leaf; an exhausted leaf is replaced first ([`Self::rotate_exhausted`]),
-    /// so no leaf signs past its cap. Fails closed (no key, the handshake
-    /// aborts) only if fresh leaves are exhausted by other handshakes
-    /// [`kernel::MAX_ROTATION_ATTEMPTS`] times in a row, or issuing fails.
+    /// leaf; an exhausted leaf is replaced first ([`Self::reserve_rotating`]),
+    /// so no leaf signs past its cap. Never starves: the slow path holds the
+    /// rotation lock, so its reservation cannot be raced away, and a fresh leaf
+    /// is published with this handshake's slot already taken. Fails closed (no
+    /// key, the handshake aborts) only if issuing a fresh leaf fails.
     fn reserve(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
         use std::sync::atomic::Ordering;
-        let mut attempts = 0u32;
-        loop {
-            let slot = self.slot();
-            let index = slot.used.fetch_add(1, Ordering::SeqCst);
-            match kernel::leaf_decision(index, self.max_signatures, true) {
-                kernel::LeafDecision::Sign | kernel::LeafDecision::SignOverCap => {
-                    return Some(Arc::clone(&slot.key));
-                }
-                kernel::LeafDecision::Rotate => {}
-            }
-            if !kernel::may_retry_rotation(attempts) {
-                tracing::warn!(
-                    "cluster TLS: every fresh auto-mode leaf was exhausted before this handshake could sign; refusing it"
-                );
-                return None;
-            }
-            attempts = attempts.saturating_add(1);
-            if let Err(e) = self.rotate_exhausted(&slot) {
+        let slot = self.slot();
+        let index = slot.used.fetch_add(1, Ordering::SeqCst);
+        if kernel::leaf_decision(index, self.max_signatures, true) != kernel::LeafDecision::Rotate {
+            return Some(Arc::clone(&slot.key));
+        }
+        match self.reserve_rotating() {
+            Ok(key) => Some(key),
+            Err(e) => {
                 tracing::error!(
                     "cluster TLS: could not replace the auto-mode leaf at its signature cap; refusing the handshake: {e}"
                 );
-                return None;
+                None
             }
         }
     }
 
-    /// Replaces `exhausted` with a freshly issued leaf, unless another
-    /// handshake (or the scheduled rotation) already replaced it.
-    fn rotate_exhausted(&self, exhausted: &Arc<LeafSlot>) -> Result<(), ClusterTlsError> {
+    /// Slow path under the rotation lock: reserves on the current leaf if
+    /// another handshake (or the scheduled rotation) already replaced the
+    /// exhausted one and it still has room; otherwise issues a fresh leaf with
+    /// slot 0 reserved for this handshake and publishes it. Every leaf swap
+    /// holds the lock, so the result cannot be raced away.
+    fn reserve_rotating(&self) -> Result<Arc<rustls::sign::CertifiedKey>, ClusterTlsError> {
         use std::sync::atomic::Ordering;
         let _rotating = self.rotating.lock().unwrap_or_else(|e| e.into_inner());
-        if !Arc::ptr_eq(&self.slot(), exhausted) {
-            return Ok(());
+        let exhausted = self.slot();
+        let index = exhausted.used.fetch_add(1, Ordering::SeqCst);
+        if kernel::leaf_decision(index, self.max_signatures, true) != kernel::LeafDecision::Rotate {
+            return Ok(Arc::clone(&exhausted.key));
         }
         let issuer = Arc::clone(&self.issuer.read().unwrap_or_else(|e| e.into_inner()));
         let ca_spkis = self
@@ -1089,6 +1085,9 @@ impl RotatingIdentity {
             &ca_spkis,
             time::OffsetDateTime::now_utc(),
         )?);
+        // This handshake's slot, taken before any other handshake can see it.
+        fresh.used.store(1, Ordering::SeqCst);
+        let key = Arc::clone(&fresh.key);
         let new_fp = slot_fingerprint(&fresh);
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = fresh;
         self.leaf_issuances.fetch_add(1, Ordering::SeqCst);
@@ -1096,12 +1095,12 @@ impl RotatingIdentity {
         link_stats().leaf_rotations.fetch_add(1, Ordering::Relaxed);
         tracing::info!(
             cap = self.max_signatures,
-            old_leaf = %slot_fingerprint(exhausted),
+            old_leaf = %slot_fingerprint(&exhausted),
             new_leaf = %new_fp,
             "cluster TLS: the auto-mode leaf reached its handshake signature cap; \
              issued a new leaf for new handshakes (established links are unaffected)"
         );
-        Ok(())
+        Ok(key)
     }
 }
 
@@ -2996,6 +2995,32 @@ mod pq_signing_tests {
             assert!(*n <= cap, "a leaf signed {n} times, cap {cap}");
         }
         assert_eq!(auto.leaf_issuances(), per_leaf.len() as u64);
+    }
+
+    /// #2746 starvation schedule, made deterministic: a handshake that saw
+    /// leaf A exhausted reaches the slow path only after another handshake
+    /// published leaf B and others consumed B's slots. The slow path must
+    /// still hand out a key (a fresh leaf C, with its slot pre-reserved), not
+    /// give up after losing the race.
+    #[test]
+    fn slow_path_never_starves_when_the_fresh_leaf_is_consumed_first() {
+        let auto = capped(1);
+        let a = auto.identity.reserve().expect("leaf A");
+        let b = auto.identity.reserve().expect("leaf B (A exhausted)");
+        assert_ne!(a.cert[0], b.cert[0]);
+        // B's only slot is gone; the stale handshake now takes the slow path.
+        let c = auto
+            .identity
+            .reserve_rotating()
+            .expect("leaf C, never starved");
+        assert_ne!(c.cert[0], a.cert[0]);
+        assert_ne!(c.cert[0], b.cert[0]);
+        assert_eq!(
+            auto.current_leaf_signatures(),
+            1,
+            "C's slot was pre-reserved"
+        );
+        assert_eq!(auto.leaf_issuances(), 3);
     }
 
     /// #2746: files mode cannot rotate the operator's certificate: past the
