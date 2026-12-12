@@ -901,8 +901,8 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_ADHOC_TOOL_BOUNDARIES, FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
@@ -1007,6 +1007,12 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // unbounded on a peer without them.
             if item.fanout_bounds && !required.contains(&FEATURE_FANOUT_BOUNDS) {
                 required.push(FEATURE_FANOUT_BOUNDS);
+            }
+            // #632: an entry marked for the ad-hoc tool-boundary semantics
+            // would route an interrupting tool boundary the previous way on
+            // a peer without them.
+            if item.adhoc_tool_boundaries && !required.contains(&FEATURE_ADHOC_TOOL_BOUNDARIES) {
+                required.push(FEATURE_ADHOC_TOOL_BOUNDARIES);
             }
             // #2701: identity records (a command, or an install carrying a
             // live copy or a whole-state sync, possibly as a fragment) are
@@ -1326,6 +1332,35 @@ mod codec_tests {
         );
     }
 
+    /// #632: an entry marked for the ad-hoc tool-boundary semantics never
+    /// ships to a peer without `adhoc-tool-boundaries-v1` (it would route an
+    /// interrupting tool boundary the previous way and diverge); an unmarked
+    /// one requires nothing.
+    #[test]
+    fn an_adhoc_tool_boundaries_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.adhoc_tool_boundaries = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #2700: an attributed entry never ships to a peer without
     /// `caller-attribution-v1` (it would journal no `CallerAttributed` record
     /// and its digest chain would diverge); an unattributed one requires
@@ -1443,6 +1478,7 @@ mod codec_tests {
                     stored_value_bounds_v2: false,
                     start_admission_shed: false,
                     fanout_bounds: false,
+                    adhoc_tool_boundaries: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -2161,6 +2197,7 @@ mod codec_tests {
                         stored_value_bounds_v2: false,
                         start_admission_shed: false,
                         fanout_bounds: false,
+                        adhoc_tool_boundaries: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

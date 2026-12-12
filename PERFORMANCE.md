@@ -60,7 +60,7 @@ orchestration, where the ad-hoc container is an ordinary job worker and its
   completes only when the body reaches its end event, feeding the loop like any
   other tool (cancel tears the body down across the tool boundary; #872).
 - **Deferred:** the `BPMN_TASK` `activeElementsCollection` declarative variant
-  (v1.1); boundary events on tools; compensation inside ad-hoc; per-tool
+  (v1.1); compensation inside ad-hoc; per-tool
   retries/priority (currently defaulted).
 
 **Observability.** Every tool activation is a first-class **read-model element

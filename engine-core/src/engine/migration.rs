@@ -173,7 +173,10 @@ pub(crate) fn migration_flow_scope(def: &ProcessDefinition, id: &str) -> Option<
     }
 }
 
-fn boundary_interrupting(kind: &ElementKind) -> Option<bool> {
+/// The pre-#632 boundary classification, kept verbatim for entries applied
+/// below `CLUSTER_VERSION` 8: an escalation boundary counts as interrupting
+/// whatever its `cancelActivity` flag.
+fn legacy_boundary_interrupting(kind: &ElementKind) -> Option<bool> {
     match kind {
         ElementKind::TimerBoundaryEvent { interrupting, .. }
         | ElementKind::MessageBoundaryEvent { interrupting, .. }
@@ -916,7 +919,12 @@ impl Engine {
                 };
                 covered.push(target_catch.id.clone());
                 let target_interrupting = match armed.interrupting {
-                    Some(_) => boundary_interrupting(&target_catch.kind),
+                    // Pre-#632 (below `CLUSTER_VERSION` 8) an escalation
+                    // boundary classified as interrupting whatever its flag.
+                    Some(_) if !self.adhoc_tool_boundaries => {
+                        legacy_boundary_interrupting(&target_catch.kind)
+                    }
+                    Some(_) => target_catch.kind.boundary_interrupting(),
                     None => None,
                 };
                 let unchanged = self

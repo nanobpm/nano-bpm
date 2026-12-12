@@ -35,6 +35,13 @@ impl Engine {
         teardown_idx: Option<&boundary::TeardownIndex<'_>>,
     ) -> Vec<Event> {
         let mut events = Vec::new();
+        // Pre-#632 semantics (`adhoc_tool_boundaries` off) have no parked
+        // boundary path to tear down.
+        let parked_inner = if self.adhoc_tool_boundaries {
+            self.adhoc_dead_member_inner(instance_key, container_key, child)
+        } else {
+            None
+        };
         // Is this active child itself a nested ad-hoc container (#631)? If so it
         // has its own runtime scope + active descendants to tear down first.
         let nested = self
@@ -97,6 +104,17 @@ impl Engine {
                 container_key: child,
                 cancelled: true,
             });
+        } else if let Some(parked_inner) = parked_inner {
+            // An interrupted tool whose interrupting boundary's completion is
+            // parked on an incident (#632 review): the tool itself is already
+            // terminated (its scope mapping gone), but the boundary that took
+            // over its execution path still runs under the tool's
+            // `#innerInstance`. Cancel that path — the boundary, its jobs,
+            // subscriptions and incident — so the container's teardown leaves
+            // nothing orphaned.
+            for d in self.direct_scope_children(instance_key, parked_inner) {
+                events.extend(self.cancel_scope_tree_events(instance_key, d, teardown_idx));
+            }
         } else {
             // A leaf tool (service/user task) has no body scope, so
             // `cancel_mi_child_events` alone tears it down. An embedded-subProcess
@@ -132,7 +150,26 @@ impl Engine {
         // if it is already gone there is nothing to tear down, and emitting a
         // completion with an empty element_id would corrupt downstream element
         // aggregates (mirrors the defensive skip in ModifyInstance termination).
-        let inner = self.scope_of(instance_key, child);
+        let inner = parked_inner.unwrap_or_else(|| self.scope_of(instance_key, child));
+        // Gated on `adhoc_tool_boundaries`: a pre-#632 (version < 8) entry must
+        // replay byte-identically to a previous-release replica, which never
+        // swept the host's siblings (#632 review).
+        if self.adhoc_tool_boundaries
+            && parked_inner.is_none()
+            && inner != 0
+            && inner != container_key
+        {
+            // A LIVE member's `#innerInstance` may also hold siblings of the
+            // tool — a fired non-interrupting boundary (and its handler path)
+            // parked on an incident (#632 review). They are not in the tool's
+            // own subtree, so cancel them too before the wrapper completes,
+            // or they (and their incident) outlive the container.
+            for d in self.direct_scope_children(instance_key, inner) {
+                if d != child {
+                    events.extend(self.cancel_scope_tree_events(instance_key, d, teardown_idx));
+                }
+            }
+        }
         if inner != 0 && inner != container_key {
             if let Some(inner_element_id) = self.element_id_of_instance(instance_key, inner) {
                 events.push(Event::ElementCompleting {
@@ -148,6 +185,53 @@ impl Engine {
             }
         }
         events
+    }
+
+    /// The `#innerInstance` of a DEAD member of `container_key`'s active set: a
+    /// tool terminated by an interrupting boundary whose path completion is
+    /// still pending (#632). The tool's own scope mapping is gone, so resolve
+    /// its inner instance by key order: a tool child is minted immediately
+    /// before its own inner instance, so the smallest active inner instance of
+    /// the container keyed above `child` is the one it ran in. `None` for a
+    /// live member (whose scope mapping resolves normally).
+    fn adhoc_dead_member_inner(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        child: Key,
+    ) -> Option<Key> {
+        let instance = self.state.instances.get(&instance_key)?;
+        if instance.active.contains_key(&child) {
+            return None;
+        }
+        instance
+            .scopes
+            .iter()
+            .filter(|(k, parent)| {
+                **parent == container_key
+                    && **k > child
+                    && instance
+                        .active
+                        .get(k)
+                        .is_some_and(|id| id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+            })
+            .map(|(k, _)| *k)
+            .min()
+    }
+
+    /// The element instances whose flow scope is directly `scope`.
+    fn direct_scope_children(&self, instance_key: Key, scope: Key) -> Vec<Key> {
+        self.state
+            .instances
+            .get(&instance_key)
+            .map(|i| {
+                i.scopes
+                    .iter()
+                    .filter(|(_, p)| **p == scope)
+                    .map(|(k, _)| *k)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The ad-hoc catalog entry for `element_id` in `instance_key`'s definition,
@@ -230,14 +314,37 @@ impl Engine {
         // fails to evaluate (or is non-boolean) is treated as not taken,
         // mirroring the conservative "don't route on a broken guard" stance.
         let vars = self.variables_for_element(instance_key, child_eik);
-        def.inner_flows
+        let taken = |cond: &Option<crate::model::Condition>| match cond {
+            None => true,
+            Some(cond) => matches!(cond.eval(&vars), Ok(true)),
+        };
+        if !self.adhoc_tool_boundaries
+            || def.inner_flows.iter().any(|fl| fl.from == tool_element_id)
+        {
+            return def
+                .inner_flows
+                .iter()
+                .filter(|fl| fl.from == tool_element_id && taken(&fl.condition))
+                .map(|fl| fl.to.clone())
+                .collect();
+        }
+        // Legacy representation (#632 review): a definition deployed before
+        // tool boundaries were captured as inner flows keeps a boundary's flows
+        // into a retained (subProcess) tool in the executable graph instead —
+        // and snapshot restore / deployment replay preserve that shape. Fall
+        // back to those flows (targets restricted to this container's tools,
+        // document order) so the handler is never silently skipped.
+        let Some(source) = self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(tool_element_id))
+        else {
+            return Vec::new();
+        };
+        source
+            .outgoing
             .iter()
-            .filter(|fl| fl.from == tool_element_id)
-            .filter(|fl| match &fl.condition {
-                None => true,
-                Some(cond) => matches!(cond.eval(&vars), Ok(true)),
-            })
-            .map(|fl| fl.to.clone())
+            .filter(|f| def.tools.iter().any(|t| t.element_id == f.to) && taken(&f.condition))
+            .map(|f| f.to.clone())
             .collect()
     }
 
@@ -919,6 +1026,41 @@ impl Engine {
             return (events, followups);
         }
 
+        // Boundary events attached to a leaf tool (#632, Zeebe parity: a tool is
+        // activated as an ordinary activity of its inner instance, so its own
+        // boundaries arm on activation). Armed before the tool's job / user task /
+        // called child exists, exactly like a normal activity; an arming
+        // expression failure is the same clean-retry incident as the
+        // embedded-subProcess tool's below. Embedded-subProcess tools arm in
+        // their own arm (with their event sub-processes). Arming expressions
+        // resolve against the CONTAINER's scope: the tool's inner instance is
+        // only queued here, not yet a registered variable scope.
+        if self.adhoc_tool_boundaries
+            && matches!(
+                tool_kind,
+                Some(
+                    crate::model::AdHocToolKind::ServiceTask { .. }
+                        | crate::model::AdHocToolKind::UserTask(_)
+                        | crate::model::AdHocToolKind::CallActivity { .. }
+                )
+            )
+        {
+            match self.arm_boundary_events(instance_key, child_key, container_key, &element_id) {
+                Ok(armed) => events.extend(armed),
+                Err(failure) => {
+                    return self.adhoc_tool_incident(
+                        instance_key,
+                        container_key,
+                        container_element_id,
+                        element_id,
+                        redrive_seed,
+                        failure,
+                        key_mark,
+                    );
+                }
+            }
+        }
+
         match tool_kind {
             Some(crate::model::AdHocToolKind::ServiceTask { .. }) => {
                 // Resolved once, before any child-creation side effect (above) —
@@ -990,7 +1132,14 @@ impl Engine {
             // down the inner instance, re-emit the agent job). Boundary events on
             // the subProcess tool arm exactly like a normal embedded sub-process.
             Some(crate::model::AdHocToolKind::SubProcess { start_event }) => {
-                match self.arm_boundary_events(instance_key, child_key, inner_key, &element_id) {
+                // Pre-#632 semantics armed against the (not yet registered)
+                // inner instance; kept verbatim below `CLUSTER_VERSION` 8.
+                let arm_scope = if self.adhoc_tool_boundaries {
+                    container_key
+                } else {
+                    inner_key
+                };
+                match self.arm_boundary_events(instance_key, child_key, arm_scope, &element_id) {
                     Ok(armed) => events.extend(armed),
                     Err(failure) => {
                         return self.adhoc_tool_incident(
@@ -1218,6 +1367,306 @@ impl Engine {
         Ok(AdHocPostTool::Defer { fulfilled_event })
     }
 
+    /// Routes the completion of a boundary event attached to an ad-hoc tool
+    /// (#632, Zeebe parity: a tool is activated as an ordinary activity of its
+    /// `AD_HOC_SUB_PROCESS_INNER_INSTANCE`, so its own boundary events arm and
+    /// fire like any activity's). Returns `None` when `element_id` is not a
+    /// boundary event running in an ad-hoc inner instance of `container_key`.
+    ///
+    /// The boundary's outgoing flows are inner flows of the container (pruned
+    /// from the executable graph), so they are driven by the ad-hoc seam:
+    ///
+    /// - **Interrupting:** the tool was terminated by the boundary but still
+    ///   sits in the container's `active` set. The boundary takes over the
+    ///   tool's execution path (same `#innerInstance`): the dead tool is dropped
+    ///   from the set with no output, and the boundary completes through the
+    ///   ordinary tool-completion path (`complete_adhoc_tool`) — chaining into
+    ///   its inner-flow targets, or, as a leaf, completing the path (append
+    ///   `outputElement`, completion condition, agent re-drive once drained).
+    /// - **Non-interrupting:** the tool keeps running in its inner instance;
+    ///   each taken inner flow spawns a fresh tool child (its own execution
+    ///   path) that joins the active set before the boundary completes, so the
+    ///   agent job is re-emitted only once both the tool and the spawned path
+    ///   drain.
+    pub(super) fn complete_adhoc_tool_boundary(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        container_key: Key,
+        inner_key: Key,
+    ) -> Option<(Vec<Event>, Vec<Step>)> {
+        // Below `CLUSTER_VERSION` 8 the boundary completes through the
+        // ordinary path, exactly as the previous release did.
+        if !self.adhoc_tool_boundaries {
+            return None;
+        }
+        let interrupting = self
+            .element_kind(instance_key, element_id)?
+            .boundary_interrupting()?;
+        let instance = self.state.instances.get(&instance_key)?;
+        let adhoc = instance.adhoc_instances.get(&container_key)?;
+        // The scope must be the container's inner instance, not some nested
+        // token scope that happens to sit two levels below an ad-hoc record.
+        if !self
+            .element_id_of_instance(instance_key, inner_key)
+            .is_some_and(|id| id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+        {
+            return None;
+        }
+        if interrupting {
+            // The interrupted tool: the newest dead (terminated) member minted
+            // before this inner instance. A tool child is minted before its own
+            // inner instance, and every other tool's child is minted either
+            // before its tool's earlier inner instance or after this one, so
+            // this resolves uniquely to the tool this inner instance wraps.
+            let members: Vec<Key> = adhoc.active.iter().copied().collect();
+            let live: Vec<bool> = members
+                .iter()
+                .map(|k| instance.active.contains_key(k))
+                .collect();
+            let dead = super::adhoc_tool_boundary::interrupted_tool(&members, &live, inner_key)
+                .and_then(|i| members.get(i).copied())?;
+            let (more, mut steps) = self.complete_adhoc_tool(
+                instance_key,
+                element_instance_key,
+                element_id.to_string(),
+                container_key,
+                inner_key,
+                None,
+            );
+            // An incident that defers THIS boundary's own completion must not
+            // release the dead tool yet: resolution re-drives this completion.
+            // A container-level agent-job incident (the re-emitted agent job's
+            // type / retries failed to resolve) is raised AFTER the path
+            // completed; its resolution only re-mints the agent job, so the
+            // dead tool must be released now or no later turn can drain it
+            // (#632 review).
+            let blocking_incident = more.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::IncidentRaised { redrive, .. }
+                        if !matches!(redrive, Some(state::IoMappingRedrive::AdHocAgentJob))
+                )
+            });
+            // A path that continues into replacement tools releases the dead
+            // tool only AFTER they join the active set (queued behind their
+            // activations), so a sibling boundary completing in the same
+            // command never sees the container drained (#632 review). A leaf
+            // (or a completing container) releases it now, ahead of the
+            // completion events, as before.
+            let continues = steps
+                .iter()
+                .any(|s| matches!(s, Step::ActivateAdHocTool { .. }));
+            // A sibling non-interrupting boundary still parked in this inner
+            // instance keeps the path (and so the dead tool) outstanding; its
+            // own completion releases the tool (#632 review).
+            let path_pending =
+                self.adhoc_inner_path_pending(instance_key, inner_key, element_instance_key);
+            match super::adhoc_tool_boundary::dead_tool_release(
+                blocking_incident,
+                path_pending,
+                continues,
+            ) {
+                super::adhoc_tool_boundary::DeadToolRelease::Retain => {
+                    return Some((more, steps));
+                }
+                super::adhoc_tool_boundary::DeadToolRelease::AfterReplacements => {
+                    steps.push(Step::ReleaseAdHocTool {
+                        instance_key,
+                        container_key,
+                        child_key: dead,
+                    });
+                    return Some((more, steps));
+                }
+                super::adhoc_tool_boundary::DeadToolRelease::Now => {}
+            }
+            let mut events = vec![Event::AdHocToolCompleted {
+                instance_key,
+                container_key,
+                child_key: dead,
+                output: None,
+            }];
+            events.extend(more);
+            return Some((events, steps));
+        }
+        let container_element_id = adhoc.element_id.clone();
+        // The host tool, when it already completed while this boundary was
+        // parked (#632 review): it stays in the active set as a dead member
+        // whose `#innerInstance` is this one, so the path is still counted.
+        let members: Vec<Key> = adhoc.active.iter().copied().collect();
+        let live: Vec<bool> = members
+            .iter()
+            .map(|k| instance.active.contains_key(k))
+            .collect();
+        let retained_host =
+            super::adhoc_tool_boundary::interrupted_tool(&members, &live, inner_key)
+                .and_then(|i| members.get(i).copied())
+                .filter(|host| {
+                    self.adhoc_dead_member_inner(instance_key, container_key, *host)
+                        == Some(inner_key)
+                });
+        // This boundary drains the path only when nothing else still runs in
+        // the inner instance (another parked boundary keeps it).
+        let release_host = retained_host.filter(|_| {
+            !self.adhoc_inner_path_pending(instance_key, inner_key, element_instance_key)
+        });
+        let targets = self.adhoc_inner_flow_targets(
+            instance_key,
+            &container_element_id,
+            element_id,
+            element_instance_key,
+        );
+        let mut events = vec![
+            Event::ElementCompleting {
+                instance_key,
+                element_instance_key,
+                element_id: element_id.to_string(),
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key,
+                element_id: element_id.to_string(),
+            },
+        ];
+        // The spawned paths join the active set IN THIS STEP's batch (activated
+        // inline, not queued as `Step::ActivateAdHocTool`): a sibling
+        // interrupting boundary on the same tool, completing later in the same
+        // command, must see them as outstanding work rather than a drained
+        // container (#632 review — a queued activation is invisible to the
+        // drain check). Activation reads only the container scope and the
+        // catalog, neither of which this boundary's completion touches.
+        let mut followups = Vec::new();
+        for target in targets {
+            events.push(Event::SequenceFlowTaken {
+                instance_key,
+                from: element_id.to_string(),
+                to: target.clone(),
+            });
+            let (more, steps) =
+                self.activate_adhoc_tool(instance_key, container_key, target, BTreeMap::new());
+            events.extend(more);
+            followups.extend(steps);
+        }
+        let Some(host) = release_host else {
+            return Some((events, followups));
+        };
+        // The parked boundary was the last of the retained host's path: tear
+        // down the inner instance and release the host. Any spawned path
+        // joined the active set in this batch, ahead of the release, so the
+        // container drains only when nothing was spawned.
+        // A spawned path whose activation FAILED (e.g. an unresolvable job
+        // type) parks a container incident instead of `AdHocToolActivated`;
+        // that buffered, not-yet-applied incident is outstanding work too, so
+        // it must also keep the container from draining (#632 review).
+        let spawned = events.iter().any(|e| match e {
+            Event::AdHocToolActivated { .. } => true,
+            Event::IncidentRaised {
+                element_instance_key,
+                ..
+            } => *element_instance_key == container_key,
+            _ => false,
+        });
+        events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+        events.push(Event::AdHocToolCompleted {
+            instance_key,
+            container_key,
+            child_key: host,
+            output: None,
+        });
+        if spawned {
+            return Some((events, followups));
+        }
+        let others = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .map_or(0, |a| a.active.len().saturating_sub(1));
+        match self.adhoc_completion_after_tool(
+            instance_key,
+            container_key,
+            &container_element_id,
+            &BTreeMap::new(),
+            others,
+        ) {
+            Err(failure) => {
+                // Park this boundary's completion; resolution re-drives it.
+                return Some(self.adhoc_tool_completion_incident(
+                    instance_key,
+                    element_instance_key,
+                    element_id.to_string(),
+                    None,
+                    failure,
+                ));
+            }
+            Ok(AdHocPostTool::Complete { cancel }) => {
+                followups.push(Step::CompleteAdHoc {
+                    instance_key,
+                    container_key,
+                    cancel,
+                });
+                return Some((events, followups));
+            }
+            Ok(AdHocPostTool::Defer { fulfilled_event }) => {
+                events.extend(fulfilled_event.map(|e| *e));
+                return Some((events, followups));
+            }
+            Ok(AdHocPostTool::Continue) => {}
+        }
+        if others == 0 {
+            let (more, steps) =
+                self.adhoc_path_drained(instance_key, container_key, &container_element_id);
+            events.extend(more);
+            followups.extend(steps);
+        }
+        Some((events, followups))
+    }
+
+    /// Whether an element instance other than `exclude` is still pending
+    /// (active) directly in the ad-hoc `#innerInstance` `inner_key` (#632
+    /// review): a fired non-interrupting tool boundary parked there (e.g. on
+    /// `STEP_BUDGET_EXCEEDED`) keeps the execution path outstanding. Always
+    /// `false` below `CLUSTER_VERSION` 8 (no tool boundaries).
+    fn adhoc_inner_path_pending(&self, instance_key: Key, inner_key: Key, exclude: Key) -> bool {
+        if !self.adhoc_tool_boundaries {
+            return false;
+        }
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return false;
+        };
+        instance
+            .scopes
+            .iter()
+            .any(|(k, p)| *p == inner_key && *k != exclude && instance.active.contains_key(k))
+    }
+
+    /// Drops `child_key` from the container's active set without output
+    /// ([`Step::ReleaseAdHocTool`], #632). A no-op when the container or the
+    /// member is already gone.
+    pub(super) fn release_adhoc_tool(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        child_key: Key,
+    ) -> Vec<Event> {
+        let member = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .is_some_and(|a| a.active.contains(&child_key));
+        if !member {
+            return Vec::new();
+        }
+        vec![Event::AdHocToolCompleted {
+            instance_key,
+            container_key,
+            child_key,
+            output: None,
+        }]
+    }
+
     pub(super) fn complete_adhoc_tool(
         &mut self,
         instance_key: Key,
@@ -1415,11 +1864,25 @@ impl Engine {
         // like a drained sub-process's sweep does. Emitted before the scope's
         // `ElementCompleted` applies (events are batched, state read live).
         events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
-        events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+        // A tool's own boundary events (#632) disarm as it completes normally.
+        if self.adhoc_tool_boundaries {
+            events.extend(self.disarm_boundaries_on(child_eik));
+        }
+        // A non-interrupting boundary of this tool parked in the same
+        // `#innerInstance` (#632 review, e.g. on `STEP_BUDGET_EXCEEDED`) still
+        // needs that inner instance to route its handler, and its path is
+        // outstanding work. Keep the wrapper alive and keep the tool in the
+        // active set as a dead member (its output is appended keyed by the
+        // inner instance, a non-member); the boundary's completion releases
+        // both once it drains.
+        let path_pending = self.adhoc_inner_path_pending(instance_key, inner_key, child_eik);
+        if !path_pending {
+            events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+        }
         events.push(Event::AdHocToolCompleted {
             instance_key,
             container_key,
-            child_key: child_eik,
+            child_key: if path_pending { inner_key } else { child_eik },
             output,
         });
         // Tool output mappings (ADR 0023 seam 4): project the tool's result into
@@ -1476,8 +1939,13 @@ impl Engine {
         // is evaluated after each tool completes, against the container scope
         // overlaid with the output mappings just projected into it. `active_now`
         // still counts this child (its removal above is not yet applied), so the
-        // last tool of the turn is the one leaving one active.
-        let others = active_now.saturating_sub(1);
+        // last tool of the turn is the one leaving one active. A retained
+        // (path-pending) tool still counts.
+        let others = if path_pending {
+            active_now
+        } else {
+            active_now.saturating_sub(1)
+        };
         match self.adhoc_completion_after_tool(
             instance_key,
             container_key,
@@ -1513,48 +1981,66 @@ impl Engine {
             Ok(AdHocPostTool::Continue) => {}
         }
         if others == 0 {
-            // A sibling tool whose activation failed before its child was created
-            // (#1390) never entered the active set, so the set can drain while
-            // its incident parks on the container. Do NOT treat that as "the
-            // turn drained": re-emitting the agent job (or completing a
-            // declarative container) would let the agent complete the container
-            // — or complete it directly — out from under the parked retry,
-            // destroying the state its `AdHocToolJobType` redrive needs. Park
-            // until the incident is resolved; resolution re-drives the tool.
-            if self.adhoc_container_blocked_by_incident(instance_key, container_key) {
-                return (events, Vec::new());
-            }
-            // The declarative (BPMN_TASK) variant activates its collection once
-            // and completes when those elements drain — there is no agent to
-            // re-emit a job for (ADR 0023 v1.1). The agentic (JOB_WORKER) variant
-            // re-emits its job so the agent decides the next turn.
-            let declarative = self
-                .adhoc_def_of(instance_key, &container_element_id)
-                .map(|d| d.impl_type == crate::model::AdHocImplementationType::BpmnTask)
-                .unwrap_or(false);
-            if declarative {
-                return (
-                    events,
-                    vec![Step::CompleteAdHoc {
-                        instance_key,
-                        container_key,
-                        cancel: false,
-                    }],
-                );
-            }
-            // Every tool this turn has drained: re-emit the agent job so the agent
-            // inspects the accumulated results and decides the next turn (activate
-            // more tools, or signal completion).
-            events.push(Event::AdHocIterated {
-                instance_key,
-                container_key,
-            });
-            events.extend(self.adhoc_agent_job_events(
-                instance_key,
-                container_key,
-                container_element_id,
-            ));
+            let (more, steps) =
+                self.adhoc_path_drained(instance_key, container_key, &container_element_id);
+            events.extend(more);
+            return (events, steps);
         }
+        (events, Vec::new())
+    }
+
+    /// Every tool path of the container's turn has drained (#632 review: shared
+    /// by a tool's leaf completion and a parked non-interrupting boundary's
+    /// late completion): park behind a container incident, complete a
+    /// declarative container, or re-emit the agent job for the next turn.
+    fn adhoc_path_drained(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        container_element_id: &str,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let mut events = Vec::new();
+        // A sibling tool whose activation failed before its child was created
+        // (#1390) never entered the active set, so the set can drain while
+        // its incident parks on the container. Do NOT treat that as "the
+        // turn drained": re-emitting the agent job (or completing a
+        // declarative container) would let the agent complete the container
+        // — or complete it directly — out from under the parked retry,
+        // destroying the state its `AdHocToolJobType` redrive needs. Park
+        // until the incident is resolved; resolution re-drives the tool.
+        if self.adhoc_container_blocked_by_incident(instance_key, container_key) {
+            return (events, Vec::new());
+        }
+        // The declarative (BPMN_TASK) variant activates its collection once
+        // and completes when those elements drain — there is no agent to
+        // re-emit a job for (ADR 0023 v1.1). The agentic (JOB_WORKER) variant
+        // re-emits its job so the agent decides the next turn.
+        let declarative = self
+            .adhoc_def_of(instance_key, container_element_id)
+            .map(|d| d.impl_type == crate::model::AdHocImplementationType::BpmnTask)
+            .unwrap_or(false);
+        if declarative {
+            return (
+                events,
+                vec![Step::CompleteAdHoc {
+                    instance_key,
+                    container_key,
+                    cancel: false,
+                }],
+            );
+        }
+        // Every tool this turn has drained: re-emit the agent job so the agent
+        // inspects the accumulated results and decides the next turn (activate
+        // more tools, or signal completion).
+        events.push(Event::AdHocIterated {
+            instance_key,
+            container_key,
+        });
+        events.extend(self.adhoc_agent_job_events(
+            instance_key,
+            container_key,
+            container_element_id.to_string(),
+        ));
         (events, Vec::new())
     }
 
@@ -1627,21 +2113,31 @@ impl Engine {
         // its scope completes, exactly like the leaf path in
         // `complete_adhoc_tool`.
         events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
+        // A tool's own boundary events (#632) disarm as it completes normally.
+        if self.adhoc_tool_boundaries {
+            events.extend(self.disarm_boundaries_on(child_eik));
+        }
         // Tear down the tool's dedicated inner-instance wrapper (only when its id
-        // resolves — see `adhoc_inner_instance_teardown`).
-        events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
-        events.push(
-            // An intermediate node of a chained path is not a path completion, so
-            // `output` is `None`: nothing is appended to `outputCollection` (the
-            // leaf appends the path's result). This event drops the tool from the
-            // container's active set.
-            Event::AdHocToolCompleted {
-                instance_key,
-                container_key,
-                child_key: child_eik,
-                output: None,
-            },
-        );
+        // resolves — see `adhoc_inner_instance_teardown`) — unless a parked
+        // non-interrupting boundary of this tool still runs in it (#632
+        // review): then the wrapper and the tool's active-set membership stay
+        // until that boundary drains, exactly like the leaf path.
+        let path_pending = self.adhoc_inner_path_pending(instance_key, inner_key, child_eik);
+        if !path_pending {
+            events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+            events.push(
+                // An intermediate node of a chained path is not a path completion, so
+                // `output` is `None`: nothing is appended to `outputCollection` (the
+                // leaf appends the path's result). This event drops the tool from the
+                // container's active set.
+                Event::AdHocToolCompleted {
+                    instance_key,
+                    container_key,
+                    child_key: child_eik,
+                    output: None,
+                },
+            );
+        }
         // Tool output mappings (ADR 0023 seam 4) still project the tool's result
         // into the container scope so the follow-up can read it — evaluated in the
         // child's local scope while it is still resident (its `ElementCompleted`
@@ -1697,8 +2193,13 @@ impl Engine {
         // `<completionCondition>` (or a previously latched fulfilment) triggers
         // completion now, the sub-process is ending: short-circuit and complete it
         // rather than activating the follow-up sibling(s), which would spawn fresh
-        // tools into a container that is already completing.
-        let others = active_now.saturating_sub(1);
+        // tools into a container that is already completing. A retained
+        // (path-pending) tool still counts.
+        let others = if path_pending {
+            active_now
+        } else {
+            active_now.saturating_sub(1)
+        };
         match self.adhoc_completion_after_tool(
             instance_key,
             container_key,
@@ -2309,10 +2810,7 @@ impl Engine {
                 // Disarm any boundary events so none can fire during the
                 // COMPLETING window the end chain opens (defensive/symmetric with
                 // the sub-process path; a no-op when the container carries none).
-                events.extend(self.cancel_boundary_timers_on(container_key));
-                events.extend(self.cancel_boundary_message_subscriptions_on(container_key));
-                events.extend(self.cancel_boundary_signal_subscriptions_on(container_key));
-                events.extend(self.cancel_boundary_conditional_subscriptions_on(container_key));
+                events.extend(self.disarm_boundaries_on(container_key));
                 events.push(job);
                 return (events, Vec::new());
             }

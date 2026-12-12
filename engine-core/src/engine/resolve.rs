@@ -487,10 +487,34 @@ impl Engine {
         }
         // `scopes` maps an active element instance to its enclosing sub-process
         // scope-owner; walk to a registered scope, else fall back to root.
-        match instance.scopes.get(&key) {
-            Some(&enclosing) if instance.scope_parents.contains_key(&enclosing) => enclosing,
-            _ => instance.key,
+        // An enclosing element that is itself not a scope-owner (e.g. an ad-hoc
+        // tool's `#innerInstance` wrapper, #632) is walked through to ITS
+        // enclosing scope, so its children still see the nearest registered
+        // scope's locals rather than silently falling back to root. Bounded by
+        // the number of active element instances (a cycle cannot loop).
+        if !self.adhoc_tool_boundaries {
+            // Pre-#632 semantics (below `CLUSTER_VERSION` 8), verbatim.
+            return match instance.scopes.get(&key) {
+                Some(&enclosing) if instance.scope_parents.contains_key(&enclosing) => enclosing,
+                _ => instance.key,
+            };
         }
+        let mut cur = key;
+        let mut steps = 0usize;
+        while let Some(&enclosing) = instance.scopes.get(&cur) {
+            if enclosing == 0 || enclosing == instance.key {
+                break;
+            }
+            if instance.scope_parents.contains_key(&enclosing) {
+                return enclosing;
+            }
+            steps = steps.saturating_add(1);
+            if enclosing == cur || steps > instance.scopes.len() {
+                break;
+            }
+            cur = enclosing;
+        }
+        instance.key
     }
 
     /// The scope that `name` resolves to when read from `element_instance_key`:

@@ -88,6 +88,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            adhoc_tool_boundaries: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -287,6 +288,21 @@ impl Engine {
     /// The activation-budget semantics commands are currently applied under.
     pub fn budget_scope(&self) -> super::BudgetScope {
         self.budget_scope
+    }
+
+    /// Sets whether the NEXT commands run the #632 ad-hoc tool-boundary
+    /// semantics (`CLUSTER_VERSION` 8). The Raft apply loop sets it from each
+    /// replicated entry's mark, so an entry written before every member
+    /// supports the semantics applies exactly as the previous release did on
+    /// every replica. Defaults to `true` (the current semantics).
+    pub fn set_adhoc_tool_boundaries(&mut self, enabled: bool) {
+        self.adhoc_tool_boundaries = enabled;
+    }
+
+    /// Whether commands currently run the #632 ad-hoc tool-boundary semantics
+    /// (see [`Self::set_adhoc_tool_boundaries`]).
+    pub fn adhoc_tool_boundaries(&self) -> bool {
+        self.adhoc_tool_boundaries
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -698,6 +714,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            adhoc_tool_boundaries: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

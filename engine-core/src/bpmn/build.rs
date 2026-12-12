@@ -948,11 +948,26 @@ impl ProcessAcc {
             });
         }
         if !adhoc_ids.is_empty() {
-            let parent_of: BTreeMap<&str, &str> = self
+            let mut parent_of: BTreeMap<&str, &str> = self
                 .nodes
                 .iter()
                 .filter_map(|n| n.parent.as_deref().map(|p| (n.id.as_str(), p)))
                 .collect();
+            // A boundary event is a sibling of the activity it is attached to
+            // (it lives in the same flow scope), so it inherits that activity's
+            // parent. This is what lets a boundary attached to an ad-hoc tool
+            // have its outgoing flow captured as one of the container's inner
+            // flows below (#632).
+            for b in &self.boundaries {
+                if let Some(p) = b
+                    .attached_to
+                    .as_deref()
+                    .and_then(|a| self.nodes.iter().find(|n| n.id == a))
+                    .and_then(|n| n.parent.as_deref())
+                {
+                    parent_of.insert(b.id.as_str(), p);
+                }
+            }
             // Reject an execution listener on a *boundary event attached to a tool*
             // of an ad-hoc sub-process (#1197). This is the boundary analogue of the
             // tool-node listener rejection above: the check there only looks at
@@ -1311,6 +1326,23 @@ impl ProcessAcc {
             // captured; a flow inside an embedded-`subProcess` tool's body (parent
             // is the subProcess, not the container) is left to run by ordinary
             // token flow.
+            // A boundary event is never a valid flow TARGET (it is reached only
+            // when its trigger fires). The general check runs after pruning, by
+            // which time a `tool -> boundary` flow inside an ad-hoc container is
+            // already gone — captured as an inner flow that would run the handler
+            // without the trigger firing (#632). Reject it here, pre-pruning.
+            if let Some(target) = self.flows.iter().find_map(|f| {
+                f.target
+                    .as_deref()
+                    .filter(|t| self.boundaries.iter().any(|b| b.id == *t))
+            }) {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "boundary event {target} must not be the target of a sequenceFlow (a boundary event is reached only when its trigger fires)"
+                    ),
+                });
+            }
             for f in &self.flows {
                 let (Some(src), Some(tgt)) = (f.source.as_deref(), f.target.as_deref()) else {
                     continue;
@@ -1357,10 +1389,29 @@ impl ProcessAcc {
                     };
                     keep(&f.source) && keep(&f.target)
                 });
+                // A boundary attached to a pruned leaf tool that the runtime
+                // activates as a real parked activity (service / user task, call
+                // activity) is KEPT (#632): `activate_adhoc_tool` arms it on the
+                // tool child, and its outgoing flows are the container's inner
+                // flows captured above. A boundary on any other pruned element
+                // (it could never be armed) is dropped as before.
+                let armable_tools: std::collections::BTreeSet<&str> = adhoc_catalog
+                    .iter()
+                    .flat_map(|d| d.tools.iter())
+                    .filter(|t| {
+                        matches!(
+                            t.kind,
+                            crate::model::AdHocToolKind::ServiceTask { .. }
+                                | crate::model::AdHocToolKind::UserTask(_)
+                                | crate::model::AdHocToolKind::CallActivity { .. }
+                        ) && !adhoc_ids.contains(t.element_id.as_str())
+                    })
+                    .map(|t| t.element_id.as_str())
+                    .collect();
                 self.boundaries.retain(|b| {
                     b.attached_to
                         .as_ref()
-                        .map(|a| !pruned.contains(a))
+                        .map(|a| !pruned.contains(a) || armable_tools.contains(a.as_str()))
                         .unwrap_or(true)
                 });
             }

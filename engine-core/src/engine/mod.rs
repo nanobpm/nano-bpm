@@ -20,6 +20,7 @@ use crate::state::{self, Key, ProcessInstanceState, State};
 
 mod ack_outcome;
 mod adhoc;
+mod adhoc_tool_boundary;
 mod agent_behavior;
 mod agent_instance;
 mod api;
@@ -403,6 +404,16 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
+    /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
+    /// the tool's execution path (releasing the tool and re-driving the
+    /// agent), leaf tools arm their own boundaries, and a tool's boundaries
+    /// disarm on completion. `false` keeps the previous release's behaviour
+    /// bit-for-bit, so a replicated entry a pre-#632 leader wrote (or one
+    /// written before every member supports the semantics) replays
+    /// identically on every replica. `true` unless a Raft entry says
+    /// otherwise; host-set per command, never persisted.
+    adhoc_tool_boundaries: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
@@ -689,6 +700,17 @@ enum Step {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+    },
+    /// Drop an interrupted ad-hoc tool from its container's active set (#632).
+    /// Queued by an interrupting tool boundary whose inner flows continue the
+    /// execution path, AFTER the replacement tools' [`Step::ActivateAdHocTool`]s,
+    /// so the path is never momentarily empty: a sibling completing in the same
+    /// command (a broadcast signal) cannot see the container drained and
+    /// re-emit the agent job before the replacement work is counted.
+    ReleaseAdHocTool {
+        instance_key: Key,
+        container_key: Key,
+        child_key: Key,
     },
     /// Complete an ad-hoc container: write its aggregated `outputCollection`,
     /// (when `cancel`) cancel any tool children still running, drop its runtime

@@ -178,6 +178,17 @@ pub const FEATURE_FANOUT_BOUNDS: &str = "fanout-bounds-v1";
 /// an attributed entry never ships to a peer that does not advertise it, and
 /// it carries a cluster version a previous release refuses on log reload.
 pub const FEATURE_CALLER_ATTRIBUTION: &str = "caller-attribution-v1";
+/// Ad-hoc tool boundaries (#632): an interrupting boundary on an ad-hoc tool
+/// takes over the tool's execution path (the tool leaves the container's
+/// active set and the agent is re-driven), leaf tools arm their own
+/// boundaries, and a tool's boundaries disarm on completion. A previous
+/// release keeps the dead tool in the active set, so replicas would reach
+/// different results for the same command. The Raft leader marks an entry
+/// `adhoc_tool_boundaries` only while every member advertises this, every
+/// replica applies the entry under its mark, a marked entry never ships to a
+/// peer that does not advertise it, and it carries `CLUSTER_VERSION` 8, which
+/// a previous release refuses on log reload.
+pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -337,6 +348,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    FEATURE_ADHOC_TOOL_BOUNDARIES,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

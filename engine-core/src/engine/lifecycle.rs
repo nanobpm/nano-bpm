@@ -540,11 +540,26 @@ impl Engine {
         // end chain see the same registered scope.
         let has_listeners =
             kind.is_some() && self.has_execution_listeners(instance_key, &element_id);
+        // The registered variable scope enclosing `scope`: a non-scope
+        // enclosing instance (an ad-hoc tool's `#innerInstance`, #632) is
+        // walked through, so a new scope's parent is never an unregistered key
+        // that would cut `visible_variables` off from the container's locals.
+        let parent_variable_scope = self
+            .state
+            .instances
+            .get(&instance_key)
+            .filter(|i| {
+                self.adhoc_tool_boundaries
+                    && scope != 0
+                    && scope != i.key
+                    && !i.scope_parents.contains_key(&scope)
+            })
+            .map_or(scope, |i| self.variable_scope_of(i, scope));
         if is_sub_process || is_adhoc_container || has_listeners {
             events.push(Event::VariableScopeCreated {
                 instance_key,
                 scope_key: element_instance_key,
-                parent_scope_key: scope,
+                parent_scope_key: parent_variable_scope,
             });
         }
 
@@ -610,7 +625,7 @@ impl Engine {
                 events.push(Event::VariableScopeCreated {
                     instance_key,
                     scope_key: element_instance_key,
-                    parent_scope_key: scope,
+                    parent_scope_key: parent_variable_scope,
                 });
             }
             events.push(Event::ScopedVariablesUpdated {
@@ -1763,6 +1778,20 @@ impl Engine {
                     None,
                 );
             }
+            // A boundary event attached to an ad-hoc tool (#632) runs in the
+            // tool's `#innerInstance`: its completion continues that inner
+            // execution path through the container's structured-sequence flows
+            // (it is not itself in the active set, and its outgoing flows are
+            // pruned from the executable graph like every inner flow).
+            if let Some(routed) = self.complete_adhoc_tool_boundary(
+                instance_key,
+                element_instance_key,
+                &element_id,
+                container,
+                scope,
+            ) {
+                return routed;
+            }
         }
 
         if matches!(
@@ -2057,10 +2086,7 @@ impl Engine {
         }
         // If this element was an activity guarded by interrupting boundary timers,
         // completing it normally disarms them (and any boundary message subs).
-        events.extend(self.cancel_boundary_timers_on(element_instance_key));
-        events.extend(self.cancel_boundary_message_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_signal_subscriptions_on(element_instance_key));
-        events.extend(self.cancel_boundary_conditional_subscriptions_on(element_instance_key));
+        events.extend(self.disarm_boundaries_on(element_instance_key));
         // LEGACY event-based gateway deferred choice (#1676, pre-latch #2004):
         // when this completing element is a catch that won a legacy race
         // downstream of an event-based gateway, withdraw the losing sibling

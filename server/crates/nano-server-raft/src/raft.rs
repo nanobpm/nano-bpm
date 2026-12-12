@@ -215,6 +215,20 @@ pub struct ReplicatedCommand {
     /// `false` (admit), omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_admission_shed: bool,
+    /// Whether this entry runs the #632 ad-hoc tool-boundary semantics
+    /// ([`Engine::set_adhoc_tool_boundaries`](nanobpmn_engine_core::Engine::set_adhoc_tool_boundaries)):
+    /// an interrupting boundary on an ad-hoc tool takes over the tool's
+    /// execution path and re-drives the agent, where the previous release
+    /// left the dead tool in the container's active set. Decided once by the
+    /// proposing leader — `true` only while every member advertises
+    /// [`FEATURE_ADHOC_TOOL_BOUNDARIES`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] so an older binary refuses it
+    /// on log reload. Additive: absent (every entry a previous release wrote)
+    /// decodes as `false` and applies exactly as that release did; omitted
+    /// when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adhoc_tool_boundaries: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -282,6 +296,8 @@ struct ReplicatedCommandWireOut<'a> {
     fanout_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_admission_shed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    adhoc_tool_boundaries: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -318,6 +334,7 @@ impl Serialize for ReplicatedCommand {
             stored_value_bounds_v2: self.stored_value_bounds_v2,
             fanout_bounds: self.fanout_bounds,
             start_admission_shed: self.start_admission_shed,
+            adhoc_tool_boundaries: self.adhoc_tool_boundaries,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
@@ -326,6 +343,7 @@ impl Serialize for ReplicatedCommand {
                 self.fanout_bounds,
                 self.caller.is_some(),
                 self.command.carries_enforcement_policy(),
+                self.adhoc_tool_boundaries,
             ),
             entry_version: self.entry_version,
         }
@@ -482,7 +500,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -507,6 +525,19 @@ pub const CLUSTER_VERSION_CALLER_ATTRIBUTION: u32 = 6;
 /// once the policy is committed the cluster can only roll forward and a
 /// downgraded node refuses to start on that log.
 pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY: u32 = 7;
+/// The cluster version of an entry marked for the #632 ad-hoc tool-boundary
+/// semantics (`adhoc_tool_boundaries`). A binary supporting at most
+/// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY`] ignores the unknown flag and
+/// would route an interrupting boundary on an ad-hoc tool the previous way
+/// (the dead tool stays in the container's active set) where upgraded
+/// replicas release it and re-drive the agent. Stamping it past that release
+/// makes the old decoder fail closed on log reload (the outbound capability
+/// gate protects only replication). Same pattern as ADR 0071's policy cutover.
+pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
+/// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
+/// (#632): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const ADHOC_TOOL_BOUNDARIES_FIELD_BYTES: u64 = 49;
 /// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
 /// entry carries the policy, an upper bound whatever other latch is set.
 const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
@@ -521,6 +552,10 @@ fn is_base_cluster_version(version: &u32) -> bool {
 /// The cluster version an entry with these one-way latch flags is stamped
 /// with (#2404): the single derivation used when encoding an entry and when
 /// validating a decoded one, so the stamp cannot drift from the flags.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one flag per cluster-version latch, each read in precedence order"
+)]
 pub fn cluster_version_for(
     start_dispatch_ack: bool,
     stored_value_bounds: bool,
@@ -529,8 +564,11 @@ pub fn cluster_version_for(
     fanout_bounds: bool,
     caller_attributed: bool,
     enforcement_policy: bool,
+    adhoc_tool_boundaries: bool,
 ) -> u32 {
-    if enforcement_policy {
+    if adhoc_tool_boundaries {
+        CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+    } else if enforcement_policy {
         CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
     } else if caller_attributed {
         CLUSTER_VERSION_CALLER_ATTRIBUTION
@@ -635,7 +673,13 @@ impl ReplicatedCommand {
         let caller = self.caller.as_ref().map_or(0, |caller| {
             CALLER_FIELD_BYTES + serde_json::to_vec(caller).map_or(0, |bytes| bytes.len() as u64)
         });
+        let adhoc_boundaries = if self.adhoc_tool_boundaries {
+            ADHOC_TOOL_BOUNDARIES_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + adhoc_boundaries
             + caller
             + policy
             + stamps
@@ -747,6 +791,13 @@ impl ReplicatedCommand {
         self.fanout_bounds = true;
     }
 
+    /// Marks this command for the #632 ad-hoc tool-boundary semantics: called
+    /// by the propose batcher only once every member advertises
+    /// [`FEATURE_ADHOC_TOOL_BOUNDARIES`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES).
+    fn enable_adhoc_tool_boundaries(&mut self) {
+        self.adhoc_tool_boundaries = true;
+    }
+
     /// The engine fan-out cap this entry is applied under (#2578): the single
     /// mapping from the wire mark, used by every apply path.
     pub fn fanout_cap(&self) -> usize {
@@ -805,6 +856,8 @@ struct ReplicatedCommandWire {
     fanout_bounds: bool,
     #[serde(default)]
     start_admission_shed: bool,
+    #[serde(default)]
+    adhoc_tool_boundaries: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -884,6 +937,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.fanout_bounds,
             wire.caller.is_some(),
             legacy_command.command.carries_enforcement_policy(),
+            wire.adhoc_tool_boundaries,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -917,6 +971,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             stored_value_bounds_v2: wire.stored_value_bounds_v2,
             fanout_bounds: wire.fanout_bounds,
             start_admission_shed: wire.start_admission_shed,
+            adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -941,6 +996,7 @@ impl ReplicatedCommand {
             stored_value_bounds_v2: false,
             fanout_bounds: false,
             start_admission_shed: false,
+            adhoc_tool_boundaries: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -3460,6 +3516,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 stored_value_bounds_v2,
                                 fanout_bounds,
                                 start_admission_shed,
+                                adhoc_tool_boundaries,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3489,6 +3546,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // #2578: the fan-out cap the leader marked,
                                 // applied as written (unmarked: unbounded).
                                 journal.set_fanout_cap(fanout_cap_for(fanout_bounds));
+                                // #632: the ad-hoc tool-boundary semantics the
+                                // leader marked, applied as written (unmarked:
+                                // the previous release's routing).
+                                journal.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -5305,6 +5366,21 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_bounds);
                 }
+                // Rolling-upgrade boundary of the #632 ad-hoc tool-boundary
+                // semantics (`CLUSTER_VERSION` 8): an entry runs the new
+                // routing only once every member runs it too. Until then
+                // every replica applies the previous release's routing.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5498,6 +5574,8 @@ impl Batcher {
                 fanout_bounds: false,
                 // Decided by the batcher at proposal time (#2277).
                 start_admission_shed: false,
+                // Decided by the batcher at proposal time (#632).
+                adhoc_tool_boundaries: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -16952,14 +17030,18 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+        );
+        assert_eq!(
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY + 1
         );
         assert_eq!(
             CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY,
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false, false),
+            cluster_version_for(false, false, false, false, true, false, false, false),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -16971,6 +17053,90 @@ mod tests {
             "{} must quote {quoted}",
             doc_path.display()
         );
+    }
+
+    /// #632 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` ignores the unknown
+    /// `adhoc_tool_boundaries` flag, so a marked entry must carry
+    /// `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES` whatever other latch, caller or
+    /// policy is set — the old decoder then refuses it on log reload instead
+    /// of replaying it with the previous routing. An unmarked entry keeps its
+    /// previous stamp (and so its byte-identical shape), and a stripped stamp
+    /// is refused.
+    #[test]
+    fn adhoc_tool_boundaries_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let commands = [
+            Command::TriggerTimers { now: 1 },
+            Command::Identity {
+                command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                }),
+                local_users_enabled: false,
+            },
+        ];
+        for command in commands {
+            for mask in 0u8..64 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                entry.start_dispatch_ack = mask & 1 != 0;
+                entry.stored_value_bounds = mask & 2 != 0;
+                entry.start_admission_shed = mask & 4 != 0;
+                if mask & 8 != 0 {
+                    entry.enable_stored_value_bounds_v2();
+                }
+                if mask & 16 != 0 {
+                    entry.enable_fanout_bounds();
+                }
+                if mask & 32 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                let unmarked = serde_json::to_string(&entry).unwrap();
+                assert!(!unmarked.contains("adhoc_tool_boundaries"), "{unmarked}");
+                assert!(
+                    cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                    "{unmarked}"
+                );
+                let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+                assert!(!back.adhoc_tool_boundaries);
+                let unmarked_bytes = entry.approx_bytes();
+                entry.enable_adhoc_tool_boundaries();
+                let marked = serde_json::to_string(&entry).unwrap();
+                assert!(
+                    marked.contains(r#""adhoc_tool_boundaries":true"#),
+                    "{marked}"
+                );
+                assert_eq!(
+                    cluster_version(&marked),
+                    CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
+                    "{marked}"
+                );
+                assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                // The mark's charge covers the bytes it adds to the entry.
+                assert!(
+                    entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                    "{marked}"
+                );
+                let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+                assert!(back.adhoc_tool_boundaries);
+                assert_eq!(back.command, entry.command);
+                let forged = marked.replace(
+                    &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES}"#),
+                    "",
+                );
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+        }
     }
 
     /// #2578 wire shape: the fan-out mark is additive (absent decodes as
