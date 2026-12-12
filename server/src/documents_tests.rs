@@ -1,0 +1,647 @@
+//! Tests for the `/v2/documents` API (issue #2905): the store backends, link
+//! signing, configuration, and the endpoints end to end through the generated
+//! router behind the strict response-contract guard.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::TimeDelta;
+use tower::ServiceExt;
+
+use super::*;
+
+fn mem_store() -> DocumentStore {
+    DocumentStore::new(DocumentConfig::in_memory()).unwrap()
+}
+
+fn local_store(dir: &Path) -> DocumentStore {
+    DocumentStore::new(DocumentConfig {
+        backend: Backend::Local(dir.to_path_buf()),
+        ..DocumentConfig::in_memory()
+    })
+    .unwrap()
+}
+
+fn doc(id: Option<&str>, content: &[u8]) -> NewDocument {
+    NewDocument {
+        document_id: id.map(str::to_string),
+        content: content.to_vec(),
+        ..NewDocument::default()
+    }
+}
+
+/// Every store behaviour, run against both backends so they cannot drift.
+fn each_backend(check: impl Fn(&DocumentStore)) {
+    check(&mem_store());
+    let dir = tempfile::tempdir().unwrap();
+    check(&local_store(dir.path()));
+}
+
+#[test]
+fn create_get_delete_round_trip() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let (id, meta) = s.create(doc(Some("a.txt"), b"hello"), now).unwrap();
+        assert_eq!(id, "a.txt");
+        assert_eq!(meta.size, 5);
+        assert_eq!(meta.content_hash, content_hash(b"hello"));
+        assert_eq!(meta.content_type, "application/octet-stream");
+        assert_eq!(meta.file_name, "a.txt");
+        let (got, content) = s.get("a.txt", None, now).unwrap();
+        assert_eq!((got, content), (meta.clone(), b"hello".to_vec()));
+        // A matching hash is accepted, a wrong one rejected.
+        assert!(s.get("a.txt", Some(&meta.content_hash), now).is_ok());
+        assert_eq!(
+            s.get("a.txt", Some("00"), now),
+            Err(DocumentError::HashMismatch("a.txt".into()))
+        );
+        s.delete("a.txt", now).unwrap();
+        assert_eq!(
+            s.get("a.txt", None, now),
+            Err(DocumentError::NotFound("a.txt".into()))
+        );
+        assert_eq!(
+            s.delete("a.txt", now),
+            Err(DocumentError::NotFound("a.txt".into()))
+        );
+    });
+}
+
+#[test]
+fn duplicate_id_is_rejected_and_generated_ids_are_unique() {
+    each_backend(|s| {
+        let now = Utc::now();
+        s.create(doc(Some("dup"), b"1"), now).unwrap();
+        assert_eq!(
+            s.create(doc(Some("dup"), b"2"), now),
+            Err(DocumentError::AlreadyExists("dup".into()))
+        );
+        assert_eq!(s.get("dup", None, now).unwrap().1, b"1");
+        let (a, _) = s.create(doc(None, b"x"), now).unwrap();
+        let (b, _) = s.create(doc(None, b"x"), now).unwrap();
+        assert_ne!(a, b);
+    });
+}
+
+#[test]
+fn unsafe_document_ids_are_rejected() {
+    each_backend(|s| {
+        for id in ["", "../etc", "a/b", ".hidden", "a b", &"x".repeat(256)] {
+            assert!(
+                matches!(
+                    s.create(doc(Some(id), b"x"), Utc::now()),
+                    Err(DocumentError::InvalidInput(_))
+                ),
+                "{id:?}"
+            );
+            assert!(matches!(
+                s.get(id, None, Utc::now()),
+                Err(DocumentError::NotFound(_))
+            ));
+        }
+    });
+}
+
+#[test]
+fn size_limit_is_enforced() {
+    let s = DocumentStore::new(DocumentConfig {
+        max_size_bytes: 4,
+        ..DocumentConfig::in_memory()
+    })
+    .unwrap();
+    assert!(s.create(doc(None, b"1234"), Utc::now()).is_ok());
+    assert_eq!(
+        s.create(doc(None, b"12345"), Utc::now()).map(|_| ()),
+        Err(DocumentError::TooLarge { size: 5, max: 4 })
+    );
+}
+
+#[test]
+fn expired_documents_are_invisible_and_swept() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let later = now + TimeDelta::seconds(10);
+        let mut d = doc(Some("exp"), b"x");
+        d.expires_at = Some(now + TimeDelta::seconds(5));
+        s.create(d, now).unwrap();
+        s.create(doc(Some("keep"), b"y"), now).unwrap();
+        assert!(s.get("exp", None, now).is_ok());
+        assert!(matches!(
+            s.get("exp", None, later),
+            Err(DocumentError::NotFound(_))
+        ));
+        // An expired id may be reused.
+        assert_eq!(s.sweep(now), 0);
+        assert_eq!(s.sweep(later), 1);
+        assert!(s.get("keep", None, later).is_ok());
+        // Expiry in the past is refused at upload.
+        let mut past = doc(None, b"z");
+        past.expires_at = Some(now - TimeDelta::seconds(1));
+        assert!(matches!(
+            s.create(past, now),
+            Err(DocumentError::InvalidInput(_))
+        ));
+    });
+}
+
+#[test]
+fn local_store_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    local_store(dir.path())
+        .create(doc(Some("persist"), b"data"), now)
+        .unwrap();
+    let reopened = local_store(dir.path());
+    assert_eq!(reopened.get("persist", None, now).unwrap().1, b"data");
+}
+
+#[test]
+fn hmac_matches_rfc4231_test_case_2() {
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        hex_lower(&mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    // A key longer than the block is hashed first (RFC 4231 test case 6).
+    let mac = hmac_sha256(
+        &[0xaa; 131],
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    );
+    assert_eq!(
+        hex_lower(&mac),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+}
+
+#[test]
+fn links_resolve_until_expiry_and_cannot_be_forged() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let (id, meta) = s.create(doc(Some("l"), b"linked"), now).unwrap();
+        let (token, expires) = s.create_link(&id, None, Some(1_000), now).unwrap();
+        assert_eq!(expires, now + TimeDelta::milliseconds(1_000));
+        assert_eq!(s.resolve_link(&token, now).unwrap().1, b"linked");
+        // Expired.
+        assert!(s.resolve_link(&token, expires).is_err());
+        // Tampered payload or signature.
+        let (p, sig) = token.split_once('.').unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let forged = String::from_utf8(b64.decode(p).unwrap())
+            .unwrap()
+            .replace("\"l\"", "\"m\"");
+        assert!(
+            s.resolve_link(&format!("{}.{sig}", b64.encode(forged)), now)
+                .is_err()
+        );
+        assert!(s.resolve_link(&format!("{p}.AAAA"), now).is_err());
+        assert!(s.resolve_link("garbage", now).is_err());
+        // Another store's secret does not verify it.
+        assert!(mem_store().resolve_link(&token, now).is_err());
+        // Wrong hash, bad TTL, missing document.
+        assert!(matches!(
+            s.create_link(&id, Some("bad"), None, now),
+            Err(DocumentError::HashMismatch(_))
+        ));
+        assert!(matches!(
+            s.create_link(&id, Some(&meta.content_hash), Some(0), now),
+            Err(DocumentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            s.create_link("nope", None, None, now),
+            Err(DocumentError::NotFound(_))
+        ));
+        // A deleted document's link stops working.
+        s.delete(&id, now).unwrap();
+        assert!(s.resolve_link(&token, now).is_err());
+    });
+}
+
+#[test]
+fn a_link_never_outlives_its_document() {
+    let s = mem_store();
+    let now = Utc::now();
+    let mut d = doc(Some("short"), b"x");
+    let doc_expiry = now + TimeDelta::seconds(2);
+    d.expires_at = Some(doc_expiry);
+    s.create(d, now).unwrap();
+    let (_, expires) = s.create_link("short", None, None, now).unwrap();
+    assert_eq!(expires, doc_expiry);
+}
+
+#[test]
+fn config_from_lookup() {
+    let cfg = |pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        DocumentConfig::from_lookup(move |k| {
+            pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        })
+    };
+    let d = cfg(&[]).unwrap();
+    assert_eq!(d.backend, Backend::InMemory);
+    assert_eq!(d.max_size_bytes, DEFAULT_MAX_SIZE_BYTES);
+    let l = cfg(&[
+        ("NANOBPM_DOCUMENT_STORE", "local"),
+        ("NANOBPM_DOCUMENT_STORE_PATH", "/x"),
+        ("NANOBPM_DOCUMENT_MAX_SIZE_BYTES", "7"),
+        ("NANOBPM_DOCUMENT_LINK_SECRET", "s3cret"),
+    ])
+    .unwrap();
+    assert_eq!(l.backend, Backend::Local(PathBuf::from("/x")));
+    assert_eq!(l.max_size_bytes, 7);
+    assert_eq!(l.link_secret, b"s3cret");
+    assert!(cfg(&[("NANOBPM_DOCUMENT_STORE", "local")]).is_err());
+    assert!(cfg(&[("NANOBPM_DOCUMENT_STORE", "s3")]).is_err());
+    assert!(cfg(&[("NANOBPM_DOCUMENT_MAX_SIZE_BYTES", "0")]).is_err());
+    assert!(cfg(&[("NANOBPM_DOCUMENT_MAX_SIZE_BYTES", "big")]).is_err());
+}
+
+#[test]
+fn upload_body_limit_covers_only_the_upload_routes() {
+    use axum::http::Method;
+    let max = store().config.max_size_bytes;
+    assert!(upload_body_limit(&Method::POST, "/v2/documents").unwrap() as u64 > max);
+    assert!(
+        upload_body_limit(&Method::POST, "/v2/documents/batch").unwrap() as u64
+            > max * MAX_BATCH_DOCUMENTS
+    );
+    assert_eq!(upload_body_limit(&Method::GET, "/v2/documents"), None);
+    assert_eq!(
+        upload_body_limit(&Method::POST, "/v2/documents/x/links"),
+        None
+    );
+    assert_eq!(upload_body_limit(&Method::POST, "/v2/deployments"), None);
+}
+
+#[test]
+fn link_path_is_exempt_from_the_security_gate() {
+    assert!(crate::remote_auth_exempt("/document-links/abc.def"));
+    assert!(!crate::remote_auth_exempt("/v2/documents/abc"));
+}
+
+// ---------------------------------------------------------------------------
+// End to end through the generated router + strict response-contract guard
+// ---------------------------------------------------------------------------
+
+fn app() -> axum::Router {
+    nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+        ServerImpl::default(),
+    )
+    .route(
+        &format!("{LINK_PREFIX}{{token}}"),
+        axum::routing::get(link_handler),
+    )
+    // Strict by default (NANOBPM_RESPONSE_VALIDATION unset): every answer is
+    // validated against the spec schema for its status.
+    .layer(axum::middleware::from_fn(crate::response_contract::guard))
+    .layer(axum::middleware::from_fn(body_limit_layer))
+}
+
+const BOUNDARY: &str = "XyZdocBoundary";
+
+/// One multipart part: `(name, filename, content type, extra headers, bytes)`.
+type Part<'a> = (
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a [(&'a str, &'a str)],
+    &'a [u8],
+);
+
+/// A multipart body of the given parts.
+fn multipart(parts: &[Part<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, file, ct, headers, bytes) in parts {
+        out.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+        let mut disp = format!("Content-Disposition: form-data; name=\"{name}\"");
+        if let Some(f) = file {
+            disp.push_str(&format!("; filename=\"{f}\""));
+        }
+        out.extend_from_slice(format!("{disp}\r\n").as_bytes());
+        if let Some(ct) = ct {
+            out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+        }
+        for (k, v) in *headers {
+            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    out
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>, Option<String>) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "localhost:8080");
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, bytes, ct)
+}
+
+fn json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn mp_type() -> String {
+    format!("multipart/form-data; boundary={BOUNDARY}")
+}
+
+#[tokio::test]
+async fn document_lifecycle_over_rest() {
+    let app = app();
+    let id = format!("e2e-{}", uuid::Uuid::new_v4());
+    let metadata = br#"{"contentType":"text/plain","fileName":"hello.txt",
+        "processDefinitionId":"proc","processInstanceKey":"2251799813685249",
+        "customProperties":{"k":"v"}}"#;
+    let body = multipart(&[
+        (
+            "file",
+            Some("ignored.bin"),
+            Some("application/x-bin"),
+            &[],
+            b"hello documents",
+        ),
+        ("metadata", None, Some("application/json"), &[], metadata),
+    ]);
+    let (status, bytes, _) = send(
+        &app,
+        "POST",
+        &format!("/v2/documents?documentId={id}"),
+        Some(&mp_type()),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let r = json(&bytes);
+    assert_eq!(r["camunda.document.type"], "camunda");
+    assert_eq!(r["storeId"], IN_MEMORY_STORE_ID);
+    assert_eq!(r["documentId"], id.as_str());
+    let hash = r["contentHash"].as_str().unwrap().to_string();
+    assert_eq!(hash, content_hash(b"hello documents"));
+    assert_eq!(r["metadata"]["contentType"], "text/plain");
+    assert_eq!(r["metadata"]["fileName"], "hello.txt");
+    assert_eq!(r["metadata"]["size"], 15);
+    assert_eq!(r["metadata"]["processDefinitionId"], "proc");
+    assert_eq!(r["metadata"]["processInstanceKey"], "2251799813685249");
+    assert_eq!(r["metadata"]["customProperties"]["k"], "v");
+
+    // The same id again is rejected.
+    let (status, _, ct) = send(
+        &app,
+        "POST",
+        &format!("/v2/documents?documentId={id}"),
+        Some(&mp_type()),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(ct.as_deref(), Some("application/problem+json"));
+
+    // Download, with and without the hash; a wrong hash or store is 404.
+    let (status, bytes, _) = send(&app, "GET", &format!("/v2/documents/{id}"), None, vec![]).await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (StatusCode::OK, &b"hello documents"[..])
+    );
+    let (status, _, _) = send(
+        &app,
+        "GET",
+        &format!("/v2/documents/{id}?contentHash={hash}&storeId=in-memory"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for q in ["contentHash=deadbeef", "storeId=gcp"] {
+        let (status, _, _) = send(
+            &app,
+            "GET",
+            &format!("/v2/documents/{id}?{q}"),
+            None,
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{q}");
+    }
+
+    // Link: a signed URL served without the REST API.
+    let (status, bytes, _) = send(
+        &app,
+        "POST",
+        &format!("/v2/documents/{id}/links?contentHash={hash}"),
+        Some("application/json"),
+        br#"{"timeToLive":60000}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let link = json(&bytes);
+    let url = link["url"].as_str().unwrap();
+    let path = url.strip_prefix("http://localhost:8080").unwrap();
+    assert!(path.starts_with(LINK_PREFIX));
+    assert!(link["expiresAt"].is_string());
+    let (status, bytes, ct) = send(&app, "GET", path, None, vec![]).await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (StatusCode::OK, &b"hello documents"[..])
+    );
+    assert_eq!(ct.as_deref(), Some("text/plain"));
+    let (status, _, _) = send(&app, "GET", &format!("{path}x"), None, vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Delete, then everything is gone.
+    let (status, _, _) = send(&app, "DELETE", &format!("/v2/documents/{id}"), None, vec![]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&app, "DELETE", &format!("/v2/documents/{id}"), None, vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&app, "GET", &format!("/v2/documents/{id}"), None, vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&app, "GET", path, None, vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn upload_without_metadata_takes_the_part_headers() {
+    let app = app();
+    let body = multipart(&[("file", Some("pic.png"), Some("image/png"), &[], b"\x89PNG")]);
+    let (status, bytes, _) = send(&app, "POST", "/v2/documents", Some(&mp_type()), body).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let r = json(&bytes);
+    assert_eq!(r["metadata"]["contentType"], "image/png");
+    assert_eq!(r["metadata"]["fileName"], "pic.png");
+    assert!(uuid::Uuid::parse_str(r["documentId"].as_str().unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn invalid_uploads_are_400() {
+    let app = app();
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "/v2/documents",
+            multipart(&[("metadata", None, None, &[], b"{}")]),
+        ),
+        (
+            "/v2/documents",
+            multipart(&[
+                ("file", Some("a"), None, &[], b"x"),
+                ("metadata", None, None, &[], b"{not json"),
+            ]),
+        ),
+        (
+            "/v2/documents",
+            multipart(&[
+                ("file", Some("a"), None, &[], b"x"),
+                (
+                    "metadata",
+                    None,
+                    None,
+                    &[],
+                    br#"{"processInstanceKey":"abc"}"#,
+                ),
+            ]),
+        ),
+        (
+            "/v2/documents?storeId=aws",
+            multipart(&[("file", Some("a"), None, &[], b"x")]),
+        ),
+        (
+            "/v2/documents?documentId=..%2Fescape",
+            multipart(&[("file", Some("a"), None, &[], b"x")]),
+        ),
+        (
+            "/v2/documents/batch",
+            multipart(&[("other", None, None, &[], b"x")]),
+        ),
+    ];
+    for (uri, body) in cases {
+        let (status, bytes, ct) = send(&app, "POST", uri, Some(&mp_type()), body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(ct.as_deref(), Some("application/problem+json"), "{uri}");
+    }
+    // A link with a non-positive TTL or for a missing document is 400.
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/v2/documents/missing-doc/links",
+        Some("application/json"),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn uploads_above_axums_default_body_limit_are_accepted() {
+    let app = app();
+    let big = vec![7u8; 3 * 1024 * 1024];
+    let body = multipart(&[("file", Some("big.bin"), None, &[], &big)]);
+    let (status, bytes, _) = send(&app, "POST", "/v2/documents", Some(&mp_type()), body).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(json(&bytes)["metadata"]["size"], big.len());
+}
+
+#[tokio::test]
+async fn batch_upload_reports_created_and_failed_documents() {
+    let app = app();
+    let meta = r#"{"fileName":"named.txt","contentType":"text/plain"}"#;
+    let body = multipart(&[
+        ("files", Some("one.txt"), Some("text/plain"), &[], b"1"),
+        (
+            "files",
+            Some("two.txt"),
+            None,
+            &[("X-Document-Metadata", meta)],
+            b"2",
+        ),
+    ]);
+    let (status, bytes, _) =
+        send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let r = json(&bytes);
+    assert_eq!(r["createdDocuments"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        r["createdDocuments"][1]["metadata"]["fileName"],
+        "named.txt"
+    );
+    assert_eq!(r["failedDocuments"].as_array().unwrap().len(), 0);
+
+    // One bad metadata header: 207 with a failure entry.
+    let body = multipart(&[
+        ("files", Some("ok.txt"), None, &[], b"1"),
+        (
+            "files",
+            Some("bad.txt"),
+            None,
+            &[("X-Document-Metadata", "{nope")],
+            b"2",
+        ),
+    ]);
+    let (status, bytes, _) =
+        send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(
+        status,
+        StatusCode::MULTI_STATUS,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let r = json(&bytes);
+    assert_eq!(r["createdDocuments"].as_array().unwrap().len(), 1);
+    assert_eq!(r["failedDocuments"][0]["fileName"], "bad.txt");
+    assert_eq!(r["failedDocuments"][0]["status"], 400);
+}
