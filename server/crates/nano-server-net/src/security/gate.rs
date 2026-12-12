@@ -144,15 +144,17 @@ pub enum GateVerdictOr {
 /// The `401` body detail (unchanged from issue #2299).
 pub const UNAUTHORIZED_DETAIL: &str = crate::remote_auth::UNAUTHORIZED_DETAIL;
 
-/// The RFC 9457 media type every gate rejection carries (#2907).
-pub const PROBLEM_JSON: &str = "application/problem+json";
+/// The RFC 9457 media type every gate rejection carries (#2907), shared
+/// with the server's error layer.
+pub use nanobpmn_request_diagnostics::PROBLEM_JSON;
 
 /// The single gate-rejection body: a Camunda-shaped RFC 9457 problem
 /// document (`type`/`title`/`status`/`detail`/`instance`), the shape every
 /// other gateway error already has. A plain `{"error":…}` body made the
 /// Camunda Java client misread a `401` as the endpoint's success type
 /// (`MalformedResponseException`, #2907).
-fn problem(status: StatusCode, title: &str, detail: &str, instance: &str) -> Response {
+fn problem(status: StatusCode, detail: &str, instance: &str) -> Response {
+    let title = nanobpmn_request_diagnostics::title_for_status(status.as_u16());
     let body = serde_json::json!({
         "type": "about:blank",
         "title": title,
@@ -169,12 +171,7 @@ fn problem(status: StatusCode, title: &str, detail: &str, instance: &str) -> Res
 }
 
 fn unauthorized(challenges: &[&'static str], instance: &str) -> Response {
-    let mut resp = problem(
-        StatusCode::UNAUTHORIZED,
-        "UNAUTHORIZED",
-        UNAUTHORIZED_DETAIL,
-        instance,
-    );
+    let mut resp = problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED_DETAIL, instance);
     for c in challenges {
         resp.headers_mut().append(
             header::WWW_AUTHENTICATE,
@@ -199,7 +196,6 @@ fn expensive_permits() -> Arc<tokio::sync::Semaphore> {
 fn overloaded(instance: &str) -> Response {
     let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        "UNAVAILABLE",
         "too many concurrent credential verifications; retry shortly",
         instance,
     );
@@ -214,7 +210,6 @@ fn overloaded(instance: &str) -> Response {
 fn unavailable(instance: &str) -> Response {
     let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        "UNAVAILABLE",
         "authentication is temporarily unavailable; retry the request",
         instance,
     );
@@ -240,7 +235,6 @@ pub fn verdict_status(verdict: &GateVerdict) -> StatusCode {
 fn forbidden(instance: &str) -> Response {
     problem(
         StatusCode::FORBIDDEN,
-        "FORBIDDEN",
         "the authenticated principal is not permitted to perform this action",
         instance,
     )
@@ -488,9 +482,25 @@ mod tests {
 
     #[test]
     fn overloaded_is_503_with_retry_after() {
-        let resp = overloaded("/");
+        let resp = overloaded("/v2/topology");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], PROBLEM_JSON);
+        let body = futures_body(resp);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["type"], "about:blank");
+        assert_eq!(v["title"], "UNAVAILABLE");
+        assert_eq!(v["status"], 503);
+        assert_eq!(v["instance"], "/v2/topology");
+    }
+
+    fn futures_body(resp: Response) -> Vec<u8> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(axum::body::to_bytes(resp.into_body(), usize::MAX))
+            .unwrap()
+            .to_vec()
     }
 
     /// An expensive gate whose check blocks until released, reporting entry.
