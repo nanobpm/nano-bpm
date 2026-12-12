@@ -222,10 +222,16 @@ impl DocumentError {
 pub struct DocumentStore {
     config: DocumentConfig,
     memory: Mutex<HashMap<String, (StoredMetadata, Vec<u8>)>>,
-    /// Serialises local-backend creates so the duplicate-id check and the
-    /// write are one atomic step (no check-then-overwrite race).
-    local_create: Mutex<()>,
 }
+
+/// Name of the `local` store's lock file. It starts with `.`, which no
+/// document id may, so it can never collide with a document's files.
+const LOCAL_LOCK_FILE: &str = ".store.lock";
+
+/// Longest accepted document id. The `local` store names files `<id>.json` /
+/// `<id>.bin` (temporary files use an id-independent name), so this keeps every
+/// file name within the common 255-byte filesystem limit.
+pub const MAX_DOCUMENT_ID_LEN: usize = 250;
 
 /// Content hash: lowercase hex SHA-256 of the content.
 pub fn content_hash(content: &[u8]) -> String {
@@ -245,7 +251,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// `local` store and appears in URLs).
 fn validate_document_id(id: &str) -> Result<(), DocumentError> {
     let ok = !id.is_empty()
-        && id.len() <= 255
+        && id.len() <= MAX_DOCUMENT_ID_LEN
         && !id.starts_with('.')
         && id
             .bytes()
@@ -254,8 +260,8 @@ fn validate_document_id(id: &str) -> Result<(), DocumentError> {
         Ok(())
     } else {
         Err(DocumentError::InvalidInput(format!(
-            "Document id '{id}' is invalid: use 1-255 characters of [A-Za-z0-9._-], \
-             not starting with '.'."
+            "Document id '{id}' is invalid: use 1-{MAX_DOCUMENT_ID_LEN} characters of \
+             [A-Za-z0-9._-], not starting with '.'."
         )))
     }
 }
@@ -286,7 +292,6 @@ impl DocumentStore {
         Ok(Self {
             config,
             memory: Mutex::new(HashMap::new()),
-            local_create: Mutex::new(()),
         })
     }
 
@@ -311,6 +316,29 @@ impl DocumentStore {
             dir.join(format!("{id}.bin")),
             dir.join(format!("{id}.json")),
         )
+    }
+
+    /// Takes the `local` store's directory-wide lock: exclusive for writers
+    /// (create/delete/sweep), shared for readers. It is an OS file lock on a file
+    /// inside the store directory, so it coordinates every process (every
+    /// gateway node) sharing that directory, not just this one: a reader always
+    /// sees one document's metadata and content together, and a check-then-act
+    /// step (duplicate-id check, expiry sweep) cannot interleave with another
+    /// node's write. Released when the returned file is dropped.
+    fn lock_local(dir: &Path, exclusive: bool) -> Result<std::fs::File, DocumentError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCAL_LOCK_FILE))
+            .map_err(Self::io)?;
+        if exclusive {
+            file.lock().map_err(Self::io)?;
+        } else {
+            file.lock_shared().map_err(Self::io)?;
+        }
+        Ok(file)
     }
 
     fn io(e: impl std::fmt::Display) -> DocumentError {
@@ -376,7 +404,7 @@ impl DocumentStore {
                 map.insert(id.clone(), (meta.clone(), doc.content));
             }
             Backend::Local(dir) => {
-                let _guard = self.local_create.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = Self::lock_local(dir, true)?;
                 let (bin, json) = Self::paths(dir, &id);
                 match self.read_local_meta(&json) {
                     Ok(Some(existing)) if !existing.expired(now) => {
@@ -423,6 +451,7 @@ impl DocumentStore {
                 }
             }
             Backend::Local(dir) => {
+                let _lock = Self::lock_local(dir, false)?;
                 let (bin, json) = Self::paths(dir, id);
                 let Some(meta) = self.read_local_meta(&json)? else {
                     return Err(DocumentError::NotFound(id.to_string()));
@@ -462,6 +491,7 @@ impl DocumentStore {
                 }
             }
             Backend::Local(dir) => {
+                let _lock = Self::lock_local(dir, true)?;
                 let (bin, json) = Self::paths(dir, id);
                 let meta = self.read_local_meta(&json)?;
                 remove_if_present(&json).map_err(Self::io)?;
@@ -494,6 +524,11 @@ impl DocumentStore {
                         continue;
                     }
                     let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    // Re-read under the lock: another node may have replaced
+                    // the expired document since the directory was listed.
+                    let Ok(_lock) = Self::lock_local(dir, true) else {
                         continue;
                     };
                     if let Ok(Some(m)) = self.read_local_meta(&path)
@@ -590,13 +625,9 @@ struct LinkClaims {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp-{}",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default(),
-        uuid::Uuid::new_v4()
-    ));
+    // The temporary name is independent of the target's (and so of the id's
+    // length); its leading `.` keeps it out of the id namespace.
+    let tmp = path.with_file_name(format!(".tmp-{}", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -645,7 +676,6 @@ pub fn store() -> &'static DocumentStore {
     STORE.get_or_init(|| DocumentStore {
         config: DocumentConfig::in_memory(),
         memory: Mutex::new(HashMap::new()),
-        local_create: Mutex::new(()),
     })
 }
 
@@ -717,7 +747,52 @@ pub async fn body_limit_layer(
     if let Some(limit) = upload_body_limit(req.method(), req.uri().path()) {
         axum::extract::DefaultBodyLimit::max(limit).apply(&mut req);
     }
-    next.run(req).await
+    let remap = has_no_5xx_variant(req.method(), req.uri().path());
+    let resp = next.run(req).await;
+    if remap {
+        server_errors_as_5xx(resp).await
+    } else {
+        resp
+    }
+}
+
+/// Whether `path` is a document endpoint whose generated response enum has no
+/// 5xx variant (uploads and link creation): their handlers answer a store I/O
+/// failure as a problem body with `status: 500`, which
+/// [`body_limit_layer`] turns into the real HTTP status.
+fn has_no_5xx_variant(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    let path = path.trim_end_matches('/');
+    path == "/v2/documents"
+        || path == "/v2/documents/batch"
+        || path
+            .strip_prefix("/v2/documents/")
+            .and_then(|rest| rest.strip_suffix("/links"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// Re-statuses a `400` whose problem body says `status: 500` (a store I/O
+/// failure on an endpoint whose generated enum only knows 400) to a real 500,
+/// so clients classify and retry a server failure correctly.
+async fn server_errors_as_5xx(resp: axum::response::Response) -> axum::response::Response {
+    if resp.status() != StatusCode::BAD_REQUEST {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MULTIPART_OVERHEAD_BYTES as usize).await else {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        return Response::from_parts(parts, Body::empty());
+    };
+    let is_server_error = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("status").and_then(serde_json::Value::as_u64))
+        .is_some_and(|s| (500..600).contains(&s));
+    if is_server_error {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// `GET /document-links/{token}`: serves a document through a signed link.
@@ -1099,7 +1174,25 @@ impl ServerImpl {
         let mut failed = Vec::new();
         for file in files {
             let listed = list.as_mut().and_then(Iterator::next);
-            let display_name = file.file_name.clone().unwrap_or_default();
+            // The name a failure is reported under: the metadata's fileName
+            // (which takes precedence, as on success), else the part's.
+            let listed_name = listed
+                .as_ref()
+                .and_then(|v| v.get("fileName"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let header_name = || {
+                file.header_meta
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|v| v.get("fileName")?.as_str().map(str::to_string))
+            };
+            let display_name = match &listed {
+                Some(_) => listed_name,
+                None => header_name(),
+            }
+            .or_else(|| file.file_name.clone())
+            .unwrap_or_default();
             let outcome = async {
                 let meta = match (listed, file.header_meta) {
                     (Some(v), _) => serde_json::from_value::<MetadataIn>(v).map_err(|e| {

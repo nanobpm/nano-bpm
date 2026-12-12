@@ -744,3 +744,138 @@ fn concurrent_creates_of_one_id_admit_exactly_one() {
         }
     });
 }
+
+/// Two independent stores over one directory model two gateway nodes sharing
+/// it: the duplicate-id check must hold across them, and each winner's
+/// metadata must describe its own bytes (never one upload's hash over
+/// another's content).
+#[test]
+fn independent_stores_sharing_a_directory_coordinate() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = local_store(dir.path());
+    let b = local_store(dir.path());
+    let now = Utc::now();
+    for round in 0..20 {
+        let id = format!("shared-{round}");
+        let winners: usize = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let id = id.clone();
+                    let s = if i % 2 == 0 { &a } else { &b };
+                    sc.spawn(move || usize::from(s.create(doc(Some(&id), &[i]), now).is_ok()))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(winners, 1, "exactly one node may create {id}");
+        let (meta, content) = b.get(&id, None, now).unwrap();
+        assert_eq!(meta.content_hash, content_hash(&content));
+    }
+}
+
+/// A reader on one node never pairs metadata with another node's
+/// replacement content while that node deletes and re-creates the id.
+#[test]
+fn reads_never_tear_across_a_concurrent_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = local_store(dir.path());
+    let reader = local_store(dir.path());
+    let now = Utc::now();
+    writer.create(doc(Some("flip"), b"v0"), now).unwrap();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            for i in 0..200u32 {
+                writer.delete("flip", now).unwrap();
+                writer
+                    .create(doc(Some("flip"), format!("v{i}").as_bytes()), now)
+                    .unwrap();
+            }
+        });
+        sc.spawn(|| {
+            for _ in 0..400 {
+                if let Ok((meta, content)) = reader.get("flip", None, now) {
+                    assert_eq!(meta.content_hash, content_hash(&content), "torn read");
+                }
+            }
+        });
+    });
+}
+
+#[test]
+fn the_longest_accepted_id_is_storable_locally() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let longest = "a".repeat(MAX_DOCUMENT_ID_LEN);
+        let (id, _) = s.create(doc(Some(&longest), b"x"), now).unwrap();
+        assert_eq!(s.get(&id, None, now).unwrap().1, b"x");
+        let too_long = "a".repeat(MAX_DOCUMENT_ID_LEN + 1);
+        assert!(matches!(
+            s.create(doc(Some(&too_long), b"x"), now),
+            Err(DocumentError::InvalidInput(_))
+        ));
+    });
+}
+
+#[tokio::test]
+async fn batch_failures_report_the_metadata_file_name() {
+    let app = app();
+    let list = br#"[{"fileName":"listed.txt","size":99}]"#;
+    let body = multipart(&[
+        ("files", None, None, &[], b"1"),
+        ("metadataList", None, None, &[], list),
+    ]);
+    let (status, bytes, _) =
+        send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(json(&bytes)["failedDocuments"][0]["fileName"], "listed.txt");
+
+    let body = multipart(&[(
+        "files",
+        None,
+        None,
+        &[("X-Document-Metadata", r#"{"fileName":"hdr.txt","size":99}"#)],
+        b"1",
+    )]);
+    let (status, bytes, _) =
+        send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(json(&bytes)["failedDocuments"][0]["fileName"], "hdr.txt");
+}
+
+/// A store I/O failure on an endpoint whose generated enum only has 400 must
+/// still reach the client as a 5xx; a genuine 400 stays a 400.
+#[tokio::test]
+async fn io_failures_on_400_only_endpoints_are_5xx() {
+    async fn answer(status: u16) -> axum::response::Response {
+        let mut r = axum::response::Response::new(Body::from(
+            serde_json::json!({"status": status, "title": "t"}).to_string(),
+        ));
+        *r.status_mut() = StatusCode::BAD_REQUEST;
+        r
+    }
+    for path in [
+        "/v2/documents",
+        "/v2/documents/batch",
+        "/v2/documents/x/links",
+    ] {
+        for (inner, expected) in [
+            (500, StatusCode::INTERNAL_SERVER_ERROR),
+            (400, StatusCode::BAD_REQUEST),
+        ] {
+            let app = axum::Router::new()
+                .route(path, axum::routing::post(move || answer(inner)))
+                .layer(axum::middleware::from_fn(body_limit_layer));
+            let (status, bytes, _) = send(&app, "POST", path, None, Vec::new()).await;
+            assert_eq!(status, expected, "{path} inner {inner}");
+            assert_eq!(json(&bytes)["status"], inner);
+        }
+    }
+    assert!(!has_no_5xx_variant(
+        &axum::http::Method::GET,
+        "/v2/documents/x"
+    ));
+    assert!(!has_no_5xx_variant(
+        &axum::http::Method::POST,
+        "/v2/documents/a/b/links"
+    ));
+}
