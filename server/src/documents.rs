@@ -415,9 +415,9 @@ impl DocumentStore {
                 }
                 // Content first, metadata last: a document is visible only once
                 // its metadata exists, so a torn write never serves partial data.
-                write_atomic(&bin, &doc.content).map_err(Self::io)?;
                 let encoded = serde_json::to_vec(&meta).map_err(Self::io)?;
-                write_atomic(&json, &encoded).map_err(Self::io)?;
+                publish_local(&bin, &json, &doc.content, &encoded, write_atomic)
+                    .map_err(Self::io)?;
             }
         }
         Ok((id, meta))
@@ -439,31 +439,59 @@ impl DocumentStore {
         expected_hash: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(StoredMetadata, Vec<u8>), DocumentError> {
+        self.lookup(id, expected_hash, now, true)
+            .map(|(m, c)| (m, c.unwrap_or_default()))
+    }
+
+    /// The document's metadata only — the same existence, expiry and hash
+    /// checks as [`Self::get`] (including that the local content file
+    /// exists), without reading or cloning the content.
+    pub fn metadata(
+        &self,
+        id: &str,
+        expected_hash: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<StoredMetadata, DocumentError> {
+        self.lookup(id, expected_hash, now, false).map(|(m, _)| m)
+    }
+
+    fn lookup(
+        &self,
+        id: &str,
+        expected_hash: Option<&str>,
+        now: DateTime<Utc>,
+        with_content: bool,
+    ) -> Result<(StoredMetadata, Option<Vec<u8>>), DocumentError> {
         if validate_document_id(id).is_err() {
             return Err(DocumentError::NotFound(id.to_string()));
         }
+        let not_found = || DocumentError::NotFound(id.to_string());
         let (meta, content) = match &self.config.backend {
             Backend::InMemory => {
                 let map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
                 match map.get(id) {
-                    Some((m, c)) => (m.clone(), c.clone()),
-                    None => return Err(DocumentError::NotFound(id.to_string())),
+                    Some((m, c)) => (m.clone(), with_content.then(|| c.clone())),
+                    None => return Err(not_found()),
                 }
             }
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, false)?;
                 let (bin, json) = Self::paths(dir, id);
                 let Some(meta) = self.read_local_meta(&json)? else {
-                    return Err(DocumentError::NotFound(id.to_string()));
+                    return Err(not_found());
                 };
-                let content = match std::fs::read(&bin) {
-                    Ok(c) => c,
+                let content = if with_content {
+                    std::fs::read(&bin).map(Some)
+                } else {
+                    std::fs::metadata(&bin).map(|_| None)
+                };
+                match content {
+                    Ok(c) => (meta, c),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(DocumentError::NotFound(id.to_string()));
+                        return Err(not_found());
                     }
                     Err(e) => return Err(Self::io(e)),
-                };
-                (meta, content)
+                }
             }
         };
         if meta.expired(now) {
@@ -566,7 +594,7 @@ impl DocumentStore {
                 "The link timeToLive must be a positive number of milliseconds, got {ttl}."
             )));
         }
-        let (meta, _) = self.get(id, expected_hash, now)?;
+        let meta = self.metadata(id, expected_hash, now)?;
         let mut expires = now
             .checked_add_signed(chrono::TimeDelta::milliseconds(ttl))
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
@@ -628,9 +656,38 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // The temporary name is independent of the target's (and so of the id's
     // length); its leading `.` keeps it out of the id namespace.
     let tmp = path.with_file_name(format!(".tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
+    stage_and_publish(&tmp, path, |t| std::fs::write(t, bytes))
+}
+
+/// Stages via `stage` at `tmp`, then renames onto `path`. On ANY failure
+/// (a partial staging write as much as the rename) the staging file is
+/// removed: the sweeper only looks at `.json` entries, so a leaked `.tmp-*`
+/// would hold disk forever.
+fn stage_and_publish(
+    tmp: &Path,
+    path: &Path,
+    stage: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    stage(tmp)
+        .and_then(|()| std::fs::rename(tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(tmp);
+        })
+}
+
+/// Publishes a local document: content first, metadata last. If the
+/// metadata write fails the content is rolled back, since without a `.json`
+/// entry the sweeper would never find (and remove) the bytes.
+fn publish_local(
+    bin: &Path,
+    json: &Path,
+    content: &[u8],
+    meta: &[u8],
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write(bin, content)?;
+    write(json, meta).inspect_err(|_| {
+        let _ = std::fs::remove_file(bin);
     })
 }
 
@@ -1169,30 +1226,40 @@ impl ServerImpl {
                 files.len()
             )));
         }
+        // Every file must be named (spec: the name identifies a failed file
+        // in a 207), so an unnamed one rejects the batch before anything is
+        // stored. The metadata's fileName takes precedence, as on success.
+        let mut names = Vec::with_capacity(files.len());
+        for (i, file) in files.iter().enumerate() {
+            let listed = metadata_list.as_ref().and_then(|l| l.get(i));
+            let name = match listed {
+                Some(v) => v
+                    .get("fileName")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                None => file
+                    .header_meta
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                    .and_then(|v| v.get("fileName")?.as_str().map(str::to_string)),
+            }
+            .or_else(|| file.file_name.clone())
+            .filter(|n| !n.is_empty());
+            match name {
+                Some(n) => names.push(n),
+                None => {
+                    return bad(DocumentError::InvalidInput(format!(
+                        "File {i} of the batch has no name: give it a Content-Disposition \
+                         filename or a metadata fileName."
+                    )));
+                }
+            }
+        }
         let mut list = metadata_list.map(Vec::into_iter);
         let mut created = Vec::new();
         let mut failed = Vec::new();
-        for file in files {
+        for (file, display_name) in files.into_iter().zip(names) {
             let listed = list.as_mut().and_then(Iterator::next);
-            // The name a failure is reported under: the metadata's fileName
-            // (which takes precedence, as on success), else the part's.
-            let listed_name = listed
-                .as_ref()
-                .and_then(|v| v.get("fileName"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            let header_name = || {
-                file.header_meta
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-                    .and_then(|v| v.get("fileName")?.as_str().map(str::to_string))
-            };
-            let display_name = match &listed {
-                Some(_) => listed_name,
-                None => header_name(),
-            }
-            .or_else(|| file.file_name.clone())
-            .unwrap_or_default();
             let outcome = async {
                 let meta = match (listed, file.header_meta) {
                     (Some(v), _) => serde_json::from_value::<MetadataIn>(v).map_err(|e| {

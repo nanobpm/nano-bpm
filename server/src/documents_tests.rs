@@ -879,3 +879,85 @@ async fn io_failures_on_400_only_endpoints_are_5xx() {
         "/v2/documents/a/b/links"
     ));
 }
+
+#[test]
+fn a_failed_staging_write_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join(".tmp-x");
+    let target = dir.path().join("t.bin");
+    let r = stage_and_publish(&tmp, &target, |t| {
+        std::fs::write(t, b"partial")?;
+        Err(std::io::Error::other("disk full"))
+    });
+    assert!(r.is_err());
+    assert!(!tmp.exists() && !target.exists());
+}
+
+#[test]
+fn a_failed_metadata_publish_rolls_back_the_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, json) = (dir.path().join("d.bin"), dir.path().join("d.json"));
+    let r = publish_local(&bin, &json, b"c", b"{}", |p, b| {
+        if p == json.as_path() {
+            Err(std::io::Error::other("disk full"))
+        } else {
+            write_atomic(p, b)
+        }
+    });
+    assert!(r.is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn metadata_lookup_applies_the_get_checks() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let (id, meta) = s.create(doc(Some("m"), b"x"), now).unwrap();
+        assert_eq!(
+            s.metadata(&id, None, now).unwrap().content_hash,
+            meta.content_hash
+        );
+        assert!(matches!(
+            s.metadata(&id, Some("00"), now),
+            Err(DocumentError::HashMismatch(_))
+        ));
+        assert!(matches!(
+            s.metadata("nope", None, now),
+            Err(DocumentError::NotFound(_))
+        ));
+    });
+    // Local: metadata without its content file is not found, as for `get`.
+    let dir = tempfile::tempdir().unwrap();
+    let s = local_store(dir.path());
+    let now = Utc::now();
+    s.create(doc(Some("m"), b"x"), now).unwrap();
+    std::fs::remove_file(DocumentStore::paths(dir.path(), "m").0).unwrap();
+    assert!(matches!(
+        s.metadata("m", None, now),
+        Err(DocumentError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn unnamed_batch_files_reject_the_batch() {
+    let app = app();
+    for body in [
+        multipart(&[
+            ("files", Some("a.txt"), None, &[], b"1"),
+            ("files", None, None, &[], b"2"),
+        ]),
+        multipart(&[
+            ("files", Some("a.txt"), None, &[], b"1"),
+            ("metadataList", None, None, &[], br#"[{"fileName":""}]"#),
+        ]),
+    ] {
+        let (status, bytes, _) =
+            send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
