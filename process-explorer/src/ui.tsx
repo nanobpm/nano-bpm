@@ -8,6 +8,7 @@ import {
   useEffect,
   useId,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -397,16 +398,22 @@ export function Modal({
 }) {
   const titleId = useId();
   const panel = useRef<HTMLDivElement>(null);
-  // Move focus into the dialog on open and restore it on close.
+  // Capture the opener during the first render — before commit, so before a
+  // descendant's `autoFocus` moves focus into the panel.
+  const [opener] = useState(() =>
+    typeof document !== "undefined"
+      ? (document.activeElement as HTMLElement | null)
+      : null,
+  );
+  // Move focus into the dialog on open (keeping a descendant's autoFocus)
+  // and restore it to the opener on close.
   useEffect(() => {
-    const previous =
-      typeof document !== "undefined"
-        ? (document.activeElement as HTMLElement | null)
-        : null;
     const el = panel.current;
-    (el ? (focusableIn(el)[0] ?? el) : null)?.focus();
-    return () => previous?.focus?.();
-  }, []);
+    if (el && !el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+    return () => opener?.focus?.();
+  }, [opener]);
   // Content can change while the dialog stays open (a button disabled while a
   // request runs, then replaced by a result view). The browser then drops
   // focus to <body>, outside the panel, where Tab and Escape bypass the
