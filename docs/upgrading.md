@@ -124,7 +124,11 @@ export NANOBPM_API_TOKEN=$(openssl rand -hex 32)
 ./nanobpm-gateway-rest-server --listen-all
 ```
 
-Give the token to every client (`Authorization: Bearer <token>`). If you use
+Give the token to every client (`Authorization: Bearer <token>`). The Camunda
+SDKs can't send a static bearer token until they ship
+`CAMUNDA_AUTH_STRATEGY=BEARER` (see the v0.16.0 release notes for the
+tracking issues and workarounds). Until then, run SDK clients on the gateway's
+host or behind a reverse proxy that adds the header. If you use
 `camunda.secrets.<name>` references, add
 `NANOBPMN_SECRET_RESOLUTION_ENABLED=true`.
 
