@@ -246,6 +246,13 @@
       "trackedIn": null
     },
     {
+      "file": "engine-core/src/engine/adhoc_tool_boundary.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the ad-hoc tool-boundary decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 632
+    },
+    {
       "file": "engine-core/src/engine/install_stage.rs",
       "pred": "kani",
       "count": 1,
