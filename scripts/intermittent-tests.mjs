@@ -649,7 +649,54 @@ export function harnessSource(workflowText, readAction) {
   return text;
 }
 
-function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source }) {
+/**
+ * The directories of the app a browser e2e test drives (#2893): its own
+ * package (nearest ancestor of the spec with a `package.json` in `repoFiles`)
+ * plus every local `file:` dependency that package bundles. A Playwright spec
+ * renders the whole app, so a change anywhere in it can break the spec: PR
+ * https://github.com/nanobpm/nano-bpm/pull/2887 changed `process-explorer/src`
+ * (bundled by `console` as `file:../process-explorer`), crashed every instance
+ * view, and the call-activity-nav specs were filed as intermittent.
+ * `readFile(path)` returns a file's text or null. Returns [] when unknown.
+ */
+export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
+  if (!srcPath) return [];
+  const files = new Set(repoFiles ?? []);
+  let d = dirOf(srcPath);
+  while (d !== "" && !files.has(`${d}/package.json`)) d = dirOf(d);
+  if (d === "") return [];
+  const dirs = [d];
+  let manifest = null;
+  try {
+    manifest = JSON.parse(readFile(`${d}/package.json`) ?? "null");
+  } catch {
+    manifest = null;
+  }
+  for (const key of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+    const deps = manifest?.[key];
+    if (!deps || typeof deps !== "object") continue;
+    for (const spec of Object.values(deps)) {
+      if (typeof spec !== "string" || !spec.startsWith("file:")) continue;
+      const parts = d.split("/");
+      for (const seg of spec.slice(5).split("/")) {
+        if (seg === "" || seg === ".") continue;
+        if (seg === "..") parts.pop();
+        else parts.push(seg);
+      }
+      if (parts.length > 0) dirs.push(parts.join("/"));
+    }
+  }
+  return dirs;
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs }) {
+  // A browser e2e test drives its whole app, bundled local packages included.
+  if (t.framework === "playwright") {
+    for (const f of changedFiles) {
+      const d = (subjectDirs ?? []).find((x) => f.startsWith(`${x}/`));
+      if (d) return `change touches ${f}, in the app the browser e2e test drives (${d})`;
+    }
+  }
   for (const f of changedFiles) {
     // The change edited the harness that ran the test (the run's own workflow,
     // or a composite action it uses): the failure is the change's own.
@@ -1110,7 +1157,8 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     // Only a suspect costs the tree and source lookups.
     repoFiles ??= repoFilesAt(repo, run.head_sha);
     const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-    return classify(t, changed, { ...ctx, repoFiles, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
+    const subjectDirs = e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
+    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
   };
   for (const { t, c } of classifyFailures(all, classifyOne)) {
     if (!c.intermittent) {

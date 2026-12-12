@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  e2eSubjectDirs,
   harnessSource,
   changeSource,
   classify,
@@ -1199,4 +1200,28 @@ test("upsert: a filed failure adopting a file-less issue records its file, so a 
   assert.equal(d.reopen, false);
   // A new run on that closed issue still reopens it.
   assert.equal(planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(5)).reopen, true);
+});
+
+test("classify: a change to the app or a bundled file: package ties its Playwright spec (#2893)", () => {
+  // The real misfiling: PR 2887 changed process-explorer/src and console/src
+  // only; every call-activity-nav spec failed and was filed as intermittent.
+  const t = {
+    name: "call-activity-nav.spec.ts > call-activity parent↔child navigation › child breadcrumb links back to parent and root, and navigates up",
+    framework: "playwright",
+    file: "call-activity-nav.spec.ts",
+  };
+  const repoFiles = ["console/package.json", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json", "website/package.json"];
+  const manifest = JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" }, devDependencies: { "@nanobpm/engine-wasm": "file:../engine-wasm/pkg" } });
+  const read = (p) => (p === "console/package.json" ? manifest : null);
+  const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
+  assert.deepEqual(subjectDirs, ["console", "process-explorer", "engine-wasm/pkg"]);
+  const ctx = { repoFiles, subjectDirs };
+  assert.equal(classify(t, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, false);
+  assert.equal(classify(t, ["console/src/lib/explorerSource.ts"], ctx).intermittent, false);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+  // Only a browser e2e test drives the whole app.
+  assert.equal(classify({ ...t, framework: "vitest" }, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, true);
+  // An unreadable manifest still ties the spec's own package.
+  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), ["console"]);
+  assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
 });
