@@ -22,6 +22,8 @@ import type {
   InstanceDetail,
   InstanceTrace,
   ProjectConfig,
+  ProcessDefinitionGroupPage,
+  ProcessDefinitionVersionPage,
   ProjectDetail,
   RunState,
   ServerConfig,
@@ -150,6 +152,26 @@ export async function stubConsoleApi(
     if (url.endsWith("/console/api/projects")) return json(projectsBody);
     if (url.endsWith("/console/api/instances")) {
       return json({ items: [], total: 0, page: 0, pageSize: 25 });
+    }
+    // The Explorer's process / version selectors (#2875) read `.items` of these
+    // pages; the `{}` catch-all would crash the Explorer view.
+    if (url.endsWith("/console/api/process-definitions")) {
+      const page: ProcessDefinitionGroupPage = {
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: 25,
+      };
+      return json(page);
+    }
+    if (url.endsWith("/console/api/process-definition-versions")) {
+      const page: ProcessDefinitionVersionPage = {
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: 25,
+      };
+      return json(page);
     }
     if (url.endsWith("/console/api/traces")) return json(traces);
     if (url.endsWith("/console/api/topology")) {
