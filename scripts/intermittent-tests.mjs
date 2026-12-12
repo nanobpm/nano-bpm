@@ -673,8 +673,7 @@ export function harnessSource(workflowText, readAction) {
  * null. Returns [] when unknown or not a Playwright package.
  */
 const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
-/** `rel` resolved against repo dir `d`; null when it escapes the repository. */
-// Remove `//` and `/* */` comments outside string/template literals.
+/** Remove line and block comments outside string/template literals. */
 export function stripJsComments(src) {
   let out = "";
   let i = 0;
@@ -698,6 +697,7 @@ export function stripJsComments(src) {
   }
   return out;
 }
+/** `rel` resolved against repo dir `d`; null when it escapes the repository. */
 function resolveRel(d, rel) {
   const parts = d === "" ? [] : d.split("/");
   for (const seg of rel.split("/")) {
