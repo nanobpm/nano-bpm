@@ -39,6 +39,8 @@ fn clear_staged_install(state: &mut State) {
 /// Applies a single [`Event`] to [`State`]. This is the sole mutator of engine
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
+    // #2906: one-way script-tool fence, from a deployed OR staged record.
+    state.adhoc_script_tools_latched |= event.carries_adhoc_script_tools();
     match event {
         Event::DeploymentCreated { .. }
         | Event::ProcessDeployed { .. }

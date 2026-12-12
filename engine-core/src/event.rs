@@ -3009,6 +3009,21 @@ impl Event {
         }
     }
 
+    /// Whether this record carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a `ProcessDeployed` whose definition
+    /// has one, or a staged install batch holding such a record (at any
+    /// nesting). The single record-level derivation behind
+    /// [`crate::Command::carries_adhoc_script_tools`] and the state latch.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.has_adhoc_script_tools(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_adhoc_script_tools)
+            }
+            _ => false,
+        }
+    }
+
     /// A cheap estimate of this record's payload inside an install command:
     /// the verbatim source a deployment record carries, else a small
     /// constant. The single estimate behind

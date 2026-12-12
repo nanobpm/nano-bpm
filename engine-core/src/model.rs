@@ -2001,6 +2001,20 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Whether this definition carries an inline-FEEL script-task ad-hoc tool
+    /// ([`AdHocToolKind::ScriptTask`], #2906) in any ad-hoc catalog (nested
+    /// catalogs are listed in [`Self::adhoc`] too). A binary predating the
+    /// variant cannot decode such a definition, so this is the single
+    /// derivation behind the `adhoc-script-tools-v1` capability: the deploy
+    /// gate, the Raft entry/peer requirement and the snapshot format latch.
+    pub fn has_adhoc_script_tools(&self) -> bool {
+        self.adhoc.iter().any(|def| {
+            def.tools
+                .iter()
+                .any(|tool| matches!(tool.kind, AdHocToolKind::ScriptTask { .. }))
+        })
+    }
+
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
     /// sequence flow in or out, `start_event` is a start event directly
     /// contained in it, error trigger interrupting). [`ProcessBuilder::build`]

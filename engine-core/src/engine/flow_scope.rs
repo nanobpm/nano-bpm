@@ -79,10 +79,14 @@ impl Engine {
         // activate-element seed, e.g. `toolCallResult`): Zeebe merges a tool's
         // completion variables from the inner instance upward, so a name the
         // seed declares lands there and reaches `outputElement` (#2906).
+        // Gated on `adhoc_script_tools`: an entry written before every member
+        // supports #2906 keeps the previous routing (the container's flow
+        // scope) on every replica.
         if is_mi_child
-            || self
-                .adhoc_tool_container_of(instance_key, element_instance_key)
-                .is_some()
+            || (self.adhoc_script_tools
+                && self
+                    .adhoc_tool_container_of(instance_key, element_instance_key)
+                    .is_some())
         {
             element_instance_key
         } else {

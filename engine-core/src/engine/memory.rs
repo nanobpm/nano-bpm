@@ -164,6 +164,7 @@ impl Engine {
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -1300,7 +1301,20 @@ impl Engine {
 /// `FormatMismatch` and fall back to replay, which rejects the unknown
 /// `EnforcementPolicySet` record (fail closed). Before the policy the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+///
+/// Version `9` is written once the partition has applied or staged a process
+/// definition carrying an inline-FEEL script-task ad-hoc tool
+/// (`State::adhoc_script_tools_latched`, #2906). A pre-#2906 build cannot
+/// decode that tool kind; writing v9 makes it refuse the snapshot as a typed
+/// `FormatMismatch` (and fall back to replay, which rejects the definition,
+/// fail closed) rather than fail mid-decode. Before any script tool the
+/// snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
+
+/// The snapshot format version written once the enforcement policy was applied
+/// or staged but no script-task ad-hoc tool ever was (#2906): the newest format
+/// a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// The snapshot format version written once a fan-out continuation was
 /// recorded but the enforcement policy never was (#2827): the newest format
@@ -1318,7 +1332,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// ad-hoc tool was ever deployed or staged (#2906), else
+/// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the enforcement
 /// policy was ever applied or staged (#2827), else
 /// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
@@ -1333,9 +1349,12 @@ pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
     fanout_continuations_latched: bool,
     enforcement_policy_latched: bool,
+    adhoc_script_tools_latched: bool,
 ) -> u32 {
-    if enforcement_policy_latched {
+    if adhoc_script_tools_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
@@ -1354,6 +1373,7 @@ impl State {
             self.start_dispatch_ack_latched,
             self.fanout_continuations_latched,
             self.enforcement_policy_required(),
+            self.adhoc_script_tools_latched,
         )
     }
 

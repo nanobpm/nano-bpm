@@ -1582,7 +1582,7 @@ mod enforcement_policy {
         assert!(applied.enforcement_policy_required());
         assert_eq!(
             applied.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
 
         let mut staged = Engine::new();
@@ -1602,7 +1602,7 @@ mod enforcement_policy {
         assert!(staged.enforcement_policy_required());
         assert_eq!(
             staged.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
         #[cfg(feature = "serde")]
         {
@@ -1610,7 +1610,7 @@ mod enforcement_policy {
             assert!(restored.enforcement_policy_required());
             assert_eq!(
                 restored.state().snapshot_format_version(),
-                crate::SNAPSHOT_FORMAT_VERSION
+                crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
             );
         }
     }

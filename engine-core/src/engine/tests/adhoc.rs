@@ -7426,3 +7426,97 @@ fn adhoc_script_task_tool_keeps_its_boundary_events() {
         "the script tool's boundary is preserved"
     );
 }
+
+/// #2906 rolling-upgrade boundary: an entry NOT marked `adhoc-script-tools-v1`
+/// keeps the previous release's job-result routing (the container's flow
+/// scope, here the root) on every replica, so a mixed-version cluster applying
+/// the same `CompleteJob` reaches the same state; a marked entry routes into
+/// the tool's seeded scope.
+#[test]
+fn adhoc_job_tool_result_routing_follows_the_script_tools_mark() {
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "JobTool");
+        let job = engine
+            .activate_jobs("tool", "W", 10, 1_000, 0)
+            .pop()
+            .unwrap();
+        engine.set_adhoc_script_tools(marked);
+        engine
+            .apply_command(Command::complete_job_with(
+                job.key,
+                vars(&[("toolCallResult", Value::Int(24))]),
+            ))
+            .unwrap();
+        engine.set_adhoc_script_tools(true);
+        let expected_root = if marked { None } else { Some(Value::Int(24)) };
+        assert_eq!(
+            io_var(&engine, inst, "toolCallResult"),
+            expected_root,
+            "marked={marked}"
+        );
+        let agent = engine
+            .activate_jobs("agent", "W", 10, 1_000, 0)
+            .pop()
+            .expect("agent job re-emitted");
+        let expected_content = if marked {
+            Value::Int(24)
+        } else {
+            Value::Str(String::new())
+        };
+        assert_eq!(
+            agent.variables.get("toolCallResults"),
+            Some(&Value::List(vec![tool_result_entry(
+                "call-1",
+                expected_content
+            )])),
+            "marked={marked}"
+        );
+    }
+}
+
+/// #2906 rolling-upgrade boundary: a definition carrying a script-task ad-hoc
+/// tool deploys only under a marked entry (a pre-#2906 member cannot decode
+/// it); every deploy command shape is refused atomically when unmarked, and a
+/// definition without one is unaffected.
+#[test]
+fn script_tool_deploy_requires_the_script_tools_mark() {
+    let script = ai_agent_tool_process("");
+    assert!(script.has_adhoc_script_tools());
+    let plain = phase_process("plain", "j");
+    assert!(!plain.has_adhoc_script_tools());
+    let commands = [
+        Command::DeployProcess(script.clone()),
+        Command::DeployResources(vec![plain.clone(), script.clone()]),
+        Command::DeployBundle(crate::command::DeploymentBundle {
+            processes: vec![plain.clone(), script.clone()],
+            ..Default::default()
+        }),
+    ];
+    for command in commands {
+        assert!(command.carries_adhoc_script_tools());
+        let mut engine = Engine::new();
+        engine.set_adhoc_script_tools(false);
+        let err = engine.apply_command(command.clone()).unwrap_err();
+        assert!(
+            matches!(err, EngineError::InvalidProcessModel { ref process_id, .. } if process_id == "p"),
+            "{err:?}"
+        );
+        assert!(engine.state().processes.is_empty(), "atomic: nothing installed");
+        assert!(!engine.adhoc_script_tools_required());
+        engine.set_adhoc_script_tools(true);
+        engine.apply_command(command).unwrap();
+        assert!(engine.adhoc_script_tools_required(), "the latch is set");
+        assert_eq!(
+            engine.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+    }
+    let plain_cmd = Command::DeployProcess(plain);
+    assert!(!plain_cmd.carries_adhoc_script_tools());
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    engine.apply_command(plain_cmd).unwrap();
+    assert!(!engine.adhoc_script_tools_required());
+    assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+}

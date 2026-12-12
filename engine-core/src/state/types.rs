@@ -3578,6 +3578,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub enforcement_policy_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// carrying an inline-FEEL script-task ad-hoc tool (#2906,
+    /// [`crate::Event::carries_adhoc_script_tools`]). Never cleared (sticky
+    /// across resource deletion, compaction and restart), so journal replay
+    /// restores it too. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 9, which a pre-#2906 reader refuses
+    /// (`FormatMismatch`) instead of failing to decode the unknown tool kind;
+    /// the host also re-derives the `adhoc-script-tools-v1` peer requirement
+    /// from it after a restart. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_script_tools_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
