@@ -516,7 +516,6 @@ pub struct AutoTls {
     trust: Arc<AutoTrust>,
     trust_legacy: bool,
     state: std::sync::Mutex<AutoState>,
-    leaf_issuances: std::sync::atomic::AtomicU64,
 }
 
 struct AutoState {
@@ -695,7 +694,9 @@ impl AutoTls {
                 ca_spkis: std::sync::RwLock::new(m.ca_spkis),
                 node_label,
                 max_signatures: options.max_signatures,
-                over_cap: std::sync::atomic::AtomicU64::new(0),
+                rotating: std::sync::Mutex::new(()),
+                leaf_issuances: std::sync::atomic::AtomicU64::new(1),
+                cap_rotations: std::sync::atomic::AtomicU64::new(0),
             }),
             trust: Arc::new(AutoTrust {
                 roots: std::sync::RwLock::new(m.roots),
@@ -706,7 +707,6 @@ impl AutoTls {
                 fingerprint: secrets_fingerprint(&set),
                 issued_at: now.unix_timestamp(),
             }),
-            leaf_issuances: std::sync::atomic::AtomicU64::new(1),
             secrets,
         })
     }
@@ -785,6 +785,13 @@ impl AutoTls {
             now,
         )?;
         {
+            // Serialised with cap-driven rotation (issue #2746), so the issuer,
+            // the CA keys and the leaf are swapped together.
+            let _rotating = self
+                .identity
+                .rotating
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *self
                 .identity
                 .issuer
@@ -804,7 +811,8 @@ impl AutoTls {
         *self.trust.roots.write().unwrap_or_else(|e| e.into_inner()) = m.roots;
         state.fingerprint = fingerprint;
         state.issued_at = now.unix_timestamp();
-        self.leaf_issuances
+        self.identity
+            .leaf_issuances
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(
             alg = cluster_ca::sig_alg_name(self.alg()),
@@ -839,19 +847,19 @@ impl AutoTls {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Handshake signatures made past the per-leaf cap (each by the cached
-    /// leaf: a handshake never issues a new one).
-    pub fn signatures_over_cap(&self) -> u64 {
+    /// Leaf certificates this node's CA has signed: one at startup, one per
+    /// scheduled rotation and one per signature-cap rotation. Handshakes make
+    /// the CA sign at most once per `max_signatures` handshakes (issue #2746).
+    pub fn leaf_issuances(&self) -> u64 {
         self.identity
-            .over_cap
+            .leaf_issuances
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Leaf certificates this node's CA has signed: one at startup plus one per
-    /// scheduled rotation. Test hook proving that handshakes never make the CA
-    /// sign (issue #2454).
-    pub fn leaf_issuances(&self) -> u64 {
-        self.leaf_issuances
+    /// Leaves replaced because they reached their signature cap (issue #2746).
+    pub fn cap_rotations(&self) -> u64 {
+        self.identity
+            .cap_rotations
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -981,11 +989,18 @@ struct LeafSlot {
     used: std::sync::atomic::AtomicU64,
 }
 
-/// This node's swappable auto-mode identity. Every handshake signs with the
-/// cached current leaf and counts the signature; signatures past the cap
-/// ([`kernel::may_sign`]) are counted and logged, never answered by issuing
-/// a leaf (issue #2454). Only startup and the scheduled rotation swap the
-/// leaf; established links are unaffected.
+/// This node's swappable auto-mode identity. Every handshake reserves one
+/// signature slot on the current leaf ([`kernel::leaf_decision`]). When the
+/// leaf reaches its cap the handshake issues a fresh leaf (a new key pair,
+/// signed by the derived CA, in memory only) and swaps it in for **new**
+/// handshakes (issue #2746); established links keep their session. The
+/// scheduled rotation swaps it too.
+///
+/// Bound: slots are handed out by an atomic fetch-add, and only slots
+/// `0..max_signatures` sign, so a leaf key makes **at most `max_signatures`
+/// signatures, exactly, regardless of concurrency**. A handshake already past
+/// [`rustls::server::ResolvesServerCert::resolve`] holds its `Arc` to the leaf it reserved on
+/// and completes with it; the swap only changes what later handshakes see.
 #[derive(Debug)]
 struct RotatingIdentity {
     current: std::sync::RwLock<Arc<LeafSlot>>,
@@ -993,7 +1008,27 @@ struct RotatingIdentity {
     ca_spkis: std::sync::RwLock<Vec<Vec<u8>>>,
     node_label: String,
     max_signatures: u64,
-    over_cap: std::sync::atomic::AtomicU64,
+    /// Serialises leaf swaps (cap-driven and scheduled).
+    rotating: std::sync::Mutex<()>,
+    leaf_issuances: std::sync::atomic::AtomicU64,
+    cap_rotations: std::sync::atomic::AtomicU64,
+}
+
+/// A short, loggable fingerprint of a certificate: SHA-256 of its DER, hex.
+fn cert_fingerprint(cert: &CertificateDer<'_>) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(cert.as_ref())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn slot_fingerprint(slot: &LeafSlot) -> String {
+    slot.key
+        .cert
+        .first()
+        .map(cert_fingerprint)
+        .unwrap_or_default()
 }
 
 impl RotatingIdentity {
@@ -1001,31 +1036,71 @@ impl RotatingIdentity {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// The key for one handshake signature: always the cached current leaf.
-    /// A handshake never issues a certificate, so an unauthenticated peer can
-    /// never make the derived CA sign (issue #2454). Leaves are issued only at
-    /// startup and by the scheduled rotation ([`AutoTls::maybe_rotate`]). A
-    /// leaf past its signature cap keeps signing; the excess is counted and
-    /// logged once per leaf so an operator can react.
+    /// The key for one handshake signature. Reserves a slot on the current
+    /// leaf; an exhausted leaf is replaced first ([`Self::reserve_rotating`]),
+    /// so no leaf signs past its cap. Never starves: the slow path holds the
+    /// rotation lock, so its reservation cannot be raced away, and a fresh leaf
+    /// is published with this handshake's slot already taken. Fails closed (no
+    /// key, the handshake aborts) only if issuing a fresh leaf fails.
     fn reserve(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
         use std::sync::atomic::Ordering;
         let slot = self.slot();
-        let used = slot.used.fetch_add(1, Ordering::SeqCst);
-        if !kernel::may_sign(used, self.max_signatures) {
-            self.over_cap.fetch_add(1, Ordering::SeqCst);
-            link_stats()
-                .leaf_over_cap_signatures
-                .fetch_add(1, Ordering::Relaxed);
-            if used == self.max_signatures.max(1) {
-                tracing::warn!(
-                    cap = self.max_signatures,
-                    "cluster TLS: the auto-mode leaf key passed its handshake signature cap; \
-                     it is replaced at the next scheduled rotation (half its lifetime). Restrict who can reach \
-                     /cluster (see docs/security/cluster.md)"
+        let index = slot.used.fetch_add(1, Ordering::SeqCst);
+        if kernel::leaf_decision(index, self.max_signatures, true) != kernel::LeafDecision::Rotate {
+            return Some(Arc::clone(&slot.key));
+        }
+        match self.reserve_rotating() {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::error!(
+                    "cluster TLS: could not replace the auto-mode leaf at its signature cap; refusing the handshake: {e}"
                 );
+                None
             }
         }
-        Some(Arc::clone(&slot.key))
+    }
+
+    /// Slow path under the rotation lock: reserves on the current leaf if
+    /// another handshake (or the scheduled rotation) already replaced the
+    /// exhausted one and it still has room; otherwise issues a fresh leaf with
+    /// slot 0 reserved for this handshake and publishes it. Every leaf swap
+    /// holds the lock, so the result cannot be raced away.
+    fn reserve_rotating(&self) -> Result<Arc<rustls::sign::CertifiedKey>, ClusterTlsError> {
+        use std::sync::atomic::Ordering;
+        let _rotating = self.rotating.lock().unwrap_or_else(|e| e.into_inner());
+        let exhausted = self.slot();
+        let index = exhausted.used.fetch_add(1, Ordering::SeqCst);
+        if kernel::leaf_decision(index, self.max_signatures, true) != kernel::LeafDecision::Rotate {
+            return Ok(Arc::clone(&exhausted.key));
+        }
+        let issuer = Arc::clone(&self.issuer.read().unwrap_or_else(|e| e.into_inner()));
+        let ca_spkis = self
+            .ca_spkis
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let fresh = Arc::new(issue_slot(
+            &issuer,
+            &self.node_label,
+            &ca_spkis,
+            time::OffsetDateTime::now_utc(),
+        )?);
+        // This handshake's slot, taken before any other handshake can see it.
+        fresh.used.store(1, Ordering::SeqCst);
+        let key = Arc::clone(&fresh.key);
+        let new_fp = slot_fingerprint(&fresh);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        self.leaf_issuances.fetch_add(1, Ordering::SeqCst);
+        self.cap_rotations.fetch_add(1, Ordering::SeqCst);
+        link_stats().leaf_rotations.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            cap = self.max_signatures,
+            old_leaf = %slot_fingerprint(&exhausted),
+            new_leaf = %new_fp,
+            "cluster TLS: the auto-mode leaf reached its handshake signature cap; \
+             issued a new leaf for new handshakes (established links are unaffected)"
+        );
+        Ok(key)
     }
 }
 
@@ -1368,6 +1443,16 @@ pub fn server_config_with_mode(
     paths: &ClusterTlsPaths,
     mode: nano_tls::PqMode,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, ClusterTlsError> {
+    server_config_with_cap(paths, mode, files_max_signatures())
+}
+
+/// [`server_config_with_mode`] with an explicit per-certificate handshake
+/// signature cap (alert only, see [`FilesIdentity`]).
+pub fn server_config_with_cap(
+    paths: &ClusterTlsPaths,
+    mode: nano_tls::PqMode,
+    max_signatures: u64,
+) -> Result<Option<Arc<rustls::ServerConfig>>, ClusterTlsError> {
     let Some((certs, key)) = paths.identity()? else {
         if paths.ca.is_some() {
             return Err(ClusterTlsError::Incomplete(
@@ -1377,10 +1462,85 @@ pub fn server_config_with_mode(
         return Ok(None);
     };
     let builder = server_builder(mode, paths.ca_roots()?, true)?;
-    let config = builder
-        .with_single_cert(certs, key)
+    let key = rustls::sign::CertifiedKey::from_der(certs, key, &provider(mode))
         .map_err(|e| ClusterTlsError::Rustls(e.to_string()))?;
+    let identity = Arc::new(FilesIdentity::new(Arc::new(key), max_signatures));
+    let config = builder.with_cert_resolver(identity);
     Ok(Some(Arc::new(config)))
+}
+
+/// The files-mode signature cap: `NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES`
+/// (validated at boot by [`AutoOptions::from_lookup`]), else the default.
+fn files_max_signatures() -> u64 {
+    AutoOptions::from_lookup(|n| std::env::var(n).ok())
+        .map(|o| o.max_signatures)
+        .unwrap_or(kernel::DEFAULT_LEAF_MAX_SIGNATURES)
+}
+
+/// The files-mode server identity: the operator's certificate, with every
+/// inbound handshake signature counted against the per-leaf cap (issue #2746).
+/// This node does not hold the operator's CA, so it cannot rotate: past the
+/// cap it keeps signing ([`kernel::LeafDecision::SignOverCap`]), counts each
+/// signature in `nanobpm_cluster_tls_leaf_over_cap_signatures_total` and
+/// warns once. The operator rotates the leaf externally (ADR 0068).
+#[derive(Debug)]
+pub struct FilesIdentity {
+    key: Arc<rustls::sign::CertifiedKey>,
+    used: std::sync::atomic::AtomicU64,
+    over_cap: std::sync::atomic::AtomicU64,
+    max_signatures: u64,
+}
+
+impl FilesIdentity {
+    fn new(key: Arc<rustls::sign::CertifiedKey>, max_signatures: u64) -> Self {
+        Self {
+            key,
+            used: std::sync::atomic::AtomicU64::new(0),
+            over_cap: std::sync::atomic::AtomicU64::new(0),
+            max_signatures,
+        }
+    }
+
+    fn reserve(&self) -> Arc<rustls::sign::CertifiedKey> {
+        use std::sync::atomic::Ordering;
+        let index = self.used.fetch_add(1, Ordering::SeqCst);
+        if kernel::leaf_decision(index, self.max_signatures, false)
+            == kernel::LeafDecision::SignOverCap
+        {
+            self.over_cap.fetch_add(1, Ordering::SeqCst);
+            link_stats()
+                .leaf_over_cap_signatures
+                .fetch_add(1, Ordering::Relaxed);
+            if index == self.max_signatures.max(1) {
+                tracing::warn!(
+                    cap = self.max_signatures,
+                    "cluster TLS: the files-mode node certificate passed its handshake \
+                     signature cap. This node cannot rotate an operator-supplied certificate: \
+                     reissue it, keep /cluster on a private network, and see {CLUSTER_TLS_DOCS}"
+                );
+            }
+        }
+        Arc::clone(&self.key)
+    }
+
+    /// Handshake signatures made with the certificate so far.
+    pub fn signatures(&self) -> u64 {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Handshake signatures made past the cap.
+    pub fn signatures_over_cap(&self) -> u64 {
+        self.over_cap.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl rustls::server::ResolvesServerCert for FilesIdentity {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.reserve())
+    }
 }
 
 /// THE single server-side rustls builder (issue #2627): the cluster listener
@@ -2767,27 +2927,120 @@ mod pq_signing_tests {
         assert!(e.contains(CLUSTER_TLS_TRUST_LEGACY_ENV), "{e}");
     }
 
-    /// A handshake never makes the CA sign: reserving past the cap keeps
-    /// serving the cached leaf and only counts the excess (issue #2454).
-    #[test]
-    fn reserve_never_issues_a_leaf() {
-        let auto = AutoTls::from_secret_with(
+    fn capped(cap: u64) -> AutoTls {
+        AutoTls::from_secret_with(
             b"s",
             "0",
             AutoOptions {
                 alg: cluster_ca::SigAlg::MlDsa65,
-                max_signatures: 2,
+                max_signatures: cap,
                 trust_legacy: false,
             },
         )
-        .unwrap();
-        let first = auto.current_leaf();
+        .unwrap()
+    }
+
+    /// #2746: reserving at the cap issues a fresh leaf instead of signing
+    /// with the exhausted one; each leaf signs exactly `cap` times.
+    #[test]
+    fn reserve_rotates_the_leaf_at_the_cap() {
+        let auto = capped(2);
+        let mut seen = Vec::new();
         for _ in 0..7 {
             let key = auto.identity.reserve().unwrap();
-            assert_eq!(key.cert.first().unwrap(), &first);
+            seen.push(key.cert.first().unwrap().clone());
         }
-        assert_eq!(auto.leaf_issuances(), 1, "only the startup leaf");
-        assert_eq!(auto.signatures_over_cap(), 5);
-        assert_eq!(auto.current_leaf_signatures(), 7);
+        // Leaves: [a, a, b, b, c, c, d].
+        for pair in seen.chunks(2) {
+            assert!(pair.iter().all(|c| c == &pair[0]));
+        }
+        for w in seen.windows(3).step_by(2) {
+            assert_ne!(w[0], w[2], "a new leaf after the cap");
+        }
+        assert_eq!(auto.cap_rotations(), 3);
+        assert_eq!(auto.leaf_issuances(), 4);
+        assert_eq!(auto.current_leaf_signatures(), 1);
+        assert_eq!(&auto.current_leaf(), seen.last().unwrap());
+    }
+
+    /// #2746: under concurrent handshakes no leaf key ever signs more than
+    /// `cap` times (the documented bound: zero overshoot), and every
+    /// reservation gets a key.
+    #[test]
+    fn concurrent_reservations_never_overshoot_the_cap() {
+        let cap = 3;
+        let auto = Arc::new(capped(cap));
+        let threads = 16;
+        let per_thread = 25;
+        let keys: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let auto = Arc::clone(&auto);
+                    scope.spawn(move || {
+                        (0..per_thread)
+                            .map(|_| auto.identity.reserve().expect("a key").cert[0].to_vec())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut per_leaf = std::collections::HashMap::<Vec<u8>, u64>::new();
+        for k in keys.into_iter().flatten() {
+            *per_leaf.entry(k).or_default() += 1;
+        }
+        let total: u64 = per_leaf.values().sum();
+        assert_eq!(total, (threads * per_thread) as u64);
+        for n in per_leaf.values() {
+            assert!(*n <= cap, "a leaf signed {n} times, cap {cap}");
+        }
+        assert_eq!(auto.leaf_issuances(), per_leaf.len() as u64);
+    }
+
+    /// #2746 starvation schedule, made deterministic: a handshake that saw
+    /// leaf A exhausted reaches the slow path only after another handshake
+    /// published leaf B and others consumed B's slots. The slow path must
+    /// still hand out a key (a fresh leaf C, with its slot pre-reserved), not
+    /// give up after losing the race.
+    #[test]
+    fn slow_path_never_starves_when_the_fresh_leaf_is_consumed_first() {
+        let auto = capped(1);
+        let a = auto.identity.reserve().expect("leaf A");
+        let b = auto.identity.reserve().expect("leaf B (A exhausted)");
+        assert_ne!(a.cert[0], b.cert[0]);
+        // B's only slot is gone; the stale handshake now takes the slow path.
+        let c = auto
+            .identity
+            .reserve_rotating()
+            .expect("leaf C, never starved");
+        assert_ne!(c.cert[0], a.cert[0]);
+        assert_ne!(c.cert[0], b.cert[0]);
+        assert_eq!(
+            auto.current_leaf_signatures(),
+            1,
+            "C's slot was pre-reserved"
+        );
+        assert_eq!(auto.leaf_issuances(), 3);
+    }
+
+    /// #2746: files mode cannot rotate the operator's certificate: past the
+    /// cap it keeps signing and only counts (alert-only).
+    #[test]
+    fn files_identity_only_alerts_past_the_cap() {
+        let auto = capped(1000);
+        let key = auto.identity.reserve().unwrap();
+        let files = FilesIdentity::new(key.clone(), 2);
+        let before = link_stats()
+            .leaf_over_cap_signatures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            assert!(Arc::ptr_eq(&files.reserve(), &key), "same certificate");
+        }
+        assert_eq!(files.signatures(), 5);
+        assert_eq!(files.signatures_over_cap(), 3);
+        let after = link_stats()
+            .leaf_over_cap_signatures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after >= before + 3);
     }
 }
