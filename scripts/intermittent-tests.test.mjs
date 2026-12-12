@@ -1210,7 +1210,7 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
     framework: "playwright",
     file: "call-activity-nav.spec.ts",
   };
-  const repoFiles = ["console/package.json", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json", "website/package.json"];
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json", "website/package.json"];
   const manifest = JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" }, devDependencies: { "@nanobpm/engine-wasm": "file:../engine-wasm/pkg" } });
   const read = (p) => (p === "console/package.json" ? manifest : null);
   const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
@@ -1224,4 +1224,24 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   // An unreadable manifest still ties the spec's own package.
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), ["console"]);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
+  // A package without a playwright.config is not a browser e2e app.
+  assert.deepEqual(e2eSubjectDirs("process-explorer/src/x.test.ts", repoFiles, read), []);
+});
+
+test("classify: a real Playwright junit report flows through parseJunit and is tied to its app (#2893)", () => {
+  const xml = `<testsuites><testsuite name="call-activity-nav.spec.ts"><testcase name="navigates up" classname="e2e/call-activity-nav.spec.ts"><failure message="x"/></testcase></testsuite></testsuites>`;
+  const [t] = parseJunit(xml);
+  assert.equal(t.framework, "junit");
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json"];
+  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : null);
+  const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
+  assert.equal(classify(t, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs }).intermittent, false);
+});
+
+test("classify: a repository-root npm app ties its Playwright spec (#2893)", () => {
+  const t = { name: "navigation.spec.ts > nav", framework: "junit", file: "e2e/navigation.spec.ts" };
+  const repoFiles = ["package.json", "playwright.config.ts", "e2e/navigation.spec.ts", "src/App.tsx"];
+  const subjectDirs = e2eSubjectDirs("e2e/navigation.spec.ts", repoFiles, () => JSON.stringify({ dependencies: { lib: "file:./lib" } }));
+  assert.deepEqual(subjectDirs, ["", "lib"]);
+  assert.equal(classify(t, ["src/App.tsx"], { repoFiles, subjectDirs }).intermittent, false);
 });

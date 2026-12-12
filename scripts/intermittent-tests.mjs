@@ -657,18 +657,25 @@ export function harnessSource(workflowText, readAction) {
  * https://github.com/nanobpm/nano-bpm/pull/2887 changed `process-explorer/src`
  * (bundled by `console` as `file:../process-explorer`), crashed every instance
  * view, and the call-activity-nav specs were filed as intermittent.
- * `readFile(path)` returns a file's text or null. Returns [] when unknown.
+ * Playwright provenance is inferred from the package, not the report: the
+ * junit reporter output is indistinguishable from other JS junit reports, so
+ * the package must carry a `playwright.config.*`. The repository root is a
+ * valid package (returned as ""). `readFile(path)` returns a file's text or
+ * null. Returns [] when unknown or not a Playwright package.
  */
+const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
+const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
   let d = dirOf(srcPath);
-  while (d !== "" && !files.has(`${d}/package.json`)) d = dirOf(d);
-  if (d === "") return [];
+  while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
+  if (!files.has(inDir(d, "package.json"))) return [];
+  if (!PLAYWRIGHT_CONFIGS.some((c) => files.has(inDir(d, c)))) return [];
   const dirs = [d];
   let manifest = null;
   try {
-    manifest = JSON.parse(readFile(`${d}/package.json`) ?? "null");
+    manifest = JSON.parse(readFile(inDir(d, "package.json")) ?? "null");
   } catch {
     manifest = null;
   }
@@ -677,7 +684,7 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
     if (!deps || typeof deps !== "object") continue;
     for (const spec of Object.values(deps)) {
       if (typeof spec !== "string" || !spec.startsWith("file:")) continue;
-      const parts = d.split("/");
+      const parts = d === "" ? [] : d.split("/");
       for (const seg of spec.slice(5).split("/")) {
         if (seg === "" || seg === ".") continue;
         if (seg === "..") parts.pop();
@@ -691,10 +698,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs }) {
   // A browser e2e test drives its whole app, bundled local packages included.
-  if (t.framework === "playwright") {
+  // Playwright failures arrive via parseJunit as "junit"; subjectDirs is only
+  // non-empty for a Playwright package, so it carries the provenance.
+  if (t.framework === "playwright" || t.framework === "junit") {
     for (const f of changedFiles) {
-      const d = (subjectDirs ?? []).find((x) => f.startsWith(`${x}/`));
-      if (d) return `change touches ${f}, in the app the browser e2e test drives (${d})`;
+      const d = (subjectDirs ?? []).find((x) => x === "" || f.startsWith(`${x}/`));
+      if (d !== undefined) return `change touches ${f}, in the app the browser e2e test drives (${d || "repository root"})`;
     }
   }
   for (const f of changedFiles) {
@@ -1157,7 +1166,8 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     // Only a suspect costs the tree and source lookups.
     repoFiles ??= repoFilesAt(repo, run.head_sha);
     const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-    const subjectDirs = e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
+    const browser = t.framework === "junit" || t.framework === "playwright";
+    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
     return classify(t, changed, { ...ctx, repoFiles, subjectDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
   };
   for (const { t, c } of classifyFailures(all, classifyOne)) {
