@@ -111,7 +111,7 @@ The mode comes from `[cluster.mtls] mode`; when the file does not set it, from `
 mode = "auto"   # auto (default) | files | off
 ```
 
-In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ECDSA P-384** (the default in this release) or, opted in, **ML-DSA-65** (FIPS 204, post-quantum); never P-256 ([Signature algorithm](#signature-algorithm-ml-dsa-65), [No P-256](#no-p-256)).
+In every TLS mode the cluster secret is still checked inside the tunnel: mTLS adds to the secret, it does not replace it. Certificates and keys are **ML-DSA-65** (FIPS 204, post-quantum, the default) or **ECDSA P-384** (for classical peers); never P-256 ([Signature algorithm](#signature-algorithm-ml-dsa-65), [No P-256](#no-p-256)).
 
 ### Auto mode (default)
 
@@ -147,7 +147,7 @@ The same can be set with `NANOBPMN_CLUSTER_TLS_CERT`, `NANOBPMN_CLUSTER_TLS_KEY`
 
 #### Generating certificates: `cluster-tls`
 
-The server binary has a small CA tool. It makes ECDSA P-384 material by default; `--alg mldsa65` makes ML-DSA-65 instead (only for a cluster where every node runs this release or later). It has no P-256 option. Files mode loads either kind of PEM key.
+The server binary has a small CA tool. It makes ML-DSA-65 material by default; `--alg ecdsa-p384` makes ECDSA P-384 instead, for a peer that cannot verify ML-DSA-65 (a release before #2454). It has no P-256 option. Files mode loads either kind of PEM key.
 
 ```sh
 # once, on a trusted machine (keep ca-key.pem offline):
@@ -168,7 +168,7 @@ nanobpm-gateway-rest-server cluster-tls issue --ca ./cluster-ca --node node-0 \
 
 ### Signature algorithm: ML-DSA-65
 
-`NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` selects the signature algorithm of auto mode's derived CA and node certificate. The default in this release is `ecdsa-p384` (CNSA 1.0), so a rolling upgrade from the previous, ECDSA-only release works with no configuration. A later release will switch the default to `mldsa65` once a release that understands it has shipped. `mldsa65` is **opt-in**: **ML-DSA-65** (FIPS 204, NIST category 3) pairs with the `X25519MLKEM768` key exchange, so the peer channel is post-quantum for both confidentiality and authentication. **The authentication claim holds only when every node has opted in to `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is unset (or `false`) on every node**: with the default, or with the flag set, a node trusts the classical P-384 CA, so an attacker who can break P-384 could forge a trusted peer. An unknown value refuses to start. Every link logs the peer's signature scheme and the key-exchange group when it is established, and `/metrics` exposes `nanobpm_cluster_tls_links_total{direction,peer_signature,key_exchange}` plus the hardening counters below.
+`NANOBPMN_CLUSTER_TLS_SIG=mldsa65|ecdsa-p384` selects the signature algorithm of auto mode's derived CA and node certificate. The default is `mldsa65` (since https://github.com/nanobpm/nano-bpm/issues/2745; the previous release defaulted to `ecdsa-p384`). **ML-DSA-65** (FIPS 204, NIST category 3) pairs with the `X25519MLKEM768` key exchange, so the peer channel is post-quantum for both confidentiality and authentication. **The authentication claim holds only when every node runs `mldsa65` and `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` is unset (or `false`) on every node**: with `ecdsa-p384`, or with the flag set, a node trusts the classical P-384 CA, so an attacker who can break P-384 could forge a trusted peer. An unknown value refuses to start. Every link logs the peer's signature scheme and the key-exchange group when it is established, and `/metrics` exposes `nanobpm_cluster_tls_links_total{direction,peer_signature,key_exchange}` plus the hardening counters below.
 
 #### Rolling to ML-DSA
 
@@ -176,11 +176,11 @@ An `mldsa65` node refuses a peer whose certificate is signed by the P-384 CA, an
 
 To move a cluster from P-384 to ML-DSA (including from a release with ECDSA-only auto mode, which trusts only the P-384 CA and cannot verify ML-DSA):
 
-1. If any node runs a release with ECDSA-only auto mode, first upgrade every node to this release with the default configuration (`ecdsa-p384`).
-2. Roll each node to `NANOBPMN_CLUSTER_TLS_SIG=mldsa65` **with** `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`. The P-384 nodes trust both CAs and the ML-DSA nodes trust the P-384 CA, so every pair still links.
+1. If any node runs a release with ECDSA-only auto mode, first upgrade every node to this release with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`.
+2. Roll each node to `mldsa65` (the default: unset `NANOBPMN_CLUSTER_TLS_SIG`, or set it to `mldsa65`) **with** `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`. The P-384 nodes trust both CAs and the ML-DSA nodes trust the P-384 CA, so every pair still links.
 3. Once every node runs `mldsa65`, roll each node again to remove `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`. Only then is cluster authentication post-quantum.
 
-**Mixed-version clusters.** A node of this release with the default configuration (`ecdsa-p384`) and a node of the previous, ECDSA-only release form a cluster in both directions: the P-384 CA derivation (`nanobpm/cluster-ca/v1`) is unchanged (pinned by the `derivation_known_answer` test in `cluster_ca.rs`), and `default_node_links_with_the_previous_release_both_ways` (`server/crates/nano-server-net/tests/pq_tls.rs`) links such a node with a peer built to the previous release's contract (trusts only the P-384 CA, verifies only ECDSA P-384). A node opted in to `mldsa65` without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` does **not** link with the previous release; follow the steps above.
+**Mixed-version clusters.** A node of this release with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` and a node of the ECDSA-only release form a cluster in both directions: the P-384 CA derivation (`nanobpm/cluster-ca/v1`) is unchanged (pinned by the `derivation_known_answer` test in `cluster_ca.rs`), and `ecdsa_p384_node_links_with_the_ecdsa_only_release_both_ways` (`server/crates/nano-server-net/tests/pq_tls.rs`) links such a node with a peer built to that release's contract (trusts only the P-384 CA, verifies only ECDSA P-384). A node of the release before this one (default `ecdsa-p384`) trusts the ML-DSA-65 CA, so it verifies a default (`mldsa65`) node of this release; the `mldsa65` node accepts its P-384 leaf only with `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` (pinned against the real previous binary by `server/tests/cluster_tls_interop_e2e.rs`). Without the flag a default node does **not** link with a P-384 node; follow the steps above.
 
 The public client API listener is **out of scope** and stays classical: browsers and SDK TLS stacks cannot verify ML-DSA certificates yet.
 
@@ -192,14 +192,15 @@ In TLS 1.3 the server signs a `CertificateVerify` on **every** handshake, before
 
 | Mitigation | Default | Setting |
 | --- | --- | --- |
-| **Handshakes never make the CA sign.** A node's leaf certificate is issued only at startup and by the scheduled rotation (half its 7-day lifetime, or when the secret set changes); every handshake is served with the cached current leaf. An unauthenticated peer can therefore make the leaf key sign, but never the long-lived, secret-derived CA key. Guarded by `unauthenticated_handshakes_never_make_the_ca_sign` (`server/crates/nano-server-net/tests/pq_tls.rs`), which counts CA signings across many untrusted handshakes. | always | — |
-| **Signature cap per leaf key (alert).** A leaf key that makes more than this many handshake signatures keeps serving (issuing a fresh leaf on demand would let any peer make the CA sign); the node logs a warning once per leaf and counts the excess in `nanobpm_cluster_tls_leaf_over_cap_signatures_total`. Cluster links are long-lived, so a rising counter means someone other than peers is reaching `/cluster`. | 1000 | `NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES` |
+| **Handshakes never make the CA sign a handshake.** The derived CA key signs only node certificates: at startup, at the scheduled rotation (half its 7-day lifetime, or when the secret set changes), and once per signature cap (below). An unauthenticated peer can make the leaf key sign, and at most one CA signature per `cap` handshakes, which the rate limits bound. Guarded by `unauthenticated_handshakes_make_the_ca_sign_once_per_cap` (`server/crates/nano-server-net/tests/pq_tls.rs`). | always | — |
+| **Signature cap per leaf key.** **Auto mode rotates**: the handshake that finds its leaf at the cap issues a fresh leaf in memory (new key pair, signed by the derived CA) for new handshakes; established links stay up and peers accept the new leaf without coordination. A leaf key makes at most `cap` signatures, exactly, however many handshakes run concurrently. Each rotation is logged (old and new leaf fingerprints) and counted in `nanobpm_cluster_tls_leaf_rotations_total`; a rising counter means someone other than peers is reaching `/cluster`. **Files mode alerts only**: the node does not hold your CA, so past the cap it keeps signing, warns once and counts the excess in `nanobpm_cluster_tls_leaf_over_cap_signatures_total` (an accepted residual risk, ADR 0068). In files mode keep `/cluster` on a private network, alert on that counter, and reissue the leaf (`cluster-tls issue`) when it rises. | 1000 | `NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES` |
 | **Non-peer refusal.** When peers are configured, a TCP connection from an address that is not a resolved peer address is closed **before** the TLS handshake, so it never makes the node sign. Add addresses peers dial *from* (NAT, a second interface) with `NANOBPMN_CLUSTER_ALLOWED_SOURCES=ip,ip`; `NANOBPMN_CLUSTER_PEER_FILTER=off` disables the filter (for example behind a load balancer). | on | `NANOBPMN_CLUSTER_PEER_FILTER`, `NANOBPMN_CLUSTER_ALLOWED_SOURCES` |
 | **Handshake rate limit per source IP.** A token bucket per source address bounds unauthenticated signing; excess connections are closed before the handshake. Up to 4096 source addresses are tracked; when the table is full, only buckets that have refilled to the burst are evicted (an exhausted bucket is never evicted), and any further new address shares one overflow bucket, so cycling through many addresses cannot earn fresh bursts. | 20/s, burst 100; overflow bucket 20/s, burst 100 (fixed) | `NANOBPMN_CLUSTER_HANDSHAKE_RATE=<rate>/<burst>` |
+| **Node-wide handshake ceiling.** One more token bucket shared by every source, taken after the source's own bucket admits (so one flooding source cannot use up the ceiling and lock real peers out). It bounds a distributed flood. The defaults admit a whole-cluster reconnect after a partition heals on the first attempt. | 50/s, burst 250 | `NANOBPMN_CLUSTER_HANDSHAKE_GLOBAL_RATE=<rate>/<burst>` |
 | **Hedged signing.** ML-DSA signs in aws-lc-rs's default hedged (randomized) mode, never deterministic, which is more exposed to fault attacks. A guard test asserts two signatures over one message differ. | always | — |
 | **The CA key never signs handshakes.** The derived CA key signs only node certificates; the type holding it exposes no key to rustls, and startup refuses a leaf whose key is a CA key. | always | — |
 
-Refusals are counted in `nanobpm_cluster_tls_refused_total{reason="non_peer"|"rate_limited"}`. One consequence of hedged signing: each node's copy of the derived ML-DSA CA certificate has the same subject and key but a different signature, so do not compare CA certificate bytes across nodes; compare the key.
+Refusals are counted in `nanobpm_cluster_tls_refused_total{reason="non_peer"|"rate_limited"|"global_rate_limited"}`; rate-limit refusals log a warning at most once per 10 seconds, with the number suppressed since the last one. One consequence of hedged signing: each node's copy of the derived ML-DSA CA certificate has the same subject and key but a different signature, so do not compare CA certificate bytes across nodes; compare the key.
 
 ### No P-256
 

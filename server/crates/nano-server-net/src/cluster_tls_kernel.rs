@@ -209,21 +209,23 @@ pub fn should_rotate(secrets_changed: bool, age_secs: u64, lifetime_secs: u64) -
 }
 
 /// The signature algorithm of auto-mode and `cluster-tls` material (issue
-/// #2454): ECDSA P-384 by default in this release, ML-DSA-65 (FIPS 204, NIST
-/// category 3) opt-in for a post-quantum cluster.
+/// #2454, #2745): ML-DSA-65 (FIPS 204, NIST category 3) by default, for a
+/// post-quantum cluster; ECDSA P-384 (CNSA 1.0) for interop with a classical
+/// peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SigAlg {
-    MlDsa65,
     #[default]
+    MlDsa65,
     EcdsaP384,
 }
 
-/// The default signature algorithm. ECDSA P-384 in this release, so a rolling
-/// upgrade from the previous, ECDSA-only release links with no configuration;
-/// ML-DSA-65 is opt-in (`NANOBPMN_CLUSTER_TLS_SIG=mldsa65`). A later release
-/// switches the default to ML-DSA-65 once a release that understands it has
-/// shipped. A guard test pins the value so it cannot change silently.
-pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::EcdsaP384;
+/// The default signature algorithm: ML-DSA-65 (#2745). A node of the previous
+/// release (default `ecdsa-p384`) trusts the ML-DSA-65 CA, so it verifies this
+/// node; this node accepts the previous release's P-384 leaf only with
+/// `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` during a rolling upgrade, or with
+/// `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384`. A guard test pins the value so it
+/// cannot change silently.
+pub const DEFAULT_SIG_ALG: SigAlg = SigAlg::MlDsa65;
 
 /// Parses `NANOBPMN_CLUSTER_TLS_SIG` / `cluster-tls --alg` (ASCII
 /// case-insensitive, surrounding blanks ignored). `None` for anything else:
@@ -251,8 +253,7 @@ pub fn parse_sig_alg(v: &[u8]) -> Option<SigAlg> {
 /// `ca` (issue #2454). An `mldsa65` node trusts only ML-DSA-65 CAs unless the
 /// operator sets `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY` for a rolling upgrade:
 /// trusting a P-384 CA alongside would leave a classical authentication path
-/// and cancel the post-quantum claim. An `ecdsa-p384` node (the default)
-/// trusts both, unchanged.
+/// and cancel the post-quantum claim. An `ecdsa-p384` node trusts both.
 pub fn trusts_ca_alg(node: SigAlg, ca: SigAlg, trust_legacy: bool) -> bool {
     match (node, ca) {
         (SigAlg::MlDsa65, SigAlg::EcdsaP384) => trust_legacy,
@@ -270,6 +271,40 @@ pub const DEFAULT_LEAF_MAX_SIGNATURES: u64 = 1_000;
 /// of `0` is treated as `1`: a leaf always signs at least once.
 pub fn may_sign(used: u64, cap: u64) -> bool {
     used < cap.max(1)
+}
+
+/// What one handshake does with the signature slot `index` it reserved on a
+/// leaf (the leaf's signature counter before the reservation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafDecision {
+    /// The slot is within the cap: sign with this leaf.
+    Sign,
+    /// The leaf is exhausted and this mode can mint leaves (auto mode, issue
+    /// #2746): do not sign with it; issue a fresh leaf and reserve on that.
+    Rotate,
+    /// The leaf is exhausted and cannot be replaced (files mode, the operator
+    /// holds the CA): sign anyway, count it and alert.
+    SignOverCap,
+}
+
+/// Decides one handshake signature on a leaf whose counter read `index`
+/// before this reservation, under a cap of `cap` (`0` is treated as `1`).
+///
+/// Each reservation takes a distinct `index` (an atomic fetch-add in the
+/// collector), so with `can_rotate` a leaf signs exactly the indices
+/// `0..cap`: **at most `cap` signatures per auto-mode leaf, whatever the
+/// concurrency**. Concurrent handshakes, and a handshake that re-checks under
+/// the rotation lock, push the *counter* past the cap: it counts reservation
+/// attempts, not signatures, so it has no tighter bound. None of those excess
+/// reservations signs with the exhausted leaf.
+pub fn leaf_decision(index: u64, cap: u64, can_rotate: bool) -> LeafDecision {
+    if may_sign(index, cap) {
+        LeafDecision::Sign
+    } else if can_rotate {
+        LeafDecision::Rotate
+    } else {
+        LeafDecision::SignOverCap
+    }
 }
 
 /// A bucket's balance after `elapsed_ms` of refill, before any token is taken,
@@ -473,8 +508,8 @@ mod tests {
     }
 
     #[test]
-    fn default_signature_algorithm_is_ecdsa_p384_for_rolling_upgrades() {
-        assert_eq!(DEFAULT_SIG_ALG, SigAlg::EcdsaP384);
+    fn default_signature_algorithm_is_mldsa65() {
+        assert_eq!(DEFAULT_SIG_ALG, SigAlg::MlDsa65);
         assert_eq!(SigAlg::default(), DEFAULT_SIG_ALG);
     }
 
@@ -507,6 +542,35 @@ mod tests {
         assert!(!may_sign(1000, 1000));
         assert!(may_sign(0, 0) && !may_sign(1, 0));
         assert!(!may_sign(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn leaf_decisions() {
+        assert_eq!(leaf_decision(0, 3, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(2, 3, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(3, 3, true), LeafDecision::Rotate);
+        assert_eq!(leaf_decision(3, 3, false), LeafDecision::SignOverCap);
+        assert_eq!(leaf_decision(0, 0, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(1, 0, true), LeafDecision::Rotate);
+        assert_eq!(
+            leaf_decision(u64::MAX, u64::MAX, true),
+            LeafDecision::Rotate
+        );
+    }
+
+    /// Exhaustive up to a bound: with rotation, the indices that sign on one
+    /// leaf are exactly `0..max(cap, 1)`, so a leaf signs at most `cap` times
+    /// however many reservations (concurrent handshakes) it receives.
+    #[test]
+    fn rotating_leaf_never_signs_past_cap() {
+        for cap in 0u64..16 {
+            for reservations in 0u64..48 {
+                let signed = (0..reservations)
+                    .filter(|i| leaf_decision(*i, cap, true) == LeafDecision::Sign)
+                    .count() as u64;
+                assert_eq!(signed, reservations.min(cap.max(1)), "cap {cap}");
+            }
+        }
     }
 
     #[test]
@@ -634,6 +698,26 @@ mod kani_proofs {
             assert!(ok);
         }
         kani::cover!(ok && used > 0);
+    }
+
+    /// Auto mode never signs with an exhausted leaf (it rotates), files mode
+    /// never refuses (it alerts), and an unused leaf always signs.
+    #[kani::proof]
+    fn cluster_tls_leaf_decision_bounds_signatures() {
+        let (index, cap, rotate): (u64, u64, bool) = kani::any();
+        let d = leaf_decision(index, cap, rotate);
+        if index >= cap.max(1) {
+            assert!(d != LeafDecision::Sign);
+            if rotate {
+                assert!(d == LeafDecision::Rotate);
+            } else {
+                assert!(d == LeafDecision::SignOverCap);
+            }
+        } else {
+            assert!(d == LeafDecision::Sign);
+        }
+        kani::cover!(d == LeafDecision::Rotate);
+        kani::cover!(d == LeafDecision::SignOverCap);
     }
 
     /// An ML-DSA node never trusts a P-384 CA without the legacy flag.

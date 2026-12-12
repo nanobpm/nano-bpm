@@ -496,19 +496,21 @@ fn archive_moved(before: Option<&Vec<(String, u64)>>, after: Option<&Vec<(String
 
 /// `GET /console/api/instances?include=archive` — one page over hot and
 /// archived history, with a completeness notice. `state` must already be a
-/// recognized console state (or `None` for no constraint).
+/// recognized console state (or `None` for no constraint). `definition` is the
+/// process-definition matcher (#2874) applied to archived rows: the caller
+/// passes the same matcher the hot side's search uses
+/// (`nanobpmn_search::process_instance::match_process_instance_definition`),
+/// so a definition filter is never silently ignored on the cold side.
 pub async fn instances_with_archive(
     server: &dyn ConsoleServer,
     page: i64,
     page_size: i64,
     state: Option<String>,
     has_incident: Option<bool>,
+    definition: impl Fn(&ProcessInstanceRow) -> bool + Send + 'static,
     fetch: impl FnOnce(usize, usize) -> (Vec<ProcessInstanceRow>, usize),
 ) -> InstancePage {
-    let page = page.max(0);
-    let page_size = page_size.clamp(1, 500);
-    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
-    let limit = usize::try_from(page_size).unwrap_or(0);
+    let (page, page_size, offset, limit) = crate::page_window(page, page_size);
     // Cold first: its (budget-bounded) size bounds the hot window.
     let cold = match server.history_cold() {
         ColdSource::Off => (
@@ -549,7 +551,9 @@ pub async fn instances_with_archive(
                             // the notice reports the page as incomplete.
                             Err(_) => undecodable += 1,
                             Ok(false) => {
-                                if cold_row_matches(&row, state.as_deref(), has_incident) {
+                                if cold_row_matches(&row, state.as_deref(), has_incident)
+                                    && definition(&row)
+                                {
                                     // Hot wins: the two overlap until pruning commits.
                                     // A hot-held row is deferred, not dropped: pruning
                                     // can delete it before the hot fetch below.

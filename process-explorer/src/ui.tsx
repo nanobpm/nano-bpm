@@ -7,6 +7,8 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -394,20 +396,124 @@ export function Modal({
   children: ReactNode;
   onClose: () => void;
 }) {
+  const titleId = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  // Capture the opener during the first render — before commit, so before a
+  // descendant's `autoFocus` moves focus into the panel.
+  const [opener] = useState(() =>
+    typeof document !== "undefined"
+      ? (document.activeElement as HTMLElement | null)
+      : null,
+  );
+  // Move focus into the dialog on open (keeping a descendant's autoFocus)
+  // and restore it to the opener on close.
+  useEffect(() => {
+    const el = panel.current;
+    if (el && !el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+    return () => opener?.focus?.();
+  }, [opener]);
+  // Content can change while the dialog stays open (a button disabled while a
+  // request runs, then replaced by a result view). The browser then drops
+  // focus to <body>, outside the panel, where Tab and Escape bypass the
+  // handler below — so after every render pull a lost focus back inside.
+  useEffect(() => {
+    const el = panel.current;
+    if (!el || typeof document === "undefined") return;
+    if (!el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+  });
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
       <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         className="w-full max-w-lg rounded-lg border border-edge bg-raised p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onClose();
+            return;
+          }
+          if (e.key !== "Tab" || !panel.current) return;
+          // Trap Tab inside the dialog so controls behind it stay unreachable.
+          const items = focusableIn(panel.current);
+          if (items.length === 0) {
+            e.preventDefault();
+            return;
+          }
+          const first = items[0]!;
+          const last = items[items.length - 1]!;
+          const active = document.activeElement;
+          if (e.shiftKey && (active === first || active === panel.current)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }}
       >
-        <h2 className="mb-4 text-lg font-semibold text-fg">{title}</h2>
+        <h2 id={titleId} className="mb-4 text-lg font-semibold text-fg">
+          {title}
+        </h2>
         {children}
       </div>
     </div>
   );
+}
+
+/** The Tab stops inside `root`, in DOM order: enabled focusable elements,
+ * with a named radio group reduced to its one native Tab stop. */
+function focusableIn(root: HTMLElement): HTMLElement[] {
+  const items = Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  const keep = tabStopIndices(
+    items.map((el) => {
+      const input = el as HTMLInputElement;
+      return input.tagName === "INPUT" && input.type === "radio" && input.name
+        ? { radioGroup: input.name, checked: input.checked }
+        : {};
+    }),
+  );
+  return keep.map((i) => items[i]!);
+}
+
+/** Which of the focusable candidates are native Tab stops. A radio in a named
+ * group is a Tab stop only when it is the group's checked member, or — when no
+ * member is checked — the group's first member. Everything else is kept. */
+export function tabStopIndices(
+  candidates: readonly { radioGroup?: string; checked?: boolean }[],
+): number[] {
+  const checkedGroups = new Set<string>();
+  for (const c of candidates) {
+    if (c.radioGroup !== undefined && c.checked)
+      checkedGroups.add(c.radioGroup);
+  }
+  const seen = new Set<string>();
+  const out: number[] = [];
+  candidates.forEach((c, i) => {
+    const g = c.radioGroup;
+    if (g === undefined) {
+      out.push(i);
+    } else if (checkedGroups.has(g) ? c.checked : !seen.has(g)) {
+      out.push(i);
+    }
+    if (g !== undefined) seen.add(g);
+  });
+  return out;
 }
 
 /** Shared text-input styling (also exported as a class string for selects /

@@ -53,12 +53,18 @@ pub struct LinkSecurity {
 #[derive(Debug, Default)]
 pub struct LinkStats {
     links: Mutex<BTreeMap<(LinkDirection, LinkSecurity), u64>>,
-    /// Handshake signatures made by a leaf past its signature cap.
+    /// Handshake signatures made by a files-mode leaf past its signature cap
+    /// (auto mode rotates instead, so never adds here).
     pub leaf_over_cap_signatures: AtomicU64,
+    /// Auto-mode leaves replaced at their signature cap (issue #2746).
+    pub leaf_rotations: AtomicU64,
     /// Connections refused before the handshake: source not a peer.
     pub refused_non_peer: AtomicU64,
     /// Connections refused before the handshake: handshake rate exceeded.
     pub refused_rate_limited: AtomicU64,
+    /// Connections refused before the handshake: the node-wide handshake
+    /// ceiling was exceeded (issue #2746).
+    pub refused_global_rate_limited: AtomicU64,
 }
 
 /// The process-wide [`LinkStats`].
@@ -123,16 +129,22 @@ pub fn prometheus_text() -> String {
     }
     drop(links);
     out.push_str(&format!(
-        "# HELP nanobpm_cluster_tls_leaf_over_cap_signatures_total Handshake signatures made by an auto-mode leaf past its signature cap.\n\
+        "# HELP nanobpm_cluster_tls_leaf_over_cap_signatures_total Handshake signatures made by a files-mode node certificate past its signature cap (auto mode rotates instead).\n\
          # TYPE nanobpm_cluster_tls_leaf_over_cap_signatures_total counter\n\
          nanobpm_cluster_tls_leaf_over_cap_signatures_total {}\n\
+         # HELP nanobpm_cluster_tls_leaf_rotations_total Auto-mode leaves replaced in memory because they reached their handshake signature cap.\n\
+         # TYPE nanobpm_cluster_tls_leaf_rotations_total counter\n\
+         nanobpm_cluster_tls_leaf_rotations_total {}\n\
          # HELP nanobpm_cluster_tls_refused_total /cluster connections refused before the TLS handshake.\n\
          # TYPE nanobpm_cluster_tls_refused_total counter\n\
          nanobpm_cluster_tls_refused_total{{reason=\"non_peer\"}} {}\n\
-         nanobpm_cluster_tls_refused_total{{reason=\"rate_limited\"}} {}\n",
+         nanobpm_cluster_tls_refused_total{{reason=\"rate_limited\"}} {}\n\
+         nanobpm_cluster_tls_refused_total{{reason=\"global_rate_limited\"}} {}\n",
         stats.leaf_over_cap_signatures.load(Ordering::Relaxed),
+        stats.leaf_rotations.load(Ordering::Relaxed),
         stats.refused_non_peer.load(Ordering::Relaxed),
         stats.refused_rate_limited.load(Ordering::Relaxed),
+        stats.refused_global_rate_limited.load(Ordering::Relaxed),
     ));
     out
 }
@@ -168,6 +180,20 @@ const MAX_TRACKED_SOURCES: usize = 4096;
 pub const OVERFLOW_HANDSHAKE_RATE: u64 = 20;
 /// Burst of the shared overflow bucket.
 pub const OVERFLOW_HANDSHAKE_BURST: u64 = 100;
+/// Overrides the node-wide inbound handshake ceiling across every source:
+/// `<per-second>/<burst>`, e.g. `50/250` (issue #2746).
+pub const GLOBAL_HANDSHAKE_RATE_ENV: &str = "NANOBPMN_CLUSTER_HANDSHAKE_GLOBAL_RATE";
+/// Default node-wide sustained inbound handshakes per second. A real cluster
+/// has a handful of peers that reconnect rarely; even a partition heal of a
+/// large cluster plus console probes stays far below this, while it bounds
+/// what a distributed flood can make this node sign to a few thousand
+/// signatures a minute (and auto mode rotates the leaf every cap anyway).
+pub const DEFAULT_GLOBAL_HANDSHAKE_RATE: u64 = 50;
+/// Default node-wide inbound handshake burst.
+pub const DEFAULT_GLOBAL_HANDSHAKE_BURST: u64 = 250;
+/// Minimum interval between two "handshake rate exceeded" warnings; the
+/// refusals in between are counted and reported with the next one.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Why a connection was refused before its handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +202,8 @@ pub enum Refusal {
     NonPeer,
     /// The source exceeded its handshake rate.
     RateLimited,
+    /// The node-wide handshake ceiling was exceeded.
+    GlobalRateLimited,
 }
 
 #[derive(Debug)]
@@ -200,7 +228,17 @@ pub struct Admission {
     buckets: Mutex<Buckets>,
     overflow_rate: u64,
     overflow_burst: u64,
+    global_rate: u64,
+    global_burst: u64,
     warned: Mutex<std::collections::HashSet<IpAddr>>,
+    refusal_log: Mutex<RefusalLog>,
+}
+
+/// State of the rate-limited "handshake rate exceeded" warning.
+#[derive(Debug, Default)]
+struct RefusalLog {
+    last: Option<Instant>,
+    suppressed: u64,
 }
 
 impl Default for Admission {
@@ -218,6 +256,9 @@ const MAX_WARNED_SOURCES: usize = 1024;
 struct Buckets {
     per_source: HashMap<IpAddr, (u64, Instant)>,
     overflow: Option<(u64, Instant)>,
+    /// The node-wide ceiling, taken only after the per-source bucket admits,
+    /// so one flooding source exhausts its own bucket, not the ceiling.
+    global: Option<(u64, Instant)>,
 }
 
 /// Takes one token from `slot` (a missing slot starts full) at `now`.
@@ -262,8 +303,19 @@ impl Admission {
             buckets: Mutex::new(Buckets::default()),
             overflow_rate: OVERFLOW_HANDSHAKE_RATE,
             overflow_burst: OVERFLOW_HANDSHAKE_BURST,
+            global_rate: DEFAULT_GLOBAL_HANDSHAKE_RATE,
+            global_burst: DEFAULT_GLOBAL_HANDSHAKE_BURST,
             warned: Mutex::new(Default::default()),
+            refusal_log: Mutex::new(RefusalLog::default()),
         }
+    }
+
+    /// Sets the node-wide handshake ceiling (default
+    /// [`DEFAULT_GLOBAL_HANDSHAKE_RATE`]/[`DEFAULT_GLOBAL_HANDSHAKE_BURST`]).
+    pub fn with_global_rate(mut self, rate: u64, burst: u64) -> Self {
+        self.global_rate = rate;
+        self.global_burst = burst;
+        self
     }
 
     /// Only the hosts of `peer_urls` (resolved, re-resolved on a miss) and
@@ -285,7 +337,10 @@ impl Admission {
             buckets: Mutex::new(Buckets::default()),
             overflow_rate: OVERFLOW_HANDSHAKE_RATE,
             overflow_burst: OVERFLOW_HANDSHAKE_BURST,
+            global_rate: DEFAULT_GLOBAL_HANDSHAKE_RATE,
+            global_burst: DEFAULT_GLOBAL_HANDSHAKE_BURST,
             warned: Mutex::new(Default::default()),
+            refusal_log: Mutex::new(RefusalLog::default()),
         }
     }
 
@@ -315,22 +370,25 @@ impl Admission {
                     format!("{ALLOWED_SOURCES_ENV}: `{item}` is not an IP address")
                 })?);
         }
-        let (rate, burst) = match lookup(HANDSHAKE_RATE_ENV).filter(|v| !v.trim().is_empty()) {
-            None => (DEFAULT_HANDSHAKE_RATE, DEFAULT_HANDSHAKE_BURST),
-            Some(v) => v
-                .trim()
-                .split_once('/')
-                .and_then(|(r, b)| Some((r.trim().parse().ok()?, b.trim().parse().ok()?)))
-                .filter(|(r, b): &(u64, u64)| *r >= 1 && *b >= 1)
-                .ok_or_else(|| {
-                    format!("{HANDSHAKE_RATE_ENV} must be `<per-second>/<burst>`, both >= 1")
-                })?,
-        };
-        if on && !peer_urls.is_empty() {
-            Ok(Self::peers_only(peer_urls, extra, rate, burst))
+        let (rate, burst) = parse_rate(
+            &lookup,
+            HANDSHAKE_RATE_ENV,
+            (DEFAULT_HANDSHAKE_RATE, DEFAULT_HANDSHAKE_BURST),
+        )?;
+        let (global_rate, global_burst) = parse_rate(
+            &lookup,
+            GLOBAL_HANDSHAKE_RATE_ENV,
+            (
+                DEFAULT_GLOBAL_HANDSHAKE_RATE,
+                DEFAULT_GLOBAL_HANDSHAKE_BURST,
+            ),
+        )?;
+        let gate = if on && !peer_urls.is_empty() {
+            Self::peers_only(peer_urls, extra, rate, burst)
         } else {
-            Ok(Self::rate_limit_only(rate, burst))
-        }
+            Self::rate_limit_only(rate, burst)
+        };
+        Ok(gate.with_global_rate(global_rate, global_burst))
     }
 
     /// Decides whether `source` may start a TLS handshake. Counts refusals.
@@ -354,19 +412,67 @@ impl Admission {
             }
             return Err(Refusal::NonPeer);
         }
-        if !self.take_token(source, Instant::now()) {
-            link_stats()
-                .refused_rate_limited
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(%source, "cluster TLS: handshake rate exceeded");
-            return Err(Refusal::RateLimited);
+        if let Err(refusal) = self.take_token(source, Instant::now()) {
+            let counter = match refusal {
+                Refusal::GlobalRateLimited => &link_stats().refused_global_rate_limited,
+                _ => &link_stats().refused_rate_limited,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            self.log_refusal(source, refusal, Instant::now());
+            return Err(refusal);
         }
         Ok(())
     }
 
-    fn take_token(&self, source: IpAddr, now: Instant) -> bool {
+    /// Warns about a rate-limit refusal at most once per
+    /// [`REFUSAL_LOG_INTERVAL`], reporting how many were suppressed since.
+    /// Returns whether it logged (for tests).
+    fn log_refusal(&self, source: IpAddr, refusal: Refusal, now: Instant) -> bool {
+        let suppressed = {
+            let mut log = self.refusal_log.lock().unwrap_or_else(|e| e.into_inner());
+            let due = log
+                .last
+                .is_none_or(|at| now.saturating_duration_since(at) >= REFUSAL_LOG_INTERVAL);
+            if !due {
+                log.suppressed = log.suppressed.saturating_add(1);
+                return false;
+            }
+            log.last = Some(now);
+            std::mem::take(&mut log.suppressed)
+        };
+        let scope = match refusal {
+            Refusal::GlobalRateLimited => "node-wide",
+            _ => "per-source",
+        };
+        tracing::warn!(
+            %source,
+            scope,
+            suppressed,
+            "cluster TLS: refused a /cluster handshake before signing: {scope} handshake rate exceeded \
+             ({HANDSHAKE_RATE_ENV} / {GLOBAL_HANDSHAKE_RATE_ENV})"
+        );
+        true
+    }
+
+    /// Takes one per-source token and then one node-wide token.
+    fn take_token(&self, source: IpAddr, now: Instant) -> Result<(), Refusal> {
         let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let buckets = &mut *guard;
+        if !self.take_source_token(buckets, source, now) {
+            return Err(Refusal::RateLimited);
+        }
+        if !take_from(
+            &mut buckets.global,
+            now,
+            self.global_rate,
+            self.global_burst,
+        ) {
+            return Err(Refusal::GlobalRateLimited);
+        }
+        Ok(())
+    }
+
+    fn take_source_token(&self, buckets: &mut Buckets, source: IpAddr, now: Instant) -> bool {
         let (rate, burst) = (self.rate, self.burst);
         let full = burst.saturating_mul(1000);
         if buckets.per_source.len() >= MAX_TRACKED_SOURCES
@@ -398,6 +504,23 @@ impl Admission {
             buckets.per_source.insert(source, entry);
         }
         admit
+    }
+}
+
+/// Reads a `<per-second>/<burst>` rate from `name` (blank = `default`).
+fn parse_rate(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: (u64, u64),
+) -> Result<(u64, u64), String> {
+    match lookup(name).filter(|v| !v.trim().is_empty()) {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .split_once('/')
+            .and_then(|(r, b)| Some((r.trim().parse().ok()?, b.trim().parse().ok()?)))
+            .filter(|(r, b): &(u64, u64)| *r >= 1 && *b >= 1)
+            .ok_or_else(|| format!("{name} must be `<per-second>/<burst>`, both >= 1")),
     }
 }
 
@@ -513,6 +636,73 @@ fn host_port(url: &str) -> Option<(String, u16)> {
 mod tests {
     use super::*;
 
+    /// One per-source token only (the node-wide ceiling is tested apart).
+    fn src(filter: &Admission, ip: IpAddr, now: Instant) -> bool {
+        let mut b = filter.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        filter.take_source_token(&mut b, ip, now)
+    }
+
+    /// #2746: a flood from one source exhausts only its own bucket; a
+    /// legitimate peer from another source is still admitted.
+    #[tokio::test]
+    async fn a_flood_from_one_source_does_not_starve_another() {
+        let gate = Admission::rate_limit_only(0, 5).with_global_rate(0, 50);
+        let flooder: IpAddr = "10.0.0.66".parse().unwrap();
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut admitted = 0;
+        for _ in 0..1000 {
+            admitted += usize::from(gate.admit(flooder).await.is_ok());
+        }
+        assert_eq!(admitted, 5, "the flooder gets its burst only");
+        assert_eq!(gate.admit(peer).await, Ok(()));
+    }
+
+    /// #2746: the node-wide ceiling bounds the handshakes of many sources
+    /// together, after each one's own bucket admitted.
+    #[tokio::test]
+    async fn the_global_ceiling_bounds_all_sources_together() {
+        let gate = Admission::rate_limit_only(0, 5).with_global_rate(0, 7);
+        let mut admitted = 0;
+        let mut global = 0;
+        for i in 0..20u8 {
+            match gate.admit(v4(i)).await {
+                Ok(()) => admitted += 1,
+                Err(Refusal::GlobalRateLimited) => global += 1,
+                Err(r) => panic!("{r:?}"),
+            }
+        }
+        assert_eq!((admitted, global), (7, 13));
+    }
+
+    /// #2746: a partition heal makes every peer reconnect at once, each with a
+    /// few retries; the defaults admit all of them on the first round.
+    #[tokio::test]
+    async fn defaults_admit_a_partition_heal_reconnect_storm() {
+        let gate = Admission::from_lookup(&[], |_| None).unwrap();
+        // 15 peers, each dialling 5 times (links in both directions, probes).
+        for _ in 0..5 {
+            for peer in 0..15u8 {
+                assert_eq!(gate.admit(v4(peer)).await, Ok(()), "peer {peer}");
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_warnings_are_rate_limited() {
+        let gate = Admission::default();
+        let ip = v4(1);
+        let t0 = Instant::now();
+        assert!(gate.log_refusal(ip, Refusal::RateLimited, t0));
+        assert!(!gate.log_refusal(ip, Refusal::RateLimited, t0 + Duration::from_secs(1)));
+        assert!(!gate.log_refusal(ip, Refusal::GlobalRateLimited, t0 + Duration::from_secs(9)));
+        assert!(gate.log_refusal(ip, Refusal::RateLimited, t0 + REFUSAL_LOG_INTERVAL));
+        assert_eq!(
+            gate.refusal_log.lock().unwrap().suppressed,
+            0,
+            "the suppressed count is reported and reset"
+        );
+    }
+
     fn v4(a: u8) -> IpAddr {
         IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, a))
     }
@@ -585,7 +775,7 @@ mod tests {
             let ip = IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1));
             // Drain each bucket a little so none is refilled to `burst`;
             // past the bound, sources share the overflow bucket.
-            filter.take_token(ip, now);
+            src(&filter, ip, now);
         }
         let len = filter
             .buckets
@@ -611,7 +801,7 @@ mod tests {
         for _ in 0..3 {
             for i in 0..5000 {
                 for _ in 0..5 {
-                    admitted += u64::from(filter.take_token(nth_ip(i), now));
+                    admitted += u64::from(src(&filter, nth_ip(i), now));
                 }
             }
         }
@@ -625,16 +815,13 @@ mod tests {
         filter.overflow_burst = 1;
         let now = Instant::now();
         let victim = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-        assert!(filter.take_token(victim, now));
-        assert!(filter.take_token(victim, now));
-        assert!(!filter.take_token(victim, now));
+        assert!(src(&filter, victim, now));
+        assert!(src(&filter, victim, now));
+        assert!(!src(&filter, victim, now));
         for i in 0..(MAX_TRACKED_SOURCES as u32 + 100) {
-            filter.take_token(nth_ip(i), now);
+            src(&filter, nth_ip(i), now);
         }
-        assert!(
-            !filter.take_token(victim, now),
-            "exhausted bucket was evicted"
-        );
+        assert!(!src(&filter, victim, now), "exhausted bucket was evicted");
         let len = filter
             .buckets
             .lock()
@@ -650,9 +837,9 @@ mod tests {
         let filter = Admission::rate_limit_only(1, 1);
         let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let t0 = Instant::now();
-        assert!(filter.take_token(ip, t0));
+        assert!(src(&filter, ip, t0));
         let admitted = (1..=3000u64)
-            .filter(|k| filter.take_token(ip, t0 + Duration::from_micros(500 * k)))
+            .filter(|k| src(&filter, ip, t0 + Duration::from_micros(500 * k)))
             .count();
         assert_eq!(
             admitted, 1,
@@ -698,11 +885,15 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..MAX_TRACKED_SOURCES as u32 {
             let ip = IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i) + 1));
-            assert!(filter.take_token(ip, t0));
+            assert!(src(&filter, ip, t0));
         }
         // Long after every bucket refilled, one new source prunes them all.
         let later = t0 + Duration::from_secs(3600);
-        assert!(filter.take_token(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), later));
+        assert!(src(
+            &filter,
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            later
+        ));
         let len = filter
             .buckets
             .lock()
@@ -782,9 +973,21 @@ mod tests {
         let rate = |n: &str| (n == HANDSHAKE_RATE_ENV).then(|| "3/7".to_string());
         let gate = Admission::from_lookup(&peers, rate).unwrap();
         assert_eq!((gate.rate, gate.burst), (3, 7));
-        for bad in ["3", "0/7", "3/0", "x/y"] {
-            let l = |n: &str| (n == HANDSHAKE_RATE_ENV).then(|| bad.to_string());
-            assert!(Admission::from_lookup(&peers, l).is_err(), "{bad}");
+        assert_eq!(
+            (gate.global_rate, gate.global_burst),
+            (
+                DEFAULT_GLOBAL_HANDSHAKE_RATE,
+                DEFAULT_GLOBAL_HANDSHAKE_BURST
+            )
+        );
+        let global = |n: &str| (n == GLOBAL_HANDSHAKE_RATE_ENV).then(|| "9/11".to_string());
+        let gate = Admission::from_lookup(&peers, global).unwrap();
+        assert_eq!((gate.global_rate, gate.global_burst), (9, 11));
+        for env in [HANDSHAKE_RATE_ENV, GLOBAL_HANDSHAKE_RATE_ENV] {
+            for bad in ["3", "0/7", "3/0", "x/y"] {
+                let l = |n: &str| (n == env).then(|| bad.to_string());
+                assert!(Admission::from_lookup(&peers, l).is_err(), "{env}={bad}");
+            }
         }
     }
 }

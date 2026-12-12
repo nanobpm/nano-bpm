@@ -294,7 +294,7 @@ async fn ecdsa_p384_fallback_links_with_a_trust_legacy_ml_dsa_node() {
 
 /// Without `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`, an `mldsa65` node trusts
 /// only ML-DSA-65 CAs: a P-384 peer is refused in both directions, while an
-/// `ecdsa-p384` node (default behaviour, unchanged) still trusts both.
+/// `ecdsa-p384` node still trusts both.
 #[tokio::test]
 async fn ml_dsa_node_refuses_a_p384_peer_without_trust_legacy() {
     let pq = node(b"pq-secret", "0", SigAlg::MlDsa65, 1000);
@@ -401,11 +401,18 @@ fn time_now() -> i64 {
         .as_secs() as i64
 }
 
-/// #2454 item 8: a leaf key past its signature cap keeps serving: a handshake
-/// never issues a leaf, and links established on it keep working. Only the
-/// scheduled rotation replaces it.
+/// The leaf certificate the server presented on a client link.
+fn server_leaf(
+    tls: &tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) -> rustls::pki_types::CertificateDer<'static> {
+    tls.get_ref().1.peer_certificates().unwrap()[0].clone()
+}
+
+/// #2746: crossing the signature cap in auto mode makes new handshakes
+/// present a freshly issued leaf, peers accept it (they trust the derived
+/// CA), and links established on the old leaf stay up.
 #[tokio::test]
-async fn the_signature_cap_never_triggers_issuance_and_links_survive() {
+async fn the_signature_cap_rotates_the_leaf_and_links_survive() {
     let server = node(b"pq-secret", "0", SigAlg::MlDsa65, 3);
     let client = node(b"pq-secret", "1", SigAlg::MlDsa65, 1000);
     let first_leaf = server.current_leaf();
@@ -415,37 +422,39 @@ async fn the_signature_cap_never_triggers_issuance_and_links_survive() {
     )
     .await;
     let mut links = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..7 {
         let (d, _) = tokio::join!(
             dial(addr, client.client_config(PqMode::Prefer).unwrap()),
             accept_echo(&mut listener)
         );
-        links.push(d.expect("link").0);
+        links.push(d.expect("the peer accepts every leaf").0);
     }
-    assert_eq!(server.current_leaf_signatures(), 5);
-    assert_eq!(server.signatures_over_cap(), 2);
-    assert_eq!(
-        server.current_leaf(),
-        first_leaf,
-        "no handshake-driven issuance"
-    );
-    assert_eq!(server.leaf_issuances(), 1);
-    // The scheduled rotation (here forced) is what replaces the leaf.
-    server.rotate_now(time::OffsetDateTime::now_utc()).unwrap();
-    assert_ne!(server.current_leaf(), first_leaf);
-    assert_eq!(server.leaf_issuances(), 2);
+    let presented: Vec<_> = links.iter().map(server_leaf).collect();
+    assert!(presented[..3].iter().all(|c| *c == first_leaf));
+    assert!(presented[3..6].iter().all(|c| *c == presented[3]));
+    assert_ne!(presented[3], first_leaf, "a new leaf after the cap");
+    assert_ne!(presented[6], presented[3], "and again at the next cap");
+    assert_eq!(server.cap_rotations(), 2);
+    assert_eq!(server.leaf_issuances(), 3);
+    assert_eq!(server.current_leaf_signatures(), 1);
     for tls in &mut links {
         assert!(echo(tls).await, "established links survive the rotation");
     }
+    let metrics = cluster_link::prometheus_text();
+    assert!(
+        metrics.contains("nanobpm_cluster_tls_leaf_rotations_total "),
+        "{metrics}"
+    );
 }
 
-/// #2454: N unauthenticated handshakes (a client whose certificate this node
-/// does not trust) make the node's leaf sign N times but its CA zero times,
-/// even far past the per-leaf signature cap.
+/// #2746: N unauthenticated handshakes (a client whose certificate this node
+/// does not trust) make the CA sign at most once per `cap` handshakes, and no
+/// leaf signs past its cap.
 #[tokio::test]
-async fn unauthenticated_handshakes_never_make_the_ca_sign() {
+async fn unauthenticated_handshakes_make_the_ca_sign_once_per_cap() {
     for alg in cluster_ca::ALL_SIG_ALGS {
-        let server = node(b"pq-secret", "0", alg, 2);
+        let cap = 2;
+        let server = node(b"pq-secret", "0", alg, cap);
         let stranger = node(b"other-secret", "1", alg, 1000);
         let (addr, _listener) = cluster_listener(
             server.server_config(PqMode::Prefer).unwrap(),
@@ -462,16 +471,50 @@ async fn unauthenticated_handshakes_never_make_the_ca_sign() {
             );
         }
         assert_eq!(
-            server.current_leaf_signatures(),
-            n,
-            "{alg:?}: the leaf signed"
-        );
-        assert_eq!(
             server.leaf_issuances(),
-            1,
-            "{alg:?}: the CA signed only at startup"
+            1 + (n - 1) / cap,
+            "{alg:?}: the CA signed once per cap"
         );
+        assert_eq!(server.current_leaf_signatures(), cap, "{alg:?}");
     }
+}
+
+/// #2746: a partition heal makes peers reconnect at once; under the default
+/// admission every reconnect succeeds on the first attempt.
+#[tokio::test]
+async fn a_reconnect_storm_after_a_partition_heal_links_first_time() {
+    let server = AutoTls::from_secret(b"pq-secret", "0").unwrap();
+    let client = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    let (addr, mut listener) = cluster_listener(
+        server.server_config(PqMode::Prefer).unwrap(),
+        Admission::from_lookup(&[], |_| None).unwrap(),
+    )
+    .await;
+    let n = 12;
+    let dials =
+        futures_join_all((0..n).map(|_| dial(addr, client.client_config(PqMode::Prefer).unwrap())));
+    let accepts = async {
+        for _ in 0..n {
+            accept_echo(&mut listener).await;
+        }
+    };
+    let (links, ()) = tokio::join!(dials, accepts);
+    for (i, l) in links.into_iter().enumerate() {
+        assert!(l.is_some(), "reconnect {i} refused");
+    }
+}
+
+async fn futures_join_all<F>(futs: impl Iterator<Item = F>) -> Vec<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = futs.map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for h in handles {
+        out.push(h.await.unwrap());
+    }
+    out
 }
 
 /// #2454 item 9: a source that is not a configured peer is closed before the
@@ -643,15 +686,15 @@ async fn dial_auto_name(
     .ok()
 }
 
-/// A node of this version with **no configuration** (the default
-/// `ecdsa-p384`) and a node of the previous ECDSA-only release form a
-/// cluster: each dials the other and both directions authenticate with ECDSA
-/// P-384. A rolling upgrade needs no configuration.
+/// A node of this version with `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` and a
+/// node of the ECDSA-only release form a cluster: each dials the other and
+/// both directions authenticate with ECDSA P-384. Since #2745 the default is
+/// `mldsa65`, so this is the escape hatch for a cluster still on that release.
 #[tokio::test]
-async fn default_node_links_with_the_previous_release_both_ways() {
+async fn ecdsa_p384_node_links_with_the_ecdsa_only_release_both_ways() {
     let old = previous_release(b"pq-secret");
-    let new = AutoTls::from_secret(b"pq-secret", "1").unwrap();
-    assert_eq!(new.alg(), SigAlg::EcdsaP384, "default signature algorithm");
+    let new = node(b"pq-secret", "1", SigAlg::EcdsaP384, 1000);
+    assert_eq!(new.alg(), SigAlg::EcdsaP384);
     // previous release -> this version
     let (addr, mut listener) = cluster_listener(
         new.server_config(PqMode::Prefer).unwrap(),
@@ -686,4 +729,15 @@ async fn default_node_links_with_the_previous_release_both_ways() {
     assert!(echo(&mut tls).await);
     assert_eq!(saw.peer_signature, "ECDSA_NISTP384_SHA384");
     server.await.unwrap();
+}
+
+/// Since #2745 a node with no configuration signs with ML-DSA-65.
+#[test]
+fn default_node_signs_with_ml_dsa_65() {
+    let n = AutoTls::from_secret(b"pq-secret", "1").unwrap();
+    assert_eq!(n.alg(), SigAlg::MlDsa65);
+    assert_eq!(
+        cluster_ca::cert_sig_alg(&n.current_leaf()).unwrap(),
+        Some(SigAlg::MlDsa65)
+    );
 }

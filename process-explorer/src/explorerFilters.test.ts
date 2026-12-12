@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyFilterChange,
+  applyViewChange,
+  hasActiveFilters,
+  parseExplorerView,
+  unsupportedFilters,
   explorerStackView,
   filtersQueryKey,
   INSTANCE_DEEP_LINK_PARAM,
@@ -44,7 +48,7 @@ test("parseExplorerFilters reads the Suspended state and round-trips it to the q
   const filters = parseExplorerFilters(new URLSearchParams("state=Suspended"));
   assert.deepEqual(filters, { state: "Suspended", hasIncident: false });
   assert.deepEqual(toInstanceQuery(filters), { state: "Suspended" });
-  assert.deepEqual(filtersQueryKey(filters), ["Suspended", false]);
+  assert.deepEqual(filtersQueryKey(filters), ["Suspended", false, null, null]);
 });
 
 test("parseExplorerFilters treats any incident value other than '1' as unchecked", () => {
@@ -85,11 +89,23 @@ test("filtersQueryKey is stable and distinguishes combinations", () => {
   assert.deepEqual(filtersQueryKey({ state: undefined, hasIncident: false }), [
     null,
     false,
+    null,
+    null,
   ]);
   assert.deepEqual(filtersQueryKey({ state: "Active", hasIncident: true }), [
     "Active",
     true,
+    null,
+    null,
   ]);
+  assert.deepEqual(
+    filtersQueryKey({
+      hasIncident: false,
+      processDefinitionId: "order",
+      processDefinitionVersion: 3,
+    }),
+    [null, false, "order", 3],
+  );
 });
 
 test("applyFilterChange sets and clears the state param", () => {
@@ -161,4 +177,135 @@ test("explorerStackView shows the list when nothing is selected", () => {
 
 test("explorerStackView shows the detail once an instance is selected — this is the ?instance= mobile deep-link contract", () => {
   assert.equal(explorerStackView("inst-1"), "detail");
+});
+
+// --- definition filters (#2874) ---------------------------------------------
+
+test("parseExplorerFilters reads ?process= and ?version=", () => {
+  assert.deepEqual(
+    parseExplorerFilters(new URLSearchParams("process=order&version=3")),
+    {
+      state: undefined,
+      hasIncident: false,
+      processDefinitionId: "order",
+      processDefinitionVersion: 3,
+    },
+  );
+});
+
+test("parseExplorerFilters: process without version means All versions", () => {
+  const f = parseExplorerFilters(new URLSearchParams("process=order"));
+  assert.equal(f.processDefinitionId, "order");
+  assert.equal(f.processDefinitionVersion, undefined);
+});
+
+test("parseExplorerFilters ignores a version without a process", () => {
+  const f = parseExplorerFilters(new URLSearchParams("version=2"));
+  assert.equal(f.processDefinitionId, undefined);
+  assert.equal(f.processDefinitionVersion, undefined);
+  assert.equal(hasActiveFilters(f), false);
+});
+
+test("parseExplorerFilters drops malformed versions and blank processes", () => {
+  for (const v of ["0", "-1", "abc", "1.5", "", "1e3"]) {
+    const f = parseExplorerFilters(
+      new URLSearchParams(`process=order&version=${encodeURIComponent(v)}`),
+    );
+    assert.equal(f.processDefinitionVersion, undefined, `version=${v}`);
+  }
+  const blank = parseExplorerFilters(new URLSearchParams("process=%20%20"));
+  assert.equal(blank.processDefinitionId, undefined);
+});
+
+test("toInstanceQuery carries the definition filters", () => {
+  assert.deepEqual(
+    toInstanceQuery({
+      state: "Active",
+      hasIncident: false,
+      processDefinitionId: "order",
+      processDefinitionVersion: 2,
+    }),
+    {
+      state: "Active",
+      processDefinitionId: "order",
+      processDefinitionVersion: 2,
+    },
+  );
+  assert.deepEqual(
+    toInstanceQuery({ hasIncident: false, processDefinitionId: "order" }),
+    { processDefinitionId: "order" },
+  );
+});
+
+test("parse → serialise round-trips through the URL", () => {
+  let params = new URLSearchParams("instance=7&state=Completed");
+  params = applyFilterChange(params, {
+    kind: "process",
+    processDefinitionId: "order",
+  });
+  params = applyFilterChange(params, { kind: "version", version: 4 });
+  assert.equal(
+    params.toString(),
+    "instance=7&state=Completed&process=order&version=4",
+  );
+  assert.deepEqual(parseExplorerFilters(params), {
+    state: "Completed",
+    hasIncident: false,
+    processDefinitionId: "order",
+    processDefinitionVersion: 4,
+  });
+});
+
+test("changing the process clears the version and leaves the processes view", () => {
+  const next = applyFilterChange(
+    new URLSearchParams("view=processes&process=order&version=4"),
+    { kind: "process", processDefinitionId: "invoice" },
+  );
+  assert.equal(next.get("process"), "invoice");
+  assert.equal(next.get("version"), null);
+  assert.equal(next.get("view"), null);
+  const cleared = applyFilterChange(next, { kind: "process" });
+  assert.equal(cleared.get("process"), null);
+});
+
+test("selecting All versions removes the version param", () => {
+  const next = applyFilterChange(
+    new URLSearchParams("process=order&version=4"),
+    {
+      kind: "version",
+      version: undefined,
+    },
+  );
+  assert.equal(next.get("version"), null);
+  assert.equal(next.get("process"), "order");
+});
+
+test("view param switches between the instance and process lists", () => {
+  assert.equal(parseExplorerView(new URLSearchParams()), "instances");
+  assert.equal(
+    parseExplorerView(new URLSearchParams("view=bogus")),
+    "instances",
+  );
+  const processes = applyViewChange(
+    new URLSearchParams("state=Active"),
+    "processes",
+  );
+  assert.equal(parseExplorerView(processes), "processes");
+  assert.equal(processes.get("state"), "Active");
+  assert.equal(applyViewChange(processes, "instances").get("view"), null);
+});
+
+test("unsupportedFilters names the definition filters a source cannot honour", () => {
+  const f = parseExplorerFilters(
+    new URLSearchParams("process=order&version=2"),
+  );
+  assert.deepEqual(unsupportedFilters(f, false), ["process", "version"]);
+  assert.deepEqual(unsupportedFilters(f, true), []);
+  assert.deepEqual(
+    unsupportedFilters(
+      parseExplorerFilters(new URLSearchParams("state=Active")),
+      false,
+    ),
+    [],
+  );
 });

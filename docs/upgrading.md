@@ -135,21 +135,25 @@ On every node:
 1. Set the same `NANOBPMN_CLUSTER_SECRET`.
 2. Peer links now use **mutual TLS by default** (`auto` mode,
    https://github.com/nanobpm/nano-bpm/issues/2575): every node derives the same
-   ECDSA P-384 cluster CA from `NANOBPMN_CLUSTER_SECRET`, as the previous release
-   does, so a rolling upgrade of the signature algorithm needs no configuration.
-   Post-quantum ML-DSA-65 is opt-in
-   (https://github.com/nanobpm/nano-bpm/issues/2454): once every node runs this
-   release, set `NANOBPMN_CLUSTER_TLS_SIG=mldsa65` with
-   `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true` node by node, then remove the flag, as
-   described in [docs/security/cluster.md](security/cluster.md#rolling-to-ml-dsa).
-   **A later release will switch the default to `mldsa65`** once a release that
-   understands it has shipped; opt in before then, or follow that release's
-   upgrade notes. Auto mode needs no files and no
+   cluster CA from `NANOBPMN_CLUSTER_SECRET`.
+   **The default signature algorithm is now ML-DSA-65**
+   (`NANOBPMN_CLUSTER_TLS_SIG=mldsa65`,
+   https://github.com/nanobpm/nano-bpm/issues/2745; the previous release
+   defaulted to `ecdsa-p384`). A node of the previous release trusts the
+   ML-DSA-65 CA, but an upgraded node refuses the previous release's P-384
+   certificate unless `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`. So roll every
+   node to this release with `NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true`, then
+   roll again to remove the flag; until it is gone, cluster authentication is
+   not post-quantum. To stay classical instead, set
+   `NANOBPMN_CLUSTER_TLS_SIG=ecdsa-p384` on every node (required when
+   upgrading from a release with ECDSA-only auto mode, which cannot verify
+   ML-DSA; then follow
+   [docs/security/cluster.md](security/cluster.md#rolling-to-ml-dsa)). Auto mode needs no files and no
    change to your `http://` `NANOBPMN_NODES` URLs. **This is an upgrade
    boundary:** a node on the new release refuses plaintext from an older node.
    To use your own CA instead, set `NANOBPMN_CLUSTER_TLS_CERT`,
    `NANOBPMN_CLUSTER_TLS_KEY` and `NANOBPMN_CLUSTER_TLS_CA` (`files` mode; make
-   them with `nanobpm-gateway-rest-server cluster-tls init/issue`, ECDSA P-384 by default or `--alg mldsa65`;
+   them with `nanobpm-gateway-rest-server cluster-tls init/issue`, ML-DSA-65 by default or `--alg ecdsa-p384`;
    a P-256 CA refuses to start). Files mode needs `https://` peer URLs; see
    [docs/security/cluster.md](security/cluster.md).
 3. **Stop every node before upgrading; there is no rolling upgrade to this

@@ -674,6 +674,22 @@ export type _1AgentInstances1Search = unknown;
 export type _1AgentInstances1AgentInstanceKey1History1Search = unknown;
 
 /**
+ * The created batch operation.
+ */
+export type BatchOperationCreatedResult = {
+    /**
+     * Key of the batch operation.
+     */
+    batchOperationKey: BatchOperationKey;
+    batchOperationType: BatchOperationTypeEnum;
+};
+
+/**
+ * The type of the batch operation.
+ */
+export type BatchOperationTypeEnum = 'ADD_VARIABLE' | 'CANCEL_PROCESS_INSTANCE' | 'DELETE_DECISION_DEFINITION' | 'DELETE_DECISION_INSTANCE' | 'DELETE_PROCESS_DEFINITION' | 'DELETE_PROCESS_INSTANCE' | 'MIGRATE_PROCESS_INSTANCE' | 'MODIFY_PROCESS_INSTANCE' | 'RESOLVE_INCIDENT' | 'RESUME_PROCESS_INSTANCE' | 'SUSPEND_PROCESS_INSTANCE' | 'UPDATE_JOB' | 'UPDATE_VARIABLE';
+
+/**
  * The end cursor in a search query result set.
  */
 export type EndCursor = string;
@@ -682,6 +698,51 @@ export type EndCursor = string;
  * The start cursor in a search query result set.
  */
 export type StartCursor = string;
+
+export type DeleteResourceRequest = {
+    operationReference?: OperationReference;
+    /**
+     * Indicates if the historic data associated with the resource should also be deleted
+     * asynchronously.
+     *
+     * This flag is effective for process definitions and decision requirements definitions.
+     * For other resource types (forms, generic resources) it is ignored and no history is
+     * deleted. For a decision requirements definition the `batchOperation` field in the
+     * response carries the created batch operation. For a process definition the history is
+     * deleted as part of the definition's draining/deletion lifecycle and no batch operation is
+     * returned.
+     *
+     */
+    deleteHistory?: boolean;
+} | null;
+
+export type DeleteResourceResponse = {
+    /**
+     * The system-assigned key for this resource, requested to be deleted.
+     */
+    resourceKey: ResourceKey;
+    /**
+     * The batch operation created for asynchronously deleting the historic data.
+     *
+     * Populated when `deleteHistory` is `true` and either the resource is a decision
+     * requirements definition, or the resource is a process definition that is already fully
+     * deleted from the runtime state (its history is purged directly by a batch operation).
+     *
+     * For a process definition that still exists in the runtime state, deletion first drains
+     * the definition and its history is removed asynchronously as part of that lifecycle, so no
+     * batch operation is returned and this field is `null`. It is also `null` for forms and
+     * generic resources.
+     *
+     */
+    batchOperation: BatchOperationCreatedResult | null;
+};
+
+/**
+ * The system-assigned key for this resource.
+ */
+export type ResourceKey = ProcessDefinitionKey | DecisionRequirementsKey | FormKey | DecisionDefinitionKey;
+
+export type _1Resources1ResourceKey1Deletion = unknown;
 
 /**
  * Document Id that uniquely identifies a document.
@@ -1195,6 +1256,21 @@ export type AgentInstanceKey = LongKey;
 export type AgentInstanceKeyFilterProperty = AgentInstanceKey | AdvancedAgentInstanceKeyFilter;
 
 /**
+ * System-generated key for an batch operation.
+ */
+export type BatchOperationKey = string;
+
+/**
+ * System-generated key for a decision definition.
+ */
+export type DecisionDefinitionKey = LongKey;
+
+/**
+ * System-generated key for a deployed decision requirements definition.
+ */
+export type DecisionRequirementsKey = LongKey;
+
+/**
  * System-generated key for a element instance.
  */
 export type ElementInstanceKey = LongKey;
@@ -1203,6 +1279,11 @@ export type ElementInstanceKey = LongKey;
  * ElementInstanceKey property with full advanced search capabilities.
  */
 export type ElementInstanceKeyFilterProperty = ElementInstanceKey | AdvancedElementInstanceKeyFilter;
+
+/**
+ * System-generated key for a deployed form.
+ */
+export type FormKey = LongKey;
 
 /**
  * System-generated key for a job.
@@ -1218,6 +1299,13 @@ export type JobKeyFilterProperty = JobKey | AdvancedJobKeyFilter;
  * Zeebe Engine resource key (Java long serialized as string)
  */
 export type LongKey = string;
+
+/**
+ * A reference key chosen by the user that will be part of all records resulting from this operation.
+ * Must be > 0 if provided.
+ *
+ */
+export type OperationReference = number;
 
 /**
  * System-generated key for a deployed process definition.
@@ -1446,3 +1534,53 @@ export type SearchAgentInstanceHistoryResponses = {
 };
 
 export type SearchAgentInstanceHistoryResponse = SearchAgentInstanceHistoryResponses[keyof SearchAgentInstanceHistoryResponses];
+
+export type DeleteResourceData = {
+    body?: DeleteResourceRequest;
+    path: {
+        /**
+         * The key of the resource to delete.
+         * This can be the key of a process definition, the key of a decision requirements
+         * definition or the key of a form definition
+         *
+         */
+        resourceKey: ResourceKey;
+    };
+    query?: never;
+    url: '/resources/{resourceKey}/deletion';
+};
+
+export type DeleteResourceErrors = {
+    /**
+     * The provided data is not valid.
+     */
+    400: ProblemDetail;
+    /**
+     * The resource is not found.
+     */
+    404: ProblemDetail;
+    /**
+     * The process definition is still draining, so its history cannot be deleted yet. Retry with `deleteHistory` set to `true` once the definition is fully deleted; the batch operation is then created immediately.
+     */
+    409: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type DeleteResourceError = DeleteResourceErrors[keyof DeleteResourceErrors];
+
+export type DeleteResourceResponses = {
+    /**
+     * The resource is deleted. For a process definition that is already draining, the repeated deletion is accepted without effect and the definition stays `DRAINING`.
+     */
+    200: DeleteResourceResponse;
+};
+
+export type DeleteResourceResponse2 = DeleteResourceResponses[keyof DeleteResourceResponses];
