@@ -10,6 +10,7 @@ import {
   ProcessDefinitionsList,
   ProcessDefinitionsTable,
   ProcessFilterControls,
+  findVersion,
   ProcessFilterFields,
   type ProcessFilterFieldsProps,
   versionPageFor,
@@ -242,4 +243,27 @@ test("process and version load errors are shown beside the selectors", () => {
     createElement(ProcessFilterFields, fields("process=order")),
   );
   assert.doesNotMatch(none, /Failed to load/);
+});
+
+// nano-bpm#2875 review: a deep-linked version outside the loaded options page
+// must still resolve, so its delete action appears.
+test("findVersion resolves a version beyond the first page", async () => {
+  const all = Array.from({ length: 100 }, (_, i) => ({
+    key: String(1000 + i),
+    version: 100 - i,
+    name: "Order",
+  }));
+  const pages: number[] = [];
+  const listPage = async (page: number) => {
+    pages.push(page);
+    return { items: all.slice(page * 50, page * 50 + 50), total: 100 };
+  };
+  assert.equal((await findVersion(listPage as never, 1))?.key, "1099");
+  assert.deepEqual(pages, [0, 1]);
+  pages.length = 0;
+  assert.equal(await findVersion(listPage as never, 101), null);
+  assert.deepEqual(pages, [0], "stops once the page is older than the target");
+  pages.length = 0;
+  assert.equal(await findVersion(listPage as never, 0), null);
+  assert.deepEqual(pages, [0, 1], "stops at the last page");
 });

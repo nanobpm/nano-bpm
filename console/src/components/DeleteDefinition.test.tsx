@@ -308,3 +308,17 @@ test("the console client posts deleteHistory: true to the resource deletion endp
     c8Client.setConfig({ baseUrl: savedBase });
   }
 });
+
+// nano-bpm#2875 review: the Modal focus trap must use real Tab stops — a
+// named radio group has one (its checked member, else its first member).
+test("tabStopIndices keeps only the checked radio of a group", async () => {
+  const { tabStopIndices } =
+    await import("../../node_modules/@nanobpm/process-explorer/src/ui.tsx");
+  const r = (checked: boolean) => ({ radioGroup: "type", checked });
+  assert.deepEqual(tabStopIndices([r(false), r(true), r(false), {}]), [1, 3]);
+  assert.deepEqual(tabStopIndices([r(false), r(false), {}]), [0, 2]);
+  assert.deepEqual(
+    tabStopIndices([{}, r(false), { radioGroup: "b" }, r(true)]),
+    [0, 2, 3],
+  );
+});

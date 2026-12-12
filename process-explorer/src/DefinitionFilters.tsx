@@ -228,6 +228,32 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
  * The process / version selectors over the data source. Renders nothing when
  * the source has no `definitions` capability.
  */
+/** Find one version of a process by walking its (newest-first) version pages.
+ * Stops at the first match, at a page whose oldest version is already older
+ * than `version`, or at the last page; resolves `null` when absent. */
+export async function findVersion(
+  listPage: (page: number) => Promise<{
+    items: ProcessDefinitionVersion[];
+    total: number;
+    pageSize?: number;
+  }>,
+  version: number,
+): Promise<ProcessDefinitionVersion | null> {
+  for (let page = 0; ; page++) {
+    const { items, total } = await listPage(page);
+    const hit = items.find((v) => v.version === version);
+    if (hit) return hit;
+    const oldest = items[items.length - 1];
+    if (
+      items.length === 0 ||
+      (oldest !== undefined && oldest.version < version) ||
+      (page + 1) * DEFINITIONS_PAGE_SIZE >= total
+    ) {
+      return null;
+    }
+  }
+}
+
 export function ProcessFilterControls({
   filters,
   onChange,
@@ -271,15 +297,41 @@ export function ProcessFilterControls({
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey[1] === selectedId ? prev : undefined,
   });
-  if (!definitions) return null;
-  // The delete action needs the selected version's key, so it appears once
-  // that version is in the loaded page of versions.
-  const selectedVersion =
-    filters.processDefinitionVersion === undefined
+  const selectedNumber = filters.processDefinitionVersion;
+  const inLoadedPage =
+    selectedNumber === undefined
       ? undefined
-      : versions.data?.items.find(
-          (v) => v.version === filters.processDefinitionVersion,
-        );
+      : versions.data?.items.find((v) => v.version === selectedNumber);
+  // The delete action needs the selected version's key. A deep link can
+  // select a version outside the loaded options page, so resolve it on its
+  // own rather than only from the page the selector shows.
+  const resolvedSelected = useQuery({
+    queryKey: [VERSIONS_QUERY_KEY, selectedId, "selected", selectedNumber],
+    queryFn: () =>
+      findVersion(
+        (page) =>
+          definitions!.listVersions({
+            processDefinitionId: selectedId!,
+            page,
+            pageSize: DEFINITIONS_PAGE_SIZE,
+          }),
+        selectedNumber!,
+      ),
+    enabled:
+      definitions != null &&
+      selectedId !== undefined &&
+      selectedNumber !== undefined &&
+      versions.data !== undefined &&
+      inLoadedPage === undefined,
+  });
+  if (!definitions) return null;
+  const selectedVersion =
+    selectedNumber === undefined
+      ? undefined
+      : (inLoadedPage ??
+        (resolvedSelected.data?.version === selectedNumber
+          ? resolvedSelected.data
+          : undefined));
   const processName =
     processes.data?.items.find((p) => p.processDefinitionId === selectedId)
       ?.name ||

@@ -407,6 +407,17 @@ export function Modal({
     (el ? (focusableIn(el)[0] ?? el) : null)?.focus();
     return () => previous?.focus?.();
   }, []);
+  // Content can change while the dialog stays open (a button disabled while a
+  // request runs, then replaced by a result view). The browser then drops
+  // focus to <body>, outside the panel, where Tab and Escape bypass the
+  // handler below — so after every render pull a lost focus back inside.
+  useEffect(() => {
+    const el = panel.current;
+    if (!el || typeof document === "undefined") return;
+    if (!el.contains(document.activeElement)) {
+      (focusableIn(el)[0] ?? el).focus();
+    }
+  });
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
@@ -454,13 +465,48 @@ export function Modal({
   );
 }
 
-/** The enabled, tabbable elements inside `root`, in DOM order. */
+/** The Tab stops inside `root`, in DOM order: enabled focusable elements,
+ * with a named radio group reduced to its one native Tab stop. */
 function focusableIn(root: HTMLElement): HTMLElement[] {
-  return Array.from(
+  const items = Array.from(
     root.querySelectorAll<HTMLElement>(
       'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
     ),
   );
+  const keep = tabStopIndices(
+    items.map((el) => {
+      const input = el as HTMLInputElement;
+      return input.tagName === "INPUT" && input.type === "radio" && input.name
+        ? { radioGroup: input.name, checked: input.checked }
+        : {};
+    }),
+  );
+  return keep.map((i) => items[i]!);
+}
+
+/** Which of the focusable candidates are native Tab stops. A radio in a named
+ * group is a Tab stop only when it is the group's checked member, or — when no
+ * member is checked — the group's first member. Everything else is kept. */
+export function tabStopIndices(
+  candidates: readonly { radioGroup?: string; checked?: boolean }[],
+): number[] {
+  const checkedGroups = new Set<string>();
+  for (const c of candidates) {
+    if (c.radioGroup !== undefined && c.checked)
+      checkedGroups.add(c.radioGroup);
+  }
+  const seen = new Set<string>();
+  const out: number[] = [];
+  candidates.forEach((c, i) => {
+    const g = c.radioGroup;
+    if (g === undefined) {
+      out.push(i);
+    } else if (checkedGroups.has(g) ? c.checked : !seen.has(g)) {
+      out.push(i);
+    }
+    if (g !== undefined) seen.add(g);
+  });
+  return out;
 }
 
 /** Shared text-input styling (also exported as a class string for selects /
