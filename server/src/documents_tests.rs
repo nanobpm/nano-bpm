@@ -652,18 +652,38 @@ async fn batch_metadata_list_aligns_by_index_and_must_match_the_files() {
     let list = br#"[{"fileName":"first.txt"},{"fileName":"second.txt","contentType":"text/csv"}]"#;
     let body = multipart(&[
         ("files", Some("a"), None, &[], b"1"),
-        ("files", Some("b"), None, &[("X-Document-Metadata", r#"{"fileName":"hdr"}"#)], b"2"),
+        (
+            "files",
+            Some("b"),
+            None,
+            &[("X-Document-Metadata", r#"{"fileName":"hdr"}"#)],
+            b"2",
+        ),
         // After the files: parts may come in any order.
         ("metadataList", None, Some("application/json"), &[], list),
     ]);
     let (status, bytes, _) =
         send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
-    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     let r = json(&bytes);
-    assert_eq!(r["createdDocuments"][0]["metadata"]["fileName"], "first.txt");
+    assert_eq!(
+        r["createdDocuments"][0]["metadata"]["fileName"],
+        "first.txt"
+    );
     // metadataList wins over the deprecated per-part header.
-    assert_eq!(r["createdDocuments"][1]["metadata"]["fileName"], "second.txt");
-    assert_eq!(r["createdDocuments"][1]["metadata"]["contentType"], "text/csv");
+    assert_eq!(
+        r["createdDocuments"][1]["metadata"]["fileName"],
+        "second.txt"
+    );
+    assert_eq!(
+        r["createdDocuments"][1]["metadata"]["contentType"],
+        "text/csv"
+    );
 
     let body = multipart(&[
         ("files", Some("a"), None, &[], b"1"),

@@ -1094,7 +1094,8 @@ impl ServerImpl {
                     (None, Some(b)) => parse_metadata(&b)?,
                     (None, None) => MetadataIn::default(),
                 };
-                let doc = new_document(None, file.content?, file.content_type, file.file_name, meta)?;
+                let doc =
+                    new_document(None, file.content?, file.content_type, file.file_name, meta)?;
                 run_blocking(move || store.create(doc, Utc::now())).await
             }
             .await;
