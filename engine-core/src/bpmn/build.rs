@@ -1420,6 +1420,7 @@ impl ProcessAcc {
                             t.kind,
                             crate::model::AdHocToolKind::ServiceTask { .. }
                                 | crate::model::AdHocToolKind::UserTask(_)
+                                | crate::model::AdHocToolKind::ScriptTask { .. }
                                 | crate::model::AdHocToolKind::CallActivity { .. }
                         ) && !adhoc_ids.contains(t.element_id.as_str())
                     })

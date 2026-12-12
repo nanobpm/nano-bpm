@@ -7291,3 +7291,138 @@ fn adhoc_job_tool_result_reaches_output_element_through_the_seeded_scope() {
     );
     assert_eq!(io_var(&engine, inst, "toolCallResult"), None);
 }
+
+/// Review of #2906: a seed holding the result name with an EQUAL value does not
+/// capture the script write (canonical `propagate_variables`, #1711), so the
+/// result keeps propagating and a stale root value is refreshed — the same
+/// outcome as the equivalent job completion.
+#[test]
+fn adhoc_script_task_tool_equal_seed_still_propagates_to_root() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("toolCallResult", Value::Int(0))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Int(24)),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        io_var(&engine, inst, "toolCallResult"),
+        Some(Value::Int(24))
+    );
+}
+
+/// Review of #2906: a captured script result is its own scoped variable write
+/// on the tool scope (not folded into the activation seed), so the read model —
+/// which projects `ScopedVariablesUpdated`, not `AdHocToolActivated` seeds —
+/// sees it, and replay reproduces it.
+#[test]
+fn adhoc_script_task_tool_captured_result_is_a_scoped_write() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    let events = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Str(String::new())),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let child = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AdHocToolActivated {
+                child_key,
+                local_variables,
+                ..
+            } => {
+                assert_eq!(
+                    local_variables.get("toolCallResult"),
+                    Some(&Value::Str(String::new())),
+                    "the activation carries only the seed"
+                );
+                Some(*child_key)
+            }
+            _ => None,
+        })
+        .expect("tool activated");
+    assert!(
+        events.iter().any(|e| matches!(e,
+            Event::ScopedVariablesUpdated { scope_key, variables, .. }
+                if *scope_key == child
+                    && variables.get("toolCallResult") == Some(&Value::Int(24)))),
+        "the result is a scoped write on the tool scope: {events:#?}"
+    );
+}
+
+/// Review of #2906: a script-task tool keeps its attached boundary events in
+/// the deployed model (they arm like any other leaf tool's).
+#[test]
+fn adhoc_script_task_tool_keeps_its_boundary_events() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+            <bpmn:scriptTask id="Script">
+              <bpmn:extensionElements>
+                <zeebe:script expression="=1" resultVariable="r" />
+              </bpmn:extensionElements>
+            </bpmn:scriptTask>
+            <bpmn:boundaryEvent id="ScriptTimeout" attachedToRef="Script">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    assert!(
+        def.elements.contains_key("ScriptTimeout"),
+        "the script tool's boundary is preserved"
+    );
+}

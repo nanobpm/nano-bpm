@@ -918,20 +918,32 @@ impl Engine {
         // not declare propagates on from the container upward (nearest defining
         // scope, else root) — Zeebe `mergeDocument` from the inner instance —
         // unless the tool's output mappings own the projection.
+        //
+        // Capture follows the canonical propagation rule (`propagate_variables`,
+        // #1711): a seed holding the name with an EQUAL value does not capture
+        // the write (unless equal-write suppression is off for this instance),
+        // so it keeps propagating upward. A captured result is emitted as its
+        // own `ScopedVariablesUpdated` on the tool scope (not folded into the
+        // activation seed), so the read model projects it like any job result.
         let mut script_propagation: Option<BTreeMap<String, Value>> = None;
+        let mut script_local_write: Option<BTreeMap<String, Value>> = None;
         if let Some((result_variable, value)) = script_result {
-            let declared = local_variables.contains_key(&result_variable);
             let has_outputs = container_element_id.as_deref().is_some_and(|cid| {
                 !self
                     .adhoc_tool_io(instance_key, cid, &element_id)
                     .outputs
                     .is_empty()
             });
-            if !declared && !has_outputs {
-                script_propagation =
-                    Some(BTreeMap::from([(result_variable.clone(), value.clone())]));
+            let suppress = self.may_suppress_equal_writes(instance_key);
+            let seeded_equal = local_variables.get(&result_variable) == Some(&value);
+            let declared = local_variables.contains_key(&result_variable);
+            let captured = has_outputs || (declared && (!seeded_equal || !suppress));
+            let update = BTreeMap::from([(result_variable, value)]);
+            if !captured {
+                script_propagation = Some(update);
+            } else if !(seeded_equal && suppress) {
+                script_local_write = Some(update);
             }
-            local_variables.insert(result_variable, value);
         }
 
         let mut events = vec![
@@ -968,6 +980,13 @@ impl Engine {
                 local_variables,
             },
         ];
+        if let Some(variables) = script_local_write {
+            events.push(Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key: child_key,
+                variables,
+            });
+        }
         if let Some(update) = script_propagation {
             let writes =
                 self.propagated_updates(instance_key, container_key, update, false, &events);
@@ -1083,6 +1102,7 @@ impl Engine {
                 Some(
                     crate::model::AdHocToolKind::ServiceTask { .. }
                         | crate::model::AdHocToolKind::UserTask(_)
+                        | crate::model::AdHocToolKind::ScriptTask { .. }
                         | crate::model::AdHocToolKind::CallActivity { .. }
                 )
             )

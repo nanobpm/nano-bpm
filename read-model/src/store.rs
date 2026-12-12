@@ -6870,7 +6870,11 @@ fn definition_element_rows(
             if def.elements.contains_key(&tool.element_id) {
                 continue;
             }
+            // A nested ad-hoc container is pruned into its parent's catalog
+            // but is still an `AD_HOC_SUB_PROCESS` (#2906).
+            let is_container = def.adhoc.iter().any(|a| a.container_id == tool.element_id);
             let ty = match tool.kind {
+                _ if is_container => "AD_HOC_SUB_PROCESS",
                 nanobpmn_engine_core::AdHocToolKind::ServiceTask { .. } => "SERVICE_TASK",
                 nanobpmn_engine_core::AdHocToolKind::UserTask(_) => "USER_TASK",
                 nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
@@ -17222,6 +17226,44 @@ mod element_instance_tests {
         };
         assert_eq!(ty("AI_Agent").as_deref(), Some("AD_HOC_SUB_PROCESS"));
         assert_eq!(ty("Script").as_deref(), Some("SCRIPT_TASK"));
+    }
+
+    #[test]
+    fn nested_ad_hoc_container_catalog_row_is_ad_hoc_sub_process() {
+        // #2906 review: a nested container is pruned into its parent's tool
+        // catalog, but is still `AD_HOC_SUB_PROCESS`, never `SERVICE_TASK`.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                       xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="Outer">
+              <bpmn:extensionElements><zeebe:taskDefinition type="outer" /></bpmn:extensionElements>
+              <bpmn:adHocSubProcess id="Inner">
+                <bpmn:extensionElements><zeebe:taskDefinition type="inner" /></bpmn:extensionElements>
+                <bpmn:serviceTask id="Leaf">
+                  <bpmn:extensionElements><zeebe:taskDefinition type="leaf" /></bpmn:extensionElements>
+                </bpmn:serviceTask>
+              </bpmn:adHocSubProcess>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Outer" />
+            <bpmn:sequenceFlow id="f2" sourceRef="Outer" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let types: Vec<&str> = rows
+            .iter()
+            .filter(|(e, _, _)| e == "Inner")
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert_eq!(types, vec!["AD_HOC_SUB_PROCESS"]);
+        assert!(
+            rows.iter()
+                .any(|(e, t, _)| e == "Leaf" && t == "SERVICE_TASK")
+        );
     }
 
     #[test]

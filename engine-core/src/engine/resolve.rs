@@ -791,7 +791,7 @@ impl Engine {
     /// trusted reference). While any job of the instance still holds
     /// provenance, every write is kept so that revocation stays a replayable
     /// effect — fail closed.
-    fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
+    pub(crate) fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
         self.state
             .jobs_by_instance
             .get(&instance_key)
