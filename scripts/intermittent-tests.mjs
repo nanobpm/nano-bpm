@@ -659,11 +659,25 @@ export function harnessSource(workflowText, readAction) {
  * view, and the call-activity-nav specs were filed as intermittent.
  * Playwright provenance is inferred from the package, not the report: the
  * junit reporter output is indistinguishable from other JS junit reports, so
- * the package must carry a `playwright.config.*`. The repository root is a
+ * the package must carry a `playwright.config.*` and the spec must lie under
+ * its `testDir` (so a node:test/vitest file in the same package is not tied).
+ * The repository root is a
  * valid package (returned as ""). `readFile(path)` returns a file's text or
  * null. Returns [] when unknown or not a Playwright package.
  */
 const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
+/** `rel` resolved against repo dir `d`; null when it escapes the repository. */
+function resolveRel(d, rel) {
+  const parts = d === "" ? [] : d.split("/");
+  for (const seg of rel.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else parts.push(seg);
+  }
+  return parts.join("/");
+}
 const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
@@ -671,7 +685,18 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   let d = dirOf(srcPath);
   while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
   if (!files.has(inDir(d, "package.json"))) return [];
-  if (!PLAYWRIGHT_CONFIGS.some((c) => files.has(inDir(d, c)))) return [];
+  const config = PLAYWRIGHT_CONFIGS.map((c) => inDir(d, c)).find((c) => files.has(c));
+  if (!config) return [];
+  // Only a spec Playwright selects is a browser test: a package's node:test or
+  // vitest junit failures share it but are not (review of PR 2919). The spec
+  // must lie under the config's `testDir` (default: the config's directory).
+  // An unreadable config or a non-literal testDir fails closed to [].
+  const cfgText = readFile(config);
+  if (typeof cfgText !== "string") return [];
+  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1|(\S))/);
+  if (td && td[3] !== undefined) return [];
+  const testDir = resolveRel(d, td ? td[2] : ".");
+  if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
   const dirs = [d];
   let manifest = null;
   try {
@@ -684,13 +709,8 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
     if (!deps || typeof deps !== "object") continue;
     for (const spec of Object.values(deps)) {
       if (typeof spec !== "string" || !spec.startsWith("file:")) continue;
-      const parts = d === "" ? [] : d.split("/");
-      for (const seg of spec.slice(5).split("/")) {
-        if (seg === "" || seg === ".") continue;
-        if (seg === "..") parts.pop();
-        else parts.push(seg);
-      }
-      if (parts.length > 0) dirs.push(parts.join("/"));
+      const r = resolveRel(d, spec.slice(5));
+      if (r) dirs.push(r);
     }
   }
   return dirs;
