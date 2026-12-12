@@ -674,6 +674,30 @@ export function harnessSource(workflowText, readAction) {
  */
 const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
 /** `rel` resolved against repo dir `d`; null when it escapes the repository. */
+// Remove `//` and `/* */` comments outside string/template literals.
+export function stripJsComments(src) {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
+      out += src.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+    } else if (c === "/" && src[i + 1] === "*") {
+      const e = src.indexOf("*/", i + 2);
+      i = e === -1 ? src.length : e + 2;
+      out += " ";
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 function resolveRel(d, rel) {
   const parts = d === "" ? [] : d.split("/");
   for (const seg of rel.split("/")) {
@@ -700,7 +724,15 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // An unreadable config or a non-literal testDir fails closed to [].
   const cfgText = readFile(config);
   if (typeof cfgText !== "string") return [];
-  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1(?=\s*(?:[,}\n]|\/\/|$))|(\S))/);
+  // Strip comments (string-aware) so a commented-out `testDir` is ignored, and
+  // accept quoted keys (`'testDir': ...`). More than one active match is
+  // ambiguous: fail closed.
+  const code = stripJsComments(cfgText);
+  const tdRe = /(?:\btestDir|(["'])testDir\1)\s*:\s*(?:(["'`])([^"'`$\n]*)\2(?=\s*(?:[,}\n]|$))|(\S))/g;
+  const all = [...code.matchAll(tdRe)];
+  if (all.length > 1) return [];
+  const m = all[0];
+  const td = m ? [m[0], undefined, m[3], m[4]] : null;
   // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
   // expression we cannot evaluate: fail closed.
   if (td && td[3] !== undefined) return [];

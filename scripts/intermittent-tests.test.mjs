@@ -1285,6 +1285,18 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
     assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? expr : null)), [], expr);
   }
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? "{ testDir: path.join(__dirname, 'e2e') }" : null)), []);
+  // Commented-out testDir values are ignored; quoted keys are honoured.
+  const spec = "console/e2e/call-activity-nav.spec.ts";
+  const unitF = "console/src/lib/chunkReload.test.ts";
+  const withCfg = (c) => (p) => (p.endsWith(".ts") ? c : null);
+  for (const c of [`{ // testDir: "./src",\n testDir: "./e2e" }`, `{ /* testDir: "./src" */ testDir: "./e2e" }`, `{ 'testDir': './e2e' }`, `{ "testDir": "./e2e", x: "// not a comment" }`]) {
+    assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
+    assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
+  }
+  // A commented-out testDir alone means the default (config dir).
+  assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(`{ // testDir: "./e2e"\n }`)), ["console"]);
+  // Two active testDir values are ambiguous: fail closed.
+  assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(`{ projects: [{ testDir: "./e2e" }, { testDir: "./src" }] }`)), []);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
   // A package without a playwright.config is not a browser e2e app.
   assert.deepEqual(e2eSubjectDirs("process-explorer/src/x.test.ts", repoFiles, read), []);
