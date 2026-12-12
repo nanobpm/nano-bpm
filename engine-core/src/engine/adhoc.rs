@@ -35,7 +35,13 @@ impl Engine {
         teardown_idx: Option<&boundary::TeardownIndex<'_>>,
     ) -> Vec<Event> {
         let mut events = Vec::new();
-        let parked_inner = self.adhoc_dead_member_inner(instance_key, container_key, child);
+        // Pre-#632 semantics (`adhoc_tool_boundaries` off) have no parked
+        // boundary path to tear down.
+        let parked_inner = if self.adhoc_tool_boundaries {
+            self.adhoc_dead_member_inner(instance_key, container_key, child)
+        } else {
+            None
+        };
         // Is this active child itself a nested ad-hoc container (#631)? If so it
         // has its own runtime scope + active descendants to tear down first.
         let nested = self
@@ -293,7 +299,9 @@ impl Engine {
             None => true,
             Some(cond) => matches!(cond.eval(&vars), Ok(true)),
         };
-        if def.inner_flows.iter().any(|fl| fl.from == tool_element_id) {
+        if !self.adhoc_tool_boundaries
+            || def.inner_flows.iter().any(|fl| fl.from == tool_element_id)
+        {
             return def
                 .inner_flows
                 .iter()
@@ -1008,14 +1016,16 @@ impl Engine {
         // their own arm (with their event sub-processes). Arming expressions
         // resolve against the CONTAINER's scope: the tool's inner instance is
         // only queued here, not yet a registered variable scope.
-        if matches!(
-            tool_kind,
-            Some(
-                crate::model::AdHocToolKind::ServiceTask { .. }
-                    | crate::model::AdHocToolKind::UserTask(_)
-                    | crate::model::AdHocToolKind::CallActivity { .. }
+        if self.adhoc_tool_boundaries
+            && matches!(
+                tool_kind,
+                Some(
+                    crate::model::AdHocToolKind::ServiceTask { .. }
+                        | crate::model::AdHocToolKind::UserTask(_)
+                        | crate::model::AdHocToolKind::CallActivity { .. }
+                )
             )
-        ) {
+        {
             match self.arm_boundary_events(instance_key, child_key, container_key, &element_id) {
                 Ok(armed) => events.extend(armed),
                 Err(failure) => {
@@ -1103,8 +1113,14 @@ impl Engine {
             // down the inner instance, re-emit the agent job). Boundary events on
             // the subProcess tool arm exactly like a normal embedded sub-process.
             Some(crate::model::AdHocToolKind::SubProcess { start_event }) => {
-                match self.arm_boundary_events(instance_key, child_key, container_key, &element_id)
-                {
+                // Pre-#632 semantics armed against the (not yet registered)
+                // inner instance; kept verbatim below `CLUSTER_VERSION` 8.
+                let arm_scope = if self.adhoc_tool_boundaries {
+                    container_key
+                } else {
+                    inner_key
+                };
+                match self.arm_boundary_events(instance_key, child_key, arm_scope, &element_id) {
                     Ok(armed) => events.extend(armed),
                     Err(failure) => {
                         return self.adhoc_tool_incident(
@@ -1361,6 +1377,11 @@ impl Engine {
         container_key: Key,
         inner_key: Key,
     ) -> Option<(Vec<Event>, Vec<Step>)> {
+        // Below `CLUSTER_VERSION` 8 the boundary completes through the
+        // ordinary path, exactly as the previous release did.
+        if !self.adhoc_tool_boundaries {
+            return None;
+        }
         let interrupting = self
             .element_kind(instance_key, element_id)?
             .boundary_interrupting()?;
@@ -1693,7 +1714,9 @@ impl Engine {
         // `ElementCompleted` applies (events are batched, state read live).
         events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
         // A tool's own boundary events (#632) disarm as it completes normally.
-        events.extend(self.disarm_boundaries_on(child_eik));
+        if self.adhoc_tool_boundaries {
+            events.extend(self.disarm_boundaries_on(child_eik));
+        }
         events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
         events.push(Event::AdHocToolCompleted {
             instance_key,
@@ -1907,7 +1930,9 @@ impl Engine {
         // `complete_adhoc_tool`.
         events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
         // A tool's own boundary events (#632) disarm as it completes normally.
-        events.extend(self.disarm_boundaries_on(child_eik));
+        if self.adhoc_tool_boundaries {
+            events.extend(self.disarm_boundaries_on(child_eik));
+        }
         // Tear down the tool's dedicated inner-instance wrapper (only when its id
         // resolves — see `adhoc_inner_instance_teardown`).
         events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));

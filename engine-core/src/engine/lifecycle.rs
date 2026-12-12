@@ -548,7 +548,12 @@ impl Engine {
             .state
             .instances
             .get(&instance_key)
-            .filter(|i| scope != 0 && scope != i.key && !i.scope_parents.contains_key(&scope))
+            .filter(|i| {
+                self.adhoc_tool_boundaries
+                    && scope != 0
+                    && scope != i.key
+                    && !i.scope_parents.contains_key(&scope)
+            })
             .map_or(scope, |i| self.variable_scope_of(i, scope));
         if is_sub_process || is_adhoc_container || has_listeners {
             events.push(Event::VariableScopeCreated {

@@ -403,6 +403,16 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
+    /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
+    /// the tool's execution path (releasing the tool and re-driving the
+    /// agent), leaf tools arm their own boundaries, and a tool's boundaries
+    /// disarm on completion. `false` keeps the previous release's behaviour
+    /// bit-for-bit, so a replicated entry a pre-#632 leader wrote (or one
+    /// written before every member supports the semantics) replays
+    /// identically on every replica. `true` unless a Raft entry says
+    /// otherwise; host-set per command, never persisted.
+    adhoc_tool_boundaries: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

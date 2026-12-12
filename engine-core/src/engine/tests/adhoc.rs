@@ -5372,7 +5372,18 @@ fn tool_child_instance(engine: &Engine) -> Option<(u64, state::ProcessInstanceSt
 /// Drive #632: activate `review`, fire the boundary, run `fallback`, then let
 /// the agent finish. Returns `(engine, inst, container)`.
 fn run_adhoc_tool_boundary(interrupting: bool, tool_kind: &str) -> (Engine, u64, u64, Vec<Event>) {
+    run_adhoc_tool_boundary_at(interrupting, tool_kind, true)
+}
+
+/// [`run_adhoc_tool_boundary`] with the #632 tool-boundary semantics on
+/// (`CLUSTER_VERSION` 8) or off (an entry below it).
+fn run_adhoc_tool_boundary_at(
+    interrupting: bool,
+    tool_kind: &str,
+    adhoc_tool_boundaries: bool,
+) -> (Engine, u64, u64, Vec<Event>) {
     let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
     // Deploy every process (the `call` host's callee included).
     for def in crate::bpmn::parse_bpmn(&adhoc_tool_with_message_boundary_xml(
         interrupting,
@@ -5409,6 +5420,42 @@ fn run_adhoc_tool_boundary(interrupting: bool, tool_kind: &str) -> (Engine, u64,
         .unwrap();
     let fired = engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
     (engine, inst, container, fired)
+}
+
+/// #632 rolling upgrade: below `CLUSTER_VERSION` 8 a leaf tool does not arm
+/// its own boundaries (the previous release never armed them), so the
+/// message finds no boundary subscription and the tool keeps running, on
+/// every tool host kind and for either interrupting flag.
+#[test]
+fn leaf_tool_boundaries_stay_unarmed_below_cluster_version_8() {
+    for kind in ["service", "user", "call"] {
+        for interrupting in [true, false] {
+            let (engine, inst, container, fired) =
+                run_adhoc_tool_boundary_at(interrupting, kind, false);
+            assert!(
+                !fired.iter().any(|e| matches!(
+                    e,
+                    Event::ElementActivated { element_id, .. } if element_id == "tmo"
+                )),
+                "[{kind}/{interrupting}] no boundary fires below version 8: {fired:?}"
+            );
+            let adhoc = engine
+                .instance(inst)
+                .unwrap()
+                .adhoc_instances
+                .get(&container)
+                .unwrap();
+            assert_eq!(adhoc.active.len(), 1, "[{kind}] the tool keeps running");
+            let (_, _, _, fired_v8) = run_adhoc_tool_boundary_at(interrupting, kind, true);
+            assert!(
+                fired_v8.iter().any(|e| matches!(
+                    e,
+                    Event::ElementActivated { element_id, .. } if element_id == "tmo"
+                )),
+                "[{kind}/{interrupting}] the boundary fires at version 8: {fired_v8:?}"
+            );
+        }
+    }
 }
 
 fn complete_fallback_job(engine: &mut Engine) {

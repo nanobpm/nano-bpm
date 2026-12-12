@@ -5656,6 +5656,17 @@ impl Journal {
         self.engine.set_fanout_cap(cap);
     }
 
+    /// Sets, for the NEXT applied command, the #632 ad-hoc tool-boundary
+    /// semantics marked into its replicated entry (see
+    /// [`Engine::set_adhoc_tool_boundaries`]): applied as written on every
+    /// replica, so an entry written before every member supports them applies
+    /// the previous release's routing everywhere. Reset to the current
+    /// semantics at the entry boundary, so no local command inherits a
+    /// legacy mark.
+    pub fn set_adhoc_tool_boundaries(&mut self, enabled: bool) {
+        self.engine.set_adhoc_tool_boundaries(enabled);
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -5771,6 +5782,7 @@ impl Journal {
                 .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
             self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
+            self.engine.set_adhoc_tool_boundaries(true);
         }
     }
 
