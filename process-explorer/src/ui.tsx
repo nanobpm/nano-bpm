@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
@@ -394,19 +395,71 @@ export function Modal({
   children: ReactNode;
   onClose: () => void;
 }) {
+  const titleId = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  // Move focus into the dialog on open and restore it on close.
+  useEffect(() => {
+    const previous =
+      typeof document !== "undefined"
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const el = panel.current;
+    (el ? (focusableIn(el)[0] ?? el) : null)?.focus();
+    return () => previous?.focus?.();
+  }, []);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
       <div
+        ref={panel}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         className="w-full max-w-lg rounded-lg border border-edge bg-raised p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onClose();
+            return;
+          }
+          if (e.key !== "Tab" || !panel.current) return;
+          // Trap Tab inside the dialog so controls behind it stay unreachable.
+          const items = focusableIn(panel.current);
+          if (items.length === 0) {
+            e.preventDefault();
+            return;
+          }
+          const first = items[0]!;
+          const last = items[items.length - 1]!;
+          const active = document.activeElement;
+          if (e.shiftKey && (active === first || active === panel.current)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }}
       >
-        <h2 className="mb-4 text-lg font-semibold text-fg">{title}</h2>
+        <h2 id={titleId} className="mb-4 text-lg font-semibold text-fg">
+          {title}
+        </h2>
         {children}
       </div>
     </div>
+  );
+}
+
+/** The enabled, tabbable elements inside `root`, in DOM order. */
+function focusableIn(root: HTMLElement): HTMLElement[] {
+  return Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
   );
 }
 

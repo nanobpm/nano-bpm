@@ -308,6 +308,10 @@ export function ProcessFilterControls({
         // The deleted version leaves the selector; when it was the last
         // version, the process is gone too.
         if (deleted) {
+          // The lists shrink: a page that held only the deleted row would be
+          // empty with no pager left to leave it, so restart both at page 0.
+          setProcessPage(0);
+          setVersionPaging({ processDefinitionId: selectedId, page: 0 });
           onChange(
             deleting.isLastVersion
               ? { kind: "process", processDefinitionId: undefined }

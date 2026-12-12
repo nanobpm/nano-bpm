@@ -12,6 +12,7 @@ import {
   DeleteDefinitionDialogView,
   type DeleteDefinitionDialogViewProps,
   DELETION_REFRESH_KEYS,
+  dismissHandler,
   RUNNING_COUNT_QUERY_KEY,
   RUNNING_INSTANCES_REASON,
   runDefinitionDeletion,
@@ -162,6 +163,34 @@ test("the dialog names process and version, warns, and requires confirmation", (
     deleteButton(dialog({ confirmed: true, pending: true })),
     /disabled=""/,
   );
+});
+
+test("both dialog branches are labelled modal dialogs", () => {
+  for (const html of [dialog(), dialog({ result: {} })]) {
+    assert.match(html, /role="dialog"/);
+    assert.match(html, /aria-modal="true"/);
+    const id = /aria-labelledby="([^"]+)"/.exec(html)?.[1];
+    assert.ok(id, "dialog is labelled");
+    assert.match(
+      html,
+      new RegExp(`<h2 id="${id}"[^>]*>Delete process definition`),
+    );
+  }
+});
+
+test("the dialog cannot be dismissed while the deletion is pending", () => {
+  const cancel = (html: string) =>
+    /<button[^>]*>Cancel<\/button>/.exec(html)?.[0] ?? "";
+  assert.match(
+    cancel(dialog({ confirmed: true, pending: true })),
+    /disabled=""/,
+  );
+  assert.doesNotMatch(cancel(dialog({ confirmed: true })), /disabled=""/);
+  let closed = 0;
+  dismissHandler(true, () => closed++)();
+  assert.equal(closed, 0);
+  dismissHandler(false, () => closed++)();
+  assert.equal(closed, 1);
 });
 
 test("a rejection (409) is shown in the dialog", () => {

@@ -104,6 +104,16 @@ export async function runDefinitionDeletion(
   return { ok: true, result };
 }
 
+/** The dialog's dismiss handler: a no-op while the deletion is pending. */
+export function dismissHandler(
+  pending: boolean,
+  onClose: () => void,
+): () => void {
+  return () => {
+    if (!pending) onClose();
+  };
+}
+
 /** Props of the pure confirmation dialog. */
 export interface DeleteDefinitionDialogViewProps {
   processName: string;
@@ -125,11 +135,15 @@ export function DeleteDefinitionDialogView(
   props: DeleteDefinitionDialogViewProps,
 ) {
   const title = "Delete process definition";
+  // While the request is in flight the dialog cannot be dismissed: closing it
+  // would drop the outcome (a later rejection unseen, a success skipping the
+  // filter cleanup).
+  const onClose = dismissHandler(props.pending, props.onClose);
   if (props.result) {
     const key = props.result.batchOperationKey;
     const href = key ? props.batchOperationHref?.(key) : undefined;
     return (
-      <Modal title={title} onClose={props.onClose}>
+      <Modal title={title} onClose={onClose}>
         <div role="status" className="space-y-2 text-sm text-fg">
           <p>
             Deleting “{props.processName}” version {props.version}. Its finished
@@ -158,7 +172,7 @@ export function DeleteDefinitionDialogView(
     );
   }
   return (
-    <Modal title={title} onClose={props.onClose}>
+    <Modal title={title} onClose={onClose}>
       <div className="space-y-3 text-sm text-fg">
         <p>
           You are about to delete the process definition “{props.processName}”
@@ -186,7 +200,12 @@ export function DeleteDefinitionDialogView(
         )}
       </div>
       <div className="mt-4 flex justify-end gap-2">
-        <Button size="sm" variant="ghost" onClick={props.onClose}>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={props.pending}
+          onClick={onClose}
+        >
           Cancel
         </Button>
         <Button
