@@ -229,6 +229,20 @@ pub struct ReplicatedCommand {
     /// when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adhoc_tool_boundaries: bool,
+    /// Whether this entry runs the #2906 ad-hoc script-tool semantics
+    /// ([`Engine::set_adhoc_script_tools`](nanobpmn_engine_core::Engine::set_adhoc_script_tools)):
+    /// a deployment may carry an inline-FEEL script-task tool, and an ad-hoc
+    /// tool's job result lands in the tool's own scope, where the previous
+    /// release routed it to the container's flow scope. Decided once by the
+    /// proposing leader — `true` only while every member of the group and
+    /// cluster advertises
+    /// [`FEATURE_ADHOC_SCRIPT_TOOLS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`] so an older binary refuses it on
+    /// log reload. Additive: absent decodes as `false` and applies exactly as
+    /// the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adhoc_script_tools: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -298,6 +312,8 @@ struct ReplicatedCommandWireOut<'a> {
     start_admission_shed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     adhoc_tool_boundaries: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    adhoc_script_tools: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -335,6 +351,7 @@ impl Serialize for ReplicatedCommand {
             fanout_bounds: self.fanout_bounds,
             start_admission_shed: self.start_admission_shed,
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
+            adhoc_script_tools: self.adhoc_script_tools,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
@@ -344,6 +361,7 @@ impl Serialize for ReplicatedCommand {
                 self.caller.is_some(),
                 self.command.carries_enforcement_policy(),
                 self.adhoc_tool_boundaries,
+                self.adhoc_script_tools,
             ),
             entry_version: self.entry_version,
         }
@@ -500,7 +518,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -534,6 +552,19 @@ pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY: u32 = 7;
 /// makes the old decoder fail closed on log reload (the outbound capability
 /// gate protects only replication). Same pattern as ADR 0071's policy cutover.
 pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
+/// The cluster version of an entry marked for the #2906 ad-hoc script-tool
+/// semantics (`adhoc_script_tools`). A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] ignores the unknown flag and would
+/// route an ad-hoc tool's job result to the container's flow scope where
+/// upgraded replicas land it in the tool's own scope (and cannot decode a
+/// script-task tool definition). Stamping it past that release makes the old
+/// decoder fail closed on log reload; the outbound capability gate protects
+/// replication.
+pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 9;
+/// Serialized size of `,"adhoc_script_tools":true,"cluster_version":9`
+/// (#2906): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const ADHOC_SCRIPT_TOOLS_FIELD_BYTES: u64 = 46;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -565,8 +596,11 @@ pub fn cluster_version_for(
     caller_attributed: bool,
     enforcement_policy: bool,
     adhoc_tool_boundaries: bool,
+    adhoc_script_tools: bool,
 ) -> u32 {
-    if adhoc_tool_boundaries {
+    if adhoc_script_tools {
+        CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+    } else if adhoc_tool_boundaries {
         CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
     } else if enforcement_policy {
         CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
@@ -678,7 +712,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let adhoc_script = if self.adhoc_script_tools {
+            ADHOC_SCRIPT_TOOLS_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + adhoc_script
             + adhoc_boundaries
             + caller
             + policy
@@ -798,6 +838,13 @@ impl ReplicatedCommand {
         self.adhoc_tool_boundaries = true;
     }
 
+    /// Marks this command for the #2906 ad-hoc script-tool semantics: called
+    /// by the propose batcher only once every member advertises
+    /// [`FEATURE_ADHOC_SCRIPT_TOOLS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS).
+    fn enable_adhoc_script_tools(&mut self) {
+        self.adhoc_script_tools = true;
+    }
+
     /// The engine fan-out cap this entry is applied under (#2578): the single
     /// mapping from the wire mark, used by every apply path.
     pub fn fanout_cap(&self) -> usize {
@@ -858,6 +905,8 @@ struct ReplicatedCommandWire {
     start_admission_shed: bool,
     #[serde(default)]
     adhoc_tool_boundaries: bool,
+    #[serde(default)]
+    adhoc_script_tools: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -938,6 +987,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.caller.is_some(),
             legacy_command.command.carries_enforcement_policy(),
             wire.adhoc_tool_boundaries,
+            wire.adhoc_script_tools,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -972,6 +1022,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_bounds: wire.fanout_bounds,
             start_admission_shed: wire.start_admission_shed,
             adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+            adhoc_script_tools: wire.adhoc_script_tools,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -997,6 +1048,7 @@ impl ReplicatedCommand {
             fanout_bounds: false,
             start_admission_shed: false,
             adhoc_tool_boundaries: false,
+            adhoc_script_tools: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -3517,6 +3569,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_bounds,
                                 start_admission_shed,
                                 adhoc_tool_boundaries,
+                                adhoc_script_tools,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3550,6 +3603,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // leader marked, applied as written (unmarked:
                                 // the previous release's routing).
                                 journal.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
+                                // #2906: the ad-hoc script-tool semantics the
+                                // leader marked, applied as written (unmarked:
+                                // the previous release's routing, and no
+                                // script-tool deployment).
+                                journal.set_adhoc_script_tools(adhoc_script_tools);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -5394,6 +5452,23 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
+                // Rolling-upgrade boundary of the #2906 ad-hoc script-tool
+                // semantics (`CLUSTER_VERSION` 9): an entry routes a tool's
+                // job result into the tool's scope, and may deploy a
+                // script-task tool, only once every member does too. Until
+                // then every replica applies the previous release's routing
+                // and an entry carrying a script tool is refused pre-log.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_adhoc_script_tools);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5589,6 +5664,8 @@ impl Batcher {
                 start_admission_shed: false,
                 // Decided by the batcher at proposal time (#632).
                 adhoc_tool_boundaries: false,
+                // Decided by the batcher at proposal time (#2906).
+                adhoc_script_tools: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -5607,7 +5684,22 @@ impl Batcher {
 /// returns: its tagged log encoding would exceed the JSON decoder's recursion
 /// limit, so persisting it would make the log itself undecodable. A legacy
 /// (unmarked) entry proposes exactly as the previous release did.
+///
+/// #2906: an entry NOT marked `adhoc_script_tools` (some member predates
+/// `adhoc-script-tools-v1`) that carries a script-task ad-hoc tool definition
+/// ([`Command::carries_adhoc_script_tools`]) is refused here too: such a
+/// member cannot decode it, so logging it would wedge that member's apply.
+/// The rejection is the one the engine returns for the same unmarked deploy.
 fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {
+        let e = nanobpmn_engine_core::EngineError::InvalidProcessModel {
+            process_id: adhoc_script_tool_process_id(&item.command),
+            reason: "script-task ad-hoc tools need every cluster member to support \
+                     `adhoc-script-tools-v1`; finish the rolling upgrade, then redeploy"
+                .to_string(),
+        };
+        return Some(rejected_item(item.command.kind(), &e));
+    }
     if !item.stored_value_bounds || !item.command.payload_value_too_deep() {
         return None;
     }
@@ -5615,6 +5707,24 @@ fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
         max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
     };
     Some(rejected_item(item.command.kind(), &e))
+}
+
+/// The id of the first process a command carries with a script-task ad-hoc
+/// tool (#2906), for [`pre_log_rejection`]'s error; empty for an install,
+/// whose records the deploying partition already validated.
+fn adhoc_script_tool_process_id(command: &Command) -> String {
+    let first = |defs: &[nanobpmn_engine_core::ProcessDefinition]| {
+        defs.iter()
+            .find(|d| d.has_adhoc_script_tools())
+            .map(|d| d.id.clone())
+    };
+    match command {
+        Command::DeployProcess(d) => first(std::slice::from_ref(d)),
+        Command::DeployResources(ds) => first(ds),
+        Command::DeployBundle(b) => first(&b.processes),
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -17043,7 +17153,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS,
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES + 1
         );
         assert_eq!(
             CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
@@ -17054,7 +17168,7 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false, false, false),
+            cluster_version_for(false, false, false, false, true, false, false, false, false),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -17150,6 +17264,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #2906 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES` ignores the unknown
+    /// `adhoc_script_tools` flag (and would route a tool's job result to the
+    /// container's flow scope), so a marked entry must carry
+    /// `CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS` whatever other latch is set. An
+    /// unmarked entry keeps its previous stamp and shape, the mark's charge
+    /// covers its bytes, and a stripped stamp is refused.
+    #[test]
+    fn adhoc_script_tools_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..16 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(!unmarked.contains("adhoc_script_tools"), "{unmarked}");
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.adhoc_script_tools);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_adhoc_script_tools();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(marked.contains(r#""adhoc_script_tools":true"#), "{marked}");
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS,
+                "{marked}"
+            );
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.adhoc_script_tools);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #2906: an entry carrying a script-task ad-hoc tool definition that the
+    /// leader could NOT mark `adhoc_script_tools` (a member predates it) is
+    /// refused before it is logged, since that member cannot decode it; a
+    /// marked one, or an unmarked one without a script tool, is proposed.
+    #[test]
+    fn unmarked_script_tool_deploy_is_refused_pre_log() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="agentic">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="agent">
+              <bpmn:scriptTask id="tool">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        assert!(def.has_adhoc_script_tools());
+        let mut unmarked = ReplicatedCommand::new(Command::DeployProcess(def), 1);
+        let rejected = pre_log_rejection(&unmarked).expect("refused pre-log");
+        assert!(
+            format!("{rejected:?}").contains("adhoc-script-tools-v1"),
+            "{rejected:?}"
+        );
+        unmarked.enable_adhoc_script_tools();
+        assert!(pre_log_rejection(&unmarked).is_none());
+        let plain = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        assert!(pre_log_rejection(&plain).is_none());
     }
 
     /// #2578 wire shape: the fan-out mark is additive (absent decodes as

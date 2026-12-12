@@ -1614,12 +1614,8 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V9,
     };
     for mask in 0u8..16 {
-        let (sda, fanout, policy, script) = (
-            mask & 1 != 0,
-            mask & 2 != 0,
-            mask & 4 != 0,
-            mask & 8 != 0,
-        );
+        let (sda, fanout, policy, script) =
+            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
         let expected = if script {
             V9
         } else if policy {

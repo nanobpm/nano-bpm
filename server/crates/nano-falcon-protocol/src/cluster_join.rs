@@ -189,6 +189,19 @@ pub const FEATURE_CALLER_ATTRIBUTION: &str = "caller-attribution-v1";
 /// peer that does not advertise it, and it carries `CLUSTER_VERSION` 8, which
 /// a previous release refuses on log reload.
 pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
+/// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
+/// script-task tool (a definition shape a previous release cannot decode), and
+/// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
+/// `AD_HOC_SUB_PROCESS_INNER_INSTANCE`) where a previous release routed it to
+/// the container's flow scope, so replicas would reach different variable
+/// state for the same `CompleteJob`. The Raft leader marks an entry
+/// `adhoc_script_tools` only while every member advertises this, every
+/// replica applies the entry under its mark, an unmarked entry carrying a
+/// script tool is refused before it is logged, a marked entry (or a snapshot
+/// of a partition that ever deployed a script tool) never ships to a peer
+/// that does not advertise it, and a marked entry carries `CLUSTER_VERSION`
+/// 9, which a previous release refuses on log reload.
+pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -349,6 +362,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_ADHOC_SCRIPT_TOOLS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

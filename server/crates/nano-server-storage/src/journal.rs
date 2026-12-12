@@ -5983,6 +5983,14 @@ impl Journal {
         self.engine.set_adhoc_tool_boundaries(enabled);
     }
 
+    /// Sets whether the next commands run the #2906 ad-hoc script-tool
+    /// semantics (see
+    /// [`Engine::set_adhoc_script_tools`](nanobpmn_engine_core::Engine::set_adhoc_script_tools)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
+        self.engine.set_adhoc_script_tools(enabled);
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -6099,6 +6107,7 @@ impl Journal {
             self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);
+            self.engine.set_adhoc_script_tools(true);
         }
     }
 

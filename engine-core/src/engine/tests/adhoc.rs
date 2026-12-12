@@ -7502,7 +7502,10 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
             matches!(err, EngineError::InvalidProcessModel { ref process_id, .. } if process_id == "p"),
             "{err:?}"
         );
-        assert!(engine.state().processes.is_empty(), "atomic: nothing installed");
+        assert!(
+            engine.state().processes.is_empty(),
+            "atomic: nothing installed"
+        );
         assert!(!engine.adhoc_script_tools_required());
         engine.set_adhoc_script_tools(true);
         engine.apply_command(command).unwrap();

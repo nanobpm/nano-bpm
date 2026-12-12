@@ -1563,7 +1563,9 @@ impl Command {
     pub fn carries_adhoc_script_tools(&self) -> bool {
         match self {
             Command::DeployProcess(d) => d.has_adhoc_script_tools(),
-            Command::DeployResources(ds) => ds.iter().any(ProcessDefinition::has_adhoc_script_tools),
+            Command::DeployResources(ds) => {
+                ds.iter().any(ProcessDefinition::has_adhoc_script_tools)
+            }
             Command::DeployBundle(b) => b
                 .processes
                 .iter()
