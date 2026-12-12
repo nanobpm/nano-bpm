@@ -151,7 +151,14 @@ impl Engine {
         // completion with an empty element_id would corrupt downstream element
         // aggregates (mirrors the defensive skip in ModifyInstance termination).
         let inner = parked_inner.unwrap_or_else(|| self.scope_of(instance_key, child));
-        if parked_inner.is_none() && inner != 0 && inner != container_key {
+        // Gated on `adhoc_tool_boundaries`: a pre-#632 (version < 8) entry must
+        // replay byte-identically to a previous-release replica, which never
+        // swept the host's siblings (#632 review).
+        if self.adhoc_tool_boundaries
+            && parked_inner.is_none()
+            && inner != 0
+            && inner != container_key
+        {
             // A LIVE member's `#innerInstance` may also hold siblings of the
             // tool — a fired non-interrupting boundary (and its handler path)
             // parked on an incident (#632 review). They are not in the tool's

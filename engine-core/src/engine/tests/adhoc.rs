@@ -6861,6 +6861,19 @@ fn adhoc_resumed_boundary_failed_handler_does_not_redrive_agent_early() {
 /// process completion. The container's teardown must cancel it too.
 #[test]
 fn cancel_remaining_tears_down_a_live_hosts_parked_boundary_sibling() {
+    cancel_remaining_live_host_parked_sibling(true);
+}
+
+/// The live-host sibling sweep is #632 semantics: with `adhoc_tool_boundaries`
+/// off (a pre-version-8 entry) the teardown must emit exactly what a
+/// previous-release replica does — no boundary termination, no incident
+/// resolution — or upgraded and old replicas diverge (#632 review).
+#[test]
+fn cancel_remaining_live_host_sibling_sweep_is_gated_in_legacy_mode() {
+    cancel_remaining_live_host_parked_sibling(false);
+}
+
+fn cancel_remaining_live_host_parked_sibling(adhoc_tool_boundaries: bool) {
     let xml = r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                         xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -6889,6 +6902,8 @@ fn cancel_remaining_tears_down_a_live_hosts_parked_boundary_sibling() {
         <bpmn:signal id="Sig" name="tool-signal" />
       </bpmn:definitions>"#;
     let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
+    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
+    engine.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
     engine.set_activation_budget_for_test(0);
     engine
         .apply_command(Command::BroadcastSignal {
@@ -6913,6 +6928,15 @@ fn cancel_remaining_tears_down_a_live_hosts_parked_boundary_sibling() {
             cancel_remaining: true,
         })
         .expect("cancel-remaining completes the container");
+    if !adhoc_tool_boundaries {
+        // Previous-release behaviour: the sibling is not swept.
+        assert_eq!(
+            engine.active_incidents().len(),
+            1,
+            "legacy: no sibling sweep"
+        );
+        return;
+    }
     assert!(
         engine.active_incidents().is_empty(),
         "the parked boundary's incident is resolved by the teardown"
