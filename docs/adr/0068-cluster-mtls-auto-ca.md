@@ -111,8 +111,9 @@ rotation only ever happens under abnormal load.
   fetch-add and holds an `Arc` to the leaf it reserved on, and only slots `0..cap` sign
   (`leaf_decision` kernel, Kani harness `cluster_tls_leaf_decision_bounds_signatures`). **Bound:
   a leaf key makes at most `cap` signatures, exactly, whatever the concurrency**; concurrent
-  handshakes push only the slot counter past the cap (by at most the number in flight), and
-  none of those excess reservations signs with the exhausted leaf. Leaf swaps are serialised
+  handshakes (and a handshake re-checking under the rotation lock) push only the slot counter
+  past the cap; the counter counts reservation attempts, not signatures, and none of those
+  excess reservations signs with the exhausted leaf. Leaf swaps are serialised
   with the scheduled rotation. The CA now signs once per `cap` handshakes, which the handshake
   rate limit bounds; it still never signs a handshake. Each rotation is logged at info level
   with the old and new leaf fingerprints and counted in `nanobpm_cluster_tls_leaf_rotations_total`.

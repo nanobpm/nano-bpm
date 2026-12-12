@@ -293,8 +293,9 @@ pub enum LeafDecision {
 /// Each reservation takes a distinct `index` (an atomic fetch-add in the
 /// collector), so with `can_rotate` a leaf signs exactly the indices
 /// `0..cap`: **at most `cap` signatures per auto-mode leaf, whatever the
-/// concurrency**. Concurrent handshakes only push the *counter* past the cap
-/// (by at most the number of handshakes in flight); none of those excess
+/// concurrency**. Concurrent handshakes, and a handshake that re-checks under
+/// the rotation lock, push the *counter* past the cap: it counts reservation
+/// attempts, not signatures, so it has no tighter bound. None of those excess
 /// reservations signs with the exhausted leaf.
 pub fn leaf_decision(index: u64, cap: u64, can_rotate: bool) -> LeafDecision {
     if may_sign(index, cap) {
