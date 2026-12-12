@@ -1008,8 +1008,37 @@ fn reference(store_id: &str, id: String, meta: StoredMetadata) -> models::Docume
 
 /// The link URL for `token`, on the host the client addressed.
 fn link_url(host: &str, token: &str) -> String {
-    let scheme = LINK_SCHEME.get().copied().unwrap_or("http");
-    format!("{scheme}://{host}{LINK_PREFIX}{token}")
+    let tls = LINK_SCHEME.get().copied() == Some("https");
+    format!("{}://{host}{LINK_PREFIX}{token}", link_scheme(host, tls))
+}
+
+/// The scheme a link on `host` is advertised with. Every loopback listener
+/// (the plaintext loopback companion, and the TLS listener's loopback
+/// plaintext path) serves `http`, so a client that addressed a loopback host
+/// always gets `http`; only remote hosts get `https` when public TLS is on.
+fn link_scheme(host: &str, public_tls: bool) -> &'static str {
+    if public_tls && !is_loopback_host(host) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/// Whether a `Host` header value (`name[:port]`, `[v6]:port`) names loopback.
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if host.matches(':').count() > 1 {
+        host
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    let name = name.trim_end_matches('.');
+    if name.eq_ignore_ascii_case("localhost") || name.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    name.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Reads one multipart part fully, enforcing the document size limit.

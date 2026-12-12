@@ -961,3 +961,32 @@ async fn unnamed_batch_files_reject_the_batch() {
         );
     }
 }
+
+#[test]
+fn link_scheme_is_http_for_loopback_hosts_even_with_public_tls() {
+    for host in [
+        "127.0.0.1:8080",
+        "127.0.0.2",
+        "localhost:8080",
+        "LOCALHOST",
+        "app.localhost:1",
+        "[::1]:8080",
+        "::1",
+        "[::ffff:127.0.0.1]:9",
+    ] {
+        assert_eq!(super::link_scheme(host, true), "http", "{host}");
+    }
+}
+
+#[test]
+fn link_scheme_is_https_for_remote_hosts_only_with_public_tls() {
+    for host in [
+        "nano.example.test",
+        "nano.example.test:8443",
+        "203.0.113.7:1",
+        "[2001:db8::1]:1",
+    ] {
+        assert_eq!(super::link_scheme(host, true), "https", "{host}");
+        assert_eq!(super::link_scheme(host, false), "http", "{host}");
+    }
+}
