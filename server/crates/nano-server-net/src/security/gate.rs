@@ -144,15 +144,37 @@ pub enum GateVerdictOr {
 /// The `401` body detail (unchanged from issue #2299).
 pub const UNAUTHORIZED_DETAIL: &str = crate::remote_auth::UNAUTHORIZED_DETAIL;
 
-fn unauthorized(challenges: &[&'static str]) -> Response {
-    let mut resp = (
+/// The RFC 9457 media type every gate rejection carries (#2907).
+pub const PROBLEM_JSON: &str = "application/problem+json";
+
+/// The single gate-rejection body: a Camunda-shaped RFC 9457 problem
+/// document (`type`/`title`/`status`/`detail`/`instance`), the shape every
+/// other gateway error already has. A plain `{"error":…}` body made the
+/// Camunda Java client misread a `401` as the endpoint's success type
+/// (`MalformedResponseException`, #2907).
+fn problem(status: StatusCode, title: &str, detail: &str, instance: &str) -> Response {
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": title,
+        "status": status.as_u16(),
+        "detail": detail,
+        "instance": instance,
+    });
+    let mut resp = (status, body.to_string()).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(PROBLEM_JSON),
+    );
+    resp
+}
+
+fn unauthorized(challenges: &[&'static str], instance: &str) -> Response {
+    let mut resp = problem(
         StatusCode::UNAUTHORIZED,
-        axum::Json(serde_json::json!({
-            "error": "unauthorized",
-            "detail": UNAUTHORIZED_DETAIL,
-        })),
-    )
-        .into_response();
+        "UNAUTHORIZED",
+        UNAUTHORIZED_DETAIL,
+        instance,
+    );
     for c in challenges {
         resp.headers_mut().append(
             header::WWW_AUTHENTICATE,
@@ -174,15 +196,13 @@ fn expensive_permits() -> Arc<tokio::sync::Semaphore> {
 }
 
 /// `503` with `Retry-After` when every password-verification slot is busy.
-fn overloaded() -> Response {
-    let mut resp = (
+fn overloaded(instance: &str) -> Response {
+    let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        axum::Json(serde_json::json!({
-            "error": "overloaded",
-            "detail": "too many concurrent credential verifications; retry shortly",
-        })),
-    )
-        .into_response();
+        "UNAVAILABLE",
+        "too many concurrent credential verifications; retry shortly",
+        instance,
+    );
     resp.headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     resp
@@ -191,16 +211,16 @@ fn overloaded() -> Response {
 /// `503`: the provider could not verify the credential right now (e.g.
 /// argon2 admission saturated, an unreachable JWKS). Not a verdict on the
 /// credential, so the client is told to retry rather than re-authenticate.
-fn unavailable() -> Response {
-    (
+fn unavailable(instance: &str) -> Response {
+    let mut resp = problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, "1")],
-        axum::Json(serde_json::json!({
-            "error": "unavailable",
-            "detail": "authentication is temporarily unavailable; retry the request",
-        })),
-    )
-        .into_response()
+        "UNAVAILABLE",
+        "authentication is temporarily unavailable; retry the request",
+        instance,
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    resp
 }
 
 /// The single verdict -> wire mapping for every gated transport (REST and
@@ -217,15 +237,13 @@ pub fn verdict_status(verdict: &GateVerdict) -> StatusCode {
     }
 }
 
-fn forbidden() -> Response {
-    (
+fn forbidden(instance: &str) -> Response {
+    problem(
         StatusCode::FORBIDDEN,
-        axum::Json(serde_json::json!({
-            "error": "forbidden",
-            "detail": "the authenticated principal is not permitted to perform this action",
-        })),
+        "FORBIDDEN",
+        "the authenticated principal is not permitted to perform this action",
+        instance,
     )
-        .into_response()
 }
 
 #[derive(Clone)]
@@ -243,6 +261,7 @@ async fn gate_layer(
         .extensions()
         .get::<ConnectInfo<PeerAddr>>()
         .map(|ConnectInfo(p)| p.0.ip());
+    let instance = req.uri().path().to_owned();
     let expensive = {
         let parts = RequestParts::new(
             req.headers(),
@@ -258,7 +277,7 @@ async fn gate_layer(
         // free permit means shed load now (503) rather than queue the request
         // (and its connection) without limit.
         let Ok(permit) = permits.try_acquire_owned() else {
-            return overloaded();
+            return overloaded(&instance);
         };
         let headers = req.headers().clone();
         let method = req.method().clone();
@@ -276,7 +295,7 @@ async fn gate_layer(
         match joined {
             Ok(v) => v,
             // A panicked check fails closed.
-            Err(_) => return unauthorized(&gate.challenges()),
+            Err(_) => return unauthorized(&gate.challenges(), &instance),
         }
     } else {
         let parts = RequestParts::new(
@@ -293,9 +312,9 @@ async fn gate_layer(
             next.run(req).await
         }
         v => match verdict_status(&v) {
-            StatusCode::SERVICE_UNAVAILABLE => unavailable(),
-            StatusCode::FORBIDDEN => forbidden(),
-            _ => unauthorized(&gate.challenges()),
+            StatusCode::SERVICE_UNAVAILABLE => unavailable(&instance),
+            StatusCode::FORBIDDEN => forbidden(&instance),
+            _ => unauthorized(&gate.challenges(), &instance),
         },
     }
 }
@@ -336,7 +355,7 @@ mod tests {
         let gate = ChainGate {
             chain: ProviderChain::new(vec![Arc::new(basic)]),
         };
-        let resp = unauthorized(&gate.challenges());
+        let resp = unauthorized(&gate.challenges(), "/");
         let got: Vec<_> = resp
             .headers()
             .get_all(header::WWW_AUTHENTICATE)
@@ -348,7 +367,7 @@ mod tests {
         let plain = ChainGate {
             chain: ProviderChain::new(vec![]),
         };
-        let resp = unauthorized(&plain.challenges());
+        let resp = unauthorized(&plain.challenges(), "/");
         let got: Vec<_> = resp
             .headers()
             .get_all(header::WWW_AUTHENTICATE)
@@ -401,9 +420,75 @@ mod tests {
         ));
     }
 
+    /// #2907: every gate rejection is an RFC 9457 problem document
+    /// (`application/problem+json` with `type`/`title`/`status`/`detail`/
+    /// `instance`), so a Camunda client reports the real cause instead of
+    /// misreading the body as the endpoint's response type.
+    #[tokio::test]
+    async fn every_rejection_is_a_problem_json_document() {
+        use tower::ServiceExt;
+        struct Fixed(fn() -> GateVerdict);
+        impl RequestGate for Fixed {
+            fn check(&self, _: &Method, _: &RequestParts<'_>) -> GateVerdict {
+                (self.0)()
+            }
+        }
+        type Case = (fn() -> GateVerdict, u16, &'static str);
+        let cases: [Case; 3] = [
+            (
+                || GateVerdict::Unauthorized(no_match_error()),
+                401,
+                "UNAUTHORIZED",
+            ),
+            (
+                || GateVerdict::Unauthorized(AuthError::new("t", AuthFailureReason::Unavailable)),
+                503,
+                "UNAVAILABLE",
+            ),
+            (
+                || {
+                    GateVerdict::Forbidden(Principal::new(
+                        "u",
+                        super::super::PrincipalKind::Client,
+                        "p",
+                    ))
+                },
+                403,
+                "FORBIDDEN",
+            ),
+        ];
+        for (verdict, status, title) in cases {
+            let router = apply_gate(
+                axum::Router::new().route(
+                    "/v2/jobs/activation",
+                    axum::routing::post(|| async { "ok" }),
+                ),
+                Arc::new(Fixed(verdict)),
+            );
+            let req = axum::http::Request::post("/v2/jobs/activation")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), status);
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], PROBLEM_JSON);
+            if status == 401 {
+                assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["type"], "about:blank");
+            assert_eq!(v["title"], title);
+            assert_eq!(v["status"], status);
+            assert!(v["detail"].as_str().is_some_and(|d| !d.is_empty()), "{v}");
+            assert_eq!(v["instance"], "/v2/jobs/activation");
+        }
+    }
+
     #[test]
     fn overloaded_is_503_with_retry_after() {
-        let resp = overloaded();
+        let resp = overloaded("/");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
     }
