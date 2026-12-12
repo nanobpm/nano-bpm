@@ -844,13 +844,13 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
          INSERT INTO temp.nano_active_count (n) {ACTIVE_COUNT_SCAN};
          CREATE TEMP TRIGGER nano_active_ins AFTER INSERT ON main.process_instances
              WHEN NEW.state = 0
-             BEGIN UPDATE temp.nano_active_count SET n = n + 1; END;
+             BEGIN UPDATE nano_active_count SET n = n + 1; END;
          CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
              WHEN OLD.state = 0
-             BEGIN UPDATE temp.nano_active_count SET n = n - 1; END;
+             BEGIN UPDATE nano_active_count SET n = n - 1; END;
          CREATE TEMP TRIGGER nano_active_upd AFTER UPDATE OF state ON main.process_instances
              WHEN (OLD.state = 0) <> (NEW.state = 0)
-             BEGIN UPDATE temp.nano_active_count
+             BEGIN UPDATE nano_active_count
                  SET n = n + (NEW.state = 0) - (OLD.state = 0); END;
          RELEASE nano_active_counter;"
     ));
@@ -4928,11 +4928,9 @@ impl ReadStore {
     /// deterministic work counter the #2850 cost ratchet compares across
     /// backlog sizes.
     #[cfg(test)]
-    fn active_count_vm_steps(&self) -> u64 {
+    fn active_count_vm_steps(&self) -> rusqlite::Result<u64> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        active_count_on(&conn)
-            .map(|(_, steps)| steps)
-            .unwrap_or(u64::MAX)
+        active_count_on(&conn).map(|(_, steps)| steps)
     }
 
     #[cfg(test)]
@@ -25925,11 +25923,15 @@ mod active_counter_tests {
             store.export(&[&created(k)]).unwrap();
         }
         let _ = store.active_instance_count(); // install the counter
-        let small = store.active_count_vm_steps();
+        let small = store
+            .active_count_vm_steps()
+            .expect("counter must be installed, not falling back to a scan");
         for k in 51..=5_000u64 {
             store.export(&[&created(k)]).unwrap();
         }
-        let large = store.active_count_vm_steps();
+        let large = store
+            .active_count_vm_steps()
+            .expect("counter must be installed, not falling back to a scan");
         assert_eq!(store.active_instance_count(), 5_000);
         // 100x the backlog: an O(n) scan would be ~100x; the counter is flat.
         assert!(
