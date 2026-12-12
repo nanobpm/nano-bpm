@@ -5,7 +5,7 @@
 // page server-side: the Explorer never fetches every definition. The pure
 // presentational pieces (`ProcessFilterFields`, `ProcessDefinitionsTable`) take
 // plain props so they can be rendered in unit tests without a data source.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { ProcessDefinitionGroup, ProcessDefinitionVersion } from "./gen";
 import { useExplorerData } from "./dataSource.tsx";
@@ -14,9 +14,18 @@ import { Button, inputClass } from "./ui";
 
 /** Page size of the processes list and of the selectors' option lists. */
 export const DEFINITIONS_PAGE_SIZE = 50;
-/** Query-key prefixes of the definition queries (live invalidation keys). */
-export const PROCESSES_QUERY_KEY = "process-definitions";
-export const VERSIONS_QUERY_KEY = "process-definition-versions";
+import {
+  PROCESSES_QUERY_KEY,
+  SELECTED_VERSION_QUERY_KEY,
+  VERSIONS_QUERY_KEY,
+} from "./queryKeys.ts";
+import {
+  DeleteDefinitionButton,
+  DeleteDefinitionDialog,
+  type DeletionTarget,
+} from "./DeleteDefinition.tsx";
+
+export { PROCESSES_QUERY_KEY, SELECTED_VERSION_QUERY_KEY, VERSIONS_QUERY_KEY };
 
 const selectClass =
   "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
@@ -80,6 +89,12 @@ export interface ProcessFilterFieldsProps {
   versionPage: number;
   onVersionPage: (page: number) => void;
   onChange: (change: FilterChange) => void;
+  /**
+   * The delete action for the selected version (#2875), rendered beside the
+   * version selector. `ProcessFilterControls` supplies it when the source can
+   * delete definitions.
+   */
+  versionAction?: ReactNode;
   /** Load errors of the process / version queries, shown beside the controls. */
   processError?: unknown;
   versionError?: unknown;
@@ -196,6 +211,7 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
             pageSize={DEFINITIONS_PAGE_SIZE}
             onPage={props.onVersionPage}
           />
+          {props.versionAction}
         </>
       )}
       {props.processError != null && (
@@ -210,6 +226,32 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
       )}
     </div>
   );
+}
+
+/** Find one version of a process by walking its (newest-first) version pages.
+ * Stops at the first match, at a page whose oldest version is already older
+ * than `version`, or at the last page; resolves `null` when absent. */
+export async function findVersion(
+  listPage: (page: number) => Promise<{
+    items: ProcessDefinitionVersion[];
+    total: number;
+    pageSize?: number;
+  }>,
+  version: number,
+): Promise<ProcessDefinitionVersion | null> {
+  for (let page = 0; ; page++) {
+    const { items, total } = await listPage(page);
+    const hit = items.find((v) => v.version === version);
+    if (hit) return hit;
+    const oldest = items[items.length - 1];
+    if (
+      items.length === 0 ||
+      (oldest !== undefined && oldest.version < version) ||
+      (page + 1) * DEFINITIONS_PAGE_SIZE >= total
+    ) {
+      return null;
+    }
+  }
 }
 
 /**
@@ -232,6 +274,7 @@ export function ProcessFilterControls({
     page: 0,
   });
   const versionPage = versionPageFor(versionPaging, selectedId);
+  const [deleting, setDeleting] = useState<DeletionTarget>();
   const processes = useQuery({
     queryKey: [PROCESSES_QUERY_KEY, processPage, processSearch],
     queryFn: () =>
@@ -258,29 +301,130 @@ export function ProcessFilterControls({
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey[1] === selectedId ? prev : undefined,
   });
+  const selectedNumber = filters.processDefinitionVersion;
+  const inLoadedPage =
+    selectedNumber === undefined
+      ? undefined
+      : versions.data?.items.find((v) => v.version === selectedNumber);
+  // The delete action needs the selected version's key. A deep link can
+  // select a version outside the loaded options page, so resolve it on its
+  // own rather than only from the page the selector shows. Its own key, kept
+  // out of live invalidation, so instance churn never refetches it. A version
+  // added or deleted by another client changes the live-refreshed total,
+  // which is part of the key, so the selection re-resolves (and drops a
+  // deleted one). Entries are never treated as fresh (staleTime 0): a key
+  // revisited after the total returns to an earlier value (100 -> 101 -> 100)
+  // or an entry reused after the controls remount (e.g. crossing the mobile
+  // breakpoint) is revalidated rather than resurrecting a deleted version.
+  const versionTotal = versions.data?.total;
+  const resolvedSelected = useQuery({
+    queryKey: [
+      SELECTED_VERSION_QUERY_KEY,
+      selectedId,
+      selectedNumber,
+      versionTotal,
+    ],
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    queryFn: () =>
+      findVersion(
+        (page) =>
+          definitions!.listVersions({
+            processDefinitionId: selectedId!,
+            page,
+            pageSize: DEFINITIONS_PAGE_SIZE,
+          }),
+        selectedNumber!,
+      ),
+    // Only the delete action consumes the result: a read-only source must
+    // not walk every version page for nothing.
+    enabled:
+      definitions?.deleteVersion != null &&
+      selectedId !== undefined &&
+      selectedNumber !== undefined &&
+      versions.data !== undefined &&
+      inLoadedPage === undefined,
+  });
   if (!definitions) return null;
-  return (
-    <ProcessFilterFields
-      filters={filters}
-      processes={processes.data?.items ?? []}
-      processTotal={processes.data?.total ?? 0}
-      processPage={processPage}
-      onProcessPage={setProcessPage}
-      processSearch={processSearch}
-      onProcessSearch={(s) => {
-        setProcessSearch(s);
-        setProcessPage(0);
+  const selectedVersion =
+    selectedNumber === undefined
+      ? undefined
+      : (inLoadedPage ??
+        (resolvedSelected.data?.version === selectedNumber
+          ? resolvedSelected.data
+          : undefined));
+  const processName =
+    processes.data?.items.find((p) => p.processDefinitionId === selectedId)
+      ?.name ||
+    selectedVersion?.name ||
+    selectedId;
+  const versionAction =
+    definitions.deleteVersion && selectedVersion && selectedId ? (
+      <DeleteDefinitionButton
+        key={selectedVersion.key}
+        processName={processName ?? selectedId}
+        version={selectedVersion}
+        onOpen={() =>
+          setDeleting({
+            processName: processName ?? selectedId,
+            version: selectedVersion,
+            isLastVersion: (versions.data?.total ?? 0) <= 1,
+          })
+        }
+      />
+    ) : undefined;
+  const dialog = deleting && (
+    <DeleteDefinitionDialog
+      target={deleting}
+      onClose={(deleted) => {
+        setDeleting(undefined);
+        // The deleted version leaves the selector; when it was the last
+        // version, the process is gone too.
+        if (deleted) {
+          // The lists shrink: a page that held only the deleted row would be
+          // empty with no pager left to leave it, so restart both at page 0.
+          setProcessPage(0);
+          setVersionPaging({ processDefinitionId: selectedId, page: 0 });
+          onChange(
+            deleting.isLastVersion
+              ? { kind: "process", processDefinitionId: undefined }
+              : { kind: "version", version: undefined },
+          );
+        }
       }}
-      versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
-      versionTotal={versions.data?.total ?? 0}
-      versionPage={versionPage}
-      onVersionPage={(page) =>
-        setVersionPaging({ processDefinitionId: selectedId, page })
-      }
-      processError={processes.error ?? undefined}
-      versionError={versions.error ?? undefined}
-      onChange={onChange}
     />
+  );
+  return (
+    <>
+      {dialog}
+      <ProcessFilterFields
+        versionAction={versionAction}
+        filters={filters}
+        processes={processes.data?.items ?? []}
+        processTotal={processes.data?.total ?? 0}
+        processPage={processPage}
+        onProcessPage={setProcessPage}
+        processSearch={processSearch}
+        onProcessSearch={(s) => {
+          setProcessSearch(s);
+          setProcessPage(0);
+        }}
+        versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
+        versionTotal={versions.data?.total ?? 0}
+        versionPage={versionPage}
+        onVersionPage={(page) =>
+          setVersionPaging({ processDefinitionId: selectedId, page })
+        }
+        processError={processes.error ?? undefined}
+        versionError={
+          versions.error ??
+          (inLoadedPage === undefined ? resolvedSelected.error : null) ??
+          undefined
+        }
+        onChange={onChange}
+      />
+    </>
   );
 }
 

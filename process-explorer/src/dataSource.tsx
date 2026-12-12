@@ -47,6 +47,12 @@ export type ProcessListQuery = NonNullable<ListProcessDefinitionsData["query"]>;
 export type ProcessVersionListQuery =
   ListProcessDefinitionVersionsData["query"];
 
+/** An accepted definition deletion. History deletion runs asynchronously; a
+ *  batch operation key is present when the server created one. */
+export interface DefinitionDeletionResult {
+  batchOperationKey?: string;
+}
+
 export interface ExplorerDataSource {
   /**
    * One page of process instances, newest first. Must honour every filter in
@@ -69,6 +75,18 @@ export interface ExplorerDataSource {
     listVersions(
       query: ProcessVersionListQuery,
     ): Promise<ProcessDefinitionVersionPage>;
+    /**
+     * Delete one process definition version and all its finished instances
+     * (#2875; on the nano server `POST /v2/resources/{key}/deletion` with
+     * `deleteHistory: true`). Reject with the server's message when it refuses
+     * (409 while instances run, 401/403). Leave it out when the host cannot
+     * delete definitions: the Explorer then shows no delete action.
+     */
+    deleteVersion?(
+      processDefinitionKey: string,
+    ): Promise<DefinitionDeletionResult>;
+    /** Link to a batch operation's view, when the host has one. */
+    batchOperationHref?(batchOperationKey: string): string | undefined;
   };
   /** An instance with its variables, jobs, incidents and live tokens. */
   getInstance(instanceKey: string): Promise<InstanceDetail>;

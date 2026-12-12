@@ -6,6 +6,7 @@ export {
   ExplorerDataProvider,
   useExplorerData,
   useLiveInvalidation,
+  type DefinitionDeletionResult,
   type ExplorerDataSource,
   type InstanceListQuery,
   type ProcessListQuery,
@@ -19,6 +20,14 @@ export {
   type ProcessFilterFieldsProps,
   DEFINITIONS_PAGE_SIZE,
 } from "./DefinitionFilters.tsx";
+export {
+  DeleteDefinitionButton,
+  DeleteDefinitionDialog,
+  type DeletionTarget,
+  DeleteDefinitionDialogView,
+  deleteActionState,
+  RUNNING_INSTANCES_REASON,
+} from "./DeleteDefinition.tsx";
 export { default as Explorer, type ExplorerProps } from "./Explorer.tsx";
 export { default as InstanceDetail } from "./InstanceDetail.tsx";
 

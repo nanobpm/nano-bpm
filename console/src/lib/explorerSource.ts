@@ -26,6 +26,7 @@ import type {
   AgentInstanceResult,
 } from "../gen-c8/types.gen";
 import { fetchProcessXml } from "./api.ts";
+import { deleteProcessDefinitionVersion } from "./definitionDeletion.ts";
 import { subscribeToReadModel } from "./liveStream.ts";
 
 // The engine's page ceiling (spec/search-models.yaml LimitPagination.maximum).
@@ -41,6 +42,9 @@ export const consoleExplorerSource: ExplorerDataSource = {
       (await listProcessDefinitions({ query, throwOnError: true })).data,
     listVersions: async (query) =>
       (await listProcessDefinitionVersions({ query, throwOnError: true })).data,
+    // One version and its finished instances (#2875). The console has no
+    // batch-operation view, so the batch key is shown without a link.
+    deleteVersion: deleteProcessDefinitionVersion,
   },
   getInstance: async (key) =>
     (await getInstance({ path: { key }, throwOnError: true })).data,

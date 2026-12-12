@@ -9,6 +9,7 @@ import { selectPaths, type OpenApiDoc } from "./src/lib/specSubset.ts";
 const C8_PATHS = [
   "/agent-instances/search",
   "/agent-instances/{agentInstanceKey}/history/search",
+  "/resources/{resourceKey}/deletion",
 ];
 
 const c8Spec = selectPaths(
