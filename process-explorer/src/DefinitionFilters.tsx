@@ -27,8 +27,11 @@ import {
 
 export { PROCESSES_QUERY_KEY, SELECTED_VERSION_QUERY_KEY, VERSIONS_QUERY_KEY };
 
+// `min-w-0 max-w-full truncate` (#2908): a closed select is otherwise as wide
+// as its longest option and overflows a narrow column. The full label is
+// exposed as a `title` tooltip instead.
 const selectClass =
-  "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
+  "min-w-0 max-w-full truncate rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
 
 /** Page-number pager shared by the processes list and the version selector. */
 function MiniPager({
@@ -134,6 +137,11 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
   const names = new Map(
     props.processes.map((p) => [p.processDefinitionId, p.name]),
   );
+  const processLabel = (id: string) => {
+    const name = names.get(id);
+    return name && name !== id ? `${name} (${id})` : id;
+  };
+  const versionLabel = (v: number) => `Version ${v}`;
   const versionOptions = props.versions.map((v) => v.version);
   const selectedVersion = filters.processDefinitionVersion;
   if (
@@ -146,7 +154,7 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
     <div
       role="group"
       aria-label="Filter by process"
-      className="flex flex-wrap items-center gap-2"
+      className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
     >
       <input
         type="search"
@@ -159,6 +167,9 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
       <select
         aria-label="Process"
         className={selectClass}
+        title={
+          selectedId === undefined ? "All processes" : processLabel(selectedId)
+        }
         value={selectedId ?? ""}
         onChange={(e) =>
           onChange({
@@ -168,14 +179,11 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
         }
       >
         <option value="">All processes</option>
-        {processOptions.map((id) => {
-          const name = names.get(id);
-          return (
-            <option key={id} value={id}>
-              {name && name !== id ? `${name} (${id})` : id}
-            </option>
-          );
-        })}
+        {processOptions.map((id) => (
+          <option key={id} value={id}>
+            {processLabel(id)}
+          </option>
+        ))}
       </select>
       <MiniPager
         label="Processes"
@@ -189,6 +197,11 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
           <select
             aria-label="Version"
             className={selectClass}
+            title={
+              selectedVersion === undefined
+                ? "All versions"
+                : versionLabel(selectedVersion)
+            }
             value={selectedVersion === undefined ? "" : String(selectedVersion)}
             onChange={(e) =>
               onChange({
@@ -200,7 +213,7 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
             <option value="">All versions</option>
             {versionOptions.map((v) => (
               <option key={v} value={String(v)}>
-                Version {v}
+                {versionLabel(v)}
               </option>
             ))}
           </select>
