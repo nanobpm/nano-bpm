@@ -706,3 +706,41 @@ async fn a_declared_size_must_match_the_content() {
         assert_eq!(status, expected, "size {size}");
     }
 }
+
+#[test]
+fn invalid_content_types_are_rejected_at_create() {
+    each_backend(|s| {
+        let now = Utc::now();
+        for bad in ["text/plain\r\nX: y", "a\nb", "a\0b"] {
+            let mut d = doc(Some("ct"), b"x");
+            d.content_type = Some(bad.to_string());
+            assert!(matches!(
+                s.create(d, now),
+                Err(DocumentError::InvalidInput(_))
+            ));
+        }
+        let mut d = doc(Some("ct"), b"x");
+        d.content_type = Some("text/plain; charset=utf-8".into());
+        assert!(s.create(d, now).is_ok());
+    });
+}
+
+#[test]
+fn concurrent_creates_of_one_id_admit_exactly_one() {
+    each_backend(|s| {
+        let now = Utc::now();
+        for round in 0..20 {
+            let id = format!("race-{round}");
+            let winners: usize = std::thread::scope(|sc| {
+                let handles: Vec<_> = (0..8u8)
+                    .map(|i| {
+                        let id = id.clone();
+                        sc.spawn(move || usize::from(s.create(doc(Some(&id), &[i]), now).is_ok()))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(winners, 1, "exactly one create of {id} may succeed");
+        }
+    });
+}

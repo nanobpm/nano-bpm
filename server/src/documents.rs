@@ -222,6 +222,9 @@ impl DocumentError {
 pub struct DocumentStore {
     config: DocumentConfig,
     memory: Mutex<HashMap<String, (StoredMetadata, Vec<u8>)>>,
+    /// Serialises local-backend creates so the duplicate-id check and the
+    /// write are one atomic step (no check-then-overwrite race).
+    local_create: Mutex<()>,
 }
 
 /// Content hash: lowercase hex SHA-256 of the content.
@@ -283,6 +286,7 @@ impl DocumentStore {
         Ok(Self {
             config,
             memory: Mutex::new(HashMap::new()),
+            local_create: Mutex::new(()),
         })
     }
 
@@ -340,11 +344,21 @@ impl DocumentStore {
             }
             None => uuid::Uuid::new_v4().to_string(),
         };
+        let content_type = doc
+            .content_type
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| DEFAULT_CONTENT_TYPE.to_string());
+        // Stored content types are served back as a header: reject one that
+        // is not a valid header value / media type, or the document could
+        // never be downloaded.
+        if axum::http::HeaderValue::from_str(&content_type).is_err() {
+            return Err(DocumentError::InvalidInput(format!(
+                "The content type '{}' is not a valid header value.",
+                content_type.escape_debug()
+            )));
+        }
         let meta = StoredMetadata {
-            content_type: doc
-                .content_type
-                .filter(|c| !c.is_empty())
-                .unwrap_or_else(|| DEFAULT_CONTENT_TYPE.to_string()),
+            content_type,
             file_name: doc.file_name.unwrap_or_else(|| id.clone()),
             expires_at: doc.expires_at,
             size: i64::try_from(size).unwrap_or(i64::MAX),
@@ -362,6 +376,7 @@ impl DocumentStore {
                 map.insert(id.clone(), (meta.clone(), doc.content));
             }
             Backend::Local(dir) => {
+                let _guard = self.local_create.lock().unwrap_or_else(|e| e.into_inner());
                 let (bin, json) = Self::paths(dir, &id);
                 match self.read_local_meta(&json) {
                     Ok(Some(existing)) if !existing.expired(now) => {
@@ -630,6 +645,7 @@ pub fn store() -> &'static DocumentStore {
     STORE.get_or_init(|| DocumentStore {
         config: DocumentConfig::in_memory(),
         memory: Mutex::new(HashMap::new()),
+        local_create: Mutex::new(()),
     })
 }
 
