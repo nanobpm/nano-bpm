@@ -1401,12 +1401,13 @@ impl Engine {
             // inner instance, and every other tool's child is minted either
             // before its tool's earlier inner instance or after this one, so
             // this resolves uniquely to the tool this inner instance wraps.
-            let dead = adhoc
-                .active
+            let members: Vec<Key> = adhoc.active.iter().copied().collect();
+            let live: Vec<bool> = members
                 .iter()
-                .copied()
-                .filter(|k| *k < inner_key && !instance.active.contains_key(k))
-                .max()?;
+                .map(|k| instance.active.contains_key(k))
+                .collect();
+            let dead = super::adhoc_tool_boundary::interrupted_tool(&members, &live, inner_key)
+                .and_then(|i| members.get(i).copied())?;
             let (more, mut steps) = self.complete_adhoc_tool(
                 instance_key,
                 element_instance_key,
@@ -1422,31 +1423,35 @@ impl Engine {
             // completed; its resolution only re-mints the agent job, so the
             // dead tool must be released now or no later turn can drain it
             // (#632 review).
-            if more.iter().any(|e| {
+            let blocking_incident = more.iter().any(|e| {
                 matches!(
                     e,
                     Event::IncidentRaised { redrive, .. }
                         if !matches!(redrive, Some(state::IoMappingRedrive::AdHocAgentJob))
                 )
-            }) {
-                return Some((more, steps));
-            }
+            });
             // A path that continues into replacement tools releases the dead
             // tool only AFTER they join the active set (queued behind their
             // activations), so a sibling boundary completing in the same
             // command never sees the container drained (#632 review). A leaf
             // (or a completing container) releases it now, ahead of the
             // completion events, as before.
-            if steps
+            let continues = steps
                 .iter()
-                .any(|s| matches!(s, Step::ActivateAdHocTool { .. }))
-            {
-                steps.push(Step::ReleaseAdHocTool {
-                    instance_key,
-                    container_key,
-                    child_key: dead,
-                });
-                return Some((more, steps));
+                .any(|s| matches!(s, Step::ActivateAdHocTool { .. }));
+            match super::adhoc_tool_boundary::dead_tool_release(blocking_incident, continues) {
+                super::adhoc_tool_boundary::DeadToolRelease::Retain => {
+                    return Some((more, steps));
+                }
+                super::adhoc_tool_boundary::DeadToolRelease::AfterReplacements => {
+                    steps.push(Step::ReleaseAdHocTool {
+                        instance_key,
+                        container_key,
+                        child_key: dead,
+                    });
+                    return Some((more, steps));
+                }
+                super::adhoc_tool_boundary::DeadToolRelease::Now => {}
             }
             let mut events = vec![Event::AdHocToolCompleted {
                 instance_key,

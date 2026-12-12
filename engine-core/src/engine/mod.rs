@@ -20,6 +20,7 @@ use crate::state::{self, Key, ProcessInstanceState, State};
 
 mod ack_outcome;
 mod adhoc;
+mod adhoc_tool_boundary;
 mod agent_behavior;
 mod agent_instance;
 mod api;
