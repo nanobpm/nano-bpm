@@ -224,10 +224,6 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
   );
 }
 
-/**
- * The process / version selectors over the data source. Renders nothing when
- * the source has no `definitions` capability.
- */
 /** Find one version of a process by walking its (newest-first) version pages.
  * Stops at the first match, at a page whose oldest version is already older
  * than `version`, or at the last page; resolves `null` when absent. */
@@ -254,6 +250,10 @@ export async function findVersion(
   }
 }
 
+/**
+ * The process / version selectors over the data source. Renders nothing when
+ * the source has no `definitions` capability.
+ */
 export function ProcessFilterControls({
   filters,
   onChange,
