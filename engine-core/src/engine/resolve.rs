@@ -725,7 +725,9 @@ impl Engine {
                         .get(&cur)
                         .is_some_and(|m| m.contains_key(&name))
                 };
-                if holds && !unchanged(cur, &name, &value) {
+                let equal = suppress
+                    && Self::value_in_scope(instance, pending, cur, &name) == Ok(Some(&value));
+                if super::equal_write::scope_captures(holds, equal, suppress) {
                     dest = Some(cur);
                     break;
                 }

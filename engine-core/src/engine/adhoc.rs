@@ -937,12 +937,20 @@ impl Engine {
             let suppress = self.may_suppress_equal_writes(instance_key);
             let seeded_equal = local_variables.get(&result_variable) == Some(&value);
             let declared = local_variables.contains_key(&result_variable);
-            let captured = has_outputs || (declared && (!seeded_equal || !suppress));
             let update = BTreeMap::from([(result_variable, value)]);
-            if !captured {
-                script_propagation = Some(update);
-            } else if !(seeded_equal && suppress) {
-                script_local_write = Some(update);
+            match super::equal_write::script_result_route(
+                has_outputs,
+                declared,
+                seeded_equal,
+                suppress,
+            ) {
+                super::equal_write::ScriptResultRoute::Propagate => {
+                    script_propagation = Some(update);
+                }
+                super::equal_write::ScriptResultRoute::WriteLocal => {
+                    script_local_write = Some(update);
+                }
+                super::equal_write::ScriptResultRoute::Drop => {}
             }
         }
 
