@@ -311,8 +311,16 @@ export function ProcessFilterControls({
   // own rather than only from the page the selector shows. Its own key, kept
   // out of live invalidation and never stale: an existing version's identity
   // cannot change, so only a deletion (DELETION_REFRESH_KEYS) refetches it.
+  // The version count is part of the key: a version added or deleted by
+  // another client changes the live-refreshed total, which re-resolves the
+  // selection (and drops a deleted one) without refetching on instance churn.
   const resolvedSelected = useQuery({
-    queryKey: [SELECTED_VERSION_QUERY_KEY, selectedId, selectedNumber],
+    queryKey: [
+      SELECTED_VERSION_QUERY_KEY,
+      selectedId,
+      selectedNumber,
+      versions.data?.total,
+    ],
     staleTime: Infinity,
     queryFn: () =>
       findVersion(
@@ -402,7 +410,11 @@ export function ProcessFilterControls({
           setVersionPaging({ processDefinitionId: selectedId, page })
         }
         processError={processes.error ?? undefined}
-        versionError={versions.error ?? undefined}
+        versionError={
+          versions.error ??
+          (inLoadedPage === undefined ? resolvedSelected.error : null) ??
+          undefined
+        }
         onChange={onChange}
       />
     </>
