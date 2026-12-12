@@ -273,6 +273,50 @@ pub fn may_sign(used: u64, cap: u64) -> bool {
     used < cap.max(1)
 }
 
+/// What one handshake does with the signature slot `index` it reserved on a
+/// leaf (the leaf's signature counter before the reservation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafDecision {
+    /// The slot is within the cap: sign with this leaf.
+    Sign,
+    /// The leaf is exhausted and this mode can mint leaves (auto mode, issue
+    /// #2746): do not sign with it; issue a fresh leaf and reserve on that.
+    Rotate,
+    /// The leaf is exhausted and cannot be replaced (files mode, the operator
+    /// holds the CA): sign anyway, count it and alert.
+    SignOverCap,
+}
+
+/// Decides one handshake signature on a leaf whose counter read `index`
+/// before this reservation, under a cap of `cap` (`0` is treated as `1`).
+///
+/// Each reservation takes a distinct `index` (an atomic fetch-add in the
+/// collector), so with `can_rotate` a leaf signs exactly the indices
+/// `0..cap`: **at most `cap` signatures per auto-mode leaf, whatever the
+/// concurrency**. Concurrent handshakes only push the *counter* past the cap
+/// (by at most the number of handshakes in flight); none of those excess
+/// reservations signs with the exhausted leaf.
+pub fn leaf_decision(index: u64, cap: u64, can_rotate: bool) -> LeafDecision {
+    if may_sign(index, cap) {
+        LeafDecision::Sign
+    } else if can_rotate {
+        LeafDecision::Rotate
+    } else {
+        LeafDecision::SignOverCap
+    }
+}
+
+/// How many times one handshake may rotate an exhausted auto-mode leaf
+/// before it gives up and fails (closed: no signature). Only reachable when
+/// other handshakes exhaust every fresh leaf first, i.e. under a flood far
+/// beyond the handshake rate limit with a tiny cap.
+pub const MAX_ROTATION_ATTEMPTS: u32 = 8;
+
+/// Whether a handshake that already rotated `attempts` times may try again.
+pub fn may_retry_rotation(attempts: u32) -> bool {
+    attempts < MAX_ROTATION_ATTEMPTS
+}
+
 /// A bucket's balance after `elapsed_ms` of refill, before any token is taken,
 /// capped at `burst * 1000`.
 pub fn refill(tokens: u64, elapsed_ms: u64, rate: u64, burst: u64) -> u64 {
@@ -511,6 +555,37 @@ mod tests {
     }
 
     #[test]
+    fn leaf_decisions() {
+        assert_eq!(leaf_decision(0, 3, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(2, 3, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(3, 3, true), LeafDecision::Rotate);
+        assert_eq!(leaf_decision(3, 3, false), LeafDecision::SignOverCap);
+        assert_eq!(leaf_decision(0, 0, true), LeafDecision::Sign);
+        assert_eq!(leaf_decision(1, 0, true), LeafDecision::Rotate);
+        assert_eq!(
+            leaf_decision(u64::MAX, u64::MAX, true),
+            LeafDecision::Rotate
+        );
+        assert!(may_retry_rotation(0));
+        assert!(!may_retry_rotation(MAX_ROTATION_ATTEMPTS));
+    }
+
+    /// Exhaustive up to a bound: with rotation, the indices that sign on one
+    /// leaf are exactly `0..max(cap, 1)`, so a leaf signs at most `cap` times
+    /// however many reservations (concurrent handshakes) it receives.
+    #[test]
+    fn rotating_leaf_never_signs_past_cap() {
+        for cap in 0u64..16 {
+            for reservations in 0u64..48 {
+                let signed = (0..reservations)
+                    .filter(|i| leaf_decision(*i, cap, true) == LeafDecision::Sign)
+                    .count() as u64;
+                assert_eq!(signed, reservations.min(cap.max(1)), "cap {cap}");
+            }
+        }
+    }
+
+    #[test]
     fn token_bucket() {
         // A full bucket of 2 admits two, then refuses until refilled.
         let (a, t) = admit_handshake(2000, 0, 10, 2);
@@ -635,6 +710,26 @@ mod kani_proofs {
             assert!(ok);
         }
         kani::cover!(ok && used > 0);
+    }
+
+    /// Auto mode never signs with an exhausted leaf (it rotates), files mode
+    /// never refuses (it alerts), and an unused leaf always signs.
+    #[kani::proof]
+    fn cluster_tls_leaf_decision_bounds_signatures() {
+        let (index, cap, rotate): (u64, u64, bool) = kani::any();
+        let d = leaf_decision(index, cap, rotate);
+        if index >= cap.max(1) {
+            assert!(d != LeafDecision::Sign);
+            if rotate {
+                assert!(d == LeafDecision::Rotate);
+            } else {
+                assert!(d == LeafDecision::SignOverCap);
+            }
+        } else {
+            assert!(d == LeafDecision::Sign);
+        }
+        kani::cover!(d == LeafDecision::Rotate);
+        kani::cover!(d == LeafDecision::SignOverCap);
     }
 
     /// An ML-DSA node never trusts a P-384 CA without the legacy flag.

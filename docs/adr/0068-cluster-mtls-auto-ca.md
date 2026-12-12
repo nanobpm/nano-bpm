@@ -93,15 +93,46 @@ Because ML-DSA signing is hedged, each node's self-signed copy of the ML-DSA CA 
 a different signature over identical contents; trust anchors are subject plus key, so this does
 not matter for verification.
 
-Side-channel hardening (eprint 2026/472): an alerting threshold on handshake signatures per
-leaf key (default 1000). It is not a hard cap: past it the leaf keeps serving, and the node logs
-a warning and counts the excess (`nanobpm_cluster_tls_leaf_over_cap_signatures_total`). Refusing
-would let any reachable host deny cluster links, and issuing on demand would let it make the CA
-sign; leaves are issued only at startup and by the scheduled rotation. Then: refusal of non-peer source addresses before the
-handshake, a per-source handshake token bucket (`admit_handshake` kernel, Kani harness), hedged
-signing with a guard test, and a structural guarantee that the CA key is never a handshake key
-(`cluster_ca::Issuer` exposes no key; startup refuses a leaf whose SPKI is a CA SPKI). See
-`docs/security/cluster.md`, "Threat model".
+Side-channel hardening (eprint 2026/472). **Decision (2026-12-12, https://github.com/nanobpm/nano-bpm/issues/2746,
+replacing the earlier "alert-only (partial)" cap): rotate automatically in auto mode, alert only
+in files mode, and rate-limit inbound handshakes.** In TLS 1.3 a node signs `CertificateVerify`
+on every inbound `/cluster` handshake before the client authenticates, so anyone who can reach
+the port can make it sign as often as they like; the attack recovers ML-DSA keys from about
+5,000-35,000 leaky signatures (given a side channel on the signing host). At handshake rates an
+alert-only cap is crossed in minutes, long before an operator can react, so the cap protects
+only if it is enforced automatically. A healthy cluster performs very few handshakes, so
+rotation only ever happens under abnormal load.
+
+- **Auto mode: rotate the leaf in memory at the cap** (`NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES`,
+  default 1000). The handshake that finds its leaf exhausted issues a fresh leaf (new key pair,
+  signed by the derived CA) and swaps it in for **new** handshakes; established links are not
+  renegotiated and peers need no coordination because they trust the CA. Nothing is written to
+  disk. The swap is atomic: each handshake reserves a distinct signature slot with an atomic
+  fetch-add and holds an `Arc` to the leaf it reserved on, and only slots `0..cap` sign
+  (`leaf_decision` kernel, Kani harness `cluster_tls_leaf_decision_bounds_signatures`). **Bound:
+  a leaf key makes at most `cap` signatures, exactly, whatever the concurrency**; concurrent
+  handshakes push only the slot counter past the cap (by at most the number in flight), and
+  none of those excess reservations signs with the exhausted leaf. Leaf swaps are serialised
+  with the scheduled rotation. The CA now signs once per `cap` handshakes, which the handshake
+  rate limit bounds; it still never signs a handshake. Each rotation is logged at info level
+  with the old and new leaf fingerprints and counted in `nanobpm_cluster_tls_leaf_rotations_total`.
+- **Files mode: alert only (accepted residual risk).** This node does not hold the operator's
+  CA, so it cannot rotate. Past the cap the certificate keeps signing; the node warns once and
+  counts each signature in `nanobpm_cluster_tls_leaf_over_cap_signatures_total`. Operator
+  guidance: keep `/cluster` on a private network, alert on that counter, and rotate leaves
+  externally (`cluster-tls issue`).
+- **Inbound handshake rate limit before signing:** refusal of non-peer source addresses, a
+  per-source token bucket (`NANOBPMN_CLUSTER_HANDSHAKE_RATE`, default 20/s burst 100) and a
+  node-wide ceiling across all sources (`NANOBPMN_CLUSTER_HANDSHAKE_GLOBAL_RATE`, default 50/s
+  burst 250), both on the `admit_handshake` kernel. The ceiling is taken only after the
+  source's own bucket admits, so one flooding source cannot starve real peers. Refusals are
+  counted in `nanobpm_cluster_tls_refused_total{reason}` and warned about at most once per 10 s
+  (with the suppressed count). The defaults admit a partition-heal reconnect storm of a
+  15-node cluster on the first attempt (`defaults_admit_a_partition_heal_reconnect_storm`).
+
+Also: hedged signing with a guard test, and a structural guarantee that the CA key is never a
+handshake key (`cluster_ca::Issuer` exposes no key; startup refuses a leaf whose SPKI is a CA
+SPKI). See `docs/security/cluster.md`, "Threat model".
 
 ## Consequences
 
