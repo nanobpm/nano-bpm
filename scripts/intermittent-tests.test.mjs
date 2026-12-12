@@ -1232,6 +1232,9 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   const unitDirs = e2eSubjectDirs(unit.file, repoFiles, read);
   assert.equal(classify(unit, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs: unitDirs }).intermittent, true);
   // A non-literal testDir cannot be evaluated: fail closed.
+  for (const expr of [`{ testDir: "./e2e" + suffix }`, `{ testDir: './' + 'e2e' }`, "{ testDir: `./e2e`.concat(x) }"]) {
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? expr : null)), [], expr);
+  }
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? "{ testDir: path.join(__dirname, 'e2e') }" : null)), []);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
   // A package without a playwright.config is not a browser e2e app.

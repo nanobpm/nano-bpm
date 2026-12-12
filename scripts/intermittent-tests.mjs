@@ -693,7 +693,9 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // An unreadable config or a non-literal testDir fails closed to [].
   const cfgText = readFile(config);
   if (typeof cfgText !== "string") return [];
-  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1|(\S))/);
+  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1(?=\s*(?:[,}\n]|\/\/|$))|(\S))/);
+  // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
+  // expression we cannot evaluate: fail closed.
   if (td && td[3] !== undefined) return [];
   const testDir = resolveRel(d, td ? td[2] : ".");
   if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
