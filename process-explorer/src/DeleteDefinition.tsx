@@ -1,0 +1,314 @@
+// Delete one process definition version, with its history (#2875).
+//
+// Matches Camunda Operate's "Delete process definition": one version at a time,
+// disabled while the version has running (active or suspended) instances,
+// confirmed in a dialog that names the process and version and requires an
+// explicit tick, and always sent with `deleteHistory: true`.
+//
+// The running count is read from the instance search (`listInstances`), never
+// re-derived here; the server stays the authority and still answers 409 when an
+// instance started after the count was read. That rejection, and any 401/403,
+// is shown in the dialog. The action is never hidden on guessed permissions.
+//
+// The pure pieces (`deleteActionState`, `DeleteDefinitionDialogView`,
+// `runDefinitionDeletion`) take plain inputs so they are unit-tested without a
+// DOM or a data source.
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { ProcessDefinitionVersion } from "./gen";
+import {
+  useExplorerData,
+  type DefinitionDeletionResult,
+  type ExplorerDataSource,
+} from "./dataSource.tsx";
+import {
+  INSTANCES_QUERY_KEY,
+  PROCESSES_QUERY_KEY,
+  VERSIONS_QUERY_KEY,
+} from "./queryKeys.ts";
+import { Button, Modal } from "./ui";
+
+/** Query-key prefix of the running-instance count of one version. */
+export const RUNNING_COUNT_QUERY_KEY = "definition-running-count";
+
+/** The tooltip of the disabled action (Operate's wording). */
+export const RUNNING_INSTANCES_REASON =
+  "Only process definitions without running instances can be deleted.";
+
+/** Whether the delete action is enabled, and why not. */
+export function deleteActionState(running: number | undefined): {
+  disabled: boolean;
+  reason?: string;
+} {
+  if (running === undefined) {
+    return { disabled: true, reason: "Checking for running instances…" };
+  }
+  if (running > 0) return { disabled: true, reason: RUNNING_INSTANCES_REASON };
+  return { disabled: false };
+}
+
+/** Running (active + suspended) instances of one definition version, read
+ *  from the instance search. */
+export async function countRunningInstances(
+  source: Pick<ExplorerDataSource, "listInstances">,
+  processDefinitionKey: string,
+): Promise<number> {
+  const [active, suspended] = await Promise.all(
+    (["Active", "Suspended"] as const).map((state) =>
+      source.listInstances({
+        processDefinitionKey,
+        state,
+        page: 0,
+        pageSize: 1,
+      }),
+    ),
+  );
+  return active.total + suspended.total;
+}
+
+/** The error text to show for a failed deletion (a 409, 401/403, …). */
+export function deletionErrorMessage(e: unknown): string {
+  if (e instanceof Error && e.message.trim()) return e.message;
+  if (typeof e === "string" && e.trim()) return e;
+  if (e && typeof e === "object") {
+    const o = e as Record<string, unknown>;
+    for (const k of ["detail", "message", "title"]) {
+      if (typeof o[k] === "string" && (o[k] as string).trim()) {
+        return o[k] as string;
+      }
+    }
+  }
+  return "The process definition could not be deleted.";
+}
+
+export type DeletionOutcome =
+  { ok: true; result: DefinitionDeletionResult } | { ok: false; error: string };
+
+/**
+ * Delete one version through the data source, then refresh the lists. A
+ * rejection (409 when an instance started meanwhile, 401/403, …) is returned
+ * as an error message, never swallowed, and does not refresh.
+ */
+export async function runDefinitionDeletion(
+  deleteVersion: (key: string) => Promise<DefinitionDeletionResult>,
+  processDefinitionKey: string,
+  refresh: () => void | Promise<void>,
+): Promise<DeletionOutcome> {
+  let result: DefinitionDeletionResult;
+  try {
+    result = await deleteVersion(processDefinitionKey);
+  } catch (e) {
+    return { ok: false, error: deletionErrorMessage(e) };
+  }
+  await refresh();
+  return { ok: true, result };
+}
+
+/** Props of the pure confirmation dialog. */
+export interface DeleteDefinitionDialogViewProps {
+  processName: string;
+  version: number;
+  confirmed: boolean;
+  pending: boolean;
+  error?: string;
+  /** Set once the deletion was accepted. */
+  result?: DefinitionDeletionResult;
+  /** Link to a batch operation, when the host has a batch view. */
+  batchOperationHref?: (batchOperationKey: string) => string | undefined;
+  onConfirmedChange: (confirmed: boolean) => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+/** The confirmation dialog (and, after the call, its progress / result). */
+export function DeleteDefinitionDialogView(
+  props: DeleteDefinitionDialogViewProps,
+) {
+  const title = "Delete process definition";
+  if (props.result) {
+    const key = props.result.batchOperationKey;
+    const href = key ? props.batchOperationHref?.(key) : undefined;
+    return (
+      <Modal title={title} onClose={props.onClose}>
+        <div role="status" className="space-y-2 text-sm text-fg">
+          <p>
+            Deleting “{props.processName}” version {props.version}. Its finished
+            instances are being deleted in the background.
+          </p>
+          {key && (
+            <p className="text-xs text-fg-muted">
+              Batch operation{" "}
+              {href ? (
+                <a className="font-mono text-accent underline" href={href}>
+                  {key}
+                </a>
+              ) : (
+                <span className="font-mono">{key}</span>
+              )}{" "}
+              is in progress.
+            </p>
+          )}
+        </div>
+        <div className="mt-4 flex justify-end">
+          <Button size="sm" onClick={props.onClose}>
+            Close
+          </Button>
+        </div>
+      </Modal>
+    );
+  }
+  return (
+    <Modal title={title} onClose={props.onClose}>
+      <div className="space-y-3 text-sm text-fg">
+        <p>
+          You are about to delete the process definition “{props.processName}”
+          version {props.version}.
+        </p>
+        <p className="text-danger">
+          The definition and all its finished instances will be permanently
+          deleted. This cannot be undone.
+        </p>
+        <label className="flex items-center gap-2 text-xs">
+          <input
+            type="checkbox"
+            aria-label="Confirm deletion"
+            checked={props.confirmed}
+            disabled={props.pending}
+            onChange={(e) => props.onConfirmedChange(e.target.checked)}
+          />
+          Yes, I confirm I want to delete this process definition and all its
+          finished instances.
+        </label>
+        {props.error && (
+          <p role="alert" className="text-xs text-danger">
+            {props.error}
+          </p>
+        )}
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <Button size="sm" variant="ghost" onClick={props.onClose}>
+          Cancel
+        </Button>
+        <Button
+          size="sm"
+          variant="danger"
+          disabled={!props.confirmed || props.pending}
+          onClick={props.onDelete}
+        >
+          {props.pending ? "Deleting…" : "Delete"}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+/** Query-key prefixes refreshed after a deletion. */
+export const DELETION_REFRESH_KEYS = [
+  INSTANCES_QUERY_KEY,
+  PROCESSES_QUERY_KEY,
+  VERSIONS_QUERY_KEY,
+  RUNNING_COUNT_QUERY_KEY,
+] as const;
+
+/** The version a delete dialog is open for, captured when it opened, so the
+ *  dialog survives the version leaving the (refreshed) version list. */
+export interface DeletionTarget {
+  processName: string;
+  version: ProcessDefinitionVersion;
+  /** Whether this was the process's only version when the dialog opened. */
+  isLastVersion: boolean;
+}
+
+/**
+ * The "Delete process definition" button for one version: disabled, with
+ * Operate's tooltip, while the version has running instances. Renders nothing
+ * when the source cannot delete definitions.
+ */
+export function DeleteDefinitionButton({
+  processName,
+  version,
+  onOpen,
+}: {
+  processName: string;
+  version: ProcessDefinitionVersion;
+  onOpen: () => void;
+}) {
+  const source = useExplorerData();
+  const canDelete = source.definitions?.deleteVersion != null;
+  const running = useQuery({
+    queryKey: [RUNNING_COUNT_QUERY_KEY, version.key],
+    queryFn: () => countRunningInstances(source, version.key),
+    enabled: canDelete,
+  });
+  if (!canDelete) return null;
+  const state = running.error
+    ? { disabled: true, reason: deletionErrorMessage(running.error) }
+    : deleteActionState(running.data);
+  return (
+    <span title={state.reason}>
+      <Button
+        size="sm"
+        variant="danger"
+        disabled={state.disabled}
+        aria-label={`Delete process definition ${processName} version ${version.version}`}
+        onClick={onOpen}
+      >
+        Delete process definition
+      </Button>
+    </span>
+  );
+}
+
+/**
+ * The confirmation dialog over the data source: sends the deletion, shows a
+ * rejection, then the in-progress result, and refreshes the lists. `onClose`
+ * gets `true` when the version was deleted.
+ */
+export function DeleteDefinitionDialog({
+  target,
+  onClose,
+}: {
+  target: DeletionTarget;
+  onClose: (deleted: boolean) => void;
+}) {
+  const source = useExplorerData();
+  const deleteVersion = source.definitions?.deleteVersion;
+  const queryClient = useQueryClient();
+  const [confirmed, setConfirmed] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+  const [result, setResult] = useState<DefinitionDeletionResult>();
+  if (!deleteVersion) return null;
+  const submit = async () => {
+    setPending(true);
+    setError(undefined);
+    const outcome = await runDefinitionDeletion(
+      deleteVersion,
+      target.version.key,
+      async () => {
+        await Promise.all(
+          DELETION_REFRESH_KEYS.map((key) =>
+            queryClient.invalidateQueries({ queryKey: [key] }),
+          ),
+        );
+      },
+    );
+    setPending(false);
+    if (outcome.ok) setResult(outcome.result);
+    else setError(outcome.error);
+  };
+  return (
+    <DeleteDefinitionDialogView
+      processName={target.processName}
+      version={target.version.version}
+      confirmed={confirmed}
+      pending={pending}
+      error={error}
+      result={result}
+      batchOperationHref={source.definitions?.batchOperationHref}
+      onConfirmedChange={setConfirmed}
+      onDelete={() => void submit()}
+      onClose={() => onClose(result != null)}
+    />
+  );
+}

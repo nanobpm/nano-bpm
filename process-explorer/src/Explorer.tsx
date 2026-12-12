@@ -30,6 +30,8 @@ import {
   type FilterChange,
   type InstanceStateFilter,
 } from "./explorerFilters";
+import { INSTANCES_QUERY_KEY } from "./queryKeys.ts";
+import { RUNNING_COUNT_QUERY_KEY } from "./DeleteDefinition.tsx";
 
 const PAGE_SIZE = 50;
 
@@ -134,7 +136,12 @@ export default function Explorer({
   // Live: the SSE feed invalidates the list whenever the read model advances.
   // The prefix `["instances"]` invalidates every page query.
   // Definition lists go stale on deploy too, so invalidate them as well.
-  useLiveInvalidation(["instances", PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY]);
+  useLiveInvalidation([
+    INSTANCES_QUERY_KEY,
+    PROCESSES_QUERY_KEY,
+    VERSIONS_QUERY_KEY,
+    RUNNING_COUNT_QUERY_KEY,
+  ]);
 
   // Active filters are sourced from the URL so a filtered view is
   // deep-linkable / reload-stable (cf. the `?instance=` deep-link above).
@@ -178,7 +185,7 @@ export default function Explorer({
   };
 
   const { data, isLoading, error, isPlaceholderData } = useQuery({
-    queryKey: ["instances", page, ...filtersQueryKey(filters)],
+    queryKey: [INSTANCES_QUERY_KEY, page, ...filtersQueryKey(filters)],
     queryFn: () =>
       source.listInstances({
         page,

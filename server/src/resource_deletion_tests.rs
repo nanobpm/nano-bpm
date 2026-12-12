@@ -981,3 +981,78 @@ async fn read_model_barrier_is_bounded_and_resolves_once_projected() {
         "past the barrier the read model reflects the committed instance"
     );
 }
+
+/// #2875: the Process Explorer's "Delete process definition" flow against a
+/// real server. Two versions of one process; v1's instance has finished and
+/// v2's is still running. Deleting v2 (with history) is refused 409; deleting
+/// v1 with `deleteHistory: true` removes v1 and its finished instance, and the
+/// console's version list (the Explorer's version selector) keeps only v2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explorer_deletes_one_version_with_history_and_keeps_the_other() {
+    let server = ServerImpl::default();
+    deploy(&server, model("two", false, "e")).await;
+    let v1 = definition_key(&server, "two", 1).await;
+    let finished = create(&server, "two").await;
+    eventually("the v1 instance completes", || {
+        server
+            .store
+            .process_instance(finished)
+            .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+    })
+    .await;
+    deploy(&server, model("two", true, "e2")).await;
+    let v2 = definition_key(&server, "two", 2).await;
+    let running = create(&server, "two").await;
+    eventually("the v2 instance projects", || {
+        server.store.process_instance(running).is_some()
+    })
+    .await;
+
+    let refused = delete(&server, &v2.to_string(), true).await;
+    assert!(
+        matches!(
+            refused,
+            Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+        ),
+        "a version with a running instance must be refused, got {refused:?}"
+    );
+    assert!(server.store.process_definition_by_key(v2).is_some());
+
+    match delete(&server, &v1.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert_eq!(r.resource_key.0, v1.to_string());
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    eventually("v1 and its finished instance are gone", || {
+        server.store.process_definition_by_key(v1).is_none()
+            && server.store.process_instance(finished).is_none()
+    })
+    .await;
+    assert!(server.store.process_definition_by_key(v2).is_some());
+    assert!(server.store.process_instance(running).is_some());
+
+    // The Explorer's version selector reads `GET /console/api/process-definition-versions`.
+    #[cfg(feature = "console")]
+    {
+        use nanobpm_console_api::apis::instances::{
+            Instances as _, ListProcessDefinitionVersionsResponse as VersionsResp,
+        };
+        let host = headers::Host::from(http::uri::Authority::from_static("localhost"));
+        let VersionsResp::Status200_OnePageOfVersions(page) = server
+            .list_process_definition_versions(
+                &http::Method::GET,
+                &host,
+                &axum_extra::extract::CookieJar::new(),
+                &nanobpm_console_api::models::ListProcessDefinitionVersionsQueryParams {
+                    process_definition_id: "two".into(),
+                    page: None,
+                    page_size: None,
+                },
+            )
+            .await
+            .expect("versions list");
+        let versions: Vec<i32> = page.items.iter().map(|v| v.version).collect();
+        assert_eq!(versions, vec![2], "only v2 remains in the version selector");
+    }
+}

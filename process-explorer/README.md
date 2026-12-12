@@ -38,6 +38,13 @@ when its method is absent:
   `listInstances` honours `processDefinitionId` / `processDefinitionVersion`.
   Without it the selectors and the view are hidden, and a `?process=` deep link
   shows an error instead of an unfiltered list.
+- `definitions.deleteVersion(processDefinitionKey)` (optional) adds "Delete
+  process definition" beside a selected version: one version and all its
+  finished instances (`deleteHistory: true`). It is disabled while the version
+  has running instances (counted with `listInstances` and
+  `processDefinitionKey` + `state`), and a server rejection (409, 401/403) is
+  shown in the dialog. `definitions.batchOperationHref(key)` links the history
+  batch operation, when the host has a batch view.
 
 The wire types are generated from `spec-console/console-api.yaml` and
 `spec/rest-api.yaml` into `src/gen` and `src/gen-c8`. This happens as part of

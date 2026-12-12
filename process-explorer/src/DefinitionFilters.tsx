@@ -5,7 +5,7 @@
 // page server-side: the Explorer never fetches every definition. The pure
 // presentational pieces (`ProcessFilterFields`, `ProcessDefinitionsTable`) take
 // plain props so they can be rendered in unit tests without a data source.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { ProcessDefinitionGroup, ProcessDefinitionVersion } from "./gen";
 import { useExplorerData } from "./dataSource.tsx";
@@ -14,9 +14,14 @@ import { Button, inputClass } from "./ui";
 
 /** Page size of the processes list and of the selectors' option lists. */
 export const DEFINITIONS_PAGE_SIZE = 50;
-/** Query-key prefixes of the definition queries (live invalidation keys). */
-export const PROCESSES_QUERY_KEY = "process-definitions";
-export const VERSIONS_QUERY_KEY = "process-definition-versions";
+import { PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY } from "./queryKeys.ts";
+import {
+  DeleteDefinitionButton,
+  DeleteDefinitionDialog,
+  type DeletionTarget,
+} from "./DeleteDefinition.tsx";
+
+export { PROCESSES_QUERY_KEY, VERSIONS_QUERY_KEY };
 
 const selectClass =
   "rounded-md border border-edge bg-panel px-2 py-1 text-xs text-fg outline-none focus:border-accent";
@@ -80,6 +85,12 @@ export interface ProcessFilterFieldsProps {
   versionPage: number;
   onVersionPage: (page: number) => void;
   onChange: (change: FilterChange) => void;
+  /**
+   * The delete action for the selected version (#2875), rendered beside the
+   * version selector. `ProcessFilterControls` supplies it when the source can
+   * delete definitions.
+   */
+  versionAction?: ReactNode;
   /** Load errors of the process / version queries, shown beside the controls. */
   processError?: unknown;
   versionError?: unknown;
@@ -196,6 +207,7 @@ export function ProcessFilterFields(props: ProcessFilterFieldsProps) {
             pageSize={DEFINITIONS_PAGE_SIZE}
             onPage={props.onVersionPage}
           />
+          {props.versionAction}
         </>
       )}
       {props.processError != null && (
@@ -232,6 +244,7 @@ export function ProcessFilterControls({
     page: 0,
   });
   const versionPage = versionPageFor(versionPaging, selectedId);
+  const [deleting, setDeleting] = useState<DeletionTarget>();
   const processes = useQuery({
     queryKey: [PROCESSES_QUERY_KEY, processPage, processSearch],
     queryFn: () =>
@@ -259,28 +272,77 @@ export function ProcessFilterControls({
       prevQuery?.queryKey[1] === selectedId ? prev : undefined,
   });
   if (!definitions) return null;
-  return (
-    <ProcessFilterFields
-      filters={filters}
-      processes={processes.data?.items ?? []}
-      processTotal={processes.data?.total ?? 0}
-      processPage={processPage}
-      onProcessPage={setProcessPage}
-      processSearch={processSearch}
-      onProcessSearch={(s) => {
-        setProcessSearch(s);
-        setProcessPage(0);
+  // The delete action needs the selected version's key, so it appears once
+  // that version is in the loaded page of versions.
+  const selectedVersion =
+    filters.processDefinitionVersion === undefined
+      ? undefined
+      : versions.data?.items.find(
+          (v) => v.version === filters.processDefinitionVersion,
+        );
+  const processName =
+    processes.data?.items.find((p) => p.processDefinitionId === selectedId)
+      ?.name ||
+    selectedVersion?.name ||
+    selectedId;
+  const versionAction =
+    definitions.deleteVersion && selectedVersion && selectedId ? (
+      <DeleteDefinitionButton
+        key={selectedVersion.key}
+        processName={processName ?? selectedId}
+        version={selectedVersion}
+        onOpen={() =>
+          setDeleting({
+            processName: processName ?? selectedId,
+            version: selectedVersion,
+            isLastVersion: (versions.data?.total ?? 0) <= 1,
+          })
+        }
+      />
+    ) : undefined;
+  const dialog = deleting && (
+    <DeleteDefinitionDialog
+      target={deleting}
+      onClose={(deleted) => {
+        setDeleting(undefined);
+        // The deleted version leaves the selector; when it was the last
+        // version, the process is gone too.
+        if (deleted) {
+          onChange(
+            deleting.isLastVersion
+              ? { kind: "process", processDefinitionId: undefined }
+              : { kind: "version", version: undefined },
+          );
+        }
       }}
-      versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
-      versionTotal={versions.data?.total ?? 0}
-      versionPage={versionPage}
-      onVersionPage={(page) =>
-        setVersionPaging({ processDefinitionId: selectedId, page })
-      }
-      processError={processes.error ?? undefined}
-      versionError={versions.error ?? undefined}
-      onChange={onChange}
     />
+  );
+  return (
+    <>
+      {dialog}
+      <ProcessFilterFields
+        versionAction={versionAction}
+        filters={filters}
+        processes={processes.data?.items ?? []}
+        processTotal={processes.data?.total ?? 0}
+        processPage={processPage}
+        onProcessPage={setProcessPage}
+        processSearch={processSearch}
+        onProcessSearch={(s) => {
+          setProcessSearch(s);
+          setProcessPage(0);
+        }}
+        versions={selectedId === undefined ? [] : (versions.data?.items ?? [])}
+        versionTotal={versions.data?.total ?? 0}
+        versionPage={versionPage}
+        onVersionPage={(page) =>
+          setVersionPaging({ processDefinitionId: selectedId, page })
+        }
+        processError={processes.error ?? undefined}
+        versionError={versions.error ?? undefined}
+        onChange={onChange}
+      />
+    </>
   );
 }
 
