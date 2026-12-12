@@ -102,6 +102,128 @@ fn unsafe_document_ids_are_rejected() {
 }
 
 #[test]
+fn reserved_ids_cannot_be_stored_or_resolved() {
+    each_backend(|s| {
+        for id in ["batch", "BATCH", "Batch"] {
+            assert!(
+                matches!(
+                    s.create(doc(Some(id), b"x"), Utc::now()),
+                    Err(DocumentError::InvalidInput(_))
+                ),
+                "{id:?}"
+            );
+            assert!(matches!(
+                s.get(id, None, Utc::now()),
+                Err(DocumentError::NotFound(_))
+            ));
+            assert!(matches!(
+                s.delete(id, Utc::now()),
+                Err(DocumentError::NotFound(_))
+            ));
+        }
+    });
+    // A reserved-id document planted on disk (e.g. by an older build) is
+    // never served, so it cannot shadow the route.
+    let dir = tempfile::tempdir().unwrap();
+    let s = local_store(dir.path());
+    s.create(doc(Some("plant"), b"x"), Utc::now()).unwrap();
+    std::fs::rename(dir.path().join("plant.json"), dir.path().join("batch.json")).unwrap();
+    std::fs::rename(dir.path().join("plant.bin"), dir.path().join("batch.bin")).unwrap();
+    assert!(matches!(
+        s.get("batch", None, Utc::now()),
+        Err(DocumentError::NotFound(_))
+    ));
+}
+
+/// Replaces a local document's content with a non-empty directory, so any
+/// attempt to read or remove the content fails with an I/O error.
+fn break_content(dir: &Path, id: &str) {
+    let bin = dir.join(format!("{id}.bin"));
+    std::fs::remove_file(&bin).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("blocker"), b"x").unwrap();
+}
+
+fn unbreak_content(dir: &Path, id: &str) {
+    let bin = dir.join(format!("{id}.bin"));
+    std::fs::remove_dir_all(&bin).unwrap();
+    std::fs::write(&bin, b"orphan").unwrap();
+}
+
+#[test]
+fn download_validation_runs_before_the_content_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = local_store(dir.path());
+    let now = Utc::now();
+    let later = now + TimeDelta::seconds(10);
+    let mut d = doc(Some("exp"), b"x");
+    d.expires_at = Some(now + TimeDelta::seconds(5));
+    s.create(d, now).unwrap();
+    s.create(doc(Some("live"), b"y"), now).unwrap();
+    break_content(dir.path(), "exp");
+    break_content(dir.path(), "live");
+    // Expired: not found, without touching the (unreadable) content.
+    assert!(matches!(
+        s.get("exp", None, later),
+        Err(DocumentError::NotFound(_))
+    ));
+    // Hash mismatch: rejected without touching the content.
+    assert!(matches!(
+        s.get("live", Some("deadbeef"), now),
+        Err(DocumentError::HashMismatch(_))
+    ));
+    // Only a valid request reads the content (and so sees the I/O error).
+    assert!(matches!(
+        s.get("live", None, now),
+        Err(DocumentError::Io(_))
+    ));
+}
+
+#[test]
+fn cleanup_failures_do_not_fail_requests_and_are_retried_by_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = local_store(dir.path());
+    let now = Utc::now();
+    let later = now + TimeDelta::seconds(10);
+    s.create(doc(Some("del"), b"x"), now).unwrap();
+    let mut d = doc(Some("exp"), b"y");
+    d.expires_at = Some(now + TimeDelta::seconds(5));
+    s.create(d, now).unwrap();
+    let mut d = doc(Some("expdel"), b"z");
+    d.expires_at = Some(now + TimeDelta::seconds(5));
+    s.create(d, now).unwrap();
+    for id in ["del", "exp", "expdel"] {
+        break_content(dir.path(), id);
+    }
+    // Deleting a live document succeeds although its content removal failed.
+    assert_eq!(s.delete("del", now), Ok(()));
+    assert!(matches!(
+        s.get("del", None, now),
+        Err(DocumentError::NotFound(_))
+    ));
+    // Deleting an expired document is not found, never an I/O error.
+    assert!(matches!(
+        s.delete("expdel", later),
+        Err(DocumentError::NotFound(_))
+    ));
+    // The sweep logs the failure instead of propagating it; nothing removed.
+    assert_eq!(s.sweep(later), 0);
+    assert!(!dir.path().join("exp.json").exists());
+    // Once the blocker clears, the next sweep removes every orphan.
+    for id in ["del", "exp", "expdel"] {
+        unbreak_content(dir.path(), id);
+    }
+    assert_eq!(s.sweep(later), 3);
+    for id in ["del", "exp", "expdel"] {
+        assert!(!dir.path().join(format!("{id}.bin")).exists(), "{id}");
+    }
+    assert_eq!(s.sweep(later), 0);
+    // The store is still usable: the ids can be reused.
+    s.create(doc(Some("del"), b"again"), later).unwrap();
+    assert_eq!(s.get("del", None, later).unwrap().1, b"again");
+}
+
+#[test]
 fn size_limit_is_enforced() {
     let s = DocumentStore::new(DocumentConfig {
         max_size_bytes: 4,

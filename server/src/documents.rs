@@ -250,6 +250,11 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// A document id must be a safe single path segment (it names a file in the
 /// `local` store and appears in URLs).
 fn validate_document_id(id: &str) -> Result<(), DocumentError> {
+    if is_reserved_document_id(id) {
+        return Err(DocumentError::InvalidInput(format!(
+            "Document id '{id}' is reserved: it names a documents API route."
+        )));
+    }
     let ok = !id.is_empty()
         && id.len() <= MAX_DOCUMENT_ID_LEN
         && !id.starts_with('.')
@@ -264,6 +269,17 @@ fn validate_document_id(id: &str) -> Result<(), DocumentError> {
              [A-Za-z0-9._-], not starting with '.'."
         )))
     }
+}
+
+/// Ids that name a fixed segment of the documents API (`/documents/batch`), so
+/// a document stored under one could be shadowed by, or shadow, that route.
+/// Compared case-insensitively: they are refused at upload and never resolve.
+pub const RESERVED_DOCUMENT_IDS: &[&str] = &["batch"];
+
+fn is_reserved_document_id(id: &str) -> bool {
+    RESERVED_DOCUMENT_IDS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(id))
 }
 
 /// Input for [`DocumentStore::create`].
@@ -466,13 +482,28 @@ impl DocumentStore {
             return Err(DocumentError::NotFound(id.to_string()));
         }
         let not_found = || DocumentError::NotFound(id.to_string());
-        let (meta, content) = match &self.config.backend {
+        // Every check (existence, expiry, hash) runs on the metadata alone,
+        // BEFORE the content is read: an invalid request never reads or
+        // buffers a possibly large payload.
+        let check = |meta: &StoredMetadata| -> Result<(), DocumentError> {
+            if meta.expired(now) {
+                return Err(not_found());
+            }
+            if let Some(h) = expected_hash.filter(|h| !h.is_empty())
+                && !h.eq_ignore_ascii_case(&meta.content_hash)
+            {
+                return Err(DocumentError::HashMismatch(id.to_string()));
+            }
+            Ok(())
+        };
+        match &self.config.backend {
             Backend::InMemory => {
                 let map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                match map.get(id) {
-                    Some((m, c)) => (m.clone(), with_content.then(|| c.clone())),
-                    None => return Err(not_found()),
-                }
+                let Some((m, c)) = map.get(id) else {
+                    return Err(not_found());
+                };
+                check(m)?;
+                Ok((m.clone(), with_content.then(|| c.clone())))
             }
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, false)?;
@@ -480,29 +511,19 @@ impl DocumentStore {
                 let Some(meta) = self.read_local_meta(&json)? else {
                     return Err(not_found());
                 };
+                check(&meta)?;
                 let content = if with_content {
                     std::fs::read(&bin).map(Some)
                 } else {
                     std::fs::metadata(&bin).map(|_| None)
                 };
                 match content {
-                    Ok(c) => (meta, c),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(not_found());
-                    }
-                    Err(e) => return Err(Self::io(e)),
+                    Ok(c) => Ok((meta, c)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(not_found()),
+                    Err(e) => Err(Self::io(e)),
                 }
             }
-        };
-        if meta.expired(now) {
-            return Err(DocumentError::NotFound(id.to_string()));
         }
-        if let Some(h) = expected_hash.filter(|h| !h.is_empty())
-            && !h.eq_ignore_ascii_case(&meta.content_hash)
-        {
-            return Err(DocumentError::HashMismatch(id.to_string()));
-        }
-        Ok((meta, content))
     }
 
     /// Deletes a document; an absent (or already expired) one is not found.
@@ -522,8 +543,18 @@ impl DocumentStore {
                 let _lock = Self::lock_local(dir, true)?;
                 let (bin, json) = Self::paths(dir, id);
                 let meta = self.read_local_meta(&json)?;
+                // Removing the metadata is what deletes the document (it is
+                // the visibility marker), so its failure is the request's.
+                // The content is cleanup: a failure there is logged and the
+                // orphaned `.bin` is removed by the next sweep.
                 remove_if_present(&json).map_err(Self::io)?;
-                remove_if_present(&bin).map_err(Self::io)?;
+                if let Err(e) = remove_if_present(&bin) {
+                    tracing::warn!(
+                        id,
+                        error = %e,
+                        "document store: could not remove deleted content; the next sweep retries"
+                    );
+                }
                 match meta {
                     Some(m) if !m.expired(now) => Ok(()),
                     _ => Err(DocumentError::NotFound(id.to_string())),
@@ -542,30 +573,62 @@ impl DocumentStore {
                 before - map.len()
             }
             Backend::Local(dir) => {
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    return 0;
+                let entries = match std::fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "document store: sweep could not list the store; retrying next sweep");
+                        return 0;
+                    }
                 };
                 let mut removed = 0;
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    let ext = path.extension().and_then(|e| e.to_str());
+                    if ext != Some("json") && ext != Some("bin") {
                         continue;
                     }
                     let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    // Re-read under the lock: another node may have replaced
-                    // the expired document since the directory was listed.
-                    let Ok(_lock) = Self::lock_local(dir, true) else {
+                    if validate_document_id(id).is_err() {
                         continue;
-                    };
-                    if let Ok(Some(m)) = self.read_local_meta(&path)
-                        && m.expired(now)
-                    {
-                        let (bin, json) = Self::paths(dir, id);
-                        if remove_if_present(&json).is_ok() && remove_if_present(&bin).is_ok() {
-                            removed += 1;
+                    }
+                    // One short exclusive lock per entry, never across the
+                    // whole sweep, so the store stays responsive. Re-read under
+                    // the lock: another node may have replaced the document.
+                    let _lock = match Self::lock_local(dir, true) {
+                        Ok(lock) => lock,
+                        Err(e) => {
+                            tracing::warn!(id, error = %e.detail(), "document store: sweep could not lock the store; retrying next sweep");
+                            continue;
                         }
+                    };
+                    let (bin, json) = Self::paths(dir, id);
+                    let target = if ext == Some("bin") {
+                        // Content whose metadata is gone: a delete (or sweep)
+                        // whose content removal failed. Remove the orphan.
+                        if json.exists() || !bin.exists() {
+                            continue;
+                        }
+                        &bin
+                    } else {
+                        match self.read_local_meta(&json) {
+                            Ok(Some(m)) if m.expired(now) => {}
+                            _ => continue,
+                        }
+                        if let Err(e) = remove_if_present(&json) {
+                            tracing::warn!(id, error = %e, "document store: could not remove expired metadata; retrying next sweep");
+                            continue;
+                        }
+                        &bin
+                    };
+                    match remove_if_present(target) {
+                        Ok(()) => removed += 1,
+                        Err(e) => tracing::warn!(
+                            id,
+                            error = %e,
+                            "document store: could not remove document content; retrying next sweep"
+                        ),
                     }
                 }
                 removed
