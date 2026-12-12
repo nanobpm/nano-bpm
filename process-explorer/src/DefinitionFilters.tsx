@@ -309,28 +309,24 @@ export function ProcessFilterControls({
   // The delete action needs the selected version's key. A deep link can
   // select a version outside the loaded options page, so resolve it on its
   // own rather than only from the page the selector shows. Its own key, kept
-  // out of live invalidation and never stale: an existing version's identity
-  // cannot change, so only a deletion (DELETION_REFRESH_KEYS) refetches it.
-  // A version added or deleted by another client changes the live-refreshed
-  // total; every observed change bumps a monotonic revision in the key, so
-  // the selection re-resolves (and drops a deleted one) without refetching
-  // on instance churn — and a total returning to an earlier value
-  // (100 -> 101 -> 100) never reuses the stale entry.
+  // out of live invalidation, so instance churn never refetches it. A version
+  // added or deleted by another client changes the live-refreshed total,
+  // which is part of the key, so the selection re-resolves (and drops a
+  // deleted one). Entries are never treated as fresh (staleTime 0): a key
+  // revisited after the total returns to an earlier value (100 -> 101 -> 100)
+  // or an entry reused after the controls remount (e.g. crossing the mobile
+  // breakpoint) is revalidated rather than resurrecting a deleted version.
   const versionTotal = versions.data?.total;
-  const [totalSeen, setTotalSeen] = useState(versionTotal);
-  const [lookupRevision, setLookupRevision] = useState(0);
-  if (versionTotal !== undefined && versionTotal !== totalSeen) {
-    setTotalSeen(versionTotal);
-    if (totalSeen !== undefined) setLookupRevision((r) => r + 1);
-  }
   const resolvedSelected = useQuery({
     queryKey: [
       SELECTED_VERSION_QUERY_KEY,
       selectedId,
       selectedNumber,
-      lookupRevision,
+      versionTotal,
     ],
-    staleTime: Infinity,
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
     queryFn: () =>
       findVersion(
         (page) =>
