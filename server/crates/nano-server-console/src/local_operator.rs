@@ -8,7 +8,10 @@
 //! webhook ingress (`/console/api/projects/{name}/hooks/{triggerId}`), which
 //! exists for external producers and carries its own shared-secret check, and
 //! an app's own webhook ingress through the app-view proxy
-//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates.
+//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates,
+//! and an app's agentic WebSocket upgrade (`GET /console/app-view/{name}/agentic`
+//! with `Upgrade: websocket`, issue #2917), which the app authenticates with its
+//! own agentic token.
 //!
 //! The app-view reverse proxy (`/console/app-view/**`) sits behind the same
 //! layer: a proxied route is authorized exactly like the API it fronts.
@@ -61,6 +64,51 @@ pub fn requires_local_operator(path: &str) -> bool {
 /// remote-peer bearer layer (`nano_server_net::remote_auth`) exempts them.
 pub fn is_webhook_ingress_path(path: &str) -> bool {
     is_webhook_ingress(path) || is_app_view_webhook_ingress(path)
+}
+
+/// The requests the gateway's remote-peer bearer layer exempts because the
+/// target authenticates them itself: the webhook ingresses
+/// ([`is_webhook_ingress_path`]) and an app's agentic WebSocket upgrade
+/// ([`is_app_view_agentic_upgrade`]). The single predicate the gateway and the
+/// tests share (issue #2917).
+pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    is_webhook_ingress_path(req.path)
+        || is_app_view_agentic_upgrade(req.method, req.headers, req.path)
+}
+
+/// An app's agentic visibility WebSocket reached through the app-view proxy
+/// (issue #2917): exactly `GET /console/app-view/{name}/agentic` with
+/// `Upgrade: websocket`, and no [`is_ambiguous_segment`]. The app checks its
+/// own agentic token (SECURE mode closes a mismatch with 4401), exactly like
+/// an app's webhook ingress, and the forwarded upgrade carries
+/// [`PROXIED_HEADER`] so the app never sees it as local. A plain GET, another
+/// method, or any other app-view path still needs gateway auth. `method`
+/// `None` (unknown) fails closed.
+pub fn is_app_view_agentic_upgrade(
+    method: Option<&axum::http::Method>,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> bool {
+    if method != Some(&axum::http::Method::GET) {
+        return false;
+    }
+    let upgrade_ws = headers
+        .get_all(axum::http::header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("websocket"));
+    if !upgrade_ws {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/console/app-view/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    segs.len() == 2
+        && !segs[0].is_empty()
+        && segs[1] == "agentic"
+        && !segs.iter().any(|s| is_ambiguous_segment(s))
 }
 
 /// An app's own webhook ingress reached through the app-view proxy:
@@ -125,7 +173,9 @@ pub async fn local_operator_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if requires_local_operator(req.uri().path()) {
+    if requires_local_operator(req.uri().path())
+        && !is_app_view_agentic_upgrade(Some(req.method()), req.headers(), req.uri().path())
+    {
         let local = req
             .extensions()
             .get::<ConnectInfo<nano_server_net::PeerAddr>>()
@@ -610,7 +660,7 @@ mod tests {
         let auth = RemoteAuth {
             token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
             cluster_secret: None,
-            exempt: is_webhook_ingress_path,
+            exempt: |r| is_webhook_ingress_path(r.path),
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
         };
@@ -669,6 +719,179 @@ mod tests {
             "/console/app-view/acme/api/hooks/x\\..\\..\\admin"
         ));
         assert!(requires_local_operator("/console/app-view-icon/acme"));
+    }
+
+    fn ws_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::UPGRADE, "websocket".parse().unwrap());
+        h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        h
+    }
+
+    /// Issue #2917: only the exact-path `GET …/{name}/agentic` WebSocket
+    /// upgrade is exempt; everything shaped like it but not it is not.
+    #[test]
+    fn app_view_agentic_upgrade_is_exact() {
+        let ws = ws_headers();
+        let get = Some(&Method::GET);
+        assert!(is_app_view_agentic_upgrade(
+            get,
+            &ws,
+            "/console/app-view/Workforce/agentic"
+        ));
+        let mut mixed = axum::http::HeaderMap::new();
+        mixed.insert(header::UPGRADE, "WebSocket".parse().unwrap());
+        assert!(is_app_view_agentic_upgrade(
+            get,
+            &mixed,
+            "/console/app-view/acme/agentic"
+        ));
+        // Not an upgrade, not GET, unknown method.
+        let plain = axum::http::HeaderMap::new();
+        assert!(!is_app_view_agentic_upgrade(
+            get,
+            &plain,
+            "/console/app-view/acme/agentic"
+        ));
+        let mut h2c = axum::http::HeaderMap::new();
+        h2c.insert(header::UPGRADE, "h2c".parse().unwrap());
+        assert!(!is_app_view_agentic_upgrade(
+            get,
+            &h2c,
+            "/console/app-view/acme/agentic"
+        ));
+        assert!(!is_app_view_agentic_upgrade(
+            Some(&Method::POST),
+            &ws,
+            "/console/app-view/acme/agentic"
+        ));
+        assert!(!is_app_view_agentic_upgrade(
+            None,
+            &ws,
+            "/console/app-view/acme/agentic"
+        ));
+        for path in [
+            "/console/app-view/acme/agentic/",
+            "/console/app-view/acme/agentic/x",
+            "/console/app-view/acme/agentic/../app/api/x",
+            "/console/app-view/acme/app/agentic",
+            "/console/app-view//agentic",
+            "/console/app-view/agentic",
+            "/console/app-view/%61cme/agentic",
+            "/console/app-view/acme/%61gentic",
+            "/console/app-view/../agentic",
+            "/console/app-view/./agentic",
+            "/console/app-view/a\\b/agentic",
+            "/console/app-view/acme/app/api/state",
+            "/console/app-view-icon/acme/agentic",
+            "/console/api/projects/acme/agentic",
+            "/agentic",
+        ] {
+            assert!(
+                !is_app_view_agentic_upgrade(get, &ws, path),
+                "{path} must not be exempt"
+            );
+        }
+    }
+
+    /// The bearer layer with the production exemption: a remote peer's exact
+    /// agentic upgrade passes, every near miss and other app-view path still
+    /// needs the gateway token.
+    #[test]
+    fn bearer_layer_exempts_only_the_agentic_upgrade() {
+        use nano_server_net::remote_auth::RemoteAuth;
+        use nano_server_net::security::{ChainOutcome, RequestParts};
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: is_self_authenticating_request,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let chain = auth.chain();
+        let peer: Option<IpAddr> = Some("10.1.2.3".parse().unwrap());
+        let ws = ws_headers();
+        let plain = axum::http::HeaderMap::new();
+        for (method, headers, path, exempt) in [
+            (Method::GET, &ws, "/console/app-view/acme/agentic", true),
+            (Method::GET, &plain, "/console/app-view/acme/agentic", false),
+            (Method::POST, &ws, "/console/app-view/acme/agentic", false),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/agentic/../app/api/x",
+                false,
+            ),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/%2e%2e/agentic",
+                false,
+            ),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/app/api/state",
+                false,
+            ),
+            (Method::GET, &ws, "/console/app-view/acme/", false),
+            (
+                Method::POST,
+                &plain,
+                "/console/app-view/acme/app/api/hooks/abandon",
+                true,
+            ),
+        ] {
+            let parts = RequestParts::new(headers, peer, path, None).with_method(&method);
+            let got = matches!(chain.authenticate(&parts), ChainOutcome::Authenticated(_));
+            assert_eq!(got, exempt, "{method} {path}");
+        }
+    }
+
+    /// The console guard lets a remote peer's agentic upgrade through (the
+    /// app authenticates it) but still refuses its other app-view requests.
+    #[tokio::test]
+    async fn guard_lets_only_the_agentic_upgrade_through() {
+        for (upgrade, path, want) in [
+            (true, "/console/app-view/acme/agentic", StatusCode::OK),
+            (
+                false,
+                "/console/app-view/acme/agentic",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                true,
+                "/console/app-view/acme/app/api/state",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                true,
+                "/console/app-view/acme/agentic/../x",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let app = Router::new()
+                .fallback(|| async { StatusCode::OK })
+                .layer(axum::middleware::from_fn(local_operator_guard));
+            let mut b = Request::builder()
+                .uri(path)
+                .header(header::HOST, "nano.example");
+            if upgrade {
+                b = b
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade");
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(nano_server_net::PeerAddr(
+                    "10.1.2.3:40000".parse().unwrap(),
+                )));
+            assert_eq!(
+                app.oneshot(req).await.unwrap().status(),
+                want,
+                "{upgrade} {path}"
+            );
+        }
     }
 
     #[test]

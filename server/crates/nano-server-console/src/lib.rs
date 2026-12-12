@@ -6134,6 +6134,167 @@ mod app_view_ws_tests {
         tokio_tungstenite::connect_async(request).await
     }
 
+    /// A mock app in SECURE agentic mode: accepts the upgrade, then closes
+    /// with 4401 unless the query carries `token=app-secret` and the request
+    /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
+    async fn start_secure_agentic_upstream() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let ok2 = ok.clone();
+                    let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                         resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let token_ok = req
+                            .uri()
+                            .query()
+                            .is_some_and(|q| q.split('&').any(|kv| kv == "token=app-secret"));
+                        let proxied = req.headers().contains_key(super::local_operator::PROXIED_HEADER);
+                        ok2.store(token_ok && proxied, std::sync::atomic::Ordering::SeqCst);
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await
+                    else {
+                        return;
+                    };
+                    if !ok.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = ws
+                            .send(WsMessage::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: 4401.into(),
+                                    reason: "unauthorized".into(),
+                                },
+                            )))
+                            .await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let WsMessage::Text(_) = msg
+                            && ws.send(msg).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The app-view proxy behind the gateway's real remote-peer bearer gate
+    /// (production exemption) and the console's local-operator guard,
+    /// served with `ConnectInfo` like the gateway.
+    async fn start_gated_console() -> u16 {
+        use nano_server_net::remote_auth::RemoteAuth;
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: super::local_operator::is_self_authenticating_request,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let app = Router::new()
+            .route("/console/app-view/{name}/", any(app_view_proxy_index))
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::middleware::from_fn(
+                super::local_operator::local_operator_guard,
+            ));
+        let app = nano_server_net::security::gate::apply_gate(
+            app,
+            std::sync::Arc::new(nano_server_net::security::gate::ChainGate {
+                chain: auth.chain(),
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        port
+    }
+
+    /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
+    /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
+    /// without gateway credentials, and the app authenticates it: the right
+    /// token is held open, a wrong one gets 4401 from the app. Any other app
+    /// path without gateway auth still gets 401.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
+        let _g = glock();
+        let trust_configured = !crate::parse_trusted_proxies(
+            &std::env::var(crate::TRUSTED_PROXIES_ENV).unwrap_or_default(),
+        )
+        .is_empty();
+        let name = "ws_remote_agentic";
+        let upstream = start_secure_agentic_upstream().await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_gated_console().await;
+        let remote_request = |path: &str| {
+            let mut r = format!("ws://127.0.0.1:{console}/console/app-view/{name}/{path}")
+                .into_client_request()
+                .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            r
+        };
+
+        // Right app secret: 101, held open, frames round-trip.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=app-secret"))
+                .await
+                .expect("remote agentic upgrade should pass the gateway");
+        assert_eq!(resp.status(), 101);
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("held open")
+            .expect("frame")
+            .expect("ok");
+        assert_eq!(echoed, WsMessage::text("ping"));
+        let _ = ws.close(None).await;
+
+        // Wrong token: the gateway lets it through, the app closes with 4401.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=wrong"))
+                .await
+                .expect("the app, not the gateway, decides");
+        assert_eq!(resp.status(), 101);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("app closes")
+            .expect("frame")
+            .expect("ok");
+        match frame {
+            WsMessage::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 4401),
+            other => panic!("expected a 4401 close, got {other:?}"),
+        }
+
+        // No gateway auth on any other app path: 401.
+        if !trust_configured {
+            for path in ["app/api/state", "agentic/x", "agentic/../app/api/x"] {
+                match tokio_tungstenite::connect_async(remote_request(path)).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+                        assert_eq!(r.status(), 401, "{path}")
+                    }
+                    other => panic!(
+                        "{path}: expected 401, got {:?}",
+                        other.map(|(_, r)| r.status())
+                    ),
+                }
+            }
+        }
+        super::projects::supervisor().test_force_stopped(name).await;
+    }
+
     #[tokio::test]
     async fn upgrade_happy_path_round_trips_frames_and_negotiates_subprotocol() {
         let _g = glock();
