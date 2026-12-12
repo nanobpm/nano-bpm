@@ -6606,3 +6606,153 @@ fn interrupting_leaf_tool_boundary_releases_the_tool_when_the_agent_job_incident
         .unwrap();
     assert!(engine.is_completed(inst), "the drained container completes");
 }
+
+/// #632 review: a fired NON-interrupting boundary whose own completion is
+/// parked on a STEP_BUDGET_EXCEEDED incident still needs its tool's `#innerInstance` to route its
+/// handler. Completing the host tool meanwhile must not tear that inner
+/// instance down nor let the container drain (re-emitting the agent job while
+/// the boundary's path is still outstanding). Resolving the incident then
+/// runs the handler, and only once it drains is the agent re-driven. Covers a
+/// leaf host (`complete_adhoc_tool`) and a host that chains into a follow-up
+/// (`continue_adhoc_inner_flow`).
+fn adhoc_parked_non_interrupting_boundary_keeps_its_path(chained: bool) {
+    let chain = if chained {
+        r#"<bpmn:serviceTask id="next">
+              <bpmn:extensionElements><zeebe:taskDefinition type="next-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="nf" sourceRef="review" targetRef="next" />"#
+    } else {
+        ""
+    };
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            {chain}
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#
+    );
+    let (mut engine, inst) = start_adhoc_turn(&xml, &["review"]);
+    // A spent budget parks the boundary's activation (STEP_BUDGET_EXCEEDED).
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the boundary activation parks");
+    let incident_key = incidents[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    // The host tool completes while its boundary is parked.
+    let j = engine
+        .activate_jobs("review-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("the tool job survives a non-interrupting boundary");
+    let done = engine
+        .apply_command(Command::complete_job_with_result(
+            j.key,
+            vars(&[("result", Value::Str("tool".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(
+        agent_job_count(&done),
+        0,
+        "the agent is not re-driven while the boundary path is pending: {done:?}"
+    );
+    let inner_alive = engine.instance(inst).unwrap().active.values().any(|id| {
+        id.ends_with(crate::engine::ADHOC_INNER_INSTANCE_ID_POSTFIX) && id.starts_with("agent")
+    });
+    assert!(inner_alive, "the parked boundary's inner instance survives");
+    if chained {
+        let n = engine
+            .activate_jobs("next-type", "W", 10, 1_000, 0)
+            .into_iter()
+            .next()
+            .expect("the chain continues");
+        let out = engine
+            .apply_command(Command::complete_job_with_result(
+                n.key,
+                vars(&[("result", Value::Str("tool".into()))]),
+                Default::default(),
+            ))
+            .unwrap();
+        assert_eq!(agent_job_count(&out), 0, "still pending: {out:?}");
+    }
+    let resolved = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(engine.active_incidents().is_empty(), "resolved");
+    assert_eq!(agent_job_count(&resolved), 0, "fallback outstanding");
+    let fb = engine
+        .activate_jobs("fallback-type", "W", 10, 1_000, 0)
+        .into_iter()
+        .next()
+        .expect("resolving routes the boundary's handler");
+    let drained = engine
+        .apply_command(Command::complete_job_with_result(
+            fb.key,
+            vars(&[("result", Value::Str("fallback".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(agent_job_count(&drained), 1, "agent re-driven once drained");
+    let i = engine.instance(inst).unwrap();
+    assert!(
+        i.adhoc_instances.values().all(|a| a.active.is_empty()),
+        "every path drained"
+    );
+    let inners: Vec<_> = i
+        .active
+        .values()
+        .filter(|id| id.ends_with(crate::engine::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+        .collect();
+    assert!(inners.is_empty(), "no orphaned inner instance: {inners:?}");
+    let container = *i.adhoc_instances.keys().next().expect("container");
+    match container_output_collection(&engine, inst, container, "results") {
+        Some(Value::List(v)) => {
+            assert!(v.contains(&Value::Str("tool".into())), "host output: {v:?}");
+            assert!(
+                v.contains(&Value::Str("fallback".into())),
+                "handler output: {v:?}"
+            );
+        }
+        other => panic!("expected an outputCollection, got {other:?}"),
+    }
+}
+
+#[test]
+fn adhoc_parked_non_interrupting_boundary_keeps_its_leaf_host_path() {
+    adhoc_parked_non_interrupting_boundary_keeps_its_path(false);
+}
+
+#[test]
+fn adhoc_parked_non_interrupting_boundary_keeps_its_chained_host_path() {
+    adhoc_parked_non_interrupting_boundary_keeps_its_path(true);
+}

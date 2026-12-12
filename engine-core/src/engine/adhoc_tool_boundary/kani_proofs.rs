@@ -31,17 +31,19 @@ fn interrupted_tool_picks_newest_dead_member() {
     kani::cover!(got.is_none());
 }
 
-/// The release decision retains exactly on a blocking incident and defers
-/// behind replacements exactly when the path continues.
+/// The release decision retains exactly on a blocking incident or a pending
+/// sibling path, and defers behind replacements exactly when the path
+/// continues otherwise.
 #[kani::proof]
 fn dead_tool_release_is_consistent() {
     let blocking: bool = kani::any();
+    let pending: bool = kani::any();
     let continues: bool = kani::any();
-    let d = dead_tool_release(blocking, continues);
-    assert_eq!(d == DeadToolRelease::Retain, blocking);
+    let d = dead_tool_release(blocking, pending, continues);
+    assert_eq!(d == DeadToolRelease::Retain, blocking || pending);
     assert_eq!(
         d == DeadToolRelease::AfterReplacements,
-        !blocking && continues
+        !blocking && !pending && continues
     );
     kani::cover!(d == DeadToolRelease::Now);
 }

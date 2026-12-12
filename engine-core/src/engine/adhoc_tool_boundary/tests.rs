@@ -39,15 +39,19 @@ fn interrupted_tool_tolerates_mismatched_lengths() {
 #[test]
 fn dead_tool_release_matches_pre_extraction() {
     for blocking in [false, true] {
-        for continues in [false, true] {
-            let pre = if blocking {
-                DeadToolRelease::Retain
-            } else if continues {
-                DeadToolRelease::AfterReplacements
-            } else {
-                DeadToolRelease::Now
-            };
-            assert_eq!(dead_tool_release(blocking, continues), pre);
+        for pending in [false, true] {
+            for continues in [false, true] {
+                // The pre-extraction derivation (no pending sibling), plus the
+                // #632 review rule: a pending sibling path always retains.
+                let pre = if blocking || pending {
+                    DeadToolRelease::Retain
+                } else if continues {
+                    DeadToolRelease::AfterReplacements
+                } else {
+                    DeadToolRelease::Now
+                };
+                assert_eq!(dead_tool_release(blocking, pending, continues), pre);
+            }
         }
     }
 }

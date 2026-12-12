@@ -42,7 +42,8 @@ pub fn interrupted_tool(members: &[u64], live: &[bool], inner_key: u64) -> Optio
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeadToolRelease {
     /// Keep it: an incident defers the boundary's own completion, whose
-    /// resolution re-drives this decision.
+    /// resolution re-drives this decision; or a sibling boundary parked in the
+    /// same `#innerInstance` still needs the path (its completion releases it).
     Retain,
     /// Release it after the replacement tools' queued activations, so a
     /// sibling boundary in the same command never sees a drained container.
@@ -54,9 +55,16 @@ pub enum DeadToolRelease {
 /// The release decision. `blocking_incident`: the boundary's completion
 /// raised an incident other than a container-level agent-job incident (whose
 /// resolution only re-mints the agent job, so it must not retain the tool).
-/// `continues`: the completion queued replacement tool activations.
-pub fn dead_tool_release(blocking_incident: bool, continues: bool) -> DeadToolRelease {
-    if blocking_incident {
+/// `path_pending`: another element instance (a parked non-interrupting
+/// boundary) is still pending in the tool's `#innerInstance`, so the path
+/// stays outstanding until it drains. `continues`: the completion queued
+/// replacement tool activations.
+pub fn dead_tool_release(
+    blocking_incident: bool,
+    path_pending: bool,
+    continues: bool,
+) -> DeadToolRelease {
+    if blocking_incident || path_pending {
         DeadToolRelease::Retain
     } else if continues {
         DeadToolRelease::AfterReplacements
