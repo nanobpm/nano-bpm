@@ -6853,3 +6853,69 @@ fn adhoc_resumed_boundary_failed_handler_does_not_redrive_agent_early() {
         .unwrap();
     assert_eq!(agent_job_count(&drained), 1, "agent re-driven exactly once");
 }
+
+/// #632 review: `cancelRemainingInstances` while a LIVE host tool's fired
+/// non-interrupting boundary is parked on an incident. The boundary is a
+/// sibling of the host under the tool's `#innerInstance`, so tearing down only
+/// the host's subtree would orphan the boundary and its incident, blocking
+/// process completion. The container's teardown must cancel it too.
+#[test]
+fn cancel_remaining_tears_down_a_live_hosts_parked_boundary_sibling() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="na" attachedToRef="review" cancelActivity="false">
+              <bpmn:signalEventDefinition signalRef="Sig" />
+            </bpmn:boundaryEvent>
+            <bpmn:serviceTask id="fallback">
+              <bpmn:extensionElements><zeebe:taskDefinition type="fallback-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="na" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Sig" name="tool-signal" />
+      </bpmn:definitions>"#;
+    let (mut engine, inst) = start_adhoc_turn(xml, &["review"]);
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(engine.active_incidents().len(), 1, "the boundary parks");
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    let container = *engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .keys()
+        .next()
+        .expect("container");
+    engine
+        .apply_command(Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: container,
+            activate_elements: Vec::new(),
+            cancel_remaining: true,
+        })
+        .expect("cancel-remaining completes the container");
+    assert!(
+        engine.active_incidents().is_empty(),
+        "the parked boundary's incident is resolved by the teardown"
+    );
+    assert!(engine.is_completed(inst), "the instance completes");
+}
