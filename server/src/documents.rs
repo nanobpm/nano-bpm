@@ -753,6 +753,14 @@ fn plain(status: StatusCode, detail: String) -> axum::response::Response {
 // REST handlers (delegated from the generated `Document` trait)
 // ---------------------------------------------------------------------------
 
+/// One `files` part of a batch upload, read but not yet stored.
+struct BatchFile {
+    content: Result<Vec<u8>, DocumentError>,
+    content_type: Option<String>,
+    file_name: Option<String>,
+    header_meta: Option<Vec<u8>>,
+}
+
 /// `metadata` as sent by clients (`DocumentMetadata`). Parsed leniently from the
 /// JSON part so unknown fields from newer clients do not fail an upload.
 #[derive(Debug, Default, Deserialize)]
@@ -797,6 +805,14 @@ fn new_document(
             )));
         }
     };
+    if let Some(declared) = meta.size
+        && u64::try_from(declared).ok() != Some(content.len() as u64)
+    {
+        return Err(DocumentError::InvalidInput(format!(
+            "The declared document size {declared} does not match the uploaded {} bytes.",
+            content.len()
+        )));
+    }
     if let Some(k) = &process_instance_key
         && k.parse::<u64>().is_err()
     {
@@ -979,76 +995,121 @@ impl ServerImpl {
         mut body: Multipart,
     ) -> Result<apis::document::CreateDocumentsResponse, ()> {
         use apis::document::CreateDocumentsResponse as Resp;
+        let bad = |e: DocumentError| Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
         let store = store();
         if let Err(e) = store.check_store_id(query_params.store_id.as_deref()) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
+            return bad(e);
         }
         let max = store.config.max_size_bytes;
-        let mut created = Vec::new();
-        let mut failed = Vec::new();
-        let mut count: u64 = 0;
+        // Parts may arrive in any order (`metadataList` after the files), so
+        // the whole request is read before any document is stored.
+        let mut files: Vec<BatchFile> = Vec::new();
+        let mut metadata_list: Option<Vec<serde_json::Value>> = None;
         loop {
             match body.next_field().await {
-                Ok(Some(mut field)) => {
-                    if field.name() != Some("files") {
-                        continue;
-                    }
-                    count += 1;
-                    if count > MAX_BATCH_DOCUMENTS {
-                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                            ProblemKind::InvalidArgument,
-                            format!("A batch may carry at most {MAX_BATCH_DOCUMENTS} documents."),
-                        )));
-                    }
-                    let content_type = field.content_type().map(str::to_string);
-                    let file_name = field.file_name().map(str::to_string);
-                    let header_meta = field
-                        .headers()
-                        .get(BATCH_METADATA_HEADER)
-                        .map(|v| v.as_bytes().to_vec());
-                    let display_name = file_name.clone().unwrap_or_default();
-                    let outcome = async {
-                        let meta = match header_meta {
-                            Some(b) => parse_metadata(&b)?,
-                            None => MetadataIn::default(),
+                Ok(Some(mut field)) => match field.name() {
+                    Some("files") => {
+                        if files.len() as u64 >= MAX_BATCH_DOCUMENTS {
+                            return bad(DocumentError::InvalidInput(format!(
+                                "A batch may carry at most {MAX_BATCH_DOCUMENTS} documents."
+                            )));
+                        }
+                        let content_type = field.content_type().map(str::to_string);
+                        let file_name = field.file_name().map(str::to_string);
+                        // Deprecated per-part metadata (prefer `metadataList`).
+                        let header_meta = field
+                            .headers()
+                            .get(BATCH_METADATA_HEADER)
+                            .map(|v| v.as_bytes().to_vec());
+                        let content = match read_part(&mut field, max).await {
+                            Ok(c) => Ok(c),
+                            // One oversized file fails alone (207), the rest go on.
+                            Err(e @ DocumentError::TooLarge { .. }) => {
+                                // Drain the rest of the part so the next one parses.
+                                while let Ok(Some(_)) = field.chunk().await {}
+                                Err(e)
+                            }
+                            Err(e) => return bad(e),
                         };
-                        let content = read_part(&mut field, max).await?;
-                        let doc = new_document(None, content, content_type, file_name, meta)?;
-                        run_blocking(move || store.create(doc, Utc::now())).await
+                        files.push(BatchFile {
+                            content,
+                            content_type,
+                            file_name,
+                            header_meta,
+                        });
                     }
-                    .await;
-                    match outcome {
-                        Ok((id, meta)) => created.push(reference(store.store_id(), id, meta)),
-                        Err(e @ DocumentError::InvalidInput(_))
-                            if e.detail().starts_with("Could not read the multipart") =>
-                        {
-                            return Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
-                        }
-                        Err(e) => {
-                            let p = e.bad_request();
-                            failed.push(models::DocumentCreationFailureDetail::new(
-                                display_name,
-                                i32::from(p.status),
-                                p.title,
-                                p.detail,
-                            ));
+                    Some("metadataList") => {
+                        let parsed = read_part(&mut field, MULTIPART_OVERHEAD_BYTES)
+                            .await
+                            .and_then(|b| {
+                                serde_json::from_slice::<Vec<serde_json::Value>>(&b).map_err(|e| {
+                                    DocumentError::InvalidInput(format!(
+                                        "metadataList is not a JSON array of document metadata: {e}."
+                                    ))
+                                })
+                            });
+                        match parsed {
+                            Ok(list) => metadata_list = Some(list),
+                            Err(e) => return bad(e),
                         }
                     }
-                }
+                    _ => {}
+                },
                 Ok(None) => break,
                 Err(e) => {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        format!("Malformed multipart request: {e}."),
+                    return bad(DocumentError::InvalidInput(format!(
+                        "Malformed multipart request: {e}."
                     )));
                 }
             }
         }
-        if count == 0 {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
+        if files.is_empty() {
+            return bad(DocumentError::InvalidInput(
                 "The multipart request has no `files` part.".to_string(),
+            ));
+        }
+        if let Some(list) = &metadata_list
+            && list.len() != files.len()
+        {
+            return bad(DocumentError::InvalidInput(format!(
+                "metadataList has {} entries but the request carries {} files; \
+                 they must align by index.",
+                list.len(),
+                files.len()
             )));
+        }
+        let mut list = metadata_list.map(Vec::into_iter);
+        let mut created = Vec::new();
+        let mut failed = Vec::new();
+        for file in files {
+            let listed = list.as_mut().and_then(Iterator::next);
+            let display_name = file.file_name.clone().unwrap_or_default();
+            let outcome = async {
+                let meta = match (listed, file.header_meta) {
+                    (Some(v), _) => serde_json::from_value::<MetadataIn>(v).map_err(|e| {
+                        DocumentError::InvalidInput(format!(
+                            "A metadataList entry is not valid document metadata: {e}."
+                        ))
+                    })?,
+                    (None, Some(b)) => parse_metadata(&b)?,
+                    (None, None) => MetadataIn::default(),
+                };
+                let doc = new_document(None, file.content?, file.content_type, file.file_name, meta)?;
+                run_blocking(move || store.create(doc, Utc::now())).await
+            }
+            .await;
+            match outcome {
+                Ok((id, meta)) => created.push(reference(store.store_id(), id, meta)),
+                Err(e) => {
+                    let p = e.bad_request();
+                    failed.push(models::DocumentCreationFailureDetail::new(
+                        display_name,
+                        i32::from(p.status),
+                        p.title,
+                        p.detail,
+                    ));
+                }
+            }
         }
         let partial = !failed.is_empty();
         let batch = models::DocumentCreationBatchResponse::new(failed, created);

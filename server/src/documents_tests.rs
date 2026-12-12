@@ -645,3 +645,44 @@ async fn batch_upload_reports_created_and_failed_documents() {
     assert_eq!(r["failedDocuments"][0]["fileName"], "bad.txt");
     assert_eq!(r["failedDocuments"][0]["status"], 400);
 }
+
+#[tokio::test]
+async fn batch_metadata_list_aligns_by_index_and_must_match_the_files() {
+    let app = app();
+    let list = br#"[{"fileName":"first.txt"},{"fileName":"second.txt","contentType":"text/csv"}]"#;
+    let body = multipart(&[
+        ("files", Some("a"), None, &[], b"1"),
+        ("files", Some("b"), None, &[("X-Document-Metadata", r#"{"fileName":"hdr"}"#)], b"2"),
+        // After the files: parts may come in any order.
+        ("metadataList", None, Some("application/json"), &[], list),
+    ]);
+    let (status, bytes, _) =
+        send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+    let r = json(&bytes);
+    assert_eq!(r["createdDocuments"][0]["metadata"]["fileName"], "first.txt");
+    // metadataList wins over the deprecated per-part header.
+    assert_eq!(r["createdDocuments"][1]["metadata"]["fileName"], "second.txt");
+    assert_eq!(r["createdDocuments"][1]["metadata"]["contentType"], "text/csv");
+
+    let body = multipart(&[
+        ("files", Some("a"), None, &[], b"1"),
+        ("metadataList", None, None, &[], br#"[{},{}]"#),
+    ]);
+    let (status, _, _) = send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_declared_size_must_match_the_content() {
+    let app = app();
+    for (size, expected) in [("3", StatusCode::CREATED), ("4", StatusCode::BAD_REQUEST)] {
+        let meta = format!(r#"{{"size":{size}}}"#);
+        let body = multipart(&[
+            ("file", Some("a"), None, &[], b"abc"),
+            ("metadata", None, None, &[], meta.as_bytes()),
+        ]);
+        let (status, _, _) = send(&app, "POST", "/v2/documents", Some(&mp_type()), body).await;
+        assert_eq!(status, expected, "size {size}");
+    }
+}

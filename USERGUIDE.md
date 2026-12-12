@@ -275,6 +275,7 @@ The most common settings:
 | `NANOBPMN_WORKSPACE_DIR=<dir>` | Where the console stores your projects and workers (default `./nanobpm-workspace`; projects live under `<workspace>/projects/` by default, unless `NANOBPMN_PROJECTS_DIR` moves them). Survives deletion of the engine data dir. |
 | `NANOBPMN_PROJECTS_DIR=<dir>` | Advanced: override the projects root directly (default `<workspace>/projects`). |
 | `NANOBPM_MCP_ENABLED=false` | Turn off the MCP gateway (`/mcp/cluster`, `/mcp/processes`; on by default — see [Use the MCP gateway](#use-the-mcp-gateway)). |
+| `NANOBPM_DOCUMENT_STORE=local` | Keep `/v2/documents` uploads on disk instead of in memory (the default) — see [Store documents](#store-documents). |
 | `DEBUG_REST=1` | Log every REST request/response (method, URI, status, latency). Leave off in production. |
 
 The clustering and tuning variables are covered in
@@ -572,6 +573,27 @@ are not served — Nano has no physical tenants.
   }
 }
 ```
+
+## Store documents
+
+The Camunda `/v2/documents` API — upload (`POST /v2/documents`, `POST
+/v2/documents/batch`), download (`GET /v2/documents/{id}`), delete and links
+(`POST /v2/documents/{id}/links`) — is what the Camunda connectors runtime and
+the document commands of the Camunda SDKs use for file inputs and outputs.
+
+| Variable | Effect |
+|---|---|
+| `NANOBPM_DOCUMENT_STORE` | `in-memory` (default, store id `in-memory`; lost on restart) or `local` (store id `local`). |
+| `NANOBPM_DOCUMENT_STORE_PATH=<dir>` | Directory of the `local` store (required for it). Point every node of a cluster at the same shared directory so any node can serve any document. |
+| `NANOBPM_DOCUMENT_MAX_SIZE_BYTES=<n>` | Largest accepted document (default 10 MiB); a batch carries at most 16 files. |
+| `NANOBPM_DOCUMENT_LINK_SECRET=<secret>` | Key that signs document links. Defaults to a random per-process key, so links die on restart and only work on the node that made them; set it (the same on every node) to avoid both. |
+
+Every document gets a SHA-256 `contentHash`; a download or link request that
+passes `contentHash` must match it. A document whose `metadata.expiresAt` has
+passed is no longer served and is removed by a background sweep. A link is a
+time-limited, signed URL (`/document-links/<token>`, default lifetime one hour,
+never longer than the document's own expiry) that downloads the document
+**without** an API credential — treat it like a cloud store's presigned URL.
 
 ## Serve the API over TLS
 
