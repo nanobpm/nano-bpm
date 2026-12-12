@@ -325,6 +325,10 @@ impl Check {
                     self.field(element_id, job_type, Feel::Marked)
                 }
                 AdHocToolKind::UserTask(props) => self.user_task(element_id, props),
+                AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable: _,
+                } => self.field(element_id, expression, Feel::Always),
                 AdHocToolKind::CallActivity {
                     process_id,
                     propagate_all_parent_variables: _,

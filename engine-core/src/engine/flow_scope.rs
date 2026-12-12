@@ -74,7 +74,16 @@ impl Engine {
             .get(&instance_key)
             .and_then(|i| i.multi_instances.get(&flow_scope))
             .is_some_and(|mi| mi.child_indices.contains_key(&element_instance_key));
-        if is_mi_child {
+        // An ad-hoc tool child likewise owns the variable scope that stands in
+        // for its `AD_HOC_SUB_PROCESS_INNER_INSTANCE` (the agent's
+        // activate-element seed, e.g. `toolCallResult`): Zeebe merges a tool's
+        // completion variables from the inner instance upward, so a name the
+        // seed declares lands there and reaches `outputElement` (#2906).
+        if is_mi_child
+            || self
+                .adhoc_tool_container_of(instance_key, element_instance_key)
+                .is_some()
+        {
             element_instance_key
         } else {
             flow_scope

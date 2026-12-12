@@ -3824,6 +3824,13 @@ fn restore_adhoc_catalog_elements(def: &mut ProcessDefinition) {
                     linked_resources: Vec::new(),
                 },
                 AdHocToolKind::UserTask(props) => ElementKind::UserTask(props.clone()),
+                AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable,
+                } => ElementKind::ScriptTask {
+                    expression: expression.clone(),
+                    result_variable: result_variable.clone(),
+                },
                 AdHocToolKind::CallActivity {
                     process_id,
                     propagate_all_parent_variables,

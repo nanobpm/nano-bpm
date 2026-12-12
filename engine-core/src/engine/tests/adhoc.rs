@@ -7103,3 +7103,191 @@ fn agent_job_incident_after_an_interrupting_tool_boundary_releases_the_tool() {
         }
     }
 }
+
+/// The AI Agent (ad-hoc, job-worker) shape of #2906: an inline-FEEL script-task
+/// tool and a job-based service-task tool, both reporting through
+/// `outputElement` the `toolCallResult` the agent seeds empty per tool call.
+fn ai_agent_tool_process(script_outputs: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            <bpmn:scriptTask id="SuperfluxProduct">
+              <bpmn:extensionElements>
+                <zeebe:script expression="=3 * (inputA + inputB)" resultVariable="toolCallResult" />
+                <zeebe:ioMapping>
+                  <zeebe:input source="=toolCall.a" target="inputA" />
+                  <zeebe:input source="=toolCall.b" target="inputB" />
+                  {script_outputs}
+                </zeebe:ioMapping>
+              </bpmn:extensionElements>
+            </bpmn:scriptTask>
+            <bpmn:serviceTask id="JobTool">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="tool" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn tool_call(id: &str, a: i64, b: i64) -> Value {
+    Value::Map(BTreeMap::from([
+        ("id".to_string(), Value::Str(id.into())),
+        ("a".to_string(), Value::Int(a)),
+        ("b".to_string(), Value::Int(b)),
+    ]))
+}
+
+fn tool_result_entry(id: &str, content: Value) -> Value {
+    Value::Map(BTreeMap::from([
+        ("id".to_string(), Value::Str(id.into())),
+        ("content".to_string(), content),
+    ]))
+}
+
+/// Runs one agent turn activating `tool` with the AI Agent's per-call seed
+/// (`toolCall`, `toolCallResult: ""`), returning the instance key.
+fn start_ai_agent_turn(engine: &mut Engine, def: ProcessDefinition, tool: &str) -> Key {
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = create_instance_key(engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    tool,
+                    &[
+                        ("toolCall", tool_call("call-1", 3, 5)),
+                        ("toolCallResult", Value::Str(String::new())),
+                    ],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    inst
+}
+
+/// #2906 defect 1: a script-task tool activated by the agent evaluates its
+/// inline FEEL script (Zeebe parity) instead of becoming a job, and its result
+/// reaches `outputElement` in the re-emitted agent job's `toolCallResults`.
+#[test]
+fn adhoc_script_task_tool_evaluates_inline_and_feeds_output_element() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "SuperfluxProduct");
+
+    assert!(
+        engine
+            .activate_jobs("SuperfluxProduct", "W", 10, 1_000, 0)
+            .is_empty(),
+        "a script-task tool must not become a job"
+    );
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("the agent job is re-emitted once the script tool completes");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+        "outputElement reads the script result"
+    );
+    assert_eq!(
+        io_var(&engine, inst, "toolCallResult"),
+        None,
+        "the result lands in the tool's inner scope that declares it, not the root"
+    );
+}
+
+/// A script-task tool whose result variable no scope declares propagates it to
+/// the root (Zeebe `mergeDocument`), like an ordinary script task.
+#[test]
+fn adhoc_script_task_tool_undeclared_result_propagates_to_root() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "SuperfluxProduct",
+                    &[("toolCall", tool_call("call-1", 1, 1))],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), Some(Value::Int(6)));
+}
+
+/// A script-task tool with output mappings projects through them only.
+#[test]
+fn adhoc_script_task_tool_with_output_mapping_projects_the_result() {
+    let mut engine = Engine::new();
+    let def =
+        ai_agent_tool_process(r#"<zeebe:output source="=toolCallResult" target="product" />"#);
+    let inst = start_ai_agent_turn(&mut engine, def, "SuperfluxProduct");
+    assert_eq!(io_var(&engine, inst, "product"), Some(Value::Int(24)));
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), None);
+}
+
+/// #2906 defect 2: a job tool's completion variable lands in the scope that
+/// declares it — the tool's inner instance seeded by the agent — so
+/// `outputElement` reads it, instead of bypassing it to the process root.
+#[test]
+fn adhoc_job_tool_result_reaches_output_element_through_the_seeded_scope() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(&mut engine, ai_agent_tool_process(""), "JobTool");
+    let job = engine
+        .activate_jobs("tool", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("toolCallResult", Value::Int(24))]),
+        ))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job re-emitted");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+    assert_eq!(io_var(&engine, inst, "toolCallResult"), None);
+}

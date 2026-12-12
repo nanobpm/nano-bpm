@@ -880,9 +880,23 @@ impl Engine {
                 }
                 _ => Vec::new(),
             };
-            Ok((job_type, user_task, nested_ids))
+            // An inline script-task tool (#2906) is evaluated here, inline,
+            // against the activating view (container scope + seed + inputs) —
+            // never turned into a job. A failure is the same clean-retry
+            // container incident as every other activation expression.
+            let script_result = match &tool_kind {
+                Some(crate::model::AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable,
+                }) if nested_def.is_none() => Some((
+                    result_variable.clone(),
+                    expression::evaluate_feel(expression, &child_vars)?.value,
+                )),
+                _ => None,
+            };
+            Ok((job_type, user_task, nested_ids, script_result))
         })();
-        let (resolved_tool_job_type, resolved_user_task, nested_ids) = match prep {
+        let (resolved_tool_job_type, resolved_user_task, nested_ids, script_result) = match prep {
             Ok(prep) => prep,
             Err(failure) => {
                 return self.adhoc_tool_incident(
@@ -896,6 +910,29 @@ impl Engine {
                 );
             }
         };
+
+        // The script result (#2906) is written like a job result of the tool:
+        // into the tool's own scope (which stands in for its
+        // `AD_HOC_SUB_PROCESS_INNER_INSTANCE`, holding the agent's seed and the
+        // input mappings), so `outputElement` reads it; a name that scope does
+        // not declare propagates on from the container upward (nearest defining
+        // scope, else root) — Zeebe `mergeDocument` from the inner instance —
+        // unless the tool's output mappings own the projection.
+        let mut script_propagation: Option<BTreeMap<String, Value>> = None;
+        if let Some((result_variable, value)) = script_result {
+            let declared = local_variables.contains_key(&result_variable);
+            let has_outputs = container_element_id.as_deref().is_some_and(|cid| {
+                !self
+                    .adhoc_tool_io(instance_key, cid, &element_id)
+                    .outputs
+                    .is_empty()
+            });
+            if !declared && !has_outputs {
+                script_propagation =
+                    Some(BTreeMap::from([(result_variable.clone(), value.clone())]));
+            }
+            local_variables.insert(result_variable, value);
+        }
 
         let mut events = vec![
             Event::ElementActivating {
@@ -931,6 +968,11 @@ impl Engine {
                 local_variables,
             },
         ];
+        if let Some(update) = script_propagation {
+            let writes =
+                self.propagated_updates(instance_key, container_key, update, false, &events);
+            events.extend(writes);
+        }
         let mut followups = Vec::new();
 
         // Nested ad-hoc sub-process tool (agent-of-agents, #631): the tool is

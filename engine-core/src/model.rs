@@ -1651,6 +1651,17 @@ pub enum AdHocToolKind {
     /// tool element is pruned from the executable graph (ADR 0023 seam 4, mirror
     /// of the retained `io` mapping).
     UserTask(UserTaskProps),
+    /// An inline-FEEL script task tool (`zeebe:script expression=… resultVariable=…`,
+    /// issue #2906). Activating it evaluates `expression` against the tool's
+    /// activating view and stores the result under `result_variable`, then
+    /// completes immediately — no job is created (Zeebe evaluates the script
+    /// inline, exactly like an ordinary [`ElementKind::ScriptTask`]). A
+    /// `scriptTask` that instead declares a `zeebe:taskDefinition` is job-based
+    /// and is a [`AdHocToolKind::ServiceTask`].
+    ScriptTask {
+        expression: String,
+        result_variable: String,
+    },
     /// A call activity tool (issue #1159): activating it spawns a distinct child
     /// process instance of `process_id` — exactly like a call activity on an
     /// ordinary sequence flow — rather than passing straight through to

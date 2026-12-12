@@ -6849,11 +6849,15 @@ fn definition_element_rows(
         .elements
         .iter()
         .map(|(id, el)| {
-            (
-                id.clone(),
-                element_type_name(el).to_string(),
-                el.name.clone(),
-            )
+            // An ad-hoc container is flattened to a single job-bearing activity
+            // in the executable graph, but Zeebe reports it as
+            // `AD_HOC_SUB_PROCESS` (#2906).
+            let ty = if def.adhoc.iter().any(|ad| &ad.container_id == id) {
+                "AD_HOC_SUB_PROCESS"
+            } else {
+                element_type_name(el)
+            };
+            (id.clone(), ty.to_string(), el.name.clone())
         })
         .collect();
     for ad in &def.adhoc {
@@ -6869,6 +6873,7 @@ fn definition_element_rows(
             let ty = match tool.kind {
                 nanobpmn_engine_core::AdHocToolKind::ServiceTask { .. } => "SERVICE_TASK",
                 nanobpmn_engine_core::AdHocToolKind::UserTask(_) => "USER_TASK",
+                nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
@@ -17183,6 +17188,40 @@ mod element_instance_tests {
         // A legacy (default-zero) record must not clobber the known scope.
         store.export(&[&activating(0)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
+    }
+
+    #[test]
+    fn ad_hoc_container_and_script_tool_rows_carry_zeebe_element_types() {
+        // #2906: the ad-hoc container is flattened to a job activity but is
+        // `AD_HOC_SUB_PROCESS` in Zeebe; an inline script tool is `SCRIPT_TASK`.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                       xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="AI_Agent">
+              <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+              <bpmn:scriptTask id="Script">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let ty = |id: &str| {
+            rows.iter()
+                .find(|(e, _, _)| e == id)
+                .map(|(_, t, _)| t.clone())
+        };
+        assert_eq!(ty("AI_Agent").as_deref(), Some("AD_HOC_SUB_PROCESS"));
+        assert_eq!(ty("Script").as_deref(), Some("SCRIPT_TASK"));
     }
 
     #[test]
