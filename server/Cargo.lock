@@ -1701,6 +1701,7 @@ dependencies = [
  "base64 0.22.1",
  "jsonwebtoken",
  "nano-tls",
+ "nanobpmn-request-diagnostics",
  "proptest",
  "rcgen",
  "reqwest",
