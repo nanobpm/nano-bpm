@@ -558,8 +558,8 @@ impl Default for AutoOptions {
     }
 }
 
-/// Selects the auto-mode signature algorithm (issue #2454): `ecdsa-p384`
-/// (default) or `mldsa65` (opt-in).
+/// Selects the auto-mode signature algorithm (issues #2454, #2745): `mldsa65`
+/// (default) or `ecdsa-p384`.
 pub const CLUSTER_TLS_SIG_ENV: &str = "NANOBPMN_CLUSTER_TLS_SIG";
 /// Caps the handshake signatures of one auto-mode leaf key (default 1000).
 pub const CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV: &str = "NANOBPMN_CLUSTER_TLS_LEAF_MAX_SIGNATURES";
@@ -2360,8 +2360,8 @@ mod tests {
             let leaf = a.current_leaf();
             assert_eq!(
                 crate::cluster_ca::cert_sig_alg(&leaf).unwrap(),
-                Some(crate::cluster_ca::SigAlg::EcdsaP384),
-                "auto mode signs with ECDSA P-384 by default; ML-DSA-65 is opt-in (#2454)"
+                Some(crate::cluster_ca::SigAlg::MlDsa65),
+                "auto mode signs with ML-DSA-65 by default (#2745)"
             );
         }
 
@@ -2375,7 +2375,7 @@ mod tests {
             let (c, k) = leaf(dir.path(), "rogue", &rogue);
             let derived = crate::cluster_ca::derive_ca(
                 b"shared-secret",
-                crate::cluster_ca::SigAlg::EcdsaP384,
+                crate::cluster_tls_kernel::DEFAULT_SIG_ALG,
             )
             .unwrap();
             let ca_path = dir.path().join("derived.pem");
