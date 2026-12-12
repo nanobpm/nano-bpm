@@ -789,24 +789,10 @@ fn target_shape() -> rusqlite::Result<SchemaShape> {
     introspect_shape(&conn)
 }
 
-/// Non-destructively brings the live database at `conn` up to [`SCHEMA`]: creates
-/// any missing table, adds any missing column (`ALTER TABLE ADD COLUMN`), and
-/// creates any missing index. Historical numeric lease columns are converted to
-/// text without losing their values or any rows. Idempotent: a partially-applied
-/// run is completed on the next open.
 /// The live scan that the triggered active-instance counter replaces; also
 /// its seed and its fallback.
 const ACTIVE_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances WHERE state = 0";
 
-/// Installs (once per connection, or again after a rebuild dropped
-/// `process_instances` and with it the triggers) the `TEMP` triggers that keep
-/// `temp.nano_active_count` equal to the number of `state = 0` rows (#2850).
-/// The check is a lookup in the tiny `temp` schema, so the steady state is
-/// O(1). The triggers live in `temp`, never in [`SCHEMA`], so the on-disk
-/// schema and its version are unchanged. The store never writes
-/// `process_instances` with `INSERT OR REPLACE` (whose implicit delete does
-/// not fire delete triggers), so insert/update/delete cover every change;
-/// `active_counter_matches_scan` pins that.
 /// Reads the triggered active-instance count, installing the counter first
 /// if needed, and returns it with the VM steps the steady-state read took.
 fn active_count_on(conn: &Connection) -> rusqlite::Result<(usize, u64)> {
@@ -835,6 +821,15 @@ fn active_counter_installed(conn: &Connection) -> rusqlite::Result<(bool, u64)> 
     Ok((n == 3, steps))
 }
 
+/// Installs (once per connection, or again after a rebuild dropped
+/// `process_instances` and with it the triggers) the `TEMP` triggers that keep
+/// `temp.nano_active_count` equal to the number of `state = 0` rows (#2850).
+/// The check is a lookup in the tiny `temp` schema, so the steady state is
+/// O(1). The triggers live in `temp`, never in [`SCHEMA`], so the on-disk
+/// schema and its version are unchanged. The store never writes
+/// `process_instances` with `INSERT OR REPLACE` (whose implicit delete does
+/// not fire delete triggers), so insert/update/delete cover every change;
+/// `active_counter_matches_scan` pins that.
 fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
     if active_counter_installed(conn)?.0 {
         return Ok(());
@@ -866,6 +861,11 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
     installed
 }
 
+/// Non-destructively brings the live database at `conn` up to [`SCHEMA`]: creates
+/// any missing table, adds any missing column (`ALTER TABLE ADD COLUMN`), and
+/// creates any missing index. Historical numeric lease columns are converted to
+/// text without losing their values or any rows. Idempotent: a partially-applied
+/// run is completed on the next open.
 fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
     let target = target_shape()?;
     let live = introspect_shape(conn)?;
