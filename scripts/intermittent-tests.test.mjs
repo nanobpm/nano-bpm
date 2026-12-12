@@ -1372,3 +1372,29 @@ test("classify: the #2899 journeys spec is tied to the Explorer change that brok
   assert.equal(classify(t, ["server/src/main_tests.rs"], ctx).intermittent, true);
   assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
 });
+
+test("classify: PR 2887's app change ties the agent-session-scrubber spec, not intermittent (#2888-#2892)", () => {
+  // The real misfiling: every agent-session-scrubber test failed on PR 2887
+  // (feat/issue-2875), whose process-explorer/console change crashed the
+  // Explorer view. Its own commit fixed the e2e stubs before merge; the spec
+  // was never intermittent. Replays the exact changed-file set of that PR.
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/agent-session-scrubber.spec.ts", "process-explorer/package.json"];
+  const read = (p) =>
+    p === "console/package.json"
+      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer" } })
+      : p === "console/playwright.config.ts"
+        ? `export default defineConfig({ testDir: "./e2e" });`
+        : null;
+  const subjectDirs = e2eSubjectDirs("console/e2e/agent-session-scrubber.spec.ts", repoFiles, read);
+  const changed = ["console/e2e/fixtures.ts", "console/src/lib/explorerSource.ts", "process-explorer/src/Explorer.tsx", "process-explorer/src/dataSource.tsx", "server/src/resource_deletion_tests.rs"];
+  for (const name of [
+    "badge opens the session; the playhead steps through the turn log",
+    "clicking the element itself opens its session",
+    "live at turn: a following playhead takes the new turn",
+    "live at turn: a parked playhead stays put while turns arrive",
+    "run picker loads only the selected run's transcript",
+  ]) {
+    const t = { name: `agent-session-scrubber.spec.ts > agent session scrubber › ${name}`, framework: "playwright", file: "agent-session-scrubber.spec.ts" };
+    assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false, name);
+  }
+});
