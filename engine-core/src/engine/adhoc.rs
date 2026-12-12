@@ -1415,12 +1415,20 @@ impl Engine {
                 inner_key,
                 None,
             );
-            // An incident (nothing but the incident event) must not release the
-            // dead tool yet: resolution re-drives this completion.
-            if more
-                .iter()
-                .any(|e| matches!(e, Event::IncidentRaised { .. }))
-            {
+            // An incident that defers THIS boundary's own completion must not
+            // release the dead tool yet: resolution re-drives this completion.
+            // A container-level agent-job incident (the re-emitted agent job's
+            // type / retries failed to resolve) is raised AFTER the path
+            // completed; its resolution only re-mints the agent job, so the
+            // dead tool must be released now or no later turn can drain it
+            // (#632 review).
+            if more.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::IncidentRaised { redrive, .. }
+                        if !matches!(redrive, Some(state::IoMappingRedrive::AdHocAgentJob))
+                )
+            }) {
                 return Some((more, steps));
             }
             // A path that continues into replacement tools releases the dead

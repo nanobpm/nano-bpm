@@ -6489,3 +6489,120 @@ fn adhoc_boundary_incident_resolution_releases_interrupted_subprocess_tool() {
     adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", true);
     adhoc_boundary_incident_resolution_releases_interrupted_tool("subprocess", false);
 }
+
+/// #632 review: an interrupting LEAF boundary on an ad-hoc tool whose
+/// re-emitted agent job fails to resolve (here its retries expression yields
+/// a string) parks the container on an `AdHocAgentJob` incident. That
+/// incident comes AFTER the boundary path completed, so the dead tool must be
+/// released now: resolving it re-mints only the agent job, and a later turn
+/// must find the container drained and let it complete.
+#[test]
+fn interrupting_leaf_tool_boundary_releases_the_tool_when_the_agent_job_incidents() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" retries="=r" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="true">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(3))]),
+        ))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let container = agent.element_instance_key;
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    // Break the agent job's retries expression before the boundary fires.
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Str("bad".into()))]),
+        ))
+        .unwrap();
+    engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0);
+    let active = engine.active_incidents();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert!(
+        matches!(
+            active[0].redrive,
+            Some(state::IoMappingRedrive::AdHocAgentJob)
+        ),
+        "{active:?}"
+    );
+    let incident_key = active[0].key;
+    let adhoc_active = engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .get(&container)
+        .unwrap()
+        .active
+        .clone();
+    assert!(
+        adhoc_active.is_empty(),
+        "dead tool released: {adhoc_active:?}"
+    );
+
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("r".to_string(), Value::Int(3))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job re-minted on resolution");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult::default(),
+        ))
+        .unwrap();
+    assert!(engine.is_completed(inst), "the drained container completes");
+}
