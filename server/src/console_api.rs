@@ -2644,7 +2644,8 @@ mod tests {
             conn.execute_batch(
                 "DROP TABLE deleted_process_instances; \
                  UPDATE meta SET v = 31 WHERE k = 'schema_version'; \
-                 UPDATE meta SET v = 5 WHERE k = 'exported_position';",
+                 UPDATE meta SET v = 5 WHERE k = 'exported_position'; \
+                 DELETE FROM meta WHERE k = 'instance_history_deletion_coverage_from_ms';",
             )
             .unwrap();
         }
