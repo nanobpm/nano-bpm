@@ -1086,6 +1086,14 @@ pub enum Tick {
     LineStart { lines: u64 },
 }
 
+/// The record text of a segment line body (the line minus its `\n`, which is
+/// what the record-size cap measures): trailing `\r`s are not part of the
+/// record. Shared by the gzip reader and the sealed sidecar (#2677) so the two
+/// cannot disagree on which bytes a record is.
+pub(crate) fn record_text(body: &str) -> &str {
+    body.trim_end_matches(['\n', '\r'])
+}
+
 /// [`read_segment`] with early exit: reading stops as soon as `on_record`
 /// returns [`std::ops::ControlFlow::Break`] (a point lookup that found its
 /// key, or a cold read whose time budget ran out, #1783).
@@ -1168,7 +1176,7 @@ pub fn read_segment_until(
             report.skip(line_no, format!("record exceeds {max_record_bytes} bytes"));
         } else {
             let text = String::from_utf8_lossy(&buf);
-            let text = text.trim_end_matches(['\n', '\r']);
+            let text = record_text(&text);
             if !text.is_empty() {
                 match nanobpmn_read_model::decode_archive_record(text) {
                     Ok(rec) => {
