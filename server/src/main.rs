@@ -11753,21 +11753,49 @@ impl ServerImpl {
     }
 
     /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
-    /// when at least one partition has a live Raft leader, else 503. The
-    /// decision is [`cluster_status_up_decision`] over every configured
-    /// partition's locally hosted Raft group (its live `current_leader`), so a
-    /// node whose groups are all leaderless or shut down reports DOWN rather
-    /// than reading static topology.
+    /// when at least one partition has a leader that can commit, else 503.
+    /// The decision is [`cluster_status_up_decision`] over every configured
+    /// partition's locally hosted Raft group, classified by
+    /// [`PartitionLeaderHealth`]. A group this node LEADS counts only once a
+    /// quorum round-trip (`ensure_linearizable`, bounded by
+    /// [`write_forward_timeout`]) confirms a live majority: openraft keeps a
+    /// leader that lost its quorum in `Leader` state with itself as
+    /// `current_leader`, so a known leader alone does not prove the cluster
+    /// can commit (#2925 review). A follower's known leader is
+    /// heartbeat-backed: it clears on election timeout once heartbeats stop.
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
-        let hosted: Vec<Option<Option<u64>>> = (0..n)
-            .map(|p| {
-                self.raft
-                    .get(p)
-                    .map(|part| live_current_leader(&part.raft.metrics().borrow()))
-            })
-            .collect();
+        let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
+        for p in 0..n {
+            let Some(part) = self.raft.get(p) else {
+                hosted.push(PartitionLeaderHealth::NotHosted);
+                continue;
+            };
+            let (leader, is_leader) = {
+                let m = part.raft.metrics().borrow().clone();
+                (
+                    live_current_leader(&m),
+                    m.state == openraft::ServerState::Leader,
+                )
+            };
+            let health = match leader {
+                None => PartitionLeaderHealth::Leaderless,
+                Some(_) if !is_leader => PartitionLeaderHealth::FollowerOfLiveLeader,
+                Some(_) => {
+                    match tokio::time::timeout(
+                        write_forward_timeout(),
+                        part.raft.ensure_linearizable(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => PartitionLeaderHealth::LeaderQuorumConfirmed,
+                        _ => PartitionLeaderHealth::LeaderWithoutQuorum,
+                    }
+                }
+            };
+            hosted.push(health);
+        }
         if cluster_status_up_decision(&hosted, self.raft_replicated()) {
             Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
         } else {
@@ -34334,20 +34362,41 @@ fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> O
     m.current_leader
 }
 
-/// Pure decision behind `getStatus` (#2863). `hosted[p]` is `None` when no Raft
-/// group for partition `p` is hosted here, else `Some(current_leader)`. With
-/// Raft off, partitions are served in-process by static ownership, so the
-/// tenant is UP iff any partition exists. With Raft on, it is UP iff some
-/// hosted group has a known leader: a leaderless or shut-down group (or no
-/// registered group at all) never counts as healthy, so the check fails closed.
-fn cluster_status_up_decision(hosted: &[Option<Option<u64>>], raft_replicated: bool) -> bool {
+/// How one partition's locally hosted Raft group vouches for a leader, as
+/// gathered by `get_status_impl` (#2863, #2925 review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartitionLeaderHealth {
+    /// No Raft group for the partition is hosted here.
+    NotHosted,
+    /// The group knows no live leader (electing, shut down or failed).
+    Leaderless,
+    /// This node follows a leader it hears heartbeats from.
+    FollowerOfLiveLeader,
+    /// This node leads and a quorum round-trip just confirmed a live majority.
+    LeaderQuorumConfirmed,
+    /// This node still believes it leads, but no majority acknowledged it:
+    /// the group cannot commit.
+    LeaderWithoutQuorum,
+}
+
+/// Pure decision behind `getStatus` (#2863). With Raft off, partitions are
+/// served in-process by static ownership, so the tenant is UP iff any
+/// partition exists. With Raft on, it is UP iff some hosted group has a leader
+/// that can commit: a followed live leader or a quorum-confirmed local leader.
+/// A leaderless, shut-down or quorum-less group (or no registered group at
+/// all) never counts as healthy, so the check fails closed.
+fn cluster_status_up_decision(hosted: &[PartitionLeaderHealth], raft_replicated: bool) -> bool {
     if !raft_replicated {
         return !hosted.is_empty();
     }
     let mut i = 0;
     while i < hosted.len() {
-        if let Some(Some(_)) = hosted[i] {
-            return true;
+        match hosted[i] {
+            PartitionLeaderHealth::FollowerOfLiveLeader
+            | PartitionLeaderHealth::LeaderQuorumConfirmed => return true,
+            PartitionLeaderHealth::NotHosted
+            | PartitionLeaderHealth::Leaderless
+            | PartitionLeaderHealth::LeaderWithoutQuorum => {}
         }
         i += 1;
     }

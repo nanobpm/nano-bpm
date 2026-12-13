@@ -24701,18 +24701,141 @@ async fn message_subscription_statistics_group_open_subscriptions_by_definition(
     ));
 }
 
-/// #2925 review: `getStatus` reads live Raft leadership, not static topology.
+/// #2925 review: `getStatus` reads live Raft leadership, not static topology,
+/// and a leader without a quorum never counts as healthy.
 #[test]
 fn status_decision_fails_closed_on_leaderless_raft() {
-    use crate::cluster_status_up_decision as up;
-    assert!(up(&[None], false));
+    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    assert!(up(&[H::NotHosted], false));
     assert!(!up(&[], false));
     assert!(
-        !up(&[Some(None), Some(None)], true),
+        !up(&[H::Leaderless, H::Leaderless], true),
         "all leaderless is DOWN"
     );
-    assert!(!up(&[None, None], true), "no hosted group is DOWN");
-    assert!(up(&[Some(None), Some(Some(2))], true));
+    assert!(
+        !up(&[H::NotHosted, H::NotHosted], true),
+        "no hosted group is DOWN"
+    );
+    assert!(
+        !up(&[H::LeaderWithoutQuorum, H::Leaderless], true),
+        "a known leader without quorum cannot commit: DOWN"
+    );
+    assert!(up(&[H::Leaderless, H::FollowerOfLiveLeader], true));
+    assert!(up(
+        &[H::LeaderWithoutQuorum, H::LeaderQuorumConfirmed],
+        true
+    ));
+}
+
+/// #2925 review: losing quorum while the leader stays known must report the
+/// tenant DOWN. RF=2 over two nodes; node 1's Raft groups shut down, so node
+/// 0 still believes it leads its partitions (openraft keeps a quorum-less
+/// leader in `Leader` state) but can no longer commit.
+#[tokio::test]
+async fn status_is_down_when_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 0");
+    let p0 = l0.local_addr().expect("addr0").port();
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 1");
+    let p1 = l1.local_addr().expect("addr1").port();
+    let peers = vec![
+        crate::test_peer_url::peer_url(p0),
+        crate::test_peer_url::peer_url(p1),
+    ];
+    let build_node = |node_id: u32| {
+        let topology = cluster::Topology {
+            node_id,
+            peers: peers.clone(),
+            num_partitions: 2,
+            replication_factor: 2,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        build_server_in_memory(journals, topology)
+    };
+    let node0 = build_node(0);
+    let node1 = build_node(1);
+    for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    tokio::join!(node0.raft_bootstrap(), node1.raft_bootstrap());
+
+    let metrics = |node: &ServerImpl, p: u64| {
+        node.raft_registry()
+            .get(p)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    let mut led = false;
+    for _ in 0..400 {
+        if metrics(&node0, 0).and_then(|m| m.current_leader) == Some(0) {
+            led = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(led, "node 0 must lead partition 0");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader),
+        "a quorum-backed leader is UP"
+    );
+
+    // Lose quorum: node 1's groups stop.
+    for p in 0..2u64 {
+        if let Some(part) = node1.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    // Node 0's follower group(s) lose their leader on election timeout; its
+    // own group keeps itself as leader.
+    let mut settled = false;
+    for _ in 0..400 {
+        let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
+            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            _ => true,
+        });
+        if followers_leaderless {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "node 0's follower groups must drop the dead leader"
+    );
+    let m0 = metrics(&node0, 0).expect("partition 0 hosted");
+    assert_eq!(
+        m0.state,
+        openraft::ServerState::Leader,
+        "leader stays known"
+    );
+    assert_eq!(m0.current_leader, Some(0), "leader stays known");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader),
+        "a leader without quorum cannot commit: DOWN"
+    );
+
+    for node in [&node0, &node1] {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
 }
 
 /// #2925 review: a shut-down (or failed) Raft core keeps its last
