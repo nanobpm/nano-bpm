@@ -293,10 +293,16 @@ impl AuditFacts {
             Event::ProcessDeployed {
                 deployment_key,
                 process_definition_key,
+                process,
                 ..
             } => {
+                // Camunda's `ProcessAuditLogTransformer` (8.9) names the
+                // process definition as well as the resource, so the entry
+                // answers the `processDefinitionKey`/`Id` filters (#2815).
                 f.deployment_key = nz(*deployment_key);
                 f.resource_key = nz(*process_definition_key);
+                f.process_definition_key = nz(*process_definition_key);
+                f.process_definition_id = (!process.id.is_empty()).then(|| process.id.clone());
             }
             Event::DecisionRequirementsDeployed {
                 deployment_key,
@@ -330,6 +336,22 @@ impl AuditFacts {
             _ => {}
         }
         f
+    }
+
+    /// Whether `event`, a record of an audited command, makes the command's
+    /// entry a `FAIL` although the command was accepted (#2815). Camunda 8.9
+    /// audits a failed decision evaluation (`DecisionEvaluation:FAILED`, an
+    /// event, not a rejection) as `EVALUATE` / `DECISION` / `FAIL`
+    /// (`DecisionEvaluationAuditLogTransformer`); Nano journals it as a
+    /// `DecisionEvaluated` carrying its `failure`.
+    pub fn fails_command(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::DecisionEvaluated {
+                failure: Some(_),
+                ..
+            }
+        )
     }
 
     /// The keys a rejected command names (it journals no record to read them

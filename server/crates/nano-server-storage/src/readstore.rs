@@ -784,6 +784,33 @@ impl ReadModel {
             .collect()
     }
 
+    /// Records the `FAIL` audit entry (#2815) of a `command_kind` command the
+    /// gateway refused before any engine saw it (a deployment whose resources
+    /// do not parse, or that is too large to replicate). Such a refusal has no
+    /// owning partition, so it lands in the deployment partition's shard when
+    /// this node holds it, else in this node's first shard: like every `FAIL`
+    /// entry, it is kept by the node that refused the command. Returns whether
+    /// an entry was written.
+    pub fn record_gateway_audit_rejection(
+        &self,
+        command_kind: &str,
+        caller: &nanobpmn_engine_core::CallerClaims,
+        now_ms: u64,
+    ) -> bool {
+        let shard = self
+            .shard_for_partition(0)
+            .or_else(|| self.shards.first().map(Arc::clone));
+        shard.is_some_and(|s| {
+            s.record_audit_failure(
+                command_kind,
+                nanobpmn_read_model::audit_log::AuditFacts::default(),
+                caller,
+                None,
+                now_ms,
+            )
+        })
+    }
+
     /// The audit entries of one user task, across all shards.
     pub fn audit_logs_for_user_task(
         &self,

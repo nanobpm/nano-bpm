@@ -216,6 +216,29 @@ fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Res
     Ok(())
 }
 
+/// Fills an entry's process-definition metadata from the owning
+/// `process_instances` row when the entry names a process instance (#2815):
+/// a cancel, suspension, variable update, incident resolution or job update
+/// journals records that name the instance but not its definition, and
+/// Camunda 8.9 records `processDefinitionKey`/`Id` on those entries (its
+/// transformers copy them from the record value), so the definition filters of
+/// `searchAuditLogs` find them. Only fills absent values (`COALESCE`), never
+/// overwrites recorded ones.
+fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_definition_key = COALESCE(process_definition_key, \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key)), \
+         process_definition_id = COALESCE(process_definition_id, \
+           (SELECT process_definition_id FROM process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key)) \
+         WHERE key = ?1 AND process_instance_key IS NOT NULL",
+        params![key],
+    )?;
+    Ok(())
+}
+
 /// Stashes the audit trail before a destructive schema rebuild (#2705):
 /// audit entries are facts no engine snapshot carries, so a rebuild that is
 /// not followed by a full journal replay (`keep_success`) keeps every entry,
@@ -332,7 +355,8 @@ pub(super) fn project_audit(
          decision_evaluation_key = COALESCE(decision_evaluation_key, ?13), \
          deployment_key = COALESCE(deployment_key, ?14), \
          resource_key = COALESCE(resource_key, ?15), \
-         entity_description = COALESCE(entity_description, ?16) \
+         entity_description = COALESCE(entity_description, ?16), \
+         result = CASE WHEN ?18 THEN 'FAIL' ELSE result END \
          WHERE key = ?1",
         params![
             key,
@@ -352,9 +376,11 @@ pub(super) fn project_audit(
             k(f.resource_key),
             f.entity_description,
             owning,
+            AuditFacts::fails_command(event),
         ],
     )?;
     enrich_from_user_task(tx, key)?;
+    enrich_from_process_instance(tx, key)?;
     Ok(())
 }
 
@@ -373,10 +399,33 @@ impl ReadStore {
         owning_instance: Option<Key>,
         now_ms: u64,
     ) -> bool {
-        let Some(d) = audit_descriptor(command.kind()) else {
+        self.record_audit_failure(
+            command.kind(),
+            AuditFacts::of_command(command),
+            caller,
+            owning_instance,
+            now_ms,
+        )
+    }
+
+    /// Records a `FAIL` entry for a command of kind `command_kind`
+    /// ([`Command::kind`]) refused with the keys `facts`. The one `FAIL`
+    /// sink: [`record_audit_rejection`](Self::record_audit_rejection) feeds it
+    /// an engine rejection, and the gateway feeds it a command it refused
+    /// before the engine saw it (for example a deployment whose resources do
+    /// not parse, #2815). Returns `false` (and writes nothing) for a kind that
+    /// is not audited. Best-effort, like `record_audit_rejection`.
+    pub fn record_audit_failure(
+        &self,
+        command_kind: &str,
+        mut facts: AuditFacts,
+        caller: &CallerClaims,
+        owning_instance: Option<Key>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(d) = audit_descriptor(command_kind) else {
             return false;
         };
-        let mut facts = AuditFacts::of_command(command);
         // The instance owning a keyed target (resolved by the caller from
         // engine state), so the entry is retained and deleted with it.
         if facts.process_instance_key.is_none() {
@@ -394,6 +443,7 @@ impl ReadStore {
             let next = AUDIT_FAIL_KEY_BASE.saturating_add((seq - 1) as u64);
             insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
             enrich_from_user_task(&conn, next as i64)?;
+            enrich_from_process_instance(&conn, next as i64)?;
             note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
@@ -605,6 +655,180 @@ mod tests {
         }
         drop(conn);
         assert_eq!(store.audit_logs().len(), 2);
+    }
+
+    /// A UNIQUE table whose two rules both match `"xx"`: evaluating it with
+    /// `lang = "xx"` fails (Camunda `DecisionEvaluation:FAILED`).
+    const FAILING_DMN: &str = r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="drg" name="drg">
+      <decision id="root" name="Root">
+        <decisionTable hitPolicy="UNIQUE">
+          <input id="ri"><inputExpression id="re" typeRef="string"><text>lang</text></inputExpression></input>
+          <output id="ro" name="result" typeRef="string" />
+          <rule id="r1"><inputEntry id="a"><text>"xx"</text></inputEntry><outputEntry id="b"><text>"a"</text></outputEntry></rule>
+          <rule id="r2"><inputEntry id="c"><text>"xx"</text></inputEntry><outputEntry id="d"><text>"b"</text></outputEntry></rule>
+        </decisionTable>
+      </decision>
+    </definitions>"#;
+
+    fn evaluate(engine: &mut Engine, lang: &str, caller: &CallerClaims) -> Vec<Event> {
+        let mut variables = std::collections::BTreeMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpmn_engine_core::Value::Str(lang.into()),
+        );
+        engine
+            .apply_command_attributed(
+                Command::EvaluateDecision {
+                    decision: nanobpmn_engine_core::DecisionReference::Id("root".into()),
+                    variables,
+                },
+                Some(caller),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_decision_evaluation_is_an_evaluate_fail_entry() {
+        // #2815, Camunda 8.9 `DecisionEvaluationAuditLogTransformer`: a
+        // `DecisionEvaluation:FAILED` event is audited as EVALUATE / DECISION
+        // with result FAIL, keyed like a successful evaluation.
+        let mut engine = Engine::new();
+        let mut log = engine
+            .apply_command(Command::DeployDecisionRequirements(vec![
+                nanobpmn_engine_core::dmn::parse_dmn(FAILING_DMN).unwrap(),
+            ]))
+            .unwrap();
+        let u = CallerClaims::user("u");
+        let failed = evaluate(&mut engine, "xx", &u);
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    Event::CallerAttributed { .. },
+                    Event::DecisionEvaluated {
+                        failure: Some(_),
+                        ..
+                    }
+                ]
+            ),
+            "{failed:#?}"
+        );
+        let failed_key = failed.iter().find_map(Event::decision_evaluation_key);
+        log.extend(failed);
+        log.extend(evaluate(&mut engine, "en", &u));
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let mut rows = store.audit_logs();
+        rows.sort_by_key(|r| r.key);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.operation_type.as_str(),
+                    r.entity_type.as_str(),
+                    r.result.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("EVALUATE", "DECISION", "FAIL"),
+                ("EVALUATE", "DECISION", "SUCCESS")
+            ]
+        );
+        assert_eq!(rows[0].facts.decision_evaluation_key, failed_key);
+        assert_eq!(rows[0].entity_key, failed_key);
+        assert_eq!(
+            rows[0].facts.decision_definition_id.as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            rows[0].facts.decision_requirements_id.as_deref(),
+            Some("drg")
+        );
+    }
+
+    #[test]
+    fn a_process_deployment_names_its_process_definition() {
+        // #2815, Camunda 8.9 `ProcessAuditLogTransformer`: the entry of a
+        // process deployment carries processDefinitionKey / Id.
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let log = engine
+            .apply_command_attributed(Command::DeployProcess(def), Some(&CallerClaims::user("u")))
+            .unwrap();
+        let pdk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(pdk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("p"));
+        assert_eq!(rows[0].facts.resource_key, Some(pdk));
+    }
+
+    #[test]
+    fn instance_scoped_entries_name_the_instance_definition() {
+        // #2815: Camunda 8.9 records the process definition on every
+        // instance-scoped entry (cancel, variables, ...), success or fail, so
+        // the processDefinitionKey / Id filters find them. Nano's cancel
+        // records name only the instance, so the entry takes the definition
+        // from the instance's row.
+        let (mut engine, mut log) = engine_with_task();
+        let pdk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let alice = CallerClaims::user("alice");
+        log.extend(
+            engine
+                .apply_command_attributed(Command::cancel_instance(pik), Some(&alice))
+                .unwrap(),
+        );
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        // A rejected command on the (now cancelled) instance.
+        assert!(store.record_audit_rejection(&Command::cancel_instance(pik), &alice, None, 5));
+        let mut rows = store.audit_logs();
+        rows.sort_by_key(|r| r.key);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.operation_type.as_str(), r.result.as_str()))
+            .collect();
+        assert_eq!(shape, [("CANCEL", "SUCCESS"), ("CANCEL", "FAIL")]);
+        for r in &rows {
+            assert_eq!(r.facts.process_instance_key, Some(pik), "{r:#?}");
+            assert_eq!(r.facts.process_definition_key, Some(pdk), "{r:#?}");
+            assert_eq!(
+                r.facts.process_definition_id.as_deref(),
+                Some("p"),
+                "{r:#?}"
+            );
+        }
     }
 
     #[test]
