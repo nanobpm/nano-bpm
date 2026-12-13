@@ -34795,7 +34795,8 @@ async fn metrics_body(server: &ServerImpl) -> String {
              (created, not yet completed), computed on scrape.\n\
          # TYPE nanobpm_active_instances gauge\n\
          nanobpm_active_instances {}\n",
-        server.store.active_instance_count(),
+        // Never block on a shard connection an export batch holds (#2836).
+        server.store.active_instance_count_nonblocking(),
     );
 
     // Scrape-computed per-partition recovery/leadership, so a console reading a
