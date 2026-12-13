@@ -8260,3 +8260,28 @@ fn should_prefer_the_unprefixed_bpmn_attribute_over_a_prefixed_one() {
         }
     }
 }
+
+/// #2794: a large, wide document — thousands of sibling foreign event
+/// definitions, each redeclaring prefixes, under ancestors that declare many
+/// namespaces — still resolves namespaces correctly: shadowed bindings are
+/// restored on close, and the real BPMN timer wins.
+#[test]
+fn should_resolve_namespaces_in_a_large_wide_document() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    let mut body = String::new();
+    for i in 0..5_000 {
+        // Rebinds `bpmn` locally to a foreign URI: must be ignored, and must
+        // not leak to the following siblings.
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements xmlns:n{i}="urn:n{i}"><n{i}:messageEventDefinition /></bpmn:extensionElements><bpmn:timerEventDefinition xmlns:bpmn="urn:foreign{i}"><bpmn:timeDuration>PT99S</bpmn:timeDuration></bpmn:timerEventDefinition>"#
+        ));
+    }
+    body.push_str(timer);
+    let defs = parse_bpmn(&timer_catch_xml(&body)).expect("wide document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
