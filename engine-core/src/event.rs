@@ -3011,6 +3011,21 @@ pub enum Event {
 }
 
 impl Event {
+    /// Whether this event carries partition 0's identity revisions (#2803),
+    /// directly or nested in a staged install: see
+    /// [`crate::Command::carries_identity_revision`].
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            Event::IdentityChanged { record, revision } => {
+                *revision != 0 || record.carries_identity_revision()
+            }
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_identity_revision)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this record carries the replicated authorization enforcement
     /// policy (#2827): an `IdentityChanged` whose record carries it, or a
     /// staged install batch holding such a record (at any nesting). The

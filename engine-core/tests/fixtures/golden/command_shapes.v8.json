@@ -296,6 +296,7 @@
   "Identity",
   "Identity.command",
   "Identity.local_users_enabled",
+  "Identity.stamp_revisions",
   "InclusiveGateway",
   "Initialize",
   "Initialize.authorizations",

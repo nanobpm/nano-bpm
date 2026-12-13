@@ -1187,6 +1187,7 @@ permissions = ["READ", "UPDATE"]
             .apply_command(nanobpmn_engine_core::Command::Identity {
                 command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
                 local_users_enabled: false,
+                stamp_revisions: true,
             })
             .unwrap();
         assert!(engine.state().identity.initialized);
@@ -1209,6 +1210,7 @@ permissions = ["READ", "UPDATE"]
             .apply_command(nanobpmn_engine_core::Command::Identity {
                 command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
                 local_users_enabled: false,
+                stamp_revisions: true,
             })
             .unwrap();
         let seed = crate::deployment_replication_events_from_state(engine.state());

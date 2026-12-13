@@ -1636,6 +1636,7 @@ impl TestEngine {
         self.exec(Command::Identity {
             command,
             local_users_enabled: false,
+            stamp_revisions: true,
         })
     }
 

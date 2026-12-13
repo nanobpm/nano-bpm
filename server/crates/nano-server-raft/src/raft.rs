@@ -16843,6 +16843,7 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::SetEnforcementPolicy(policy),
                 local_users_enabled: false,
+                stamp_revisions: true,
             },
             Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
@@ -16893,6 +16894,7 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::Initialize(Default::default()),
                 local_users_enabled: false,
+                stamp_revisions: true,
             },
             1,
         );
@@ -17099,6 +17101,7 @@ mod tests {
                     multi_tenancy_checks_enabled: false,
                 }),
                 local_users_enabled: false,
+                stamp_revisions: true,
             },
         ];
         for command in commands {

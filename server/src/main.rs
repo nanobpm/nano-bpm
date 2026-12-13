@@ -21500,6 +21500,13 @@ impl ServerImpl {
         self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
+        // #2803: stamp identity revisions only once every peer decodes them;
+        // the decision rides the command, so every replica emits the same
+        // events, and the transport keeps a stamped entry off a legacy peer.
+        let stamp_revisions = self
+            .peers
+            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION)
+            .await;
         let owner = self.clone();
         // The detached owner task does not inherit the request's task-local
         // caller: carry it into the authoritative apply only, so the command
@@ -21520,6 +21527,7 @@ impl ServerImpl {
                             // authorization or membership may live elsewhere, as
                             // with Camunda under OIDC.
                             local_users_enabled: false,
+                            stamp_revisions,
                         },
                         None,
                         IDENTITY_AMBIGUOUS_STATUS,

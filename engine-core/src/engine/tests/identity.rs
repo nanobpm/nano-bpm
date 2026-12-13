@@ -14,6 +14,7 @@ fn id(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>, Engin
     engine.apply_command(Command::Identity {
         command,
         local_users_enabled: false,
+        stamp_revisions: true,
     })
 }
 
@@ -22,6 +23,7 @@ fn id_local(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>,
     engine.apply_command(Command::Identity {
         command,
         local_users_enabled: true,
+        stamp_revisions: true,
     })
 }
 
@@ -1905,11 +1907,13 @@ mod enforcement_policy {
         let set_cmd = Command::Identity {
             command: set(AUTHZ),
             local_users_enabled: false,
+            stamp_revisions: true,
         };
         assert!(set_cmd.carries_enforcement_policy());
         let other = Command::Identity {
             command: user("x"),
             local_users_enabled: false,
+            stamp_revisions: true,
         };
         assert!(!other.carries_enforcement_policy());
         let record = |record| Event::IdentityChanged {
@@ -1944,4 +1948,84 @@ mod enforcement_policy {
         );
         assert!(!installs(vec![record(IdentityRecord::Initialized)]).carries_enforcement_policy());
     }
+}
+
+/// #2803 review: a partition that missed a membership removal (revision 9)
+/// but already installed an unrelated later change (revision 10) is still
+/// repaired by the older (revision-9) seed, and the newer change survives.
+#[test]
+fn an_older_sync_still_repairs_a_missed_change_and_keeps_newer_ones() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    let m = member(MembershipTarget::Group, "eng", EntityType::User, "alice");
+    install_on(&mut p1, ok(&mut p0, IdentityCommand::AddMember(m.clone())));
+    // p1 misses the removal...
+    let _missed = ok(&mut p0, IdentityCommand::RemoveMember(m.clone()));
+    let seed = sync_of(&p0);
+    // ...then receives a later, unrelated change before the seed.
+    install_on(&mut p1, ok(&mut p0, group("ops")));
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.memberships.contains(&m));
+    assert!(p1.state().identity.groups.contains_key("ops"));
+    assert_eq!(p1.state().identity, p0.state().identity);
+}
+
+/// #2803 review: membership revision keys are unambiguous for ids holding
+/// the key separator, so one membership's newer change never suppresses
+/// another's delayed delta.
+#[test]
+fn membership_revision_keys_do_not_collide_on_separator_ids() {
+    let a = member(
+        MembershipTarget::Group,
+        "x\u{0}User\u{0}y",
+        EntityType::User,
+        "z",
+    );
+    let b = member(
+        MembershipTarget::Group,
+        "x",
+        EntityType::User,
+        "y\u{0}User\u{0}z",
+    );
+    assert_ne!(
+        IdentityRecord::MemberAdded(a).entity_key(),
+        IdentityRecord::MemberAdded(b).entity_key()
+    );
+}
+
+/// #2803 review: a command the proposer did not mark for stamping (a peer
+/// predates revisions) emits unstamped records, exactly as before, so every
+/// replica of a mixed-version group emits the same events.
+#[test]
+fn an_unstamped_identity_command_emits_revision_zero() {
+    let mut p0 = Engine::new();
+    let events = p0
+        .apply_command(Command::Identity {
+            command: user("bob"),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted");
+    assert!(!events.is_empty());
+    for e in &events {
+        assert!(
+            matches!(e, Event::IdentityChanged { revision: 0, .. }),
+            "{e:?}"
+        );
+        assert!(!e.carries_identity_revision());
+    }
+    assert_eq!(p0.state().identity.revision, 0);
+    assert!(!Command::Identity {
+        command: user("x"),
+        local_users_enabled: false,
+        stamp_revisions: false,
+    }
+    .carries_identity_revision());
+    let stamped = ok(&mut p0, user("carol"));
+    assert!(stamped.iter().all(Event::carries_identity_revision));
 }

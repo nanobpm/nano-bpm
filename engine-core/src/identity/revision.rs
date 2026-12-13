@@ -66,9 +66,26 @@ pub fn admit(current: u64, incoming: u64, shape: RecordShape) -> Admission {
     }
 }
 
+/// Whether, merging a whole-state sync older than the partition's state,
+/// an entity keeps the partition's version: only when the partition holds a
+/// strictly newer stamped change to it than the sync captured. Otherwise the
+/// sync's version (present or absent) is installed, so a missed change the
+/// sync carries is repaired. Total.
+pub fn local_entity_wins(local: u64, sync: u64) -> bool {
+    local > sync
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_sync_merge_keeps_only_strictly_newer_local_entities() {
+        assert!(local_entity_wins(10, 9));
+        assert!(!local_entity_wins(9, 9));
+        assert!(!local_entity_wins(5, 9));
+        assert!(!local_entity_wins(0, 0));
+    }
 
     #[test]
     fn unstamped_records_always_apply_and_keep_the_revision() {

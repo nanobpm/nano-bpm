@@ -588,6 +588,45 @@ impl IdentityRecord {
         }
     }
 
+    /// The record undoing this create/update (its delete, or a
+    /// membership's removal), for the sync merge (#2803). `None` for
+    /// records that are not entity upserts.
+    fn removal(&self) -> Option<IdentityRecord> {
+        Some(match self.clone() {
+            IdentityRecord::UserCreated(u) | IdentityRecord::UserUpdated(u) => {
+                IdentityRecord::UserDeleted(u)
+            }
+            IdentityRecord::GroupCreated(e) | IdentityRecord::GroupUpdated(e) => {
+                IdentityRecord::GroupDeleted(e)
+            }
+            IdentityRecord::RoleCreated(e) | IdentityRecord::RoleUpdated(e) => {
+                IdentityRecord::RoleDeleted(e)
+            }
+            IdentityRecord::TenantCreated(e) | IdentityRecord::TenantUpdated(e) => {
+                IdentityRecord::TenantDeleted(e)
+            }
+            IdentityRecord::MappingRuleCreated(m) | IdentityRecord::MappingRuleUpdated(m) => {
+                IdentityRecord::MappingRuleDeleted(m)
+            }
+            IdentityRecord::AuthorizationCreated(a) | IdentityRecord::AuthorizationUpdated(a) => {
+                IdentityRecord::AuthorizationDeleted(a)
+            }
+            IdentityRecord::MemberAdded(m) => IdentityRecord::MemberRemoved(m),
+            _ => return None,
+        })
+    }
+
+    /// Whether this record is a whole-state sync carrying partition 0's
+    /// revisions (#2803), fields a pre-revision binary would drop.
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            IdentityRecord::Synced(state) => {
+                state.revision != 0 || !state.entity_revisions.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     /// The identity of the entity a delta changes (#2803), shared by its
     /// create, update and delete (and a membership's add and remove), so
     /// their revisions are compared per entity. `None` for whole-state and
@@ -614,9 +653,18 @@ impl IdentityRecord {
             IdentityRecord::AuthorizationCreated(a)
             | IdentityRecord::AuthorizationUpdated(a)
             | IdentityRecord::AuthorizationDeleted(a) => format!("authorization\u{0}{}", a.key),
+            // Several free-form ids: each is length-prefixed, so an id
+            // containing the separator cannot make two memberships share a
+            // key (the single-id keys above are unambiguous: the kind
+            // prefix holds no NUL, so the first NUL ends it).
             IdentityRecord::MemberAdded(m) | IdentityRecord::MemberRemoved(m) => format!(
-                "member\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}",
-                m.target, m.target_id, m.entity_type, m.entity_id
+                "member\u{0}{:?}\u{0}{}:{}\u{0}{:?}\u{0}{}:{}",
+                m.target,
+                m.target_id.len(),
+                m.target_id,
+                m.entity_type,
+                m.entity_id.len(),
+                m.entity_id
             ),
             IdentityRecord::Initialized
             | IdentityRecord::Synced(_)
@@ -854,7 +902,15 @@ impl IdentityState {
         };
         let next = match admit(current, incoming, shape) {
             Admission::Apply(next) => next,
-            Admission::Stale => return false,
+            Admission::Stale => {
+                // An older whole-state sync still repairs every entity this
+                // state holds no newer change to (#2803).
+                if let IdentityRecord::Synced(state) = record {
+                    self.merge_older_sync(state);
+                    return true;
+                }
+                return false;
+            }
         };
         self.fold(record);
         match entity {
@@ -869,6 +925,88 @@ impl IdentityState {
             None => self.revision = next,
         }
         true
+    }
+
+    /// Every entity this state holds, as the record creating it, keyed by
+    /// [`IdentityRecord::entity_key`] (#2803).
+    fn entity_records(&self) -> BTreeMap<String, IdentityRecord> {
+        let mut out = Vec::new();
+        out.extend(
+            self.users
+                .values()
+                .cloned()
+                .map(IdentityRecord::UserCreated),
+        );
+        out.extend(
+            self.groups
+                .values()
+                .cloned()
+                .map(IdentityRecord::GroupCreated),
+        );
+        out.extend(
+            self.roles
+                .values()
+                .cloned()
+                .map(IdentityRecord::RoleCreated),
+        );
+        out.extend(
+            self.tenants
+                .values()
+                .cloned()
+                .map(IdentityRecord::TenantCreated),
+        );
+        out.extend(
+            self.mapping_rules
+                .values()
+                .cloned()
+                .map(IdentityRecord::MappingRuleCreated),
+        );
+        out.extend(
+            self.authorizations
+                .values()
+                .cloned()
+                .map(IdentityRecord::AuthorizationCreated),
+        );
+        out.extend(
+            self.memberships
+                .iter()
+                .cloned()
+                .map(IdentityRecord::MemberAdded),
+        );
+        out.into_iter()
+            .filter_map(|r| r.entity_key().map(|k| (k, r)))
+            .collect()
+    }
+
+    /// Merges a whole-state sync OLDER than this state (#2803): a partition
+    /// that missed change 9 but already holds an unrelated change 10 must
+    /// still be repaired by the revision-9 seed. Each entity takes the
+    /// sync's version (present or absent) unless this state holds a newer
+    /// change to it ([`revision::local_entity_wins`]), so the repair lands
+    /// and no newer local change is rewound.
+    fn merge_older_sync(&mut self, sync: &IdentityState) {
+        let mut merged = sync.clone();
+        let local = self.entity_records();
+        let incoming = sync.entity_records();
+        for (key, &local_rev) in &self.entity_revisions {
+            let sync_rev = sync.entity_revisions.get(key).copied().unwrap_or(0);
+            if !revision::local_entity_wins(local_rev, sync_rev) {
+                continue;
+            }
+            if let Some(r) = incoming.get(key) {
+                if let Some(removal) = r.removal() {
+                    merged.fold(&removal);
+                }
+            }
+            if let Some(r) = local.get(key) {
+                merged.fold(r);
+            }
+            merged.entity_revisions.insert(key.clone(), local_rev);
+        }
+        merged.initialized |= self.initialized;
+        merged.enforcement = self.enforcement.join(sync.enforcement);
+        merged.revision = self.revision;
+        *self = merged;
     }
 
     /// Folds one admitted record. Idempotent: every create/update is an

@@ -26323,6 +26323,7 @@ mod staged_install_marker_tests {
                     ..Default::default()
                 }),
                 local_users_enabled: false,
+                stamp_revisions: true,
             })
             .unwrap()
             .into_iter()
