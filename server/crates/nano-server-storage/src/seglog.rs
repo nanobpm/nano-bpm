@@ -4123,6 +4123,25 @@ fn log_definition_versions_backfill() {
     );
 }
 
+/// Reseeds a live shard from an engine `state` adopted from a leader's Raft
+/// snapshot at runtime (#2589). The exporter runs it in channel order, so every
+/// event journaled before the adoption is already projected and the cursor
+/// already counts it: the reseed replaces the rows (including the #2423
+/// staged deployment-install buffer, which `project_engine_state` rewrites)
+/// and re-plants the cursor at its pre-reseed position, since the reset
+/// rebuilds `meta` from scratch.
+pub fn reseed_from_adopted_state(
+    shard: &crate::readstore::ReadStore,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    let cursor = shard.exported_position() as u64;
+    reseed_from_engine_state(shard, cursor, state, &[])?;
+    // The adopted state's instances never flowed through this shard, so the
+    // correlation GC can no longer prove absence (#2291 review). Disabled
+    // after the reset, which rebuilds the flag's table.
+    shard.disable_correlation_gc()
+}
+
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
 /// then plants the absolute cursor at `total` (== `floor + surviving.len()`, the
 /// full projected event count this state already reflects). Setting the cursor is
@@ -7128,6 +7147,59 @@ mod tests {
         assert_eq!(drgs[0].drg_key, v1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589: a runtime Raft snapshot adoption must reseed the live read model
+    /// from the adopted state (snapshot-only deployments and instances were
+    /// never projected), keep the cursor at the already-projected position, and
+    /// replace the stale projection of the superseded state.
+    #[test]
+    fn adopted_snapshot_reseeds_the_live_read_model_and_keeps_the_cursor() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        // The leader's state: a deployment and two live instances this
+        // follower never projected.
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        // The follower's read model: an unrelated, superseded projection.
+        let mut stale = crate::journal::Journal::in_memory_partition(0);
+        let events = stale.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let mut all: Vec<Event> = events.to_vec();
+        all.extend(
+            stale
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let cursor = store.exported_position();
+        assert_eq!(store.process_instances().len(), 1);
+
+        ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state()).expect("reseed");
+
+        let mut keys: Vec<_> = store.process_instances().iter().map(|i| i.key).collect();
+        keys.sort_unstable();
+        let mut want: Vec<_> = leader.engine_state().instances.keys().copied().collect();
+        want.sort_unstable();
+        assert_eq!(keys, want, "the read model must reflect the adopted state");
+        assert_eq!(
+            store.exported_position(),
+            cursor,
+            "the reseed must keep the cursor at the already-projected position"
+        );
     }
 
     /// #2291 review: a read model AHEAD of a compacted journal (truncated

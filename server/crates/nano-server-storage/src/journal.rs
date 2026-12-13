@@ -97,6 +97,13 @@ pub struct ExportBatch {
     /// an instance absent. The exporter permanently disables the shard's
     /// archived-correlation GC before projecting anything queued after it.
     pub disable_correlation_gc: bool,
+    /// #2589: the adopted engine state, set only on the runtime snapshot
+    /// adoption marker. The exporter reseeds the shard's read model from it
+    /// (in channel order: after every batch queued ahead, before every batch
+    /// queued after), so snapshot-only state — deployments, instances, the
+    /// staged deployment-install buffer — reaches the read model without a
+    /// restart. The cursor is kept at its pre-reseed position.
+    pub adopted_state: Option<Arc<nanobpmn_engine_core::State>>,
 }
 
 impl ExportBatch {
@@ -107,6 +114,7 @@ impl ExportBatch {
             bytes,
             fence: None,
             disable_correlation_gc: false,
+            adopted_state: None,
         }
     }
 
@@ -117,17 +125,20 @@ impl ExportBatch {
             bytes: 0,
             fence: Some(fence),
             disable_correlation_gc: false,
+            adopted_state: None,
         }
     }
 
-    /// The empty marker batch that disables the shard's archived-correlation
-    /// GC after a runtime snapshot adoption (#2291 review).
-    pub fn disable_correlation_gc() -> Self {
+    /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
+    /// the shard's read model from the adopted `state` (#2589) and disables the
+    /// shard's archived-correlation GC (#2291 review).
+    pub fn snapshot_adopted(state: Arc<nanobpmn_engine_core::State>) -> Self {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: None,
             disable_correlation_gc: true,
+            adopted_state: Some(state),
         }
     }
 }
@@ -1876,14 +1887,25 @@ impl Journal {
         // terminal ring would otherwise have its retained supersede recreated
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
+        //
+        // #2589: the adopted state never flowed through this shard's exporter,
+        // so the read model must be reseeded from it. Capture it BEFORE the
+        // terminal-shell eviction so the reseed keeps the snapshot's completed
+        // instances too, and queue the reseed on the exporter channel — the
+        // same ordered path as the events (and `projection_fence`) — so it runs
+        // after every batch journaled before the adoption and ahead of every
+        // event journaled after it.
+        //
+        // #2291 review: the same marker disables the shard's correlation GC
+        // (a newer projected creation could otherwise make it treat a
+        // snapshot-only, still live instance as provably absent).
+        let exporter = self.exporter_sender();
+        let adopted = exporter
+            .as_ref()
+            .map(|_| Arc::new(self.engine.state().clone()));
         self.evict_completed_retaining_cold_parents();
-        // #2291 review: the adopted state's instances never flowed through this
-        // shard's exporter, so a newer projected creation could make the
-        // correlation GC treat a snapshot-only (still live) instance as
-        // provably absent. Fail closed: disable the shard's GC, ahead of every
-        // event projected after the adoption.
-        if let Some((tx, _)) = self.exporter_sender() {
-            let _ = tx.send(ExportBatch::disable_correlation_gc());
+        if let (Some((tx, _)), Some(state)) = (exporter, adopted) {
+            let _ = tx.send(ExportBatch::snapshot_adopted(state));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
@@ -12032,6 +12054,13 @@ mod tests {
             .try_recv()
             .expect("snapshot adoption must queue the correlation-GC disable marker");
         assert!(marker.disable_correlation_gc && marker.events.is_empty());
+        // #2589: the marker carries the adopted state (taken before the
+        // terminal-shell eviction) for the read-model reseed.
+        let adopted = marker
+            .adopted_state
+            .as_ref()
+            .expect("the adoption marker must carry the adopted state for the reseed");
+        assert!(adopted.instances.contains_key(&completed_key));
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");

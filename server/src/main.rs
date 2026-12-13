@@ -5297,16 +5297,50 @@ fn spawn_exporter(
             let mut p_events: u64 = 0;
             let mut p_batches: u64 = 0;
             let mut p_window = std::time::Instant::now();
+            // #2589: a snapshot-adoption reseed marker drained mid-batch is
+            // carried into the NEXT batch, so the events queued ahead of it are
+            // projected before the reseed and the ones after it on top of it.
+            let mut carried: Option<ExportBatch> = None;
             loop {
                 let before_recv = std::time::Instant::now();
-                let Ok(first) = rx.recv() else { break };
+                let first = match carried.take() {
+                    Some(marker) => marker,
+                    None => match rx.recv() {
+                        Ok(first) => first,
+                        Err(_) => break,
+                    },
+                };
                 if profile {
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
                 let mut batch = vec![first];
                 while let Ok(next) = rx.try_recv() {
+                    if next.adopted_state.is_some() {
+                        carried = Some(next);
+                        break;
+                    }
                     batch.push(next);
+                }
+                // #2589: only `batch[0]` can be a reseed marker (see above), so
+                // the reseed runs after every earlier batch was projected and
+                // before this batch's events. Retried like an export: dropping it
+                // would leave the snapshot-only state missing from the read model.
+                if let Some(state) = batch.first().and_then(|b| b.adopted_state.clone()) {
+                    retry_until_ok(
+                        || store.reseed_from_adopted_state(&state),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "reseeding the read model from the adopted snapshot \
+                                     failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                    instances_changed.notify_waiters();
                 }
                 // Total resident bytes this batch accounts for in the exporter
                 // queue gauge (0 on the non-shared path). Released once projected.

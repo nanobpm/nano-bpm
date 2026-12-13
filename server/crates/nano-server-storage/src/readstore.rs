@@ -125,6 +125,15 @@ pub trait ProjectionSink: Send + Sync {
         Ok(())
     }
 
+    /// Reseeds this shard's projection from an engine `state` adopted from a
+    /// leader's Raft snapshot at runtime (#2589), keeping the cursor where it
+    /// is (every event before the adoption is already projected). A no-op for
+    /// sinks that hold no local projection.
+    fn reseed_from_adopted_state(&self, state: &nanobpmn_engine_core::State) -> anyhow::Result<()> {
+        let _ = state;
+        Ok(())
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
@@ -151,6 +160,10 @@ impl ProjectionSink for ReadStore {
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         Ok(ReadStore::disable_correlation_gc(self)?)
+    }
+
+    fn reseed_from_adopted_state(&self, state: &nanobpmn_engine_core::State) -> anyhow::Result<()> {
+        Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
     }
 }
 
