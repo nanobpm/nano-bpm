@@ -115,7 +115,10 @@ if [ "${1:-}" = "harvest" ]; then
   # builder output lacks DI.
   shift
   if [ -z "${PROCESSOS_BIN:-}" ]; then
-    (cd "$here/../../processos" && cargo build -q --bin processos)
+    # Offline: Cargo must not fetch from the registry either (#2693).
+    cargo_offline=()
+    [ "${NANO_TRACES_OFFLINE:-}" = "1" ] && cargo_offline=(--offline)
+    (cd "$here/../../processos" && cargo build -q ${cargo_offline[@]+"${cargo_offline[@]}"} --bin processos)
     export PROCESSOS_BIN="$here/../../processos/target/debug/processos"
   fi
   "$java" "${jvm_flags[@]}" -cp "$classes:$cp" io.nanobpm.traces.Harvest \

@@ -53,6 +53,13 @@ test('unbuilt checkout: cache miss, not a cold Maven build', () => {
   assert.match(r.stderr, /engine build is absent/)
 })
 
+test('offline harvest builds processos with cargo --offline', () => {
+  const sh = fs.readFileSync(capture, 'utf8')
+  const builds = sh.split('\n').filter((l) => /\bcargo\s+(build|run)\b/.test(l) && !l.trim().startsWith('#'))
+  assert.ok(builds.length > 0)
+  for (const l of builds) assert.match(l, /cargo_offline\[@\]/, `every cargo invocation must honour offline mode: ${l}`)
+})
+
 // The defect class: any workflow that runs capture.sh with the read/write
 // cache action (or without NANO_TRACES_OFFLINE) brings the network back into
 // the check. Only the warmer may save the zeebe-traces cache.
