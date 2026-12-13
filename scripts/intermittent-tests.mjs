@@ -743,41 +743,133 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   const byName = [];
   for (const d of dirs) {
     const text = readFile(inDir(d, "Cargo.toml"));
-    const pkg = typeof text === "string" ? text.match(/^\[package\][^[]*?^\s*name\s*=\s*"([^"]+)"/m) : null;
+    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*"([^"]+)"/m) : null;
     if (pkg && norm(pkg[1]) === norm(crate)) byName.push(d);
   }
   const roots = byName.length > 0 ? byName : dirs.filter((d) => crateDirMatches(d, crate));
   if (roots.length === 0) return undefined;
-  const seen = new Set();
-  const read = new Set();
-  const queue = [...roots];
-  const enqueuePaths = (d) => {
-    if (read.has(d)) return true;
-    read.add(d);
+  // Parse each manifest once into its dependency tables, so a workspace
+  // root's own `[dependencies]` never leak into a member's closure (review of
+  // PR 2934): only `[dependencies]`-family tables of crates in the closure,
+  // `workspace = true` entries resolved through `[workspace.dependencies]`, and
+  // `[patch.*]` entries for packages a closure crate actually depends on count.
+  const parsed = new Map();
+  const parse = (d) => {
+    if (parsed.has(d)) return parsed.get(d);
     const text = readFile(inDir(d, "Cargo.toml"));
-    if (typeof text !== "string") return false;
-    for (const m of text.matchAll(/\bpath\s*=\s*"([^"]+)"/g)) {
-      const r = resolveRel(d, m[1]);
-      // `[lib] path = "src/lib.rs"` names a file, not a crate: keep only
-      // directories that hold a manifest.
-      if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
+    const out = typeof text === "string" ? parseCargoDeps(text) : null;
+    parsed.set(d, out);
+    return out;
+  };
+  const ancestors = (d) => {
+    const out = [];
+    if (d === "") return out;
+    for (let a = dirOf(d); ; a = dirOf(a)) {
+      if (manifests.has(inDir(a, "Cargo.toml"))) out.push(a);
+      if (a === "") break;
     }
-    return true;
+    return out;
+  };
+  const seen = new Set();
+  const queue = [...roots];
+  const push = (r) => {
+    if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
   };
   while (queue.length > 0) {
     const d = queue.shift();
     if (seen.has(d)) continue;
     seen.add(d);
-    if (!enqueuePaths(d)) return undefined;
-    // An enclosing workspace manifest's `[patch]` (and workspace dependency)
-    // paths apply to its members (`server/Cargo.toml` patches openraft to
-    // `third_party/openraft-0.9.24`). The workspace dir itself is not added.
-    for (let a = dirOf(d); ; a = dirOf(a)) {
-      if (manifests.has(inDir(a, "Cargo.toml")) && !enqueuePaths(a)) return undefined;
-      if (a === "") break;
+    const m = parse(d);
+    if (m === null) return undefined;
+    const anc = ancestors(d);
+    for (const dep of m.deps) {
+      if (dep.path !== undefined) push(resolveRel(d, dep.path));
+      if (dep.workspace) {
+        // The nearest enclosing `[workspace.dependencies]` defining it.
+        for (const a of anc) {
+          const am = parse(a);
+          if (am === null) return undefined;
+          const wd = am.workspaceDeps.find((w) => w.key === dep.key);
+          if (wd) {
+            if (wd.path !== undefined) push(resolveRel(a, wd.path));
+            dep.pkg = wd.pkg;
+            break;
+          }
+        }
+      }
+      // `[patch]` in an enclosing workspace redirects this dependency.
+      for (const a of anc) {
+        const am = parse(a);
+        if (am === null) return undefined;
+        for (const pt of am.patches) {
+          if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(a, pt.path));
+        }
+      }
     }
   }
   return seen;
+}
+
+/**
+ * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
+ * Returns `{ deps, workspaceDeps, patches }`, each a list of
+ * `{ key, pkg, path?, workspace }`. `deps` covers `[dependencies]`,
+ * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
+ * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
+ */
+export function parseCargoDeps(text) {
+  const deps = [];
+  const workspaceDeps = [];
+  const patches = [];
+  let table = null; // the list the current section's entries go to
+  let sub = null; // `[dependencies.foo]`: the entry being filled
+  const entry = (list, key) => {
+    const e = { key, pkg: key, workspace: false };
+    list.push(e);
+    return e;
+  };
+  const fill = (e, body) => {
+    const p = body.match(/\bpath\s*=\s*"([^"]+)"/);
+    if (p) e.path = p[1];
+    const pk = body.match(/\bpackage\s*=\s*"([^"]+)"/);
+    if (pk) e.pkg = pk[1];
+    if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
+  };
+  const DEP = "(?:dev-|build-)?dependencies";
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\s+#.*$/, "").trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
+    if (h) {
+      const name = h[1];
+      table = null;
+      sub = null;
+      let m;
+      if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
+      else if (name === "workspace.dependencies") table = workspaceDeps;
+      else if (/^patch\.[^.]+$/.test(name) || /^patch\."[^"]+"$/.test(name)) table = patches;
+      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.([A-Za-z0-9_-]+)$`)))) sub = entry(deps, m[1]);
+      else if ((m = name.match(/^workspace\.dependencies\.([A-Za-z0-9_-]+)$/))) sub = entry(workspaceDeps, m[1]);
+      else if ((m = name.match(/^patch\.(?:"[^"]+"|[^.]+)\.([A-Za-z0-9_-]+)$/))) sub = entry(patches, m[1]);
+      continue;
+    }
+    if (line.startsWith("[")) {
+      table = null;
+      sub = null;
+      continue;
+    }
+    if (sub) {
+      fill(sub, line);
+      continue;
+    }
+    if (!table) continue;
+    const kv = line.match(/^([A-Za-z0-9_-]+)(\.workspace)?\s*=\s*(.*)$/);
+    if (!kv) continue;
+    const e = entry(table, kv[1]);
+    if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
+    else fill(e, kv[3]);
+  }
+  return { deps, workspaceDeps, patches };
 }
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {

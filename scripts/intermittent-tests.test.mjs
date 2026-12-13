@@ -1431,3 +1431,34 @@ test("rustPathDepDirs resolves roots by [package] name and follows workspace pat
   const raft = rustPathDepDirs("nano-server-raft", repoFiles, read);
   assert.ok(raft?.has("third_party/openraft-0.9.24"));
 });
+
+// Review of PR 2934 (round 3): a workspace root package's own dependencies and
+// patches for packages the crate does not use must not enter its closure.
+test("rustPathDepDirs ignores root-package deps and unreachable patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/advisor/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/ws-user/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "nano-server"\n[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[lib]\npath = "src/lib.rs"\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/advisor/Cargo.toml": '[package]\nauthors = ["x"]\nname = "nano-provisioning-advisor"\n[dependencies]\nserde = "1"\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nserde = "1"\n',
+    "server/crates/ws-user/Cargo.toml": '[package]\nname = "ws-user"\n[dependencies]\nnanobpmn-engine-core.workspace = true\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const advisor = rustPathDepDirs("nano-provisioning-advisor", repoFiles, read);
+  assert.deepEqual([...advisor], ["server/crates/advisor"]);
+  const search = rustPathDepDirs("nanobpmn-search", repoFiles, read);
+  assert.deepEqual([...search], ["server/crates/nano-search"]);
+  const t = { framework: "nextest", binary: "nano-provisioning-advisor", test: "a::b", name: "nano-provisioning-advisor a::b" };
+  assert.equal(classify(t, ["engine-core/src/lib.rs"], { repoFiles, crateDirs: advisor }).intermittent, true);
+  // `workspace = true` resolves through `[workspace.dependencies]`.
+  assert.ok(rustPathDepDirs("ws-user", repoFiles, read)?.has("engine-core"));
+});
