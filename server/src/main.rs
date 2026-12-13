@@ -40235,8 +40235,8 @@ fn publish_fanout_should_retry(
 /// failed, and the definite rejection (a 4xx) that ended the loop, if any
 /// (#2609). Skipping a target this node does not
 /// lead (`NotHere`) is not a failure: the cluster fan-out reaches its leader.
-/// A rejection is reported only while NOTHING applied: one after an earlier
-/// target applied leaves the publication partially delivered, which stays
+/// A rejection is reported only while NOTHING applied or failed ambiguously:
+/// one after an earlier target applied (or may have) leaves the publication partially delivered, which stays
 /// the ambiguous `failed` outcome it always was.
 async fn apply_publish_targets<F, Fut>(
     targets: Vec<u64>,
@@ -40248,7 +40248,10 @@ where
     Fut: std::future::Future<Output = RoutedApply>,
 {
     let out = apply_keyed_targets(targets, message_key, message_key_of, apply).await;
-    let partial = out.rejected.is_some() && !out.applied.is_empty();
+    // A rejection after an apply, or after an ambiguous failure (which may
+    // have committed, e.g. a 503 with a supplied key — #3001 review), leaves
+    // the publication possibly delivered: never report it as a rejection.
+    let partial = out.rejected.is_some() && (!out.applied.is_empty() || !out.failed.is_empty());
     let rejected = if partial { None } else { out.rejected };
     (
         out.events,

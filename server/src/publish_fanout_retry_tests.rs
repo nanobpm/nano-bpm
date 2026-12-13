@@ -320,6 +320,25 @@ async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
     assert!(failed, "partial delivery stays ambiguous");
     assert_eq!(applied, vec![3]);
     assert!(rejected.is_none());
+
+    // #3001 review: a 503 (may have committed under the supplied key) then a
+    // 400 must stay ambiguous, never surface as a rejection.
+    for status in [400u16, 409] {
+        let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), |t, _| {
+            std::future::ready(if t == 3 {
+                RoutedApply::Failed(503, "unavailable".into())
+            } else {
+                RoutedApply::Failed(status, "bad".into())
+            })
+        })
+        .await;
+        assert!(failed, "an ambiguous failure keeps the outcome unknown");
+        assert!(applied.is_empty());
+        assert!(
+            rejected.is_none(),
+            "{status} after a 503 is not a rejection"
+        );
+    }
 }
 
 /// #2609: a peer's 4xx `BroadcastSignal` reply is a definite refusal: it is
