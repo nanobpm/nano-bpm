@@ -26670,9 +26670,11 @@ impl ServerImpl {
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
             .collect();
-        if required.len() == FEATURES.len() {
-            return Some(required);
-        }
+        // #2750: no early return once every fixed feature is required — the
+        // model-shape capabilities of the retained state (definitions a
+        // snapshot holds after their deploy entry is compacted, staged
+        // records and fragment stamps) must still be probed and required.
+        let mut models: Vec<&'static str> = Vec::new();
         let mut unknown = false;
         for p in 0..self.engine.topology().num_partitions {
             let Some(handle) = self.engine_handle_for(p) else {
@@ -26686,7 +26688,7 @@ impl ServerImpl {
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let engine = journal.engine();
-                    [
+                    let flags = [
                         engine.replicated_lenient_completion(),
                         engine.cluster_variables_ever_used(),
                         engine.message_buffering_ever_used(),
@@ -26721,12 +26723,18 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
-                    ]
+                    ];
+                    (flags, engine.model_capabilities_required())
                 }),
             )
             .await
             {
-                Ok(Some(flags)) => {
+                Ok(Some((flags, caps))) => {
+                    for cap in caps {
+                        if !models.contains(&cap) {
+                            models.push(cap);
+                        }
+                    }
                     for (feature, set) in FEATURES.into_iter().zip(flags) {
                         if set && !required.contains(&feature) {
                             self.peers.require_feature(feature).await;
@@ -26739,6 +26747,14 @@ impl ServerImpl {
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
         required.sort_by_key(|f| FEATURES.iter().position(|g| g == f));
+        // Model-shape capabilities follow, in discovery order; sticky like
+        // the fixed features, so a later probe never drops one.
+        for cap in models {
+            if !required.contains(&cap) {
+                self.peers.require_feature(cap).await;
+                required.push(cap);
+            }
+        }
         if unknown { None } else { Some(required) }
     }
 

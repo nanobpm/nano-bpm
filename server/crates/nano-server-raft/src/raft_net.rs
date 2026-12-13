@@ -1395,6 +1395,28 @@ mod codec_tests {
         }
         // The production table: every current shape is released baseline.
         assert!(required_features_for(&req(bundle(def(true)))).is_empty());
+        // r4903612036: a fragment-only batch (no whole record, as another
+        // partition's leader replicates it) is gated by the stamp every
+        // slice carries; a stamp this build does not know fails closed,
+        // so it ships to neither peer.
+        let fragment = |caps: Vec<String>| Command::InstallDeployment {
+            events: Vec::new(),
+            stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+            fragment: Some(nanobpmn_engine_core::InstallFragment {
+                bytes: "{\"ProcessDeployed\"".to_string(),
+                last: false,
+                identity: false,
+                model_capabilities: caps,
+            }),
+        };
+        let unknown = nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN;
+        let stamped = req(fragment(vec![CAP.to_string()]));
+        assert!(required_features_for_with(&stamped, fake).contains(&unknown));
+        assert!(!ships_to(&old_peer, &stamped));
+        assert!(!ships_to(&new_peer, &stamped));
+        let unstamped = req(fragment(Vec::new()));
+        assert!(!required_features_for_with(&unstamped, fake).contains(&unknown));
+        assert!(ships_to(&new_peer, &unstamped));
     }
 
     /// #2578: an entry marked for the fan-out bounds never ships to a peer
@@ -1839,6 +1861,7 @@ mod codec_tests {
                     bytes: "{".to_string(),
                     last: false,
                     identity: false,
+                    model_capabilities: Vec::new(),
                 }),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
@@ -1952,6 +1975,7 @@ mod codec_tests {
                     bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                     last: false,
                     identity: true,
+                    model_capabilities: Vec::new(),
                 }),
             );
             assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
@@ -2010,6 +2034,7 @@ mod codec_tests {
                         bytes: decoy.to_string(),
                         last: false,
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }),
                 ))]))
                 .contains(&ID)
@@ -2024,6 +2049,7 @@ mod codec_tests {
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         last: false,
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }),
                 ))]))
                 .contains(&ID)
@@ -2035,6 +2061,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: decoy.to_string(),
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -2050,6 +2077,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -2064,6 +2092,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: "\"tail\"}".to_string(),
                         identity: true,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -2076,6 +2105,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                         identity: true,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))

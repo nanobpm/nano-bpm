@@ -930,6 +930,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             bytes: head.to_string(),
             last: false,
             identity: false,
+            model_capabilities: Vec::new(),
         }),
     });
     g.push(Command::InstallDeployment {
@@ -939,6 +940,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             bytes: tail.to_string(),
             last: true,
             identity: false,
+            model_capabilities: Vec::new(),
         }),
     });
     g.push(Command::InstallDeployment {

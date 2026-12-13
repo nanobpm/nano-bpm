@@ -4676,6 +4676,16 @@ fn install_fragments(
     use nanobpmn_engine_core::{InstallFragment, InstallStage};
     let json = serde_json::to_string(event).ok()?;
     let identity = matches!(event, nanobpmn_engine_core::Event::IdentityChanged { .. });
+    // #2750: every slice carries its typed record's model-shape capabilities,
+    // so the transport gates a fragment-only batch like the whole record.
+    let model_capabilities: Vec<String> =
+        nanobpmn_engine_core::model_capability::event_model_capabilities(
+            event,
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let empty = ReplicatedCommand::new(
         Command::InstallDeployment {
             events: Vec::new(),
@@ -4687,6 +4697,7 @@ fn install_fragments(
                 bytes: String::new(),
                 last: true,
                 identity: true,
+                model_capabilities: model_capabilities.clone(),
             }),
         },
         u64::MAX,
@@ -4709,6 +4720,7 @@ fn install_fragments(
                 bytes: json.get(start..i)?.to_string(),
                 last: false,
                 identity,
+                model_capabilities: model_capabilities.clone(),
             });
             start = i;
             (exact, raw) = (0, 0);
@@ -4723,6 +4735,7 @@ fn install_fragments(
         bytes: json.get(start..)?.to_string(),
         last: true,
         identity,
+        model_capabilities,
     });
     Some(pieces)
 }
@@ -17360,6 +17373,7 @@ mod install_fragment_identity_tests {
             seq: 0,
             bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
             identity: false,
+            model_capabilities: Vec::new(),
         };
         for (event, want) in [(id, true), (other, false)] {
             let mut pieces = None;

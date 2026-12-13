@@ -24,6 +24,30 @@ use crate::model::{ElementKind, ProcessDefinition};
 /// Empty while every shape is part of the released baseline (v0.21.0).
 pub const MODEL_CAPABILITIES: &[&str] = &[];
 
+/// The requirement a model capability this build does not know resolves to
+/// ([`resolve_model_capability`]). No peer ever advertises it, so a record
+/// stamped with a capability newer than this build fails closed: it is never
+/// replicated or snapshot-shipped to anyone rather than to everyone.
+pub const MODEL_CAPABILITY_UNKNOWN: &str = "model-capability-unknown";
+
+/// The `'static` requirement for a capability name persisted as text (a
+/// record fragment's stamp, #2750): the matching [`MODEL_CAPABILITIES`]
+/// entry, or [`MODEL_CAPABILITY_UNKNOWN`] (fail closed) for any other name.
+pub fn resolve_model_capability(name: &str) -> &'static str {
+    for cap in MODEL_CAPABILITIES {
+        if *cap == name {
+            return cap;
+        }
+    }
+    MODEL_CAPABILITY_UNKNOWN
+}
+
+fn push_unique(out: &mut Vec<&'static str>, cap: &'static str) {
+    if !out.contains(&cap) {
+        out.push(cap);
+    }
+}
+
 /// The cluster capability a peer must advertise to decode `kind`, or
 /// `None` when the shape is part of the released baseline every supported
 /// peer decodes. Exhaustive by design: a new variant must be classified.
@@ -84,9 +108,7 @@ pub fn collect_definition_capabilities(
 ) {
     for element in def.elements.values() {
         if let Some(cap) = capability_of(&element.kind) {
-            if !out.contains(&cap) {
-                out.push(cap);
-            }
+            push_unique(out, cap);
         }
     }
 }
@@ -111,6 +133,21 @@ impl ProcessDefinition {
     }
 }
 
+/// The capabilities one deployment record needs (#2750): those of the
+/// process definition it carries, directly or nested in a staged batch, plus
+/// the stamp of a staged record fragment. The single classification of an
+/// install record, shared by the transport, the fragmenter (which stamps
+/// every fragment from the typed record) and the engine's retained-state
+/// requirement.
+pub fn event_model_capabilities(
+    event: &crate::Event,
+    capability_of: CapabilityOf,
+) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    collect_event_capabilities(event, capability_of, &mut out);
+    out
+}
+
 fn collect_event_capabilities(
     event: &crate::Event,
     capability_of: CapabilityOf,
@@ -125,6 +162,13 @@ fn collect_event_capabilities(
                 collect_event_capabilities(r, capability_of, out);
             }
         }
+        crate::Event::DeploymentInstallFragmentStaged {
+            model_capabilities, ..
+        } => {
+            for name in model_capabilities {
+                push_unique(out, resolve_model_capability(name));
+            }
+        }
         _ => {}
     }
 }
@@ -133,9 +177,10 @@ impl crate::Command {
     /// The model-shape capabilities a peer must advertise to decode this
     /// command (#2750): those of every process definition it carries,
     /// whether deployed directly or installed (top-level or nested in a
-    /// staged batch). A record fragment is never classified from its bytes;
-    /// a fragmented definition is only ever cut from a deployment that
-    /// deployment admission already gated on the same capabilities.
+    /// staged batch), plus the stamp a record fragment carries. A fragment is
+    /// never classified from its bytes (an arbitrary JSON slice): the
+    /// fragmenter stamps EVERY slice with its typed record's capabilities,
+    /// so a fragment-only batch is gated like the whole record.
     pub fn required_model_capabilities_with(
         &self,
         capability_of: CapabilityOf,
@@ -155,9 +200,16 @@ impl crate::Command {
                     collect_definition_capabilities(def, capability_of, &mut out);
                 }
             }
-            crate::Command::InstallDeployment { events, .. } => {
+            crate::Command::InstallDeployment {
+                events, fragment, ..
+            } => {
                 for e in events {
                     collect_event_capabilities(e, capability_of, &mut out);
+                }
+                if let Some(f) = fragment {
+                    for name in &f.model_capabilities {
+                        push_unique(&mut out, resolve_model_capability(name));
+                    }
                 }
             }
             _ => {}
@@ -169,6 +221,37 @@ impl crate::Command {
     /// table, [`element_kind_capability`].
     pub fn required_model_capabilities(&self) -> Vec<&'static str> {
         self.required_model_capabilities_with(element_kind_capability)
+    }
+}
+
+impl crate::state::State {
+    /// The model-shape capabilities this partition's RETAINED state needs
+    /// (#2750): every definition a snapshot carries (latest, retained
+    /// versions and the deleted-resource archive), every staged install
+    /// record, and the sticky stamps of staged record fragments. The server
+    /// requires them of peers before Raft starts and after a snapshot
+    /// install, so a compacted deployment entry never lets a snapshot with
+    /// a new shape ship to an older peer.
+    pub fn required_model_capabilities_with(
+        &self,
+        capability_of: CapabilityOf,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let defs = self
+            .processes
+            .values()
+            .chain(self.process_versions.values())
+            .chain(self.deleted_resource_archive.processes.values());
+        for deployed in defs {
+            collect_definition_capabilities(&deployed.definition, capability_of, &mut out);
+        }
+        for record in &self.staged_deployment_install {
+            collect_event_capabilities(record, capability_of, &mut out);
+        }
+        for name in &self.staged_model_capabilities {
+            push_unique(&mut out, resolve_model_capability(name));
+        }
+        out
     }
 }
 
@@ -247,6 +330,98 @@ mod tests {
             Command::SetLenientCompletion { lenient: true },
         ] {
             assert!(command.required_model_capabilities_with(fake).is_empty());
+        }
+    }
+
+    fn fragment_event(caps: &[&str]) -> Event {
+        Event::DeploymentInstallFragmentStaged {
+            unit: 1,
+            seq: 0,
+            bytes: "{".to_string(),
+            identity: false,
+            model_capabilities: caps.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// r4903612036: a fragment-only install batch (empty `events`) is gated
+    /// by the stamp every slice carries, never by its bytes; a stamp this
+    /// build does not know fails closed.
+    #[test]
+    fn a_fragment_only_install_carries_its_record_capabilities() {
+        let frag = |caps: Vec<String>| Command::InstallDeployment {
+            events: Vec::new(),
+            stage: Default::default(),
+            fragment: Some(crate::InstallFragment {
+                bytes: "{".to_string(),
+                last: false,
+                identity: false,
+                model_capabilities: caps,
+            }),
+        };
+        assert!(frag(Vec::new()).required_model_capabilities().is_empty());
+        assert_eq!(
+            frag(vec!["model-test-v1".to_string()]).required_model_capabilities(),
+            vec![MODEL_CAPABILITY_UNKNOWN]
+        );
+        assert_eq!(
+            event_model_capabilities(&fragment_event(&["model-test-v1"]), fake),
+            vec![MODEL_CAPABILITY_UNKNOWN]
+        );
+        assert!(!MODEL_CAPABILITIES.contains(&MODEL_CAPABILITY_UNKNOWN));
+    }
+
+    /// r4903612066: the retained state (what a snapshot ships) carries the
+    /// requirement of every definition it holds and every staged record or
+    /// fragment, after the deploying log entry is compacted away and across
+    /// a snapshot round trip.
+    #[test]
+    fn retained_state_requires_the_capabilities_it_holds() {
+        let deployed = |new_shape| Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: def(new_shape),
+        };
+        let mut state = crate::state::State::default();
+        crate::state::apply(&mut state, &deployed(false));
+        assert!(state.required_model_capabilities_with(fake).is_empty());
+        crate::state::apply(&mut state, &deployed(true));
+        assert_eq!(
+            state.required_model_capabilities_with(fake),
+            vec!["model-test-v1"]
+        );
+
+        let mut staged = crate::state::State::default();
+        crate::state::apply(
+            &mut staged,
+            &Event::DeploymentInstallStaged {
+                records: vec![deployed(true)],
+                unit: 1,
+                seq: 0,
+                marked: true,
+            },
+        );
+        assert_eq!(
+            staged.required_model_capabilities_with(fake),
+            vec!["model-test-v1"]
+        );
+
+        let mut fragmented = crate::state::State::default();
+        crate::state::apply(&mut fragmented, &fragment_event(&["model-test-v1"]));
+        assert_eq!(
+            fragmented.required_model_capabilities_with(fake),
+            vec![MODEL_CAPABILITY_UNKNOWN]
+        );
+
+        #[cfg(feature = "serde")]
+        for s in [&state, &staged, &fragmented] {
+            let json = serde_json::to_string(s).unwrap();
+            let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                restored.required_model_capabilities_with(fake),
+                s.required_model_capabilities_with(fake)
+            );
+            assert!(!restored.required_model_capabilities_with(fake).is_empty());
         }
     }
 }

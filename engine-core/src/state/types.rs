@@ -3200,6 +3200,16 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_identity_ever_used: bool,
+    /// The model-shape capabilities (#2750) of every record fragment EVER
+    /// staged here. One-way and snapshot-persisted: a pending fragment is
+    /// opaque bytes, so its stamp is the only record that the retained state
+    /// (and every snapshot) depends on those capabilities. Omitted when
+    /// empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub staged_model_capabilities: BTreeSet<String>,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never

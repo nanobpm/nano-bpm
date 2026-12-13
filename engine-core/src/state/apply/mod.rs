@@ -140,8 +140,14 @@ pub fn apply(state: &mut State, event: &Event) {
             seq,
             bytes,
             identity,
+            model_capabilities,
         } => {
             state.staged_identity_ever_used |= *identity;
+            // #2750: sticky, so a restart mid-fragment (or a snapshot
+            // retained across it) keeps the model-shape peer requirement.
+            state
+                .staged_model_capabilities
+                .extend(model_capabilities.iter().cloned());
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
             state.staged_deployment_install_marker_ever_used = true;
