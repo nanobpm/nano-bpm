@@ -33,9 +33,9 @@ const trace: InstanceTrace = {
   businessId: null,
   tags: [],
   startedAt: 0,
-  endedAt: 500,
-  durationMs: 500,
-  outcome: "incident",
+  endedAt: null,
+  durationMs: null,
+  outcome: "active",
   elements: [
     {
       elementId: "task",
@@ -70,7 +70,7 @@ const trace: InstanceTrace = {
     },
   ],
   path: [],
-} as InstanceTrace;
+};
 
 test("incident reason renders a <script> error message as text", () => {
   const html = renderToStaticMarkup(
