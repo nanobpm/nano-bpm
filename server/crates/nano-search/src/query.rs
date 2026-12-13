@@ -1374,6 +1374,38 @@ impl CursorKey for (u64, u64) {
     }
 }
 
+/// [`paginate`] for a list sorted ascending by its (unique) entity key alone.
+/// Because key order is the sort order, a forward cursor resumes at the first
+/// key strictly greater than the cursor even when the cursor's own row has
+/// since disappeared — [`paginate`] cannot (its sort is arbitrary) and would
+/// restart at the first row, repeating earlier pages. `totalItems` stays the
+/// full count.
+pub fn paginate_key_ordered<T, K: CursorKey + Ord>(
+    sorted: Vec<(K, T)>,
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Page<T> {
+    if let Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) = page
+        && let Some(after) = p.after.as_deref().and_then(K::decode)
+    {
+        let total = sorted.len() as i64;
+        let skip = sorted.partition_point(|(k, _)| *k <= after);
+        let rest: Vec<(K, T)> = sorted.into_iter().skip(skip).collect();
+        let fresh = models::CursorForwardPagination {
+            after: None,
+            ..p.clone()
+        };
+        let mut out = paginate(
+            rest,
+            Some(&models::SearchQueryPageRequest::CursorForwardPagination(
+                fresh,
+            )),
+        );
+        out.response.total_items = total;
+        return out;
+    }
+    paginate(sorted, page)
+}
+
 /// Applies pagination (limit + offset/forward-cursor/backward-cursor) to an
 /// already-sorted `sorted` list of `(entity key, item)` pairs. Cursors are
 /// opaque encodings of the entity key (see [`CursorKey`]); because the sort
@@ -1963,5 +1995,47 @@ mod tests {
         assert!(!match_job_key_opt(&bare, None));
         // No filter matches anything, present or absent.
         assert!(match_job_key_opt(&None, None));
+    }
+}
+
+#[cfg(test)]
+mod paginate_key_ordered_tests {
+    use super::*;
+
+    fn forward(after: Option<String>, limit: u16) -> models::SearchQueryPageRequest {
+        models::SearchQueryPageRequest::CursorForwardPagination(models::CursorForwardPagination {
+            after,
+            limit: Some(limit),
+        })
+    }
+
+    /// #2925 review: a cursor whose row vanished between pages resumes after
+    /// it instead of restarting at the first row.
+    #[test]
+    fn resumes_after_a_removed_cursor_key() {
+        let page1 = paginate_key_ordered(
+            vec![(10u64, 10), (20, 20), (30, 30)],
+            Some(&forward(None, 2)),
+        );
+        assert_eq!(page1.items, vec![10, 20]);
+        let types::Nullable::Present(cursor) = page1.response.end_cursor else {
+            panic!("end cursor");
+        };
+        // Definition 20 disappears before the next page.
+        let page2 =
+            paginate_key_ordered(vec![(10u64, 10), (30, 30)], Some(&forward(Some(cursor), 2)));
+        assert_eq!(page2.items, vec![30]);
+        assert_eq!(page2.response.total_items, 2);
+    }
+
+    #[test]
+    fn present_cursor_and_no_cursor_match_paginate() {
+        let rows = || vec![(1u64, 1), (2, 2), (3, 3)];
+        let c = Some(encode_cursor(1));
+        assert_eq!(
+            paginate_key_ordered(rows(), Some(&forward(c.clone(), 5))).items,
+            paginate(rows(), Some(&forward(c, 5))).items
+        );
+        assert_eq!(paginate_key_ordered(rows(), None).items, vec![1, 2, 3]);
     }
 }

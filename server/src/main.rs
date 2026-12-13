@@ -11753,12 +11753,22 @@ impl ServerImpl {
     }
 
     /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
-    /// when at least one partition has a leader, else 503. Every Nano
-    /// partition is led by a replica of the configured topology, so a node that
-    /// answers HTTP reports UP whenever it has a partition.
+    /// when at least one partition has a live Raft leader, else 503. The
+    /// decision is [`cluster_status_up_decision`] over every configured
+    /// partition's locally hosted Raft group (its live `current_leader`), so a
+    /// node whose groups are all leaderless or shut down reports DOWN rather
+    /// than reading static topology.
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
-        if self.engine.topology().num_partitions > 0 {
+        let n = self.engine.topology().num_partitions;
+        let hosted: Vec<Option<Option<u64>>> = (0..n)
+            .map(|p| {
+                self.raft
+                    .get(p)
+                    .map(|part| part.raft.metrics().borrow().current_leader)
+            })
+            .collect();
+        if cluster_status_up_decision(&hosted, self.raft_replicated()) {
             Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
         } else {
             Ok(Resp::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader)
@@ -17984,7 +17994,7 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.page.clone())
             .map(models::SearchQueryPageRequest::CursorForwardPagination);
-        let page = query::paginate(sorted, page_request.as_ref());
+        let page = query::paginate_key_ordered(sorted, page_request.as_ref());
         Ok(
             Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
                 models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
@@ -34311,6 +34321,26 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// needs the identical encoding); re-exported here so the gateway's REST mapping
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
+
+/// Pure decision behind `getStatus` (#2863). `hosted[p]` is `None` when no Raft
+/// group for partition `p` is hosted here, else `Some(current_leader)`. With
+/// Raft off, partitions are served in-process by static ownership, so the
+/// tenant is UP iff any partition exists. With Raft on, it is UP iff some
+/// hosted group has a known leader: a leaderless or shut-down group (or no
+/// registered group at all) never counts as healthy, so the check fails closed.
+fn cluster_status_up_decision(hosted: &[Option<Option<u64>>], raft_replicated: bool) -> bool {
+    if !raft_replicated {
+        return !hosted.is_empty();
+    }
+    let mut i = 0;
+    while i < hosted.len() {
+        if let Some(Some(_)) = hosted[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
 /// no Raft group for the partition is hosted here, else `Some(current_leader)`.

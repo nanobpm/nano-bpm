@@ -24701,6 +24701,20 @@ async fn message_subscription_statistics_group_open_subscriptions_by_definition(
     ));
 }
 
+/// #2925 review: `getStatus` reads live Raft leadership, not static topology.
+#[test]
+fn status_decision_fails_closed_on_leaderless_raft() {
+    use crate::cluster_status_up_decision as up;
+    assert!(up(&[None], false));
+    assert!(!up(&[], false));
+    assert!(
+        !up(&[Some(None), Some(None)], true),
+        "all leaderless is DOWN"
+    );
+    assert!(!up(&[None, None], true), "no hosted group is DOWN");
+    assert!(up(&[Some(None), Some(Some(2))], true));
+}
+
 /// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
 /// connectors runtime's actuator health DOWN.
 #[tokio::test]
