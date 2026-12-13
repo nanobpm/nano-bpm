@@ -599,9 +599,11 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
 
 /**
  * Concurrency rule (#2768): a workflow triggered by `pull_request` must not let
- * its top-level concurrency cancel PR runs (key the PR group on
- * `github.event.pull_request.head.sha` so distinct heads do not queue behind
- * each other, and gate `cancel-in-progress` on non-PR events). Otherwise a second run on the same head
+ * its top-level concurrency cancel PR runs: `cancel-in-progress` must be
+ * `false` or gated on non-PR events. This guard checks only that; it does not
+ * check the group key (keying it on `github.event.pull_request.head.sha` keeps
+ * distinct heads from queueing, but some heavy workflows queue per PR on
+ * purpose). Otherwise a second run on the same head
  * (`opened` then `ready_for_review`, or a draft toggle) cancels the first, and
  * its CANCELLED checks stay on the PR and block the merge loop.
  */
@@ -624,7 +626,7 @@ test('pull_request concurrency never cancels a duplicate run on the same head (#
   assert.deepEqual(bad, []);
 });
 
-test('the PR-concurrency guard flags per-ref cancelling groups and accepts non-cancelling ones', () => {
+test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-cancelling concurrency', () => {
   const on = 'on:\n  pull_request:\n    types: [opened]\n';
   assert.equal(prConcurrencyViolations('a', `${on}concurrency:\n  group: ci-\${{ github.ref }}\n  cancel-in-progress: true\n`).length, 1);
   assert.equal(
