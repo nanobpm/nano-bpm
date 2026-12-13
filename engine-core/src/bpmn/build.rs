@@ -1107,6 +1107,26 @@ impl ProcessAcc {
                 });
             }
 
+            // The same "reject, don't silently drop" rule for a message
+            // RECEIVE TASK directly in an ad-hoc container (#2751 review): it
+            // would be catalogued as `AdHocToolKind::Other` and complete on
+            // activation without ever opening its message subscription.
+            if let Some(bad) = self
+                .nodes
+                .iter()
+                .find(|n| pruned.contains(&n.id) && matches!(n.kind, NodeKind::Receive))
+            {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "ad-hoc sub-process must not contain a message receive task ({}); \
+                         nano cannot execute a message wait as an ad-hoc tool, so its \
+                         subscription would be silently skipped",
+                        bad.id
+                    ),
+                });
+            }
+
             // Deploy-time ad-hoc validation (Zeebe `AdHocSubProcessValidator`):
             // reject structurally invalid containers before they can run, so a bad
             // model fails at parse/deploy rather than misbehaving at runtime. The

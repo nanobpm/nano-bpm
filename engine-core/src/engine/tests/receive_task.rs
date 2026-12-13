@@ -195,3 +195,254 @@ fn multi_instance_receive_task_waits_for_one_message_per_element() {
     engine.correlate_message("go", "y", BTreeMap::new(), 0);
     assert!(engine.is_completed(instance_key));
 }
+
+fn mi_xml(output: &str, key: &str) -> String {
+    format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" messageRef="M">
+            <bpmn:multiInstanceLoopCharacteristics>
+              <bpmn:extensionElements>
+                <zeebe:loopCharacteristics inputCollection="=items" inputElement="item" outputCollection="results" outputElement="{output}" />
+              </bpmn:extensionElements>
+            </bpmn:multiInstanceLoopCharacteristics>
+          </bpmn:receiveTask>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+          <bpmn:sequenceFlow id="f1" sourceRef="wait" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", key)
+    )
+}
+
+fn results_of(events: &[Event]) -> Option<Value> {
+    events.iter().rev().find_map(|e| match e {
+        Event::VariablesUpdated { variables, .. } => variables.get("results").cloned(),
+        Event::ScopedVariablesUpdated { variables, .. } => variables.get("results").cloned(),
+        _ => None,
+    })
+}
+
+/// #2751 review: a multi-instance receive task's payload is the child's
+/// completion variables, so `outputElement` collects the correlated result.
+#[test]
+fn multi_instance_receive_task_collects_payload_into_output_collection() {
+    let mut engine = deploy(&mi_xml("=result", "=item"));
+    let instance_key = start(
+        &mut engine,
+        &[(
+            "items",
+            Value::List(vec![Value::Str("x".into()), Value::Str("y".into())]),
+        )],
+    );
+    engine.correlate_message(
+        "go",
+        "x",
+        BTreeMap::from([("result".to_string(), Value::Int(1))]),
+        0,
+    );
+    let fired = engine.correlate_message(
+        "go",
+        "y",
+        BTreeMap::from([("result".to_string(), Value::Int(2))]),
+        0,
+    );
+    assert!(engine.is_completed(instance_key));
+    assert_eq!(
+        results_of(&fired),
+        Some(Value::List(vec![Value::Int(1), Value::Int(2)])),
+        "{fired:?}"
+    );
+}
+
+/// #2751 review: with output mappings the payload is task-local; only the
+/// mapped target reaches the process scope.
+#[test]
+fn receive_task_payload_is_local_when_output_mappings_exist() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" messageRef="M">
+            <bpmn:extensionElements><zeebe:ioMapping><zeebe:output source="=raw + 1" target="mapped" /></zeebe:ioMapping></bpmn:extensionElements>
+          </bpmn:receiveTask>
+          <bpmn:userTask id="hold" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+          <bpmn:sequenceFlow id="f1" sourceRef="wait" targetRef="hold" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", "=k")
+    );
+    let mut engine = deploy(&xml);
+    start(&mut engine, &[("k", Value::Str("A".into()))]);
+    let fired = engine.correlate_message(
+        "go",
+        "A",
+        BTreeMap::from([("raw".to_string(), Value::Int(41))]),
+        0,
+    );
+    assert!(completed(&fired, "wait"), "{fired:?}");
+    let root_writes: Vec<&BTreeMap<String, Value>> = fired
+        .iter()
+        .filter_map(|e| match e {
+            Event::VariablesUpdated { variables, .. } => Some(variables),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        root_writes
+            .iter()
+            .any(|v| v.get("mapped") == Some(&Value::Int(42))),
+        "{fired:?}"
+    );
+    assert!(
+        root_writes.iter().all(|v| !v.contains_key("raw")),
+        "{fired:?}"
+    );
+}
+
+/// #2751 review: resolving a failed `outputElement` retries the completion; it
+/// must not reopen the subscription and demand a second message.
+#[test]
+fn resolving_receive_task_output_element_incident_retries_completion() {
+    let mut engine = deploy(&mi_xml("=item + substring(suffix, 1)", "=item"));
+    let instance_key = start(
+        &mut engine,
+        &[("items", Value::List(vec![Value::Str("x".into())]))],
+    );
+    engine.correlate_message("go", "x", BTreeMap::new(), 0);
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "outputElement fails");
+    let incident_key = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: instance_key,
+            variables: vars(&[("suffix", Value::Str("!".into()))]),
+            local: false,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(
+        open_subs(&engine, "go").is_empty(),
+        "no reopened subscription"
+    );
+    assert!(engine.is_completed(instance_key));
+}
+
+/// #2751 review: a correlation-key failure parks the task; resolving it
+/// re-runs the activation body (opening the subscription), never `Complete`.
+#[test]
+fn resolving_receive_task_correlation_key_incident_reopens_the_wait() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" messageRef="M" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+          <bpmn:sequenceFlow id="f1" sourceRef="wait" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", "=substring(k, 1)")
+    );
+    let mut engine = deploy(&xml);
+    let instance_key = start(&mut engine, &[]);
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "correlation key fails");
+    let incident_key = incidents[0].key;
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: instance_key,
+            variables: vars(&[("k", Value::Str("A".into()))]),
+            local: false,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(!engine.is_completed(instance_key));
+    assert_eq!(open_subs(&engine, "go"), vec!["A".to_string()]);
+    engine.correlate_message("go", "A", BTreeMap::new(), 0);
+    assert!(engine.is_completed(instance_key));
+}
+
+/// #2751 review: a receive task directly in an ad-hoc sub-process would be
+/// catalogued as a pass-through tool and skip its wait, so deploy rejects it.
+#[test]
+fn receive_task_inside_adhoc_subprocess_is_rejected_at_deploy() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+            <bpmn:serviceTask id="tool"><bpmn:extensionElements><zeebe:taskDefinition type="tool" /></bpmn:extensionElements></bpmn:serviceTask>
+            <bpmn:receiveTask id="wait" messageRef="M" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f1" sourceRef="agent" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", "=k")
+    );
+    let err = crate::bpmn::parse_bpmn(&xml).expect_err("rejected");
+    assert!(
+        format!("{err:?}").contains("receive task (wait)"),
+        "{err:?}"
+    );
+}
+
+/// #2751 review: migrating a waiting multi-instance receive task to a target
+/// with a different message name reconciles each CHILD's own subscription
+/// (keyed by its `inputElement`), so the target's message completes it.
+#[test]
+fn migrating_multi_instance_receive_task_reconciles_child_subscriptions() {
+    let source = |id: &str, msg: &str| {
+        let xml = format!(
+            r#"<bpmn:definitions {NS}>{}
+            <bpmn:process id="{id}">
+              <bpmn:startEvent id="s" />
+              <bpmn:receiveTask id="wait" messageRef="M">
+                <bpmn:multiInstanceLoopCharacteristics>
+                  <bpmn:extensionElements>
+                    <zeebe:loopCharacteristics inputCollection="=items" inputElement="item" />
+                  </bpmn:extensionElements>
+                </bpmn:multiInstanceLoopCharacteristics>
+              </bpmn:receiveTask>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+              <bpmn:sequenceFlow id="f1" sourceRef="wait" targetRef="e" />
+            </bpmn:process></bpmn:definitions>"#,
+            message("M", msg, "=item")
+        );
+        crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+    };
+    let mut engine = Engine::new();
+    deploy_for_migration(&mut engine, source("p", "old"));
+    let target_key = deploy_for_migration(&mut engine, source("q", "new"));
+    let inst = start(
+        &mut engine,
+        &[(
+            "items",
+            Value::List(vec![Value::Str("x".into()), Value::Str("y".into())]),
+        )],
+    );
+    engine
+        .apply_command(Command::migrate_instance(
+            inst,
+            target_key,
+            vec![("wait".to_string(), "wait".to_string())],
+        ))
+        .unwrap();
+    assert!(
+        open_subs(&engine, "old").is_empty(),
+        "stale subscriptions remain"
+    );
+    let mut keys = open_subs(&engine, "new");
+    keys.sort();
+    assert_eq!(keys, vec!["x".to_string(), "y".to_string()]);
+    engine.correlate_message("new", "x", BTreeMap::new(), 0);
+    engine.correlate_message("new", "y", BTreeMap::new(), 0);
+    assert!(engine.is_completed(inst));
+}
