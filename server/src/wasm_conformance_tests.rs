@@ -1702,6 +1702,13 @@ async fn rest_parity_auth_fixtures_reject_with_problem_json() {
             assert_eq!(p["instance"].as_str(), Some(path.as_str()), "{name}");
         }
 
+        // The search reads the asynchronously projected read model: wait
+        // until every committed write (including any unintended one on a
+        // rejected request) is projected before counting.
+        server
+            .await_read_model_projection(std::time::Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: read-model projection: {e:?}"));
         let c = open(
             Method::POST,
             "/v2/process-instances/search",
