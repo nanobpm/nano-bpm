@@ -234,6 +234,11 @@ pub(crate) fn parse_with_captures(
                 if ignored_depth > 0
                     || foreign_def
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
+                    // A non-executable process is skipped whole, before any of
+                    // its children are dispatched or validated (Zeebe parity,
+                    // #2771); a resource left with no executable process is
+                    // then rejected as `NoProcess`.
+                    || (local_name(name) == "process" && crate::xml::attr_is_xsd_false(attrs, "isExecutable"))
                 {
                     if !*self_closing {
                         ignored_depth += 1;
@@ -1968,6 +1973,8 @@ pub(crate) fn parse_with_captures(
             }
             Token::End { name } => match local_name(name) {
                 "process" => {
+                    // Non-executable processes never reach here: their whole
+                    // subtree is ignored at the start tag (#2771).
                     if let Some(acc) = current.take() {
                         processes.push(acc);
                     }
