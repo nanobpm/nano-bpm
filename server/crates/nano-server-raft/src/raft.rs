@@ -4415,8 +4415,20 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
 /// unit (up to `MAX_STAGED_INSTALL_BYTES`) into one atomic journal frame. The
 /// unit bound reserves headroom only for the entry's own bookkeeping, not for
 /// arbitrary co-batched commands, so the batcher never coalesces it.
+///
+/// #2584 review: a signal broadcast and a fan-out continuation chunk are
+/// each sized to the WHOLE per-entry emitted-bytes budget, and a
+/// `ContinueFanout` re-reads its payload from stored state (so its own
+/// command size says nothing about its output). Co-batching several of
+/// them would sum their chunks into one atomic frame past the limit, so
+/// each gets its own entry. Batching is a leader-local choice: followers
+/// apply whatever entries they receive, so this needs no version gate.
 fn needs_own_entry(item: &ReplicatedCommand) -> bool {
-    matches!(&item.command, Command::InstallDeployment { stage, .. } if !stage.is_publish())
+    match &item.command {
+        Command::InstallDeployment { stage, .. } => !stage.is_publish(),
+        Command::BroadcastSignal { .. } | Command::ContinueFanout { .. } => true,
+        _ => false,
+    }
 }
 
 /// Sound size of one replicated command for entry accounting: its exact
@@ -7365,6 +7377,19 @@ mod tests {
             assert!(needs_own_entry(&install(stage)), "{stage:?}");
         }
         assert!(!needs_own_entry(&install(S::Publish)));
+        // #2584 review: byte-budgeted fan-out chunks never share a frame.
+        assert!(needs_own_entry(&ReplicatedCommand::new(
+            Command::BroadcastSignal {
+                signal_name: "s".into(),
+                variables: Default::default(),
+                signal_key: None,
+            },
+            0,
+        )));
+        assert!(needs_own_entry(&ReplicatedCommand::new(
+            Command::ContinueFanout { key: 1 },
+            0,
+        )));
         assert!(!needs_own_entry(&ReplicatedCommand::new(
             Command::CancelInstance {
                 instance_key: 1,

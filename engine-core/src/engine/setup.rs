@@ -25,9 +25,25 @@ impl Engine {
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {
         let mut engine = Self::new();
-        engine.set_fanout_cap(usize::MAX);
-        engine.set_fanout_byte_budget(u64::MAX);
+        engine.unbound_fanout();
         engine
+    }
+
+    /// Lifts every fan-out bound (recipient cap AND emitted-bytes budget,
+    /// #2578/#2584) on an existing engine — the single place a tickless
+    /// driver unbounds fan-out, e.g. after [`Self::replay`] restored the
+    /// bounded defaults. Adding a new fan-out bound here keeps every such
+    /// driver in step (#2584 review).
+    pub fn unbound_fanout(&mut self) {
+        self.set_fanout_cap(usize::MAX);
+        self.set_fanout_byte_budget(u64::MAX);
+    }
+
+    /// The fan-out bounds the next command runs under: `(recipient cap,
+    /// emitted-bytes budget)` (#2578/#2584). Lets drivers assert they are
+    /// configured as intended.
+    pub fn fanout_bounds(&self) -> (usize, u64) {
+        (self.fanout_cap, self.fanout_byte_budget)
     }
 
     /// Creates an empty engine that mints keys in partition `partition_id`'s
