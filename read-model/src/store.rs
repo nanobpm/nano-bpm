@@ -802,15 +802,54 @@ fn target_shape() -> rusqlite::Result<SchemaShape> {
 /// its seed and its fallback.
 const ACTIVE_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances WHERE state = 0";
 
-/// Reads the triggered active-instance count, installing the counter first
+/// The live scan that the triggered total-instance counter replaces (#2921);
+/// also its seed and its fallback.
+const TOTAL_COUNT_SCAN: &str = "SELECT COUNT(*) FROM main.process_instances";
+
+/// Which of the two triggered counters to read.
+#[derive(Clone, Copy)]
+enum InstanceCounter {
+    /// `state = 0` rows ([`ACTIVE_COUNT_SCAN`]).
+    Active,
+    /// All rows ([`TOTAL_COUNT_SCAN`]).
+    Total,
+}
+
+impl InstanceCounter {
+    fn read_sql(self) -> &'static str {
+        match self {
+            Self::Active => "SELECT n FROM temp.nano_active_count",
+            Self::Total => "SELECT t FROM temp.nano_active_count",
+        }
+    }
+
+    fn scan_sql(self) -> &'static str {
+        match self {
+            Self::Active => ACTIVE_COUNT_SCAN,
+            Self::Total => TOTAL_COUNT_SCAN,
+        }
+    }
+}
+
+/// Reads a triggered instance counter, falling back to its live scan if the
+/// counter cannot be installed.
+fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
+    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|_| {
+        conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    })
+}
+
+/// Reads a triggered instance count, installing the counter first
 /// if needed, and returns it with the VM steps the steady-state read took.
-fn active_count_on(conn: &Connection) -> rusqlite::Result<(usize, u64)> {
+fn counter_on(conn: &Connection, which: InstanceCounter) -> rusqlite::Result<(usize, u64)> {
     let installed = active_counter_installed(conn)?;
     let mut steps = installed.1;
     if !installed.0 {
         ensure_active_counter(conn)?;
     }
-    let mut stmt = conn.prepare_cached("SELECT n FROM temp.nano_active_count")?;
+    let mut stmt = conn.prepare_cached(which.read_sql())?;
     stmt.reset_status(rusqlite::StatementStatus::VmStep);
     let n: i64 = stmt.query_row([], |r| r.get(0))?;
     steps = steps.saturating_add(stmt.get_status(rusqlite::StatementStatus::VmStep) as u64);
@@ -832,7 +871,8 @@ fn active_counter_installed(conn: &Connection) -> rusqlite::Result<(bool, u64)> 
 
 /// Installs (once per connection, or again after a rebuild dropped
 /// `process_instances` and with it the triggers) the `TEMP` triggers that keep
-/// `temp.nano_active_count` equal to the number of `state = 0` rows (#2850).
+/// `temp.nano_active_count` equal to the number of `state = 0` rows (`n`,
+/// #2850) and to the total row count (`t`, #2921).
 /// The check is a lookup in the tiny `temp` schema, so the steady state is
 /// O(1). The triggers live in `temp`, never in [`SCHEMA`], so the on-disk
 /// schema and its version are unchanged. The store never writes
@@ -848,15 +888,14 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
          DROP TRIGGER IF EXISTS temp.nano_active_ins;
          DROP TRIGGER IF EXISTS temp.nano_active_del;
          DROP TRIGGER IF EXISTS temp.nano_active_upd;
-         CREATE TEMP TABLE IF NOT EXISTS nano_active_count (n INTEGER NOT NULL);
-         DELETE FROM temp.nano_active_count;
-         INSERT INTO temp.nano_active_count (n) {ACTIVE_COUNT_SCAN};
+         DROP TABLE IF EXISTS temp.nano_active_count;
+         CREATE TEMP TABLE nano_active_count (n INTEGER NOT NULL, t INTEGER NOT NULL);
+         INSERT INTO temp.nano_active_count (n, t)
+             SELECT ({ACTIVE_COUNT_SCAN}), ({TOTAL_COUNT_SCAN});
          CREATE TEMP TRIGGER nano_active_ins AFTER INSERT ON main.process_instances
-             WHEN NEW.state = 0
-             BEGIN UPDATE nano_active_count SET n = n + 1; END;
+             BEGIN UPDATE nano_active_count SET n = n + (NEW.state = 0), t = t + 1; END;
          CREATE TEMP TRIGGER nano_active_del AFTER DELETE ON main.process_instances
-             WHEN OLD.state = 0
-             BEGIN UPDATE nano_active_count SET n = n - 1; END;
+             BEGIN UPDATE nano_active_count SET n = n - (OLD.state = 0), t = t - 1; END;
          CREATE TEMP TRIGGER nano_active_upd AFTER UPDATE OF state ON main.process_instances
              WHEN (OLD.state = 0) <> (NEW.state = 0)
              BEGIN UPDATE nano_active_count
@@ -4198,7 +4237,7 @@ impl ReadStore {
         let (terminal_keys, inflight_delta) = result?;
         // #2836: publish the post-commit count (an O(1) trigger-maintained
         // read) so a metrics scrape never has to wait on `conn` for it.
-        if let Ok((n, _)) = active_count_on(&conn) {
+        if let Ok((n, _)) = counter_on(&conn, InstanceCounter::Active) {
             self.active_count_snapshot
                 .store(n, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4863,6 +4902,9 @@ impl ReadStore {
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
                     Err(error) => {
+                        if total.count > 0 {
+                            self.invalidate_instance_counters();
+                        }
                         return Err(PrunePassError {
                             committed: total,
                             error,
@@ -4879,7 +4921,25 @@ impl ReadStore {
         // (called every pruner wake): TRUNCATE-ing the whole WAL back into the
         // random-access main DB after *every* delete sweep was a dominant source
         // of read-model write amplification.
+        if total.count > 0 {
+            self.invalidate_instance_counters();
+        }
         Ok(total)
+    }
+
+    /// Drops the main connection's `TEMP` instance-counter triggers (#2921) so
+    /// the next count re-seeds them with one scan. Required after any write to
+    /// `process_instances` through a connection other than `conn` (the
+    /// pruner's): `TEMP` triggers fire only for their own connection, so a
+    /// foreign delete would otherwise leave the counters stale forever.
+    #[cfg(feature = "native")]
+    fn invalidate_instance_counters(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute_batch(
+            "DROP TRIGGER IF EXISTS temp.nano_active_ins;
+             DROP TRIGGER IF EXISTS temp.nano_active_del;
+             DROP TRIGGER IF EXISTS temp.nano_active_upd;",
+        );
     }
 
     /// Size of this shard's `-wal` sidecar file in bytes (0 if absent / in-memory).
@@ -4925,20 +4985,17 @@ impl ReadStore {
         true
     }
 
-    /// Total number of process instances (active + terminal) in this shard, via
-    /// a live `COUNT(*)`. This is O(rows), so the adaptive-retention caller must
-    /// only invoke it when a shard is over its byte budget (never on the
-    /// below-budget ramp) and throttle it in time — a naive event-count proxy is
+    /// Total number of process instances (active + terminal) in this shard.
+    /// O(1) (#2921): kept by the same `TEMP` triggers as
+    /// [`Self::active_instance_count`] (see [`ensure_active_counter`]), so the
+    /// unfiltered search total and adaptive retention no longer scan the
+    /// table under the store lock. It counts deduplicated rows — a naive event-count proxy is
     /// unsafe here because projection is idempotent/re-delivered, so counting
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row("SELECT COUNT(*) FROM process_instances", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .map(|n| n.max(0) as usize)
-        .unwrap_or(0)
+        instance_count_on(&conn, InstanceCounter::Total)
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -4958,11 +5015,7 @@ impl ReadStore {
     }
 
     fn count_active_on(&self, conn: &Connection) -> usize {
-        let n = active_count_on(conn).map(|(n, _)| n).unwrap_or_else(|_| {
-            conn.query_row(ACTIVE_COUNT_SCAN, [], |r| r.get::<_, i64>(0))
-                .map(|n| n.max(0) as usize)
-                .unwrap_or(0)
-        });
+        let n = instance_count_on(conn, InstanceCounter::Active);
         self.active_count_snapshot
             .store(n, std::sync::atomic::Ordering::Relaxed);
         n
@@ -4988,7 +5041,24 @@ impl ReadStore {
     #[cfg(test)]
     fn active_count_vm_steps(&self) -> rusqlite::Result<u64> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        active_count_on(&conn).map(|(_, steps)| steps)
+        counter_on(&conn, InstanceCounter::Active).map(|(_, steps)| steps)
+    }
+
+    /// The SQLite VM steps one [`Self::instance_count`] costs (#2921 ratchet).
+    #[cfg(test)]
+    fn total_count_vm_steps(&self) -> rusqlite::Result<u64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        counter_on(&conn, InstanceCounter::Total).map(|(_, steps)| steps)
+    }
+
+    #[cfg(test)]
+    fn total_count_pair(&self) -> (usize, usize) {
+        let counted = self.instance_count();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let scanned: i64 = conn
+            .query_row(TOTAL_COUNT_SCAN, [], |r| r.get(0))
+            .unwrap_or(-1);
+        (counted, scanned.max(0) as usize)
     }
 
     #[cfg(test)]
@@ -26274,6 +26344,45 @@ mod active_counter_tests {
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
         store.reconcile_orphaned_active(&live);
         assert_eq!(store.active_count_pair(), (7, 7));
+        assert_eq!(store.total_count_pair(), (20, 20));
+    }
+
+    #[test]
+    fn total_count_cost_is_flat_in_backlog() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=50u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        let _ = store.instance_count(); // install the counter
+        let small = store
+            .total_count_vm_steps()
+            .expect("counter must be installed, not falling back to a scan");
+        for k in 51..=5_000u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        let large = store
+            .total_count_vm_steps()
+            .expect("counter must be installed, not falling back to a scan");
+        assert_eq!(store.total_count_pair(), (5_000, 5_000));
+        assert!(
+            large <= small.saturating_mul(2),
+            "instance_count is O(backlog): {small} VM steps at 50, {large} at 5000"
+        );
+    }
+
+    #[test]
+    fn total_counter_matches_scan_after_completion() {
+        let store = ReadStore::open(None).unwrap();
+        assert_eq!(store.total_count_pair(), (0, 0));
+        for k in 1..=10u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        store.export(&[&created(3)]).unwrap();
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .unwrap();
+        assert_eq!(store.total_count_pair(), (10, 10));
+        assert_eq!(store.active_count_pair(), (9, 9));
     }
 
     /// #2836: a metrics scrape must not wait for an export batch holding the
