@@ -119,9 +119,9 @@ jobs:
           if-no-files-found: ignore
 
   # /cluster TLS interop with the previous release (#2742): the newest
-  # rolling-upgradable release next to HEAD, HEAD with the default config
-  # (ecdsa-p384) and with mldsa65 + NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true.
-  # Blocks switching the default to mldsa65 in a later release.
+  # rolling-upgradable release (pinned to ecdsa-p384, #2912) next to HEAD,
+  # HEAD with ecdsa-p384 and with its default mldsa65 +
+  # NANOBPMN_CLUSTER_TLS_TRUST_LEGACY=true.
   cluster-tls-interop:
     name: cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)
     runs-on: ubuntu-24.04
