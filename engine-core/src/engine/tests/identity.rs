@@ -2151,6 +2151,74 @@ fn a_merged_older_sync_advances_the_unstamped_baseline() {
     assert_eq!(replicated(&p1), replicated(&p0));
 }
 
+/// #2803 review: a delayed revision-0 delta is checked against the full-sync
+/// baseline too. After Bob is created and deleted unstamped, a revision-1
+/// full sync leaves him absent with no entity revision; a late unstamped
+/// `UserCreated(bob)` must not restore him (nor his old password).
+#[test]
+fn a_delayed_unstamped_delta_does_not_rewind_behind_a_full_sync() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    unstamped(&mut p0, IdentityCommand::Initialize(init_config()));
+    let create_bob = unstamped(&mut p0, user("bob"));
+    unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    ok(&mut p0, group("eng"));
+    install_on(&mut p1, sync_of(&p0));
+    install_on(&mut p1, create_bob);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: without any full sync, a receiver that applied Bob's
+/// unstamped create and delete and then a stamped revision-1 delta treats
+/// its legacy state as the baseline, so a captured revision-0 seed cannot
+/// resurrect Bob.
+#[test]
+fn a_zero_revision_seed_does_not_resurrect_an_unstamped_deletion_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed = sync_of(&p0);
+    install_on(
+        &mut p1,
+        unstamped(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
 /// #2803 review: identity revisions are a one-way snapshot fence. Once a
 /// stamped change lands, the snapshot is written at the current format, which
 /// a pre-#2803 reader refuses as `FormatMismatch` instead of silently

@@ -926,8 +926,15 @@ impl IdentityState {
             (IdentityRecord::Synced(state), _) => {
                 (self.revision, state.revision, RecordShape::Sync)
             }
+            // A full sync this state installed covers every entity, so a
+            // delta is compared against it too: a delayed unstamped delta
+            // cannot rewind an entity the sync left absent (#2803).
             (_, Some(key)) => (
-                self.entity_revisions.get(key).copied().unwrap_or(0),
+                self.entity_revisions
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(self.sync_baseline),
                 revision,
                 RecordShape::Delta,
             ),
@@ -1040,7 +1047,16 @@ impl IdentityState {
         // version when this state installed a full sync newer than this one:
         // that sync was authoritative for them, so an older seed must not
         // resurrect an unstamped deletion nor revert an unstamped change.
-        if revision::unstamped_local_wins(self.sync_baseline, sync.revision) {
+        // A revision-0 seed reaching a state with stamped history predates
+        // revision activation, so the local legacy state (which has seen at
+        // least everything up to activation) is the baseline for unstamped
+        // entities, even with no full sync installed.
+        let baseline = if sync.revision == 0 {
+            self.sync_baseline.max(self.revision.min(1))
+        } else {
+            self.sync_baseline
+        };
+        if revision::unstamped_local_wins(baseline, sync.revision) {
             let unstamped = |k: &String| {
                 !self.entity_revisions.contains_key(k) && !sync.entity_revisions.contains_key(k)
             };
