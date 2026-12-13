@@ -1869,6 +1869,7 @@ mod codec_tests {
                     last: false,
                     identity: false,
                     model_capabilities: Vec::new(),
+                    revision: false,
                 }),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
@@ -2021,9 +2022,44 @@ mod codec_tests {
                     last: false,
                     identity: true,
                     model_capabilities: Vec::new(),
+                    revision: false,
                 }),
             );
-            assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
+            assert!(required_features_for(&req(vec![entry(fragment.clone())])).contains(&ID));
+            // #2803: a fragmented stamped record has no `events`, so its
+            // typed revision flag (on the fragment, or on a nested staged
+            // fragment record) is what requires the revision feature.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION as REV;
+                assert!(!required_features_for(&req(vec![entry(fragment)])).contains(&REV));
+                let stamped_fragment = install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: "{".to_string(),
+                        last: false,
+                        identity: true,
+                        revision: true,
+                    }),
+                );
+                let nested_fragment = install(
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![Event::DeploymentInstallFragmentStaged {
+                            unit: 1,
+                            seq: 1,
+                            bytes: "{".to_string(),
+                            identity: true,
+                            revision: true,
+                        }],
+                        unit: 1,
+                        seq: 0,
+                        marked: true,
+                    }],
+                    None,
+                );
+                for command in [stamped_fragment, nested_fragment] {
+                    assert!(required_features_for(&req(vec![entry(command)])).contains(&REV));
+                }
+            }
             // #2827: the enforcement policy, as a command or an installed
             // record (top-level or nested), also needs the policy feature;
             // other identity content does not.
@@ -2082,6 +2118,7 @@ mod codec_tests {
                         last: false,
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }),
                 ))]))
                 .contains(&ID)
@@ -2097,6 +2134,7 @@ mod codec_tests {
                         last: false,
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }),
                 ))]))
                 .contains(&ID)
@@ -2109,6 +2147,7 @@ mod codec_tests {
                         bytes: decoy.to_string(),
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2125,6 +2164,7 @@ mod codec_tests {
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2140,6 +2180,7 @@ mod codec_tests {
                         bytes: "\"tail\"}".to_string(),
                         identity: true,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2153,6 +2194,7 @@ mod codec_tests {
                         bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                         identity: true,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))

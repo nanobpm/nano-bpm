@@ -1583,6 +1583,15 @@ pub enum Event {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         model_capabilities: Vec<String>,
+        /// Whether `bytes` is a slice of a record carrying identity
+        /// revisions (#2803), copied from
+        /// [`crate::InstallFragment::revision`]. Additive: older records
+        /// decode as `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        revision: bool,
     },
 
     /// The deployment partition recorded that this cluster crossed the
@@ -3022,6 +3031,7 @@ impl Event {
             Event::DeploymentInstallStaged { records, .. } => {
                 records.iter().any(Event::carries_identity_revision)
             }
+            Event::DeploymentInstallFragmentStaged { revision, .. } => *revision,
             _ => false,
         }
     }
@@ -3107,12 +3117,14 @@ impl Event {
                 bytes,
                 identity,
                 model_capabilities,
+                revision,
             } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
                 unit: *unit,
                 seq: *seq,
                 bytes: String::new(),
                 identity: *identity,
                 model_capabilities: model_capabilities.clone(),
+                revision: *revision,
             }),
             _ => Cow::Borrowed(self),
         }

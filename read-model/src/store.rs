@@ -26223,6 +26223,7 @@ mod staged_install_marker_tests {
                         last,
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }),
                 })
                 .unwrap(),

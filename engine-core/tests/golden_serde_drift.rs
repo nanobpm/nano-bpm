@@ -1522,6 +1522,7 @@ fn build_event_witnesses() -> Vec<Event> {
             bytes: "{\"ProcessDeployed\":".to_string(),
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         },
         // #2701 a staged slice of an IdentityChanged record carries the
         // typed identity flag (additive field).
@@ -1530,6 +1531,17 @@ fn build_event_witnesses() -> Vec<Event> {
             seq: 1,
             bytes: "{\"IdentityChanged\":".to_string(),
             identity: true,
+            model_capabilities: Vec::new(),
+            revision: false,
+        },
+        // #2803 a staged slice of a stamped identity record carries the
+        // typed revision flag (additive field).
+        Event::DeploymentInstallFragmentStaged {
+            unit: 3,
+            seq: 1,
+            bytes: "{\"IdentityChanged\":".to_string(),
+            identity: true,
+            revision: true,
             model_capabilities: Vec::new(),
         },
         // #2404 start-dispatch-ack-v1 latch record (additive variant).

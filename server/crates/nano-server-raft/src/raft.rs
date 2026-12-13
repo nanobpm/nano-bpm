@@ -4686,6 +4686,7 @@ fn install_fragments(
         .into_iter()
         .map(str::to_string)
         .collect();
+    let revision = event.carries_identity_revision();
     let empty = ReplicatedCommand::new(
         Command::InstallDeployment {
             events: Vec::new(),
@@ -4698,6 +4699,7 @@ fn install_fragments(
                 last: true,
                 identity: true,
                 model_capabilities: model_capabilities.clone(),
+                revision: true,
             }),
         },
         u64::MAX,
@@ -4721,6 +4723,7 @@ fn install_fragments(
                 last: false,
                 identity,
                 model_capabilities: model_capabilities.clone(),
+                revision,
             });
             start = i;
             (exact, raw) = (0, 0);
@@ -4736,6 +4739,7 @@ fn install_fragments(
         last: true,
         identity,
         model_capabilities,
+        revision,
     });
     Some(pieces)
 }
@@ -17384,6 +17388,7 @@ mod install_fragment_identity_tests {
             bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         };
         for (event, want) in [(id, true), (other, false)] {
             let mut pieces = None;
@@ -17396,6 +17401,32 @@ mod install_fragment_identity_tests {
             let pieces = pieces.expect("some limit fragments the record");
             assert!(!pieces.is_empty());
             assert!(pieces.iter().all(|p| p.identity == want), "{event:?}");
+        }
+    }
+    /// #2803 review: the fragmenter stamps the typed revision flag on EVERY
+    /// slice of a record carrying identity revisions and on none of an
+    /// unstamped one, so a fragmented stamped sync still requires
+    /// `identity-revision-v1` from the peer.
+    #[test]
+    fn every_slice_carries_the_records_typed_revision_flag() {
+        use nanobpmn_engine_core::Event;
+        use nanobpmn_engine_core::identity::IdentityRecord;
+        let record = |revision| Event::IdentityChanged {
+            revision,
+            record: IdentityRecord::Initialized,
+        };
+        for (event, want) in [(record(5), true), (record(0), false)] {
+            let mut pieces = None;
+            for limit in 300..4096u64 {
+                if let Some(p) = install_fragments(&event, limit) {
+                    if p.len() > 1 {
+                        pieces = Some(p);
+                        break;
+                    }
+                }
+            }
+            let pieces = pieces.expect("some limit fragments the record");
+            assert!(pieces.iter().all(|p| p.revision == want), "{event:?}");
         }
     }
 }

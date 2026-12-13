@@ -26761,8 +26761,9 @@ impl ServerImpl {
             FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
-            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
+            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
+            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
@@ -26775,8 +26776,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 16] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
+        const FEATURES: [&str; 17] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -26845,6 +26846,11 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
+                        // #2803: a (possibly retained) snapshot holding
+                        // identity revisions is dropped by a pre-#2803
+                        // peer; sticky, so a snapshot-only recovery (stamped
+                        // entries compacted) still requires it.
+                        engine.identity_revision_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),

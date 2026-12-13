@@ -360,6 +360,15 @@
     }
   },
   {
+    "DeploymentInstallFragmentStaged": {
+      "bytes": "{\"IdentityChanged\":",
+      "identity": true,
+      "revision": true,
+      "seq": 1,
+      "unit": 3
+    }
+  },
+  {
     "StartDispatchAckActivated": {
       "partition": 1
     }

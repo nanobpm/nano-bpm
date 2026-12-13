@@ -1576,8 +1576,11 @@ impl Command {
             Command::Identity {
                 stamp_revisions, ..
             } => *stamp_revisions,
-            Command::InstallDeployment { events, .. } => {
-                events.iter().any(crate::Event::carries_identity_revision)
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => {
+                fragment.as_ref().is_some_and(|f| f.revision)
+                    || events.iter().any(crate::Event::carries_identity_revision)
             }
             _ => false,
         }

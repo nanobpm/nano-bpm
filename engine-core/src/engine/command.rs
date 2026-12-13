@@ -4096,6 +4096,7 @@ impl Engine {
                                 bytes: f.bytes,
                                 identity: f.identity,
                                 model_capabilities: f.model_capabilities,
+                                revision: f.revision,
                             },
                         );
                     }

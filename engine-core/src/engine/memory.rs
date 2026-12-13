@@ -1364,6 +1364,16 @@ impl State {
     pub fn enforcement_policy_required(&self) -> bool {
         self.enforcement_policy_latched || !self.identity.enforcement.is_off()
     }
+
+    /// Whether this state depends on identity revisions (#2803): the sticky
+    /// latch, or revisions present in the identity state (covers a state
+    /// restored from a snapshot written before the latch existed). A peer
+    /// without `identity-revision-v1` would drop them from a snapshot.
+    pub fn identity_revision_required(&self) -> bool {
+        self.identity_revision_latched
+            || self.identity.revision != 0
+            || !self.identity.entity_revisions.is_empty()
+    }
 }
 
 /// A compact, serializable capture of an [`Engine`]: its materialized [`State`]

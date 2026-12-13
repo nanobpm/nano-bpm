@@ -6293,6 +6293,7 @@ mod asyncapi_spec_guard {
             last: false,
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         };
         let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
         assert_eq!(
