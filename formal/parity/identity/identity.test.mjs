@@ -375,24 +375,42 @@ test('a stalled request times out: its scenario is a reported failure and the ru
 });
 
 test('a pending scenario whose request times out on Nano is still a failure', async () => {
-  const { playScenario } = await import('./lib.mjs');
-  const backend = {
-    baseUrl: 'http://x',
-    // AbortSignal.timeout() is unreferenced, so keep the event loop alive with a referenced,
-    // bounded watchdog until the abort fires (otherwise Node can exit and cancel the test).
-    fetch: (url, init) =>
-      new Promise((_, reject) => {
-        const watchdog = setTimeout(() => reject(new Error('watchdog: abort never fired')), 5000);
-        init.signal.addEventListener('abort', () => {
-          clearTimeout(watchdog);
-          reject(init.signal.reason);
-        });
-      }),
-  };
-  const out = await playScenario({ name: 's', steps: [{ method: 'GET', path: '/v2/t', as: 'anonymous' }] }, backend, { run: 'r', actors: {}, bpmn: '', requestTimeoutMs: 20 });
-  assert.equal(out.requestErrors.length, 1);
-  assert.equal(out.requestErrors[0].timedOut, true);
-  assert.deepEqual(out.records, []);
+  // Through main: the timeout must override the pending scenario's non-failing verdict.
+  const stalled = createServer((req) => {
+    if (req.url === '/v2/topology') return req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+    if (req.url.startsWith('/v2/stall')) return; // never answers
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      {
+        name: 'hangs',
+        covers: COVERAGE[0],
+        pending: { issues: [2843], reason: 'test' },
+        steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }],
+      },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const res = await main({
+      argv: ['--backend', 'nano', '--include-pending', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+      env: { NANO_REST_ADDRESS: url },
+      scenarios,
+      log: (l) => lines.push(l),
+      runId: 't',
+    });
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.ok(hangs.pending, 'the scenario was pending');
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
 });
 
 test('--request-timeout-ms rejects a non-positive value', async () => {
