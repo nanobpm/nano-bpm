@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 34;
+const SCHEMA_VERSION: i64 = 35;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -110,6 +110,12 @@ const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
 /// (else its creation), so a terminal task never reports a null
 /// `completionDate`.
 const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
+/// The schema version from which an ad-hoc sub-process container is typed
+/// `AD_HOC_SUB_PROCESS` (#2906). Earlier binaries projected the flattened
+/// container as `SERVICE_TASK` into `definition_elements` and
+/// `element_instances`; the migration across it retypes those rows in place
+/// ([`retype_legacy_adhoc_containers`]), keeping history and the cursor.
+const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 35;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -4042,6 +4048,9 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < ADHOC_CONTAINER_TYPE_SCHEMA_VERSION) {
+            retype_legacy_adhoc_containers(conn)?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -6887,6 +6896,35 @@ fn definition_element_rows(
         }
     }
     rows
+}
+
+/// #2906 upgrade: retypes the ad-hoc containers a pre-v35 binary projected as
+/// `SERVICE_TASK` to `AD_HOC_SUB_PROCESS`, in `definition_elements` and in
+/// `element_instances` (live and completed history alike). A container is
+/// identified by its synthetic `<container>#innerInstance` row, which every
+/// deployed ad-hoc container contributes to `definition_elements`. Only the
+/// `element_type` column moves: keys, states, dates and `exported_position`
+/// are untouched, so no reprojection is needed.
+fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
+    let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
+    conn.execute(
+        "UPDATE definition_elements SET element_type = 'AD_HOC_SUB_PROCESS' \
+         WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
+           SELECT 1 FROM definition_elements inner_row \
+           WHERE inner_row.process_definition_key = definition_elements.process_definition_key \
+             AND inner_row.element_id = definition_elements.element_id || ?1)",
+        params![postfix],
+    )?;
+    conn.execute(
+        "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
+         WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
+           SELECT 1 FROM definition_elements d \
+           WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
+             AND d.element_id = element_instances.element_id \
+             AND d.element_type = 'AD_HOC_SUB_PROCESS')",
+        [],
+    )?;
+    Ok(())
 }
 
 fn element_type_name(element: &nanobpmn_engine_core::Element) -> &'static str {
@@ -12069,6 +12107,68 @@ mod writability_tests {
     /// job resolves it to `(600, 600)`. The v14 migration bounds every such
     /// row in place (`MIN(created_at_ms, end_ms)`), preserving the terminal
     /// instant and the replay floors.
+    /// #2906 upgrade: a pre-v35 read DB holds an ad-hoc container's
+    /// definition row and instances (one live, one completed) typed
+    /// `SERVICE_TASK`. Opening it under this build retypes them to
+    /// `AD_HOC_SUB_PROCESS`, leaves a genuine service task and every other
+    /// column alone, and keeps the saved export cursor.
+    #[test]
+    fn migration_retypes_pre_2906_adhoc_containers() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // The pre-change fixture, exactly as the previous binary wrote it.
+            conn.execute_batch(
+                "INSERT INTO definition_elements VALUES \
+                   (5, 'AI_Agent', 'SERVICE_TASK', 'Agent'), \
+                   (5, 'AI_Agent#innerInstance', 'AD_HOC_SUB_PROCESS_INNER_INSTANCE', NULL), \
+                   (5, 'Plain', 'SERVICE_TASK', NULL), \
+                   (6, 'AI_Agent', 'SERVICE_TASK', NULL);
+                 INSERT INTO element_instances (element_instance_key, instance_key, \
+                   process_definition_id, process_definition_key, element_id, element_name, \
+                   element_type, state, start_date_ms, end_date_ms) VALUES \
+                   (101, 1, 'p', '5', 'AI_Agent', 'Agent', 'SERVICE_TASK', 0, 10, NULL), \
+                   (102, 2, 'p', '5', 'AI_Agent', 'Agent', 'SERVICE_TASK', 1, 10, 20), \
+                   (103, 1, 'p', '5', 'Plain', NULL, 'SERVICE_TASK', 0, 10, NULL), \
+                   (104, 3, 'q', '6', 'AI_Agent', NULL, 'SERVICE_TASK', 0, 10, NULL);
+                 UPDATE meta SET v = 7 WHERE k = 'exported_position';
+                 UPDATE meta SET v = 33 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        assert_eq!(store.exported_position(), 7, "cursor preserved");
+        let ei = |k| store.element_instance(k).unwrap();
+        assert_eq!(ei(101).element_type, "AD_HOC_SUB_PROCESS");
+        let done = ei(102);
+        assert_eq!(done.element_type, "AD_HOC_SUB_PROCESS", "history retyped");
+        assert_eq!(done.end_date_ms, Some(20), "history kept");
+        assert_eq!(ei(103).element_type, "SERVICE_TASK");
+        // No `#innerInstance` row for definition 6: not an ad-hoc container.
+        assert_eq!(ei(104).element_type, "SERVICE_TASK");
+        let def_ty = |k: i64, id: &str| -> String {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT element_type FROM definition_elements \
+                     WHERE process_definition_key = ?1 AND element_id = ?2",
+                    rusqlite::params![k, id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(def_ty(5, "AI_Agent"), "AD_HOC_SUB_PROCESS");
+        assert_eq!(def_ty(5, "Plain"), "SERVICE_TASK");
+        assert_eq!(def_ty(6, "AI_Agent"), "SERVICE_TASK");
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
     #[test]
     fn migration_normalizes_a_pre_policy_terminal_creation() {
         let path = scratch_db();

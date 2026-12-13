@@ -47,6 +47,18 @@ at format 9 and are sent only to peers that advertise the capability. After
 the first marked entry commits, a previous-release binary refuses to start on
 that log. Roll the whole cluster forward.
 
+### Read database: ad-hoc containers are retyped on open
+
+This release reports an ad-hoc sub-process container as `AD_HOC_SUB_PROCESS`
+(as Zeebe does). The previous release wrote it to the read database as
+`SERVICE_TASK`. The read model uses a **migration**, not dual-type readers:
+the first open under this release (read-model schema version 34) retypes the
+container's `definition_elements` row and all of its `element_instances` rows,
+live and completed, to `AD_HOC_SUB_PROCESS`. A container is the element whose
+synthetic `<container>#innerInstance` row exists in the same definition, so
+genuine service tasks are not touched. Only the type column changes: history
+and the saved export cursor are kept, and no reprojection runs.
+
 ## Cluster version 8: ad-hoc tool boundaries (#632)
 
 The release that ships #632 bumps the supported cluster version to **8**
