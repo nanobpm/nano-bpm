@@ -921,18 +921,15 @@ impl IdentityState {
             }
         }
         let entity = record.entity_key();
-        // Fail closed (#2803, decision A): once this state holds stamped
-        // history, a revision-0 create/update of an entity absent locally
-        // cannot be told apart from a stale record of a deleted one, so it
-        // is rejected rather than resurrecting the entity. A legacy create
-        // this replica genuinely missed is repaired only by an explicit full
-        // sync.
+        // Fail closed (#2803, decisions A and C): once this state holds
+        // stamped history, a revision-0 create/update cannot be told apart
+        // from a stale record, whether the entity is absent (it would be
+        // resurrected) or present (a delayed legacy update would restore an
+        // older value, e.g. a superseded password hash). Every unstamped
+        // upsert is rejected; a legacy change this replica genuinely missed
+        // is repaired only by an authoritative full sync.
         if revision == 0 && self.revision != 0 && record.removal().is_some() {
-            if let Some(key) = &entity {
-                if !self.entity_records().contains_key(key) {
-                    return false;
-                }
-            }
+            return false;
         }
         let (current, incoming, shape) = match (record, &entity) {
             (IdentityRecord::Synced(state), _) => {

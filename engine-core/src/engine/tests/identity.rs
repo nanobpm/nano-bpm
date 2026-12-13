@@ -2257,6 +2257,52 @@ fn a_delayed_unstamped_create_is_rejected_after_activation_without_a_full_sync()
     assert_eq!(replicated(&p1), replicated(&p0));
 }
 
+/// #2803 review (fail closed, decision C): Bob exists on the replica. His
+/// unstamped create (hash A) and unstamped update (hash B) apply, then an
+/// unrelated stamped change lands with no full sync. A delayed revision-0
+/// create or update carrying hash A must not restore the old password: every
+/// revision-0 upsert is rejected after activation, present entity or not.
+#[test]
+fn a_delayed_unstamped_upsert_of_an_existing_entity_is_rejected_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    let set_hash = |hash: &str| IdentityCommand::UpdateUser {
+        username: "bob".into(),
+        name: None,
+        email: None,
+        password_hash: Some(hash.into()),
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let create_bob = unstamped(&mut p0, user("bob"));
+    install_on(&mut p1, create_bob.clone());
+    let update_a = unstamped(&mut p0, set_hash("hash-a"));
+    install_on(&mut p1, update_a.clone());
+    install_on(&mut p1, unstamped(&mut p0, set_hash("hash-b")));
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, create_bob);
+    install_on(&mut p1, update_a);
+    assert_eq!(
+        p1.state()
+            .identity
+            .users
+            .get("bob")
+            .map(|u| u.password_hash.as_str()),
+        Some("hash-b")
+    );
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
 /// #2803 review (fail closed, decision A): a replica that MISSED Bob's
 /// unstamped create, then saw a stamped change, cannot tell a missed legacy
 /// create from a deleted one. A revision-0 seed holding Bob is therefore not
