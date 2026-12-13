@@ -11373,6 +11373,15 @@ mod tests {
             full_chunks > 0,
             "the shed was never chunked: the ratchet is vacuous"
         );
+        // Every chunk bumps the shed-check counter, but only a fresh plan runs a
+        // precise scan; more checks than scans proves some chunk resumed the
+        // plan without recounting (the continuation path, not a full rescan).
+        let checks = journal.spill_shed_check_count();
+        let scans = journal.spill_scan_count();
+        assert!(
+            checks > scans,
+            "{checks} shed checks vs {scans} precise scans: no chunk resumed without recounting"
+        );
         let resident = journal.engine.resident_spillable_count();
         assert!(
             resident <= CAP,
