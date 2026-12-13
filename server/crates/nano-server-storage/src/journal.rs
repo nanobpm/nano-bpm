@@ -581,6 +581,16 @@ pub struct Journal {
     spill_charge: usize,
     /// Resident-instance count at the last charge; growth is measured from it.
     spill_last_resident: usize,
+    /// An unfinished chunked backstop shed (#2879): set when one scan's shed was
+    /// capped at [`SPILL_SHED_CHUNK`] short of the plan's target, so the next
+    /// command continues it without another O(N) count scan.
+    spill_shed_resume: Option<SpillShedResume>,
+    /// Candidates the last backstop check shed synchronously. Read only by the
+    /// chunk ratchet (#2879).
+    spill_last_shed: usize,
+    /// Backstop checks that ran a shed chunk, fresh scans and resumed chunks
+    /// alike. Read only by the latency harness (#2879 review).
+    spill_shed_checks: u64,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -817,6 +827,46 @@ fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
         .unwrap_or(u32::MAX)
         .max(SPILL_CHECK_INTERVAL);
     (target, skip)
+}
+
+/// Most spill candidates one per-command backstop scan sheds synchronously
+/// (#2879). The low-water plan sheds `cap/8` (~32k at the default cap) at once;
+/// measured at a 750k backlog that one batch stalled the actor for 90-250 ms.
+/// Capping each scan at this chunk and re-checking on the very next command
+/// spreads the same shed over consecutive commands, so no single command stalls
+/// for the whole batch, while the memory bound holds: each continuation sheds
+/// far more candidates than one command can add.
+const SPILL_SHED_CHUNK: usize = 4096;
+
+/// Where an unfinished chunked backstop shed continues (#2879).
+#[derive(Debug, Clone, Copy)]
+struct SpillShedResume {
+    /// First key the next chunk may shed: keys below it were already walked.
+    from: Key,
+    /// Candidates left resident after the last chunk (an upper bound once the
+    /// window's `spill_charge` is added).
+    remaining: usize,
+    /// The plan's low-water target.
+    target: usize,
+    /// The plan's skip, armed once the target is reached.
+    skip: u32,
+}
+
+/// Bounds one scan's shed to [`SPILL_SHED_CHUNK`] (#2879): given the measured
+/// candidate count and the planned `target`, returns the chunk's target (never
+/// below `target`) and whether the plan's target is still unreached after it,
+/// so the caller re-checks on the next command instead of arming the skip.
+///
+/// `added` is the candidates charged since a resumed chunk's last check. A
+/// Raft entry checks once for its whole batch, so one check can follow more
+/// than [`SPILL_SHED_CHUNK`] additions; the chunk always sheds those additions
+/// on top of the fixed chunk, so every check makes net progress towards the
+/// target and the resident set cannot ratchet upwards (#2879 review).
+fn spill_backstop_chunk(resident: usize, target: usize, added: usize) -> (usize, bool) {
+    let chunk_target = resident
+        .saturating_sub(SPILL_SHED_CHUNK.saturating_add(added))
+        .max(target);
+    (chunk_target, chunk_target > target)
 }
 
 /// The skip to arm after a backstop scan: the planned `skip` only when the shed
@@ -1628,9 +1678,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         }
@@ -1676,9 +1729,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2021,9 +2077,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2078,9 +2137,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2143,9 +2205,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -2202,9 +2267,12 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
+            spill_shed_resume: None,
+            spill_last_shed: 0,
             legacy_lenient_completion: false,
             divergence_recovery: false,
         };
@@ -5004,6 +5072,7 @@ impl Journal {
         // when the resident set already fits the cap nothing can be over it.
         if self.engine.resident_instance_count() <= cap {
             self.spill_check_skip = 0;
+            self.spill_shed_resume = None;
             return;
         }
         // Over the cheap bound: amortise the precise scan/shed across commands,
@@ -5012,12 +5081,45 @@ impl Journal {
             self.spill_check_skip -= 1;
             return;
         }
-        self.spill_scans = self.spill_scans.saturating_add(1);
-        let resident = self.engine.resident_spillable_count();
-        let (target, skip) = spill_backstop_plan(cap, resident);
-        let shed = self.shed_variables_from(resident, target);
+        // Continue an unfinished chunked shed without re-counting (#2879): the
+        // candidates left after the last chunk plus the window's charge bound the
+        // current count from above.
+        // A resumed chunk also sheds the window's additions (#2879 review); a
+        // fresh scan measured them already.
+        let (resident, from, plan_target, skip, added) = match self.spill_shed_resume.take() {
+            Some(r) => (
+                r.remaining.saturating_add(self.spill_charge),
+                r.from,
+                r.target,
+                r.skip,
+                self.spill_charge,
+            ),
+            None => {
+                self.spill_scans = self.spill_scans.saturating_add(1);
+                let resident = self.engine.resident_spillable_count();
+                let (target, skip) = spill_backstop_plan(cap, resident);
+                (resident, Key::MIN, target, skip, 0)
+            }
+        };
+        // Shed at most one bounded chunk per command (#2879); an unfinished plan
+        // re-checks on the next command rather than arming the skip window.
+        let (target, more) = spill_backstop_chunk(resident, plan_target, added);
+        let (shed, next_from) = self.shed_variables_from(resident, target, from);
+        self.spill_last_shed = shed;
+        self.spill_shed_checks = self.spill_shed_checks.saturating_add(1);
         let skip = spill_backstop_skip_after(target, resident, skip, shed);
-        self.spill_check_skip = skip;
+        let remaining = resident.saturating_sub(shed);
+        if more && shed >= resident.saturating_sub(target) {
+            self.spill_check_skip = 0;
+            self.spill_shed_resume = Some(SpillShedResume {
+                from: next_from,
+                remaining,
+                target: plan_target,
+                skip,
+            });
+        } else {
+            self.spill_check_skip = skip;
+        }
         self.spill_charge = 0;
         self.spill_last_resident = self.engine.resident_instance_count();
         // Charge the window by candidate additions too (#2866 review): one create can
@@ -5026,7 +5128,6 @@ impl Journal {
         // most the measured headroom left under the cap before the next scan.
         // A short shed (store writes failed) leaves no headroom to measure; it
         // keeps the plain short retry window rather than rescanning every command.
-        let remaining = resident.saturating_sub(shed);
         // Floored at SPILL_CHECK_INTERVAL (#2866 review): a small or exhausted
         // headroom (zero budget, or a cap's worth of candidates plus empty-variable
         // creates that shed nothing) must not force a full scan on every create.
@@ -5072,6 +5173,7 @@ impl Journal {
     /// resident and was never charged against the window (#2866 review).
     fn reset_spill_window(&mut self) {
         self.spill_check_skip = 0;
+        self.spill_shed_resume = None;
         self.spill_charge = 0;
         self.spill_allowance = 0;
         self.spill_last_resident = self.engine.resident_instance_count();
@@ -5091,14 +5193,16 @@ impl Journal {
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
         let resident = self.engine.resident_spillable_count();
-        self.shed_variables_from(resident, target)
+        self.shed_variables_from(resident, target, Key::MIN).0
     }
 
     /// [`shed_variables`](Self::shed_variables) with the spill-candidate count
     /// already measured, so a caller that just counted does not scan twice.
-    fn shed_variables_from(&mut self, resident: usize, target: usize) -> usize {
+    /// Considers only candidates keyed `>= from`, and also returns the key the
+    /// next chunk should continue from (#2879).
+    fn shed_variables_from(&mut self, resident: usize, target: usize, from: Key) -> (usize, Key) {
         if resident <= target {
-            return 0;
+            return (0, from);
         }
         // Lean mode: spill write-through targets the authoritative durable store
         // (the row must be durable before the payload leaves RAM, since the store
@@ -5107,11 +5211,13 @@ impl Journal {
         let varstore = self.varstore.clone();
         let spill_store = self.spill.as_ref().map(|vs| Arc::clone(&vs.store));
         if varstore.is_none() && spill_store.is_none() {
-            return 0;
+            return (0, from);
         }
         let over = resident - target;
         let mut shed = 0;
-        for key in self.engine.spillable_instances(over) {
+        let mut next_from = from;
+        for key in self.engine.spillable_instances_from(from, over) {
+            next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
                 let ok = if let Some(vstore) = varstore.as_ref() {
                     vstore.put_current(self.partition_id, key, &vars).is_ok()
@@ -5131,7 +5237,7 @@ impl Journal {
                 }
             }
         }
-        shed
+        (shed, next_from)
     }
 
     /// Adaptive variable spill — the RAM-pressure tier. Run on the periodic sweep
@@ -5244,6 +5350,19 @@ impl Journal {
         }
     }
 
+    /// Test hook: candidates the last per-command backstop check shed (#2879).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_last_shed(&self) -> usize {
+        self.spill_last_shed
+    }
+
+    /// Test hook: backstop checks that shed a chunk, including resumed chunks
+    /// (#2879 review).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_shed_check_count(&self) -> u64 {
+        self.spill_shed_checks
+    }
+
     /// Test hook: how many precise spillable scans the per-command backstop ran.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn spill_scan_count(&self) -> u64 {
@@ -5262,6 +5381,7 @@ impl Journal {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn force_spill_scan(&mut self) {
         self.spill_check_skip = 0;
+        self.spill_shed_resume = None;
         self.maybe_spill();
     }
 
@@ -11214,6 +11334,157 @@ mod tests {
     }
 
     #[test]
+    fn spill_backstop_sheds_in_bounded_chunks() {
+        // #2879 ratchet: the low-water plan sheds cap/8 candidates; no single
+        // command may shed more than SPILL_SHED_CHUNK of them synchronously, and
+        // the chunked shed must still finish the plan and hold the cap.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 40_000; // cap/8 = 5,000 > SPILL_SHED_CHUNK
+        const CREATES: usize = 60_000;
+        const _: () = assert!(CAP / 8 > super::SPILL_SHED_CHUNK);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut largest = 0usize;
+        let mut full_chunks = 0usize;
+        for _ in 0..CREATES {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let shed = journal.spill_last_shed();
+            largest = largest.max(shed);
+            if shed >= super::SPILL_SHED_CHUNK {
+                full_chunks += 1;
+            }
+        }
+        assert!(
+            // A resumed chunk also sheds the one create since the last check.
+            largest <= super::SPILL_SHED_CHUNK + 1,
+            "one command shed {largest} candidates synchronously (chunk {})",
+            super::SPILL_SHED_CHUNK
+        );
+        assert!(
+            full_chunks > 0,
+            "the shed was never chunked: the ratchet is vacuous"
+        );
+        // Every chunk bumps the shed-check counter, but only a fresh plan runs a
+        // precise scan; more checks than scans proves some chunk resumed the
+        // plan without recounting (the continuation path, not a full rescan).
+        let checks = journal.spill_shed_check_count();
+        let scans = journal.spill_scan_count();
+        assert!(
+            checks > scans,
+            "{checks} shed checks vs {scans} precise scans: no chunk resumed without recounting"
+        );
+        let resident = journal.engine.resident_spillable_count();
+        assert!(
+            resident <= CAP,
+            "{resident} resident spill candidates over a {CAP} cap after the chunked shed"
+        );
+    }
+
+    #[test]
+    fn spill_backstop_chunk_caps_the_shed_at_the_chunk() {
+        let chunk = super::SPILL_SHED_CHUNK;
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 90_000, 0),
+            (100_000 - chunk, true)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(90_000 + chunk, 90_000, 0),
+            (90_000, false)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(90_001, 90_000, 0),
+            (90_000, false)
+        );
+        assert_eq!(super::spill_backstop_chunk(10, 90_000, 0), (90_000, false));
+        assert_eq!(super::spill_backstop_chunk(0, 0, 0), (0, false));
+        // A resumed chunk sheds the window's additions on top (#2879 review).
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, 5_120),
+            (100_000 - chunk - 5_120, true)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, usize::MAX),
+            (0, false)
+        );
+    }
+
+    /// #2879 measurement harness (not a CI gate: wall-clock). Floods creates far
+    /// past the default 262,144 hard cap and reports per-command apply latency
+    /// percentiles, including the commands that run the backstop shed. Run:
+    /// `cargo test --release -p nano-server-storage spill_backstop_shed_latency_profile
+    /// -- --ignored --nocapture` (`SPILL_PROFILE_BACKLOG` overrides 750,000).
+    #[test]
+    #[ignore = "perf measurement (#2879); wall-clock, run on demand in --release"]
+    fn spill_backstop_shed_latency_profile() {
+        use std::time::Instant;
+
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 262_144;
+        let backlog: usize = std::env::var("SPILL_PROFILE_BACKLOG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(750_000);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut all = Vec::with_capacity(backlog);
+        let mut shed_cmds = Vec::new();
+        for _ in 0..backlog {
+            let checks = journal.spill_shed_check_count();
+            let started = Instant::now();
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+            let micros = started.elapsed().as_micros() as u64;
+            all.push(micros);
+            if journal.spill_shed_check_count() > checks {
+                shed_cmds.push(micros);
+            }
+        }
+        let pct = |v: &mut Vec<u64>, p: f64| -> u64 {
+            if v.is_empty() {
+                return 0;
+            }
+            v.sort_unstable();
+            let idx = ((v.len() as f64 * p).ceil() as usize).clamp(1, v.len()) - 1;
+            v[idx]
+        };
+        // Only the over-cap tail: the phase where the backstop runs.
+        let mut tail: Vec<u64> = all[CAP.min(all.len())..].to_vec();
+        println!(
+            "backlog={backlog} cap={CAP} over-cap commands={} p50={}us p99={}us p99.9={}us p99.99={}us max={}us",
+            tail.len(),
+            pct(&mut tail, 0.50),
+            pct(&mut tail, 0.99),
+            pct(&mut tail, 0.999),
+            pct(&mut tail, 0.9999),
+            pct(&mut tail, 1.0),
+        );
+        println!(
+            "shed commands={} p50={}us p99={}us max={}us",
+            shed_cmds.len(),
+            pct(&mut shed_cmds, 0.50),
+            pct(&mut shed_cmds, 0.99),
+            pct(&mut shed_cmds, 1.0),
+        );
+    }
+
+    #[test]
     fn spill_backstop_holds_the_cap_under_raft_batched_creates() {
         // #2866 review: one Raft entry batches many creates but triggers one
         // backstop check, so a skip counted per check (not per command) let
@@ -11244,6 +11515,41 @@ mod tests {
                 "entry {index}: {resident} resident spill candidates over a {CAP} cap"
             );
         }
+    }
+
+    #[test]
+    fn spill_backstop_chunked_shed_outpaces_large_raft_batches() {
+        // #2879 review: a Raft entry runs one backstop check for its whole
+        // batch, so an entry adding more candidates than SPILL_SHED_CHUNK must
+        // not out-grow a fixed-size resumed chunk and ratchet the resident set
+        // upwards without bound.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 40_000;
+        const BATCH: usize = super::SPILL_SHED_CHUNK + 1024;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut peak = 0usize;
+        for index in 1..=40u64 {
+            journal.begin_raft_entry();
+            for _ in 0..BATCH {
+                let _ = journal
+                    .apply_command_at(Command::create_instance_with("demo", vars.clone()), 0)
+                    .unwrap();
+            }
+            let _ = journal.commit_raft_entry(index, String::new()).unwrap();
+            peak = peak.max(journal.engine.resident_spillable_count());
+        }
+        assert!(
+            peak <= CAP + BATCH,
+            "{peak} resident spill candidates over a {CAP} cap plus one {BATCH}-create entry"
+        );
     }
 
     #[test]
@@ -11367,12 +11673,17 @@ mod tests {
             .collect();
         assert!(spilled.len() > CAP / 2, "the backstop spilled the backlog");
         let payload = Arc::new(vars.clone());
+        let rehydrated = spilled.len();
         for key in spilled {
             journal.rehydrate_variables(key, Arc::clone(&payload));
         }
-        let _ = journal
-            .apply_synced(Command::create_instance_with("demo", vars.clone()))
-            .unwrap();
+        // The shed is chunked (#2879): the window ends on the first create and
+        // the cap is restored within the chunks the overshoot needs.
+        for _ in 0..=rehydrated.div_ceil(super::SPILL_SHED_CHUNK) {
+            let _ = journal
+                .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                .unwrap();
+        }
         let resident = journal.engine.resident_spillable_count();
         assert!(
             resident <= CAP,
