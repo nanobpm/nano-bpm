@@ -119,7 +119,9 @@ pub fn recipient_bytes(payload: u64, copies: u64, overhead: u64) -> u64 {
 /// The state-dependent upper bound on one signal recipient's journal bytes
 /// (#2584 review): [`recipient_bytes`] with `copies` raised by
 /// `copies_per_mapping` for each of the receiving elements' `mappings`
-/// (each can copy the whole payload into its own target) and `overhead`
+/// (each can copy the whole payload, plus the existing `mapping_view`
+/// variables a mapping or a dotted target reads, into its own target) and
+/// `overhead`
 /// raised by `per_torn_down` for each of the `torn_down` element instances
 /// an interrupting trigger terminates. Saturating; total.
 #[allow(clippy::too_many_arguments)]
@@ -128,13 +130,17 @@ pub fn signal_recipient_bytes(
     base_copies: u64,
     mappings: u64,
     copies_per_mapping: u64,
+    mapping_view: u64,
     base_overhead: u64,
     torn_down: u64,
     per_torn_down: u64,
 ) -> u64 {
-    let copies = base_copies.saturating_add(mappings.saturating_mul(copies_per_mapping));
+    let per_mapping = payload
+        .saturating_add(mapping_view)
+        .saturating_mul(copies_per_mapping);
     let overhead = base_overhead.saturating_add(torn_down.saturating_mul(per_torn_down));
-    recipient_bytes(payload, copies, overhead)
+    recipient_bytes(payload, base_copies, overhead)
+        .saturating_add(mappings.saturating_mul(per_mapping))
 }
 
 /// How many of `len` candidates a truncating fan-out processes under `cap`

@@ -124,6 +124,16 @@ fn broadcast(variables: &BTreeMap<String, Value>) -> Command {
 }
 
 fn engine_with(def: &ProcessDefinition, n: usize, budget: u64) -> Engine {
+    engine_with_vars(def, n, budget, &BTreeMap::new())
+}
+
+/// Like [`engine_with`], each instance created with `instance_vars`.
+fn engine_with_vars(
+    def: &ProcessDefinition,
+    n: usize,
+    budget: u64,
+    instance_vars: &BTreeMap<String, Value>,
+) -> Engine {
     let mut engine = Engine::new();
     engine.set_fanout_byte_budget(budget);
     engine
@@ -131,7 +141,10 @@ fn engine_with(def: &ProcessDefinition, n: usize, budget: u64) -> Engine {
         .unwrap();
     for _ in 0..n {
         engine
-            .apply_command(Command::create_instance("await-signal"))
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                instance_vars.clone(),
+            ))
             .unwrap();
     }
     engine
@@ -374,13 +387,83 @@ fn amplifying_mappings() -> ProcessDefinition {
         .unwrap()
 }
 
-/// Each amplifying shape with the payload that makes its amplification
-/// dominate: teardown records are payload-free, mapping copies are not.
-fn amplifying_shapes() -> Vec<(&'static str, ProcessDefinition, BTreeMap<String, Value>)> {
+/// An interrupting signal boundary on a user task that also carries `WIDE`
+/// timer boundaries: one trigger cancels every one of their timers.
+fn many_boundaries() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .user_task("work")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "work")
+        .connect("work", "end")
+        .connect("sig", "after")
+        .signal_boundary_event("sig", "work", "all-clear");
+    for i in 0..WIDE {
+        let t = format!("tb{i}");
+        b = b
+            .timer_boundary_event(t.clone(), "work", 3_600_000)
+            .connect(t, "after");
+    }
+    b.build().unwrap()
+}
+
+/// An event-based gateway with one signal catch and `WIDE` timer catches:
+/// the signal cancels every sibling timer.
+fn wide_gateway() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .event_based_gateway("gw")
+        .signal_intermediate_catch_event("sig", "all-clear")
+        .end_event("end")
+        .connect("start", "gw")
+        .connect("gw", "sig")
+        .connect("sig", "end");
+    for i in 0..WIDE {
+        let t = format!("tc{i}");
+        b = b
+            .timer_intermediate_catch_event(t.clone(), 3_600_000)
+            .connect("gw", t.clone())
+            .connect(t, "end");
+    }
+    b.build().unwrap()
+}
+
+/// Each amplifying shape with the broadcast payload and the instance
+/// variables that make its amplification dominate: teardown records are
+/// payload-free, mapping copies are not — and a mapping can copy existing
+/// variables even when the payload is empty.
+type Shape = (
+    &'static str,
+    ProcessDefinition,
+    BTreeMap<String, Value>,
+    BTreeMap<String, Value>,
+);
+
+fn amplifying_shapes() -> Vec<Shape> {
     let blob = vars(&[("blob", Value::Str("\u{1}".repeat(8 * 1024)))]);
+    let none = BTreeMap::new;
     vec![
-        ("large active scope", large_active_scope(), BTreeMap::new()),
-        ("amplifying mappings", amplifying_mappings(), blob),
+        ("large active scope", large_active_scope(), none(), none()),
+        (
+            "amplifying mappings",
+            amplifying_mappings(),
+            blob.clone(),
+            none(),
+        ),
+        (
+            "mappings of existing variables, empty payload",
+            amplifying_mappings(),
+            none(),
+            blob,
+        ),
+        (
+            "task with many boundaries",
+            many_boundaries(),
+            none(),
+            none(),
+        ),
+        ("wide event-based gateway", wide_gateway(), none(), none()),
     ]
 }
 
@@ -403,13 +486,13 @@ fn state_bound(engine: &Engine, variables: &BTreeMap<String, Value>) -> (u64, u6
 #[test]
 fn amplifying_recipients_are_charged_their_state() {
     const N: usize = 3;
-    for (shape, def, variables) in amplifying_shapes() {
+    for (shape, def, variables, instance_vars) in amplifying_shapes() {
         let static_bound = fanout_budget::recipient_bytes(
             Value::json_map_upper_bound(&variables),
             SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
             SIGNAL_RECIPIENT_OVERHEAD_BYTES,
         );
-        let mut engine = engine_with(&def, N, u64::MAX);
+        let mut engine = engine_with_vars(&def, N, u64::MAX, &instance_vars);
         let (bound, _) = state_bound(&engine, &variables);
         let commands = drive(&mut engine, &variables);
         assert_eq!(commands.len(), 1);
@@ -431,11 +514,11 @@ fn amplifying_recipients_are_charged_their_state() {
 #[test]
 fn amplifying_recipients_split_within_the_budget() {
     const N: usize = 12;
-    for (shape, def, variables) in amplifying_shapes() {
-        let probe = engine_with(&def, N, u64::MAX);
+    for (shape, def, variables, instance_vars) in amplifying_shapes() {
+        let probe = engine_with_vars(&def, N, u64::MAX, &instance_vars);
         let (_, max) = state_bound(&probe, &variables);
         for budget in [max, 2 * max, 3 * max + 1] {
-            let mut engine = engine_with(&def, N, budget);
+            let mut engine = engine_with_vars(&def, N, budget, &instance_vars);
             let commands = drive(&mut engine, &variables);
             assert!(commands.len() > 1, "{shape}: split");
             let mut total = 0;

@@ -230,13 +230,19 @@ fn fit_prefix_matches_reference_exhaustively() {
 /// recipient bound, saturating.
 #[test]
 fn signal_recipient_bytes_scales_with_state() {
-    assert_eq!(signal_recipient_bytes(10, 3, 0, 2, 5, 0, 7), 35);
+    assert_eq!(signal_recipient_bytes(10, 3, 0, 2, 1000, 5, 0, 7), 35);
     assert_eq!(
-        signal_recipient_bytes(10, 3, 4, 2, 5, 3, 7),
+        signal_recipient_bytes(10, 3, 4, 2, 0, 5, 3, 7),
         10 * 11 + 5 + 21
     );
+    // Existing variables a mapping reads are charged per mapping copy,
+    // even for an empty payload (#2584 review).
     assert_eq!(
-        signal_recipient_bytes(u64::MAX, 1, u64::MAX, 2, 0, u64::MAX, 2),
+        signal_recipient_bytes(0, 3, 2, 2, 100, 5, 0, 7),
+        2 * 2 * 100 + 5
+    );
+    assert_eq!(
+        signal_recipient_bytes(u64::MAX, 1, u64::MAX, 2, 0, 0, u64::MAX, 2),
         u64::MAX
     );
 }

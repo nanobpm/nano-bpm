@@ -292,7 +292,11 @@ impl Engine {
             .signal_subscriptions
             .range((lower, std::ops::Bound::Included(watermark)))
         {
-            if matched.len() >= limit {
+            // Stop at the cap+1 lookahead, or once the budget is overrun and
+            // at least two keys are held: the kernel then takes at most the
+            // costed prefix, so one more key already shows a chunk remains
+            // (#2584 review: never rescan a 10k-key prefix per chunk).
+            if matched.len() >= limit || (spent > budget && matched.len() >= 2) {
                 break;
             }
             if sub.state != state::MessageSubscriptionState::Open
@@ -385,10 +389,40 @@ impl Engine {
             SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
             self.signal_mapping_count(sub),
             SIGNAL_PAYLOAD_COPIES_PER_MAPPING,
+            self.instance_variable_bytes(sub.instance_key),
             SIGNAL_RECIPIENT_OVERHEAD_BYTES,
             self.signal_teardown_count(sub),
             SIGNAL_TORN_DOWN_ELEMENT_BYTES,
         )
+    }
+
+    /// An upper bound on the serialized size of every variable visible to
+    /// instance `instance_key` (root plus all scope-local variables): what a
+    /// mapping or a dotted target can read and copy even when the signal
+    /// payload is empty (#2584 review).
+    fn instance_variable_bytes(&self, instance_key: Key) -> u64 {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return 0;
+        };
+        let mut bytes = Value::json_map_upper_bound(&instance.variables);
+        for vars in instance.scope_variables.values() {
+            bytes = bytes.saturating_add(Value::json_map_upper_bound(vars));
+        }
+        bytes
+    }
+
+    /// The records an element instance of `element_id` emits when torn down:
+    /// its own termination plus one cancellation per boundary event attached
+    /// to it (each owns a timer or subscription) and one for a job or user
+    /// task it may own (#2584 review).
+    fn owned_teardown_records(process: &crate::model::ProcessDefinition, element_id: &str) -> u64 {
+        let mut n = 2u64;
+        for e in process.elements.values() {
+            if e.kind.attached_to() == Some(element_id) {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
     /// How many input and output mappings the elements receiving a signal on
@@ -446,13 +480,20 @@ impl Engine {
         }
     }
 
-    /// How many element instances delivering a signal on `sub` terminates:
-    /// the attached activity and everything nested in it for an interrupting
-    /// boundary, every other child of the enclosing scope for an interrupting
-    /// event sub-process — each including the live call-activity instances
-    /// (transitively) under them. Zero for a non-interrupting trigger.
+    /// How many teardown records delivering a signal on `sub` emits: for an
+    /// interrupting boundary, the attached activity and everything nested in
+    /// it; for an interrupting event sub-process, every other child of the
+    /// enclosing scope; for a catch behind an event-based gateway, every
+    /// sibling catch the gateway cancels — each including the live
+    /// call-activity instances (transitively) under them, and each element
+    /// charged for the resources it owns (attached boundaries' timers and
+    /// subscriptions, a job or user task; #2584 review). Zero for a
+    /// non-interrupting trigger.
     fn signal_teardown_count(&self, sub: &state::SignalSubscription) -> u64 {
         let Some(instance) = self.state.instances.get(&sub.instance_key) else {
+            return 0;
+        };
+        let Some(process) = self.process_of_instance(sub.instance_key) else {
             return 0;
         };
         let torn: Vec<Key> = match &sub.kind {
@@ -470,10 +511,32 @@ impl Engine {
                     self.scope_descendants(sub.instance_key, sub.element_instance_key)
                 }
             }
+            state::MessageSubscriptionKind::IntermediateCatch => {
+                // A gateway-owned catch: triggering it cancels every sibling
+                // catch's timer or subscription and completes the gateway.
+                return match instance.active.get(&sub.element_instance_key) {
+                    Some(gw) => {
+                        let siblings = process.event_gateway_targets(gw).len() as u64;
+                        if siblings == 0 {
+                            0
+                        } else {
+                            siblings.saturating_add(1)
+                        }
+                    }
+                    None => 0,
+                };
+            }
             _ => return 0,
         };
         let torn_set: BTreeSet<Key> = torn.iter().copied().collect();
-        let mut count = torn.len() as u64;
+        let mut count = 0u64;
+        for eik in &torn {
+            let records = instance
+                .active
+                .get(eik)
+                .map_or(1, |id| Self::owned_teardown_records(process, id));
+            count = count.saturating_add(records);
+        }
         // Call-activity instances under a torn-down element, transitively.
         let mut frontier: Vec<Key> = self
             .state
@@ -498,10 +561,13 @@ impl Engine {
             let Some(inst) = self.state.instances.get(&child) else {
                 continue;
             };
-            // Its tokens plus its own terminal record.
-            count = count
-                .saturating_add(inst.active.len() as u64)
-                .saturating_add(1);
+            // Its tokens (with what each owns) plus its own terminal record.
+            let child_process = self.process_of_instance(child);
+            for id in inst.active.values() {
+                let records = child_process.map_or(1, |p| Self::owned_teardown_records(p, id));
+                count = count.saturating_add(records);
+            }
+            count = count.saturating_add(1);
             for grandchild in self
                 .state
                 .children_by_parent

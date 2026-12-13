@@ -137,7 +137,11 @@ fn fanout_byte_cap_fits_the_budget() {
     }
     if n > 1 {
         assert!(n <= len);
-        assert!(sum <= budget as u128);
+        // `u64::MAX` is the unbounded sentinel: the kernel's saturating sum
+        // never exceeds it, so only a finite budget bounds the true sum.
+        if budget < u64::MAX {
+            assert!(sum <= budget as u128);
+        }
     }
     if n < len && n < cap.max(1) {
         assert!(sum + all[n] as u128 > budget as u128);
