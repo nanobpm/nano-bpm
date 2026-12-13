@@ -1289,7 +1289,13 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   const spec = "console/e2e/call-activity-nav.spec.ts";
   const unitF = "console/src/lib/chunkReload.test.ts";
   const withCfg = (c) => (p) => (p.endsWith(".ts") ? c : null);
-  for (const c of [`{ // testDir: "./src",\n testDir: "./e2e" }`, `{ /* testDir: "./src" */ testDir: "./e2e" }`, `{ 'testDir': './e2e' }`, `{ "testDir": "./e2e", x: "// not a comment" }`]) {
+  for (const c of [`{ // testDir: "./src",\n testDir: "./e2e" }`, `{ /* testDir: "./src" */ testDir: "./e2e" }`, `{ 'testDir': './e2e' }`, `{ "testDir": "./e2e", x: "// not a comment" }`,
+    // Review of PR 2920: a regex literal's slashes are not a comment, and
+    // testDir text inside an unrelated string is not a property.
+    String.raw`export default { testIgnore: /mobile\//, testDir: './e2e' };`,
+    String.raw`export default { testMatch: [/a\/b/, /[/]x/], testDir: './e2e' };`,
+    `export default { testDir: './e2e', metadata: { note: "testDir: ./e2e" } };`,
+    "export default { testDir: './e2e', note: `testDir: './src'` };"]) {
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
     assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
   }

@@ -673,25 +673,61 @@ export function harnessSource(workflowText, readAction) {
  * null. Returns [] when unknown or not a Playwright package.
  */
 const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
-/** Remove line and block comments outside string/template literals. */
-export function stripJsComments(src) {
+/**
+ * Remove line and block comments outside string/template/regex literals.
+ * Comments become same-length whitespace and regex literals are copied
+ * verbatim, so offsets into the result are stable. With `{ maskStrings: true }`
+ * the contents of every string literal except an exact `testDir` key are
+ * blanked to spaces (same length), so a property scan cannot match text inside
+ * an unrelated string value; read values from the unmasked result at the same
+ * offsets.
+ */
+export function stripJsComments(src, { maskStrings = false } = {}) {
   let out = "";
   let i = 0;
+  // Last significant (non-space, non-comment) char emitted: decides whether a
+  // `/` starts a regex literal or is division.
+  let prev = "";
+  const blank = (t) => t.replace(/[^\n]/g, " ");
   while (i < src.length) {
     const c = src[i];
     if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
       while (j < src.length && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
-      out += src.slice(i, j + 1);
+      const lit = src.slice(i, j + 1);
+      const body = lit.slice(1, -1);
+      out += maskStrings && body !== "testDir" ? c + blank(body) + lit.slice(-1) : lit;
+      prev = c;
       i = j + 1;
     } else if (c === "/" && src[i + 1] === "/") {
+      const s0 = i;
       while (i < src.length && src[i] !== "\n") i++;
+      out += blank(src.slice(s0, i));
     } else if (c === "/" && src[i + 1] === "*") {
       const e = src.indexOf("*/", i + 2);
-      i = e === -1 ? src.length : e + 2;
-      out += " ";
+      const end = e === -1 ? src.length : e + 2;
+      out += blank(src.slice(i, end));
+      i = end;
+    } else if (c === "/" && (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev))) {
+      // Regex literal: skip to the closing unescaped `/` outside a class.
+      let j = i + 1;
+      let inClass = false;
+      while (j < src.length && src[j] !== "\n") {
+        if (src[j] === "\\") j += 2;
+        else {
+          if (src[j] === "[") inClass = true;
+          else if (src[j] === "]") inClass = false;
+          else if (src[j] === "/" && !inClass) break;
+          j++;
+        }
+      }
+      const lit = src.slice(i, j + 1);
+      out += maskStrings ? "/" + blank(lit.slice(1)) : lit;
+      prev = "/";
+      i = j + 1;
     } else {
       out += c;
+      if (!/\s/.test(c)) prev = c;
       i++;
     }
   }
@@ -728,11 +764,18 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // accept quoted keys (`'testDir': ...`). More than one active match is
   // ambiguous: fail closed.
   const code = stripJsComments(cfgText);
+  const masked = stripJsComments(cfgText, { maskStrings: true });
   const tdRe = /(?:\btestDir|(["'])testDir\1)\s*:\s*(?:(["'`])([^"'`$\n]*)\2(?=\s*(?:[,}\n]|$))|(\S))/g;
-  const all = [...code.matchAll(tdRe)];
+  // Match on the string-masked text (so `testDir` inside an unrelated string
+  // value is not a property), then re-run on the unmasked text at the same
+  // offset to read the literal value.
+  const all = [...masked.matchAll(tdRe)];
   if (all.length > 1) return [];
-  const m = all[0];
-  const td = m ? [m[0], undefined, m[3], m[4]] : null;
+  const m = all[0] ? new RegExp(tdRe.source, "y") : null;
+  if (m) m.lastIndex = all[0].index;
+  const hit = m ? m.exec(code) : null;
+  if (all[0] && !hit) return [];
+  const td = hit ? [hit[0], undefined, hit[3], hit[4]] : null;
   // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
   // expression we cannot evaluate: fail closed.
   if (td && td[3] !== undefined) return [];
