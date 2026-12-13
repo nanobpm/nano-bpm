@@ -1333,11 +1333,22 @@ pub enum Event {
     UserTaskCompleted {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the completion (the completing command's
+        /// `now`, #3026), so every projection of the same log derives the same
+        /// `completionDate` instead of stamping its own wall clock. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        completed_at: u64,
     },
     /// A user task was cancelled because its activity/instance was terminated.
     UserTaskCanceled {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the cancellation (the canceling command's
+        /// `now`, #3026); see `Event::UserTaskCompleted::completed_at`. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        canceled_at: u64,
     },
 
     /// A task-listener job was created for one listener in a user task's

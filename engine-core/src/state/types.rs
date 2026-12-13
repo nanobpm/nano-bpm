@@ -907,6 +907,13 @@ pub struct UserTask {
     /// flight; serialized-before-task-listeners records load as `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub pending: Option<PendingUserTaskTransition>,
+    /// The logical instant the task reached its terminal state (the
+    /// `completed_at` / `canceled_at` of its first terminal event, #3026), so a
+    /// snapshot-seeded read model derives the same `completionDate` as the
+    /// event-driven projection. `None` while open, and for snapshots (or
+    /// terminal events) written before this field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub terminal_at: Option<u64>,
 }
 /// A running (or completed) process instance.
 #[derive(Clone, Debug, PartialEq, Eq)]

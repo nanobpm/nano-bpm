@@ -902,6 +902,50 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         );
     }
 
+    // Terminal user-task witness (#3026 review): a user task created and then
+    // completed, so the snapshot's retained `user_tasks` entry carries the
+    // additive `terminal_at` instant. Without it every snapshot golden had an
+    // empty `user_tasks` map and the additive-field vocabulary never recorded
+    // `$.terminal_at`, so a previous-release comparison could not normalize it.
+    let approval: ProcessDefinition = ProcessBuilder::new("approval")
+        .start_event("s")
+        .user_task("review")
+        .end_event("e")
+        .connect("s", "review")
+        .connect("review", "e")
+        .build()
+        .expect("build approval process");
+    journal.extend(
+        engine
+            .apply_command_at(Command::DeployProcess(approval), T0 + 32)
+            .expect("deploy approval"),
+    );
+    let created_ut = engine
+        .apply_command_at(Command::create_instance("approval"), T0 + 33)
+        .expect("create approval instance");
+    let user_task_key = created_ut
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .expect("approval user task was created");
+    journal.extend(created_ut);
+    journal.extend(
+        engine
+            .apply_command_at(Command::complete_user_task(user_task_key), T0 + 34)
+            .expect("complete approval user task"),
+    );
+    assert!(
+        engine
+            .snapshot()
+            .state
+            .user_tasks
+            .values()
+            .any(|t| t.terminal_at.is_some()),
+        "the completed user task must be retained with its `terminal_at`"
+    );
+
     // Event sub-process held-payload witness (#1555): a non-interrupting
     // message event sub-process whose start event carries an output mapping and
     // whose CONTAINER has a `start` execution listener. The correlated payload is
