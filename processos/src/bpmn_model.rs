@@ -6216,6 +6216,68 @@ mod tests {
     }
 
     #[test]
+    fn definition_to_xml_round_trips_a_receive_task_with_io_and_multi_instance() {
+        // r4903743149: the receive-task emitter (#2751) must preserve the
+        // message reference + declaration, the correlation key, I/O mappings
+        // and multi-instance settings across IR -> BPMN -> parse.
+        use nanobpmn_engine_core::{Mapping, MultiInstance};
+        let mut def = nanobpmn_engine_core::ProcessBuilder::new("Receiving")
+            .start_event("Start")
+            .receive_task("Wait", "OrderPaid", "order.id")
+            .end_event("Done")
+            .connect("Start", "Wait")
+            .connect("Wait", "Done")
+            .build()
+            .unwrap();
+        let mi = MultiInstance {
+            input_collection: "= items".to_string(),
+            input_element: Some("item".to_string()),
+            ..Default::default()
+        };
+        {
+            let wait = def.elements.get_mut("Wait").unwrap();
+            wait.io.inputs.push(Mapping {
+                source: "= order.id".to_string(),
+                target: "orderId".to_string(),
+            });
+            wait.io.outputs.push(Mapping {
+                source: "= payment".to_string(),
+                target: "paid".to_string(),
+            });
+            wait.multi_instance = Some(mi.clone());
+        }
+
+        let xml = definition_to_xml(&def);
+        assert!(
+            xml.contains("<bpmn:receiveTask id=\"Wait\"") && xml.contains("</bpmn:receiveTask>"),
+            "receive task must emit an OPEN tag, got:\n{xml}"
+        );
+        assert!(
+            xml.contains("<bpmn:message "),
+            "message declaration:\n{xml}"
+        );
+
+        let reparsed = parse_bpmn(&xml).expect("serialized receive task re-parses");
+        assert_same_structure(&def, &reparsed[0]);
+        let wait = &reparsed[0].elements["Wait"];
+        assert_eq!(
+            wait.kind,
+            ElementKind::ReceiveTask {
+                message_name: "OrderPaid".to_string(),
+                correlation_key: "order.id".to_string(),
+            }
+        );
+        assert_eq!(wait.io.inputs, def.elements["Wait"].io.inputs);
+        assert_eq!(wait.io.outputs, def.elements["Wait"].io.outputs);
+        let got = wait
+            .multi_instance
+            .as_ref()
+            .expect("multi-instance preserved");
+        assert_eq!(got.input_collection, mi.input_collection);
+        assert_eq!(got.input_element, mi.input_element);
+    }
+
+    #[test]
     fn definition_to_xml_round_trips_a_call_activity_with_io_and_multi_instance() {
         // A `<bpmn:callActivity>` emits an OPEN tag for its `zeebe:calledElement`,
         // and the engine parser pushes it onto the io_stack — so an authored

@@ -2054,6 +2054,9 @@
         "state": "Open"
       }
     },
+    "model_capabilities_ever_used": [
+      "receive-task-v1"
+    ],
     "next_buffered_seq": 0,
     "pending_orphan_supersedes": {
       "105": "Cold"

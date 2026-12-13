@@ -321,7 +321,8 @@ pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1"
 /// such an entry carries `CLUSTER_VERSION` 9 (refused by a previous release
 /// on log reload), and once a partition has applied or staged one a peer
 /// without it can no longer join.
-pub const FEATURE_RECEIVE_TASK: &str = "receive-task-v1";
+pub const FEATURE_RECEIVE_TASK: &str =
+    nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
