@@ -38531,6 +38531,7 @@ async fn main() {
                         s.current_job_ms(),
                         s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
                         s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
                     );
                 }
 
