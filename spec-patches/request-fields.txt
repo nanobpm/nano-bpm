@@ -623,6 +623,14 @@ DeleteResourceRequest.deleteHistory
 DeleteResourceRequest.operationReference
 DirectAncestorKeyInstruction.ancestorElementInstanceKey
 DirectAncestorKeyInstruction.ancestorScopeType
+DocumentLinkRequest.timeToLive
+DocumentMetadata.contentType
+DocumentMetadata.customProperties
+DocumentMetadata.expiresAt
+DocumentMetadata.fileName
+DocumentMetadata.processDefinitionId
+DocumentMetadata.processInstanceKey
+DocumentMetadata.size
 DocumentMetadataResponse.contentType
 DocumentMetadataResponse.customProperties
 DocumentMetadataResponse.expiresAt
@@ -1105,3 +1113,7 @@ VariableValueFilterProperty.name
 VariableValueFilterProperty.value
 createDeploymentBody.resources
 createDeploymentBody.tenantId
+createDocumentBody.file
+createDocumentBody.metadata
+createDocumentsBody.files
+createDocumentsBody.metadataList

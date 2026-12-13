@@ -1010,7 +1010,7 @@ mod tests {
         // The bundle parses and the motivating operation is present + implemented.
         assert!(is_implemented("searchElementInstanceWaitStates"));
         // An unimplemented operation is known but not validated.
-        assert!(!is_implemented("createDocument"));
+        assert!(!is_implemented("createGlobalTaskListener"));
     }
 
     #[test]
@@ -1300,17 +1300,17 @@ mod middleware_tests {
     }
 
     /// Acceptance: an unimplemented operation still returns 501 — the guard never
-    /// reinterprets a stub's 501 as a 500. `createDocument` is a 501 stub (not
+    /// reinterprets a stub's 501 as a 500. `createGlobalTaskListener` is a 501 stub (not
     /// in OVERRIDES), so its route is not validated.
     #[tokio::test]
     async fn unimplemented_operation_still_returns_501() {
         assert!(
-            !is_implemented("createDocument"),
-            "test precondition: createDocument is an unwired stub"
+            !is_implemented("createGlobalTaskListener"),
+            "test precondition: createGlobalTaskListener is an unwired stub"
         );
         // The generated stub returns 501 with no JSON body; the guard must pass
         // it straight through.
-        let route = "/v2/documents";
+        let route = "/v2/global-task-listeners";
         let app = Router::new()
             .route(
                 route,

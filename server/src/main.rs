@@ -20,6 +20,7 @@ mod identity_init;
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
 mod deploy_leader_probe;
+mod documents;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -36450,7 +36451,8 @@ fn build_security_gate_or_exit(
 /// probe, and the webhook ingresses, which authenticate producers with their
 /// own per-trigger secret.
 fn remote_auth_exempt(path: &str) -> bool {
-    path == "/health" || is_webhook_ingress_path(path)
+    // A signed document link carries its own credential (#2905).
+    path == "/health" || is_webhook_ingress_path(path) || path.starts_with(documents::LINK_PREFIX)
 }
 
 /// Webhook ingresses exist only with the `console` feature. Gating a helper
@@ -36546,6 +36548,12 @@ async fn main() {
         .with_writer(log_writer)
         .init();
     install_panic_hook();
+    // Document store (#2905): an invalid NANOBPM_DOCUMENT_* config refuses to start.
+    if let Err(e) = documents::install_from_env() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // Security config file (epic #2533): `--config <file.toml>` or
     // NANOBPM_CONFIG; absent = today's env-only behaviour. Installs the
     // cluster secret set and TLS paths before anything reads them.
@@ -37667,6 +37675,9 @@ async fn main() {
         });
     }
 
+    // Document retention (#2905): remove expired documents every minute.
+    documents::spawn_sweeper(std::time::Duration::from_secs(60));
+
     // Read-model reconciliation sweep. Retires orphaned Active rows (creates whose
     // terminal event was never projected — the leadership-churn residual) against
     // authoritative engine state on a slow cadence, keeping the active-backlog
@@ -37749,6 +37760,11 @@ async fn main() {
                     }
                 }),
             )
+            // Signed, time-limited document links (#2905).
+            .route(
+                &format!("{}{{token}}", documents::LINK_PREFIX),
+                axum::routing::get(documents::link_handler),
+            )
             .route(
                 "/v2/system/memory",
                 axum::routing::get(system_memory_handler),
@@ -37781,6 +37797,8 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // Document uploads may exceed axum's default 2 MiB body limit (#2905).
+    app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Camunda-shaped problem details for every `/v2` error the extractors,
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
@@ -38876,6 +38894,7 @@ async fn main() {
     } else {
         "http"
     };
+    documents::set_link_scheme(scheme);
     tracing::info!(
         tls = public_tls.is_some(),
         "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
