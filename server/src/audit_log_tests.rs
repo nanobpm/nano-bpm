@@ -400,3 +400,87 @@ async fn identity_writes_journal_their_caller() {
         .collect();
     assert_eq!(callers, alice().into_iter().collect::<Vec<_>>());
 }
+
+/// Deploys `proc` (unattributed) on `server`.
+async fn deploy_built(server: &ServerImpl, proc: nanobpmn_engine_core::ProcessDefinition) {
+    let mut names = std::collections::HashMap::new();
+    names.insert(proc.id.clone(), format!("{}.bpmn", proc.id));
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+}
+
+fn is_alice(r: &models::AuditLogResult) -> bool {
+    r.actor_id == types::Nullable::Present("alice".to_string())
+}
+
+/// #2801: a batch operation executes its items on a detached task; every
+/// item command it issues is still the batch requester's.
+#[tokio::test]
+async fn batch_execution_keeps_its_caller() {
+    use apis::process_instance::CancelProcessInstancesBatchOperationResponse as CreateResp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("audit-batch")
+        .start_event("s")
+        .user_task("wait")
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("valid process");
+    deploy_built(&server, proc).await;
+    let (instance_key, _) = server
+        .create_for_stream(
+            Some("audit-batch".into()),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("create the instance");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !server
+        .batch_matched_process_instances(
+            &models::ProcessInstanceFilter::new(),
+            BatchHierarchyPolicy::HonourFilters,
+        )
+        .contains(&instance_key)
+    {
+        assert!(std::time::Instant::now() < deadline, "instance projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let req = models::ProcessInstanceCancellationBatchOperationRequest::new(
+        models::ProcessInstanceFilter::new(),
+    );
+    let resp = caller_scope::scope(
+        alice(),
+        server.cancel_process_instances_batch_operation_impl(&req),
+    )
+    .await
+    .expect("batch");
+    assert!(
+        matches!(
+            resp,
+            CreateResp::Status200_TheBatchOperationRequestWasCreated(_)
+        ),
+        "{resp:?}"
+    );
+    let is_cancel = |r: &models::AuditLogResult| {
+        r.operation_type == models::AuditLogOperationTypeEnum::Cancel
+            && r.entity_type == models::AuditLogEntityTypeEnum::ProcessInstance
+    };
+    let items = search_until(&server, |items| items.iter().any(is_cancel)).await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    let cancel = items
+        .iter()
+        .find(|r| is_cancel(r))
+        .unwrap_or_else(|| panic!("a CANCEL PROCESS_INSTANCE entry: {ops:?}"));
+    assert!(is_alice(cancel), "attributed to alice: {cancel:?}");
+    assert_eq!(cancel.entity_key, instance_key.to_string());
+}

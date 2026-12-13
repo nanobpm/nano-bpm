@@ -14185,7 +14185,9 @@ impl ServerImpl {
             let wants_barrier = matches!(command, Command::BroadcastSignal { .. });
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server = self.clone();
-            tokio::spawn(async move {
+            // A signal broadcast is the client's command: keep its caller (#2801);
+            // a routed command from the pump runs with none, so carries none.
+            nano_server_storage::caller_scope::spawn(async move {
                 let result = part
                     .propose_result_ref(command, now_millis(), operation_reference)
                     .await;
@@ -14238,7 +14240,8 @@ impl ServerImpl {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = self.clone();
-        tokio::spawn(async move {
+        // A signal broadcast is the client's command: keep its caller (#2801).
+        nano_server_storage::caller_scope::spawn(async move {
             let applied = Self::apply_direct(&handle, target, command, operation_reference).await;
             let (applied, follow_ups) = match applied {
                 RoutedApply::Applied(mut events) => {
@@ -20001,7 +20004,7 @@ impl ServerImpl {
         };
         let owner = self.clone();
         let requested = selection.clone();
-        let task = tokio::spawn(async move {
+        let task = nano_server_storage::caller_scope::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
             // leave partition 0 changed but the other partitions unreplicated.
@@ -23606,6 +23609,18 @@ impl ServerImpl {
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
     ) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.broadcast_deployment_unattributed(events, operation_reference),
+        )
+        .await
+    }
+
+    async fn broadcast_deployment_unattributed(
+        &self,
+        events: &Arc<Vec<Event>>,
+        operation_reference: Option<i64>,
+    ) {
         if !self.peers.has_peers() {
             return;
         }
@@ -26439,6 +26454,12 @@ impl ServerImpl {
     /// the `ProcessDeployed` events are installed (start subscriptions/timers stay
     /// owned by partition 0); `install_deployment` filters the rest.
     async fn replicate_deployment(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(self.replicate_deployment_unattributed(events))
+            .await
+    }
+
+    async fn replicate_deployment_unattributed(&self, events: &Arc<Vec<Event>>) {
         if self.engine.is_single() {
             return;
         }
@@ -27494,6 +27515,14 @@ impl ServerImpl {
     /// re-proposes partition 0's whole deployment set to every partition
     /// (idempotent, applied in log order) until one pass lands everywhere.
     async fn install_through_partition_logs(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.install_through_partition_logs_unattributed(events),
+        )
+        .await
+    }
+
+    async fn install_through_partition_logs_unattributed(&self, events: &Arc<Vec<Event>>) {
         let carried: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
@@ -27775,6 +27804,14 @@ impl ServerImpl {
     /// was deferred (`pending` re-armed), so the client retries instead of
     /// being told the change is everywhere.
     async fn ensure_deployment_logs_repaired_locked(&self) -> Result<(), String> {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.ensure_deployment_logs_repaired_locked_unattributed(),
+        )
+        .await
+    }
+
+    async fn ensure_deployment_logs_repaired_locked_unattributed(&self) -> Result<(), String> {
         match self.ensure_deployment_logs_reconciled_locked().await {
             // `Skipped` also covers "no longer leads partition 0" (#2252
             // review): leadership moved before the due check, so nothing
@@ -27936,6 +27973,14 @@ impl ServerImpl {
     /// every replica. A no-op (and zero overhead) when this node hosts no replica
     /// actors, i.e. single-node, RF=1, or Raft disabled.
     async fn install_into_raft_replicas(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.install_into_raft_replicas_unattributed(events),
+        )
+        .await
+    }
+
+    async fn install_into_raft_replicas_unattributed(&self, events: &Arc<Vec<Event>>) {
         // A replica of partition 0 never takes the fan-in: it folds every
         // deployment from partition 0's Raft log (#2224, #2229), and an engine
         // that already held the definition would apply the logged deploy as an
@@ -29690,7 +29735,7 @@ impl ServerImpl {
         let server = self.clone();
         let process_id_for_propose = process_id.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let proposed = part
                 .propose_result_ref(
                     Command::create_instance_versioned(
@@ -31470,7 +31515,7 @@ impl ServerImpl {
     {
         let key = self.batch_operations.create(op_type, items.clone());
         let server = self.clone();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             for BatchItem { item_key: item, .. } in items {
                 loop {
                     match server.batch_operations.state(key) {
@@ -32332,7 +32377,7 @@ impl ServerImpl {
         };
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let outcome = server.apply_create_command(command).await;
             drop(accounting);
             if let Ok(events) = &outcome {
@@ -40064,6 +40109,9 @@ mod provisioning_endpoint_tests {
 
 #[cfg(test)]
 mod no_direct_engine_apply_guard;
+
+#[cfg(test)]
+mod bare_spawn_caller_guard;
 
 #[cfg(test)]
 mod inline_test_module_guard;
