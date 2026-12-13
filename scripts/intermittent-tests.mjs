@@ -725,7 +725,45 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   return dirs;
 }
 
-function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs }) {
+/**
+ * The directories of every crate a Rust test's crate builds against (#2816):
+ * the crate's own directory plus the transitive closure of its Cargo `path`
+ * dependencies. An engine-core change broke a nano-server-storage unit test
+ * (it depends on engine-core by `path`), and the watcher filed it as
+ * intermittent because the test's own crate was untouched. `readFile(path)`
+ * returns a file's text or null. Returns undefined when unknown (no crate
+ * directory found, or a manifest is unreadable): no dependency tie is made.
+ */
+export function rustPathDepDirs(crate, repoFiles, readFile) {
+  const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
+  const roots = [...manifests].map(dirOf).filter((d) => d !== "" && crateDirMatches(d, crate));
+  if (roots.length === 0) return undefined;
+  const seen = new Set();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const d = queue.shift();
+    if (seen.has(d)) continue;
+    seen.add(d);
+    const text = readFile(inDir(d, "Cargo.toml"));
+    if (typeof text !== "string") return undefined;
+    for (const m of text.matchAll(/\bpath\s*=\s*"([^"]+)"/g)) {
+      const r = resolveRel(d, m[1]);
+      // `[lib] path = "src/lib.rs"` names a file, not a crate: keep only
+      // directories that hold a manifest.
+      if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
+    }
+  }
+  return seen;
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
+  // A Rust test builds against its crate's whole path-dependency closure.
+  if (crateDirs) {
+    for (const f of changedFiles) {
+      const d = [...crateDirs].find((x) => f.startsWith(`${x}/`));
+      if (d !== undefined) return `change touches ${f}, in ${d}, a crate the test's crate builds against (Cargo path dependency)`;
+    }
+  }
   // A browser e2e test drives its whole app, bundled local packages included.
   // Playwright failures arrive via parseJunit as "junit"; subjectDirs is only
   // non-empty for a Playwright package, so it carries the provenance.
@@ -1210,7 +1248,9 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
-    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
+    const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
+    const crateDirs = rust ? rustPathDepDirs(t.binary.split("::")[0], repoFiles, (path) => fileAt(repo, path, run.head_sha)) : undefined;
+    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
   };
   for (const { t, c } of classifyFailures(all, classifyOne)) {
     if (!c.intermittent) {

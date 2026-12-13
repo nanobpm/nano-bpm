@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   e2eSubjectDirs,
+  rustPathDepDirs,
   harnessSource,
   changeSource,
   classify,
@@ -1371,4 +1372,37 @@ test("classify: the #2899 journeys spec is tied to the Explorer change that brok
   // Unrelated surfaces stay suspects.
   assert.equal(classify(t, ["server/src/main_tests.rs"], ctx).intermittent, true);
   assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+// #2816: an engine-core change broke a nano-server-storage unit test that
+// depends on it through a Cargo path dependency; the watcher filed it as
+// intermittent because the test's crate itself was untouched.
+test("a change to a Rust path dependency of the test's crate is not intermittent (#2816)", () => {
+  const repoFiles = [
+    "engine-core/Cargo.toml",
+    "engine-core/src/engine/fanout_budget.rs",
+    "read-model/Cargo.toml",
+    "server/crates/nano-server-storage/Cargo.toml",
+    "server/crates/nano-server-storage/src/journal.rs",
+    "server/crates/nano-tls/Cargo.toml",
+    "processos/Cargo.toml",
+  ];
+  const manifests = {
+    "server/crates/nano-server-storage/Cargo.toml":
+      '[package]\nname = "nano-server-storage"\n[lib]\npath = "src/lib.rs"\n[dependencies]\nnano-tls = { path = "../nano-tls" }\nnanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }\n',
+    "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
+    "engine-core/Cargo.toml": "[dependencies]\n",
+    "read-model/Cargo.toml": "[dependencies]\n",
+  };
+  const read = (p) => manifests[p] ?? null;
+  const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
+  assert.deepEqual([...crateDirs].sort(), ["engine-core", "read-model", "server/crates/nano-server-storage", "server/crates/nano-tls"]);
+  const t = { framework: "nextest", binary: "nano-server-storage", test: "journal::tests::has_due_timers_covers_due_start_timers", name: "nano-server-storage journal::tests::has_due_timers_covers_due_start_timers" };
+  const c = classify(t, ["engine-core/src/engine/fanout_budget.rs"], { repoFiles, crateDirs });
+  assert.equal(c.intermittent, false);
+  assert.match(c.reason, /path dependency/);
+  // A crate outside the dependency closure still classifies as intermittent.
+  assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
+  // An unreadable manifest makes the closure unknown.
+  assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
 });
