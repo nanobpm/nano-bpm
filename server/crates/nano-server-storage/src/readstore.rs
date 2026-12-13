@@ -927,6 +927,16 @@ impl ReadModel {
         self.shards.iter().map(|s| s.active_instance_count()).sum()
     }
 
+    /// Non-blocking [`Self::active_instance_count`] for `/metrics` (#2836): a
+    /// shard whose connection is held by an export batch reports the count its
+    /// last commit published instead of stalling the scrape.
+    pub fn active_instance_count_nonblocking(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.active_instance_count_nonblocking())
+            .sum()
+    }
+
     /// Reconciles orphaned `Active` rows across every shard against the engine's
     /// authoritative live-instance set (`live` = hot ∪ cold keys for all owned
     /// partitions). Because instance keys are globally unique (they encode the
