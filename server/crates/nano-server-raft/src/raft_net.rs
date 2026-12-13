@@ -899,7 +899,21 @@ impl RaftTransport for PeerTransport {
 
 /// The replicated-command features a peer must advertise to decode `req`
 /// (#1661). Single canonical mapping from log content to wire requirement.
+/// Includes the model-shape capabilities (#2750) of every process
+/// definition a deploy or install entry carries.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
+    required_features_for_with(
+        req,
+        nanobpmn_engine_core::model_capability::element_kind_capability,
+    )
+}
+
+/// [`required_features_for`] under an explicit model-shape capability
+/// table, so a mixed-version test can model a not-yet-released element.
+pub fn required_features_for_with(
+    req: &RaftRpcRequest,
+    capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
+) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_ADHOC_TOOL_BOUNDARIES, FEATURE_AUTHZ_ENFORCEMENT_POLICY,
         FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
@@ -1031,6 +1045,13 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // `CallerAttributed` record, so its digest chain would diverge.
             if item.caller.is_some() && !required.contains(&FEATURE_CALLER_ATTRIBUTION) {
                 required.push(FEATURE_CALLER_ATTRIBUTION);
+            }
+            // #2750: a deployment carrying a model shape (an `ElementKind`
+            // variant) newer than a peer's release is undecodable there.
+            for cap in item.command.required_model_capabilities_with(capability_of) {
+                if !required.contains(&cap) {
+                    required.push(cap);
+                }
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1291,6 +1312,111 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS]
         );
         assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2750: a deploy or install entry carrying a model shape newer than a
+    /// peer's release requires that shape's capability, so it never ships to
+    /// a previous-release peer (modelled by withholding the capability);
+    /// a baseline deployment requires nothing.
+    #[test]
+    fn a_deploy_carrying_a_new_model_shape_requires_its_capability() {
+        use nano_falcon_protocol::cluster_join::{
+            features_header_without, local_features_header, parse_features,
+        };
+        use nanobpmn_engine_core::{Command, ElementKind, Event, ProcessBuilder};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        const CAP: &str = "model-test-v1";
+        fn fake(kind: &ElementKind) -> Option<&'static str> {
+            matches!(kind, ElementKind::Task).then_some(CAP)
+        }
+        let def = |new_shape: bool| {
+            let b = ProcessBuilder::new("p").start_event("s");
+            let b = if new_shape {
+                b.task("a")
+            } else {
+                b.exclusive_gateway("a")
+            };
+            b.end_event("e")
+                .connect("s", "a")
+                .connect("a", "e")
+                .build()
+                .unwrap()
+        };
+        let req = |command| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
+                        crate::raft::ReplicatedCommand::new(command, 0),
+                    ])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let install = |process| Command::InstallDeployment {
+            events: vec![Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 2,
+                version: 1,
+                process,
+            }],
+            stage: Default::default(),
+            fragment: None,
+        };
+        let bundle = |process| {
+            Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                processes: vec![process],
+                ..Default::default()
+            })
+        };
+        // A previous release lacks the capability; the current one has it.
+        let old_peer = parse_features(Some(&features_header_without(&[CAP])));
+        let new_peer: Vec<String> = parse_features(Some(&local_features_header()))
+            .into_iter()
+            .chain([CAP.to_string()])
+            .collect();
+        let ships_to = |peer: &[String], r: &RaftRpcRequest| {
+            required_features_for_with(r, fake)
+                .iter()
+                .all(|f| peer.iter().any(|p| p == f))
+        };
+        for command in [bundle(def(true)), install(def(true))] {
+            let r = req(command);
+            assert_eq!(required_features_for_with(&r, fake), vec![CAP]);
+            assert!(!ships_to(&old_peer, &r), "never ships to the old peer");
+            assert!(ships_to(&new_peer, &r));
+        }
+        for command in [bundle(def(false)), install(def(false))] {
+            let r = req(command);
+            assert!(required_features_for_with(&r, fake).is_empty());
+            assert!(ships_to(&old_peer, &r));
+        }
+        // The production table: every current shape is released baseline.
+        assert!(required_features_for(&req(bundle(def(true)))).is_empty());
+        // r4903612036: a fragment-only batch (no whole record, as another
+        // partition's leader replicates it) is gated by the stamp every
+        // slice carries; a stamp this build does not know fails closed,
+        // so it ships to neither peer.
+        let fragment = |caps: Vec<String>| Command::InstallDeployment {
+            events: Vec::new(),
+            stage: nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+            fragment: Some(nanobpmn_engine_core::InstallFragment {
+                bytes: "{\"ProcessDeployed\"".to_string(),
+                last: false,
+                identity: false,
+                model_capabilities: caps,
+            }),
+        };
+        let unknown = nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN;
+        let stamped = req(fragment(vec![CAP.to_string()]));
+        assert!(required_features_for_with(&stamped, fake).contains(&unknown));
+        assert!(!ships_to(&old_peer, &stamped));
+        assert!(!ships_to(&new_peer, &stamped));
+        let unstamped = req(fragment(Vec::new()));
+        assert!(!required_features_for_with(&unstamped, fake).contains(&unknown));
+        assert!(ships_to(&new_peer, &unstamped));
     }
 
     /// #2578: an entry marked for the fan-out bounds never ships to a peer
@@ -1735,6 +1861,7 @@ mod codec_tests {
                     bytes: "{".to_string(),
                     last: false,
                     identity: false,
+                    model_capabilities: Vec::new(),
                 }),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
@@ -1848,6 +1975,7 @@ mod codec_tests {
                     bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                     last: false,
                     identity: true,
+                    model_capabilities: Vec::new(),
                 }),
             );
             assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
@@ -1906,6 +2034,7 @@ mod codec_tests {
                         bytes: decoy.to_string(),
                         last: false,
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }),
                 ))]))
                 .contains(&ID)
@@ -1920,6 +2049,7 @@ mod codec_tests {
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         last: false,
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }),
                 ))]))
                 .contains(&ID)
@@ -1931,6 +2061,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: decoy.to_string(),
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -1946,6 +2077,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -1960,6 +2092,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: "\"tail\"}".to_string(),
                         identity: true,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))
@@ -1972,6 +2105,7 @@ mod codec_tests {
                         seq: 0,
                         bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                         identity: true,
+                        model_capabilities: Vec::new(),
                     }],
                     None,
                 ))]))

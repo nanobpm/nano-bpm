@@ -1556,6 +1556,15 @@ pub enum Event {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         identity: bool,
+        /// The model-shape capabilities (#2750) of the record `bytes` is a
+        /// slice of, copied from
+        /// [`crate::InstallFragment::model_capabilities`]. Additive: older
+        /// records decode as empty.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        model_capabilities: Vec<String>,
     },
 
     /// The deployment partition recorded that this cluster crossed the
@@ -3063,11 +3072,13 @@ impl Event {
                 seq,
                 bytes,
                 identity,
+                model_capabilities,
             } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
                 unit: *unit,
                 seq: *seq,
                 bytes: String::new(),
                 identity: *identity,
+                model_capabilities: model_capabilities.clone(),
             }),
             _ => Cow::Borrowed(self),
         }

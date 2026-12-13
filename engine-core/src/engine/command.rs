@@ -4083,6 +4083,7 @@ impl Engine {
                                 seq: stage.seq(),
                                 bytes: f.bytes,
                                 identity: f.identity,
+                                model_capabilities: f.model_capabilities,
                             },
                         );
                     }
