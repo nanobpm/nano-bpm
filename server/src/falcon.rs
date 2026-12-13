@@ -247,9 +247,15 @@ struct Subscription {
     caller: Option<nanobpmn_engine_core::CallerClaims>,
     /// Whether the subscription's tenant scope (`tenantIds` / `tenantFilter`,
     /// #2620) admits the engine's jobs. Every Nano job is owned by
-    /// `DEFAULT_TENANT`, so this is decided once at subscribe time; a scope that
-    /// excludes it is never a dispatch target (no job is leased for it).
-    serves_tenant: bool,
+    /// `DEFAULT_TENANT`; a scope that excludes it is never a dispatch target (no
+    /// job is leased for it). Fixed at subscribe time for an explicit/`PROVIDED`
+    /// scope; re-evaluated before every dispatch pass for an `ASSIGNED` one
+    /// (`assigned`), so a membership or policy change while connected takes
+    /// effect without a resubscribe.
+    serves_tenant: AtomicBool,
+    /// The subscription requested the `ASSIGNED` tenant filter (#2620): its
+    /// eligibility follows the caller's live tenant memberships.
+    assigned: bool,
 }
 
 /// One connected client.
@@ -498,13 +504,24 @@ impl Registry {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get(job_type)
-                                .is_none_or(|sub| sub.serves_tenant)
+                                .is_none_or(|sub| sub.serves_tenant.load(Ordering::Relaxed))
                         })
                     })
                     .count();
                 (job_type.clone(), serving)
             })
             .collect()
+    }
+
+    /// Every live `ASSIGNED`-scoped subscription (#2620), served or not, so the
+    /// dispatcher can re-evaluate its eligibility against current memberships.
+    fn assigned_subscriptions(&self) -> Vec<Arc<Subscription>> {
+        let mut out = Vec::new();
+        for conn in self.all_connections() {
+            let subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend(subs.values().filter(|s| s.assigned).cloned());
+        }
+        out
     }
 
     /// Builds a round-robin–ordered dispatch plan: for each job type, up to
@@ -577,7 +594,7 @@ impl Registry {
                     }
                     // Tenant scope (#2620): a subscription scoped away from the
                     // engine's tenant must never have a job leased for it.
-                    if !sub.serves_tenant {
+                    if !sub.serves_tenant.load(Ordering::Relaxed) {
                         continue;
                     }
                     targets.push((conn.clone(), sub));
@@ -1413,12 +1430,16 @@ async fn handle_client_frame(
                 _ => None,
             };
             let sub = Arc::new(Subscription {
-                serves_tenant: nano_falcon_protocol::tenant_scope_admits(
+                serves_tenant: AtomicBool::new(nano_falcon_protocol::tenant_scope_admits(
                     tenant_ids.as_deref(),
                     tenant_filter,
                     assigned.as_deref(),
                     nanobpmn_engine_core::DEFAULT_TENANT,
                     nanobpmn_engine_core::DEFAULT_TENANT,
+                )),
+                assigned: matches!(
+                    tenant_filter,
+                    Some(nano_falcon_protocol::TenantFilter::Assigned)
                 ),
                 with_lease,
                 worker: worker.unwrap_or_else(|| {
@@ -3461,6 +3482,7 @@ fn now_millis() -> u64 {
 /// because the work is sharded by connection. Bounding the concurrency keeps the
 /// activation (High-priority) load from swamping completions in the engine mailbox.
 async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
+    refresh_assigned_scopes(server, registry).await;
     // Regroup the round-robin plan by connection so each connection's whole
     // workload (every job type it subscribes to) is handled by a single task,
     // keeping its credit and socket-room mutations race-free across the pass.
@@ -3504,6 +3526,32 @@ async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
         });
     }
     while set.join_next().await.is_some() {}
+}
+
+/// Re-evaluates every `ASSIGNED` subscription's tenant eligibility against the
+/// current replicated identity state (#2620) before a dispatch pass, so a
+/// membership grant/revoke or a tenant-policy change applies to connected
+/// subscribers — including currently excluded ones — without a resubscribe.
+/// One batched identity read per pass, and none when no `ASSIGNED` scope exists.
+async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
+    let subs = registry.assigned_subscriptions();
+    if subs.is_empty() {
+        return;
+    }
+    let callers = subs.iter().map(|s| s.caller.clone()).collect();
+    let resolved = server.subscribers_assigned_tenants(callers).await;
+    for (sub, members) in subs.iter().zip(resolved) {
+        sub.serves_tenant.store(
+            nano_falcon_protocol::tenant_scope_admits(
+                None,
+                Some(nano_falcon_protocol::TenantFilter::Assigned),
+                members.as_deref(),
+                nanobpmn_engine_core::DEFAULT_TENANT,
+                nanobpmn_engine_core::DEFAULT_TENANT,
+            ),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Serializes an activated job exactly once — directly to a raw JSON value,
@@ -4458,7 +4506,8 @@ mod registry_tests {
                 with_lease: false,
                 credits: AtomicI64::new(0),
                 caller: None,
-                serves_tenant: true,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn);
@@ -4833,7 +4882,8 @@ mod registry_tests {
                 with_lease: false,
                 credits: AtomicI64::new(credits),
                 caller: None,
-                serves_tenant: true,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn.clone());
@@ -4857,7 +4907,8 @@ mod registry_tests {
                     fetch_variable: None,
                     with_lease: false,
                     credits: AtomicI64::new(5),
-                    serves_tenant,
+                    serves_tenant: AtomicBool::new(serves_tenant),
+                    assigned: false,
                     caller: None,
                 }),
             );
@@ -4995,7 +5046,8 @@ mod registry_tests {
                 fetch_variable: None,
                 credits: AtomicI64::new(5),
                 caller: None,
-                serves_tenant: true,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
 
@@ -6709,6 +6761,88 @@ mod limits_tests {
             std::iter::once("nobody".to_string()).collect(),
             "an ASSIGNED subscriber without default-tenant membership is never served"
         );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_follows_membership_changes_while_connected() {
+        // #2620: `ASSIGNED` eligibility is re-evaluated before each dispatch
+        // pass, so granting default-tenant membership to an excluded subscriber
+        // serves it, and revoking it stops dispatch — without a resubscribe.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        use nanobpmn_engine_core::identity::{
+            EntityType, IdentityCommand, IdentityInitialization, Membership, MembershipTarget,
+        };
+        let server = ServerImpl::default();
+        for cmd in [
+            IdentityCommand::Initialize(IdentityInitialization::default()),
+            IdentityCommand::CreateUser {
+                username: "alice".into(),
+                name: "Alice".into(),
+                email: "alice@example.com".into(),
+                password_hash: String::new(),
+            },
+            IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }),
+        ] {
+            server
+                .apply_identity_command(cmd)
+                .await
+                .expect("identity applies");
+        }
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::Subscribe {
+                    job_type: "alice".into(),
+                    with_lease: false,
+                    job_credits: 1,
+                    fetch_variable: None,
+                    timeout: None,
+                    worker: None,
+                    tenant_ids: None,
+                    tenant_filter: Some(TenantFilter::Assigned),
+                },
+                Channel::Client,
+            ),
+        )
+        .await;
+        let planned = |registry: &Registry| registry.dispatch_plan(0).len();
+        refresh_assigned_scopes(&server, &registry).await;
+        assert_eq!(planned(&registry), 0, "not a default-tenant member yet");
+        let membership = Membership {
+            target: MembershipTarget::Tenant,
+            target_id: nanobpmn_engine_core::DEFAULT_TENANT.into(),
+            entity_type: EntityType::User,
+            entity_id: "alice".into(),
+        };
+        server
+            .apply_identity_command(IdentityCommand::AddMember(membership.clone()))
+            .await
+            .expect("grant applies");
+        refresh_assigned_scopes(&server, &registry).await;
+        assert_eq!(planned(&registry), 1, "a grant while connected serves it");
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&1));
+        server
+            .apply_identity_command(IdentityCommand::RemoveMember(membership))
+            .await
+            .expect("revoke applies");
+        refresh_assigned_scopes(&server, &registry).await;
+        assert_eq!(
+            planned(&registry),
+            0,
+            "a revoke while connected stops dispatch"
+        );
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&0));
     }
 
     #[tokio::test]
