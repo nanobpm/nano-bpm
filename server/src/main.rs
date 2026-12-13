@@ -40333,8 +40333,31 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// (a 5xx: a timed-out observation, a non-durable write, a dead proposal
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
+///
+/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
+/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
+/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
+/// submission window or await cap is exhausted) and must stay retryable, and
+/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
-    (400..500).contains(&status)
+    matches!(status, 400 | 409)
+}
+
+#[cfg(test)]
+mod definite_rejection_tests {
+    use super::is_definite_rejection;
+
+    #[test]
+    fn only_mapped_refusals_are_definite() {
+        assert!(is_definite_rejection(400));
+        assert!(is_definite_rejection(409));
+        for s in [200u16, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_definite_rejection(s),
+                "{s} must not be a definite rejection"
+            );
+        }
+    }
 }
 
 /// The outcome of [`apply_keyed_targets`] (#2609).
