@@ -866,17 +866,28 @@ fn range_contains(ranges: &[(u64, u64)], k: u64) -> bool {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the archive's retention: drops every tombstone whose key no retained
-/// segment under `dir` can hold. Returns how many were dropped; `Ok(0)` and
-/// nothing dropped when the retained ranges cannot be decided. A tombstone
+/// segment under `dir` can hold. Returns how many were dropped; `Ok(Some(0))`
+/// and nothing dropped when the retained ranges cannot be decided. A tombstone
 /// younger than `min_age_ms` is kept regardless (see
 /// [`TOMBSTONE_GRACE_MS`]).
+///
+/// `Ok(None)`: deferred, nothing dropped, because an archive append to `dir`
+/// is still in flight (#2716). Such an append may have captured a record
+/// before its deletion and can still make it manifest-listed after its caller
+/// timed out; reclaiming the tombstone first would make the deleted history
+/// readable again. The check precedes reading the retained ranges, so an
+/// append that finishes later was captured after this sweep began, when every
+/// tombstone old enough to drop was already in force.
 pub fn sweep_instance_history_tombstones(
     model: &crate::readstore::ReadModel,
     dir: &Path,
     min_age_ms: u64,
-) -> rusqlite::Result<usize> {
+) -> rusqlite::Result<Option<usize>> {
+    if crate::history_archive::in_flight_appends(dir) > 0 {
+        return Ok(None);
+    }
     let Some(ranges) = retained_key_ranges(dir) else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     let ranges = coalesce_ranges(ranges);
     let retained = |k: u64| range_contains(&ranges, k);
@@ -885,7 +896,7 @@ pub fn sweep_instance_history_tombstones(
         dropped =
             dropped.saturating_add(shard.prune_instance_history_tombstones(min_age_ms, retained)?);
     }
-    Ok(dropped)
+    Ok(Some(dropped))
 }
 
 #[cfg(test)]
@@ -1556,13 +1567,13 @@ mod tests {
         let deleted = |k| shard.try_is_instance_history_deleted(k).unwrap();
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            1
+            Some(1)
         );
         assert!(deleted(10) && deleted(20) && !deleted(99));
         // Within the grace period nothing is dropped.
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), TOMBSTONE_GRACE_MS).unwrap(),
-            0
+            Some(0)
         );
         // Retention removes the segment holding 20..=21.
         let seg20 = std::fs::read_dir(d.path())
@@ -1579,7 +1590,7 @@ mod tests {
         std::fs::remove_file(seg20).unwrap();
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            1
+            Some(1)
         );
         assert!(deleted(10) && !deleted(20));
         // A partition whose manifest is gone: undecidable, nothing dropped.
@@ -1587,8 +1598,58 @@ mod tests {
         assert_eq!(retained_key_ranges(d.path()), None);
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            0
+            Some(0)
         );
         assert!(deleted(10));
+    }
+
+    /// #2716: an archive append that timed out but is still running may yet
+    /// make a deleted record manifest-listed, so the sweep keeps every
+    /// tombstone for that directory until the append has finished.
+    #[test]
+    fn tombstone_sweep_waits_for_in_flight_archive_appends() {
+        use std::sync::{Arc, Mutex};
+
+        use nanobpmn_engine_core::Event;
+
+        use crate::history_archive::{BoundedArchive, in_flight_appends};
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        shard
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
+            .unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let g = gate.clone();
+        let mut archive = BoundedArchive::spawn_tracked(
+            Box::new(move |_: &[String]| {
+                drop(g.lock().unwrap());
+                Ok(())
+            }),
+            Duration::from_millis(50),
+            Some(d.path()),
+        )
+        .unwrap();
+        let err = archive.append(&["{}".to_string()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(in_flight_appends(d.path()), 1);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            None
+        );
+        assert!(shard.try_is_instance_history_deleted(99).unwrap());
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while in_flight_appends(d.path()) > 0 {
+            assert!(Instant::now() < deadline, "append never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            Some(1)
+        );
+        assert!(!shard.try_is_instance_history_deleted(99).unwrap());
     }
 }

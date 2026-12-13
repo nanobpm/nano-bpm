@@ -7793,8 +7793,14 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     &dir,
                     nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
                 ) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
+                    // Deferred (#2716): an archive append is still in flight;
+                    // retry soon rather than skipping a whole interval.
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        continue;
+                    }
+                    Ok(Some(0)) => {}
+                    Ok(Some(n)) => tracing::info!(
                         dropped = n,
                         "dropped instance-history tombstones no archive segment still covers"
                     ),
