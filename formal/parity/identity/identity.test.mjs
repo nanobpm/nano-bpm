@@ -383,3 +383,20 @@ test('completion authorization and cross-process search leaks are covered', () =
   assert.equal(leak.steps.filter((st) => st.deploy).length, 2);
   assert.ok(leak.steps.filter((st) => st.compare !== false && st.as === 'alice' && st.path.endsWith('/search')).length >= 2);
 });
+
+test('a non-transport error in a pending scenario aborts the run instead of passing as transport', async () => {
+  const camunda = await fakeBackend(backend(2251799813685249));
+  const nano = await fakeBackend(backend(1111111111111));
+  try {
+    const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nano.url };
+    // A runner bug on Nano's side of the pending scenario: a step path that throws when read.
+    const scenarios = tiny().map((s) =>
+      s.name === 'wildcard'
+        ? { ...s, steps: s.steps.map((st) => (st.path === '/v2/x' ? Object.defineProperty({ ...st }, 'path', { get() { throw new TypeError('runner bug'); } }) : st)) }
+        : s,
+    );
+    await assert.rejects(main({ argv: ['--include-pending'], env, fetchImpl: fetch, scenarios, log: () => {}, runId: 't' }), /runner bug/);
+  } finally {
+    await Promise.all([camunda.close(), nano.close()]);
+  }
+});

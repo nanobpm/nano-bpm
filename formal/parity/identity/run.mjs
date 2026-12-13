@@ -17,7 +17,7 @@
 import { writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
-import { compareResults, isEntryPoint, playScenario, validateScenarios } from './lib.mjs';
+import { compareResults, isEntryPoint, playScenario, TransportError, validateScenarios } from './lib.mjs';
 import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
 
 export function actorsFor(env) {
@@ -153,14 +153,17 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
 
 /**
  * Plays a scenario, turning a thrown transport error (fetch rejected) into a
- * `transportError` on the result instead of aborting the whole run.
+ * `transportError` on the result instead of aborting the whole run. Any other
+ * throw is a runner defect and is rethrown, so it can never pass as transport.
  */
 async function playIsolated(scenario, backend, opts) {
   try {
     return await playScenario(scenario, backend, opts);
   } catch (err) {
-    const cause = err?.cause?.code ?? err?.cause?.message;
-    return { backend: backend.name, records: [], setupFailures: [], transportError: `${err?.message ?? err}${cause ? ` (${cause})` : ''}` };
+    if (!(err instanceof TransportError)) throw err;
+    const fetchErr = err.cause;
+    const cause = fetchErr?.cause?.code ?? fetchErr?.cause?.message;
+    return { backend: backend.name, records: [], setupFailures: [], transportError: `${err.message}${cause ? ` (${cause})` : ''}` };
   }
 }
 

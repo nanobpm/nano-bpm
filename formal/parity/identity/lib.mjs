@@ -123,6 +123,18 @@ export function authHeader(actor, actors) {
  * No retries: a step that needs the read model to catch up says so with
  * `until` (a bounded poll on a *condition*, not a retry of a failure).
  */
+/**
+ * A failure of the network exchange itself (fetch rejected, or the body read
+ * failed). Only this class is isolated per scenario; any other throw is a
+ * runner defect and must abort the run.
+ */
+export class TransportError extends Error {
+  constructor(cause) {
+    super(cause?.message ?? String(cause), { cause });
+    this.name = 'TransportError';
+  }
+}
+
 export async function playScenario(scenario, backend, { run, actors, bpmn, pollMs = 250, pollLimit = 40 }) {
   const ctx = newContext(run);
   const records = [];
@@ -153,9 +165,15 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     let untilMet = !step.until;
     let unexpected = false;
     for (let attempt = 0; ; attempt++) {
-      const res = await backend.fetch(url, init);
+      let res;
+      let text;
+      try {
+        res = await backend.fetch(url, init);
+        text = await res.text();
+      } catch (err) {
+        throw new TransportError(err);
+      }
       status = res.status;
-      const text = await res.text();
       try {
         body = text === '' ? null : JSON.parse(text);
       } catch {
