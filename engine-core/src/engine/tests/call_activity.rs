@@ -3027,3 +3027,70 @@ fn a_call_activity_journals_the_child_seed_inline_before_the_child_activation() 
     assert_eq!(seed, variables);
     assert_eq!(seed.get("cfg"), Some(&Value::Int(1)));
 }
+
+// #2847 cost ratchet, extending the #1827 guard above to the plain
+// one-service-task drain (the SDK performance matrix's shape): the work one
+// activate + complete does must not grow with the backlog. Every test-only
+// scan probe the engine carries is summed — a deterministic op count, not a
+// wall-clock — and compared at a 10x larger backlog.
+fn single_task_drain_scan_cost(backlog: usize) -> usize {
+    let mut engine = Engine::new();
+    deploy_orch_calling_leaf(&mut engine);
+    for _ in 0..backlog {
+        engine
+            .apply_command(Command::create_instance("leaf"))
+            .unwrap();
+    }
+    let active_before = engine
+        .state
+        .instances
+        .values()
+        .filter(|i| i.state == ProcessInstanceState::Active)
+        .count();
+    assert_eq!(active_before, backlog);
+    for probe in [
+        &engine.user_task_scan_count,
+        &engine.scope_scan_count,
+        &engine.resource_scan_count,
+        &engine.cascade_scan_count,
+        &engine.buffer_scan_count,
+    ] {
+        probe.set(0);
+    }
+    let jobs = engine.activate_jobs("leaf-job", "w", 1, 30_000, 0);
+    assert_eq!(jobs.len(), 1);
+    engine
+        .apply_command(Command::complete_job(jobs[0].key))
+        .unwrap();
+    // The completed job ends its single-task instance: the active backlog
+    // falls by exactly one per completion (the gauge's engine-side truth).
+    let active_after = engine
+        .state
+        .instances
+        .values()
+        .filter(|i| i.state == ProcessInstanceState::Active)
+        .count();
+    assert_eq!(
+        active_after,
+        backlog - 1,
+        "one completion ends one instance"
+    );
+    engine.user_task_scan_count.get()
+        + engine.scope_scan_count.get()
+        + engine.resource_scan_count.get()
+        + engine.cascade_scan_count.get()
+        + engine.buffer_scan_count.get()
+}
+
+#[test]
+fn per_completion_cost_does_not_grow_with_the_backlog() {
+    let small = single_task_drain_scan_cost(100);
+    let large = single_task_drain_scan_cost(1_000);
+    // k = 2 with a +2 floor so a constant-cost path at zero still passes, while
+    // any O(backlog) scan (>= 1,000 at the large size) fails.
+    assert!(
+        large <= small.saturating_mul(2).saturating_add(2),
+        "per-completion scan cost grew with the backlog: {small} at 100 \
+         pending vs {large} at 1,000"
+    );
+}

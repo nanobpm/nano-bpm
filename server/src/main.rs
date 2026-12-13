@@ -30434,6 +30434,15 @@ impl ServerImpl {
     /// maintained for admission control. Used as a per-node backlog proxy for
     /// Stage 2 fairness routing (piggybacked to peers on activation responses). A
     /// relaxed atomic load; no engine round-trip.
+    ///
+    /// It counts PROJECTED instances: the read-model exporter moves it by each
+    /// batch's net create/terminal delta, so it trails the engine by the
+    /// exporter queue (#2847). During a large drain with the exporter still
+    /// projecting a pre-created backlog, the gauge holds while jobs complete,
+    /// then falls stepwise as their terminals are projected; it is not a
+    /// missed decrement (each completed single-task instance moves it by -1,
+    /// pinned by the read model's
+    /// `export_inflight_delta_falls_by_one_per_completed_single_task_instance`).
     pub(crate) fn active_backlog(&self) -> i64 {
         self.inflight.load(Ordering::Relaxed) as i64
     }

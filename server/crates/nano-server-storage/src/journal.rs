@@ -4705,6 +4705,9 @@ impl Journal {
                 self.orphan_stamp_superseded(*instance_key);
             }
         }
+        // #2847: durable lock expiries are counted here, the one journal
+        // apply body every command goes through.
+        crate::metrics::record_job_lock_expirations(&events);
         if let Some(key) = orphan_settled
             && !superseded
         {
@@ -5789,7 +5792,9 @@ impl Journal {
         if self.admit_write().is_err() {
             return Vec::new();
         }
-        self.engine.expire_jobs_by_durability(now, false)
+        let events = self.engine.expire_jobs_by_durability(now, false);
+        crate::metrics::record_job_lock_expirations(&events);
+        events
     }
 
     /// Read-only access to the underlying engine (for projections that take an
@@ -7784,6 +7789,57 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #2847: every job-lock expiry — the leader-local soft sweep and the
+    /// journaled durable one — is counted in
+    /// `nanobpm_job_lock_expirations_total`, so 404s on late completes can be
+    /// tied to activation timeouts and re-activation.
+    #[test]
+    fn job_lock_expirations_are_counted_on_both_expiry_paths() {
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        for _ in 0..2 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let leased = nanobpmn_engine_core::JobActivationOptions {
+            with_lease: true,
+            ..Default::default()
+        };
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options("demo-work", "leased", 1, 10, 0, leased),
+                0,
+            )
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "soft", 1, 10, 0);
+
+        let before = crate::metrics::job_lock_expirations_total();
+        assert_eq!(journal.expire_jobs(10).len(), 1, "soft lock expires");
+        let (durable, _) = journal
+            .apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 10,
+                    durable: true,
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            durable
+                .iter()
+                .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+                .count(),
+            1,
+            "durable lease expires"
+        );
+        // The counter is process-global: other tests may add to it, never
+        // subtract, so assert at least this test's two expiries landed.
+        assert!(crate::metrics::job_lock_expirations_total() >= before + 2);
     }
 
     /// #1181 regression: an eventless success (an idempotent settlement replay)
