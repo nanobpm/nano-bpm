@@ -11765,7 +11765,7 @@ impl ServerImpl {
             .map(|p| {
                 self.raft
                     .get(p)
-                    .map(|part| part.raft.metrics().borrow().current_leader)
+                    .map(|part| live_current_leader(&part.raft.metrics().borrow()))
             })
             .collect();
         if cluster_status_up_decision(&hosted, self.raft_replicated()) {
@@ -34328,6 +34328,18 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 /// tenant is UP iff any partition exists. With Raft on, it is UP iff some
 /// hosted group has a known leader: a leaderless or shut-down group (or no
 /// registered group at all) never counts as healthy, so the check fails closed.
+/// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
+/// the core has shut down or its main loop failed, because a stopped core keeps
+/// its last `current_leader` (openraft's shutdown path updates only `state` and
+/// `running_state`), so reading `current_leader` alone would report a dead
+/// group as led (#2925 review).
+fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
+    if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
+        return None;
+    }
+    m.current_leader
+}
+
 fn cluster_status_up_decision(hosted: &[Option<Option<u64>>], raft_replicated: bool) -> bool {
     if !raft_replicated {
         return !hosted.is_empty();

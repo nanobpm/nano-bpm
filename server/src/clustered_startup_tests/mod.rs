@@ -24715,6 +24715,23 @@ fn status_decision_fails_closed_on_leaderless_raft() {
     assert!(up(&[Some(None), Some(Some(2))], true));
 }
 
+/// #2925 review: a shut-down (or failed) Raft core keeps its last
+/// `current_leader`, so `getStatus` must not count it as led.
+#[test]
+fn live_current_leader_ignores_shut_down_and_failed_cores() {
+    use openraft::{BasicNode, RaftMetrics, ServerState};
+    let mut m = RaftMetrics::<u64, BasicNode>::new_initial(1);
+    m.current_leader = Some(1);
+    m.state = ServerState::Leader;
+    assert_eq!(crate::live_current_leader(&m), Some(1));
+    let mut shut = m.clone();
+    shut.state = ServerState::Shutdown;
+    assert_eq!(crate::live_current_leader(&shut), None);
+    let mut failed = m.clone();
+    failed.running_state = Err(openraft::error::Fatal::Stopped);
+    assert_eq!(crate::live_current_leader(&failed), None);
+}
+
 /// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
 /// connectors runtime's actuator health DOWN.
 #[tokio::test]
