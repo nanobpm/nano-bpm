@@ -736,21 +736,45 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
  */
 export function rustPathDepDirs(crate, repoFiles, readFile) {
   const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
-  const roots = [...manifests].map(dirOf).filter((d) => d !== "" && crateDirMatches(d, crate));
+  const dirs = [...manifests].map(dirOf).filter((d) => d !== "");
+  // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
+  // `nano-search`); fall back to the directory-name heuristic.
+  const norm = (n) => n.replace(/_/g, "-");
+  const byName = [];
+  for (const d of dirs) {
+    const text = readFile(inDir(d, "Cargo.toml"));
+    const pkg = typeof text === "string" ? text.match(/^\[package\][^[]*?^\s*name\s*=\s*"([^"]+)"/m) : null;
+    if (pkg && norm(pkg[1]) === norm(crate)) byName.push(d);
+  }
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => crateDirMatches(d, crate));
   if (roots.length === 0) return undefined;
   const seen = new Set();
+  const read = new Set();
   const queue = [...roots];
-  while (queue.length > 0) {
-    const d = queue.shift();
-    if (seen.has(d)) continue;
-    seen.add(d);
+  const enqueuePaths = (d) => {
+    if (read.has(d)) return true;
+    read.add(d);
     const text = readFile(inDir(d, "Cargo.toml"));
-    if (typeof text !== "string") return undefined;
+    if (typeof text !== "string") return false;
     for (const m of text.matchAll(/\bpath\s*=\s*"([^"]+)"/g)) {
       const r = resolveRel(d, m[1]);
       // `[lib] path = "src/lib.rs"` names a file, not a crate: keep only
       // directories that hold a manifest.
       if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
+    }
+    return true;
+  };
+  while (queue.length > 0) {
+    const d = queue.shift();
+    if (seen.has(d)) continue;
+    seen.add(d);
+    if (!enqueuePaths(d)) return undefined;
+    // An enclosing workspace manifest's `[patch]` (and workspace dependency)
+    // paths apply to its members (`server/Cargo.toml` patches openraft to
+    // `third_party/openraft-0.9.24`). The workspace dir itself is not added.
+    for (let a = dirOf(d); ; a = dirOf(a)) {
+      if (manifests.has(inDir(a, "Cargo.toml")) && !enqueuePaths(a)) return undefined;
+      if (a === "") break;
     }
   }
   return seen;
@@ -1239,6 +1263,17 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
     : undefined;
   if (!dryRun) ensureLabel(repo);
+  // One remote read per file and one closure per crate in this run.
+  const fileCache = new Map();
+  const cachedFileAt = (path) => {
+    if (!fileCache.has(path)) fileCache.set(path, fileAt(repo, path, run.head_sha));
+    return fileCache.get(path);
+  };
+  const closures = new Map();
+  const closureOf = (crate) => {
+    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
+    return closures.get(crate);
+  };
   const classifyOne = (t) => {
     const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
     const c = classify(t, changed, ctx);
@@ -1249,7 +1284,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
     const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const crateDirs = rust ? rustPathDepDirs(t.binary.split("::")[0], repoFiles, (path) => fileAt(repo, path, run.head_sha)) : undefined;
+    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
     return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
   };
   for (const { t, c } of classifyFailures(all, classifyOne)) {

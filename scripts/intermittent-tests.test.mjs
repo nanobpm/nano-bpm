@@ -1406,3 +1406,28 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   // An unreadable manifest makes the closure unknown.
   assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
 });
+
+// Review of PR 2934: a crate whose package name differs from its directory, and
+// a workspace `[patch]` path, are both part of the closure.
+test("rustPathDepDirs resolves roots by [package] name and follows workspace patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/nano-server-raft/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nnanobpmn-engine-core = { path = "../../../engine-core" }\n',
+    "server/crates/nano-server-raft/Cargo.toml": '[package]\nname = "nano-server-raft"\n[dependencies]\nopenraft = "0.9"\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const search = rustPathDepDirs("nanobpmn_search", repoFiles, read);
+  assert.ok(search?.has("server/crates/nano-search") && search.has("engine-core"));
+  assert.ok(!search.has("server"), "the workspace dir itself is not a dependency");
+  const raft = rustPathDepDirs("nano-server-raft", repoFiles, read);
+  assert.ok(raft?.has("third_party/openraft-0.9.24"));
+});
