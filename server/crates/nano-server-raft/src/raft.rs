@@ -543,11 +543,13 @@ const ADHOC_TOOL_BOUNDARIES_FIELD_BYTES: u64 = 49;
 /// `ElementKind::ReceiveTask` (#2751, derived by
 /// `Command::carries_receive_task`): a deploy command or an install whose
 /// records hold one. A binary supporting at most
-/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] cannot deserialize the variant;
-/// the stamp makes that refusal the explicit, operator-readable cluster
-/// version error on log reload rather than a decode failure deep in the
-/// model. Content-derived like the enforcement-policy cutover, so it cannot
-/// drift from what the entry carries.
+/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] cannot deserialize the variant,
+/// so it fails closed on log reload either way: those releases decode the
+/// command before checking the version and refuse with an unknown-variant
+/// decode error. From this release on the version is checked first, so a
+/// later stamp is refused with the operator-readable cluster-version error.
+/// Content-derived like the enforcement-policy cutover, so it cannot drift
+/// from what the entry carries.
 pub const CLUSTER_VERSION_RECEIVE_TASK: u32 = 9;
 /// Serialized size of `,"cluster_version":9` (#2751): charged whenever an
 /// entry carries a receive task, an upper bound whatever other latch is set.
@@ -850,12 +852,15 @@ impl ReplicatedCommand {
 /// `operation_reference` out of the command body (see the type docs).
 #[derive(Deserialize)]
 struct ReplicatedCommandWire {
-    /// A per-instance-budget entry's command (#2370).
+    /// A per-instance-budget entry's command (#2370). Held raw and decoded
+    /// only after the cluster-version check (#2751), so an entry from a newer
+    /// cluster carrying a command variant this build does not know is refused
+    /// with the cluster-version error, not an unknown-variant decode error.
     #[serde(default)]
-    command: Option<LegacyCommand>,
+    command: Option<serde_json::Value>,
     /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
     #[serde(default)]
-    call_tree_command: Option<LegacyCommand>,
+    call_tree_command: Option<serde_json::Value>,
     now: u64,
     #[serde(default)]
     operation_reference: Option<i64>,
@@ -925,7 +930,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     /// version disagrees with its command (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
         // #2370: the command's key IS the budget stamp; exactly one is legal.
-        let (legacy_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
+        let (raw_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
             (Some(c), None) => (c, BUDGET_SEMANTICS_PER_INSTANCE),
             (None, Some(c)) => (c, BUDGET_SEMANTICS_CALL_TREE),
             (None, None) => {
@@ -945,6 +950,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
+        let legacy_command: LegacyCommand =
+            serde_json::from_value(raw_command).map_err(|e| e.to_string())?;
         // #2608: the v2 bounds extend v1; a v2 mark without v1 is a shape
         // no leader writes, so refuse it rather than guess its semantics.
         if wire.stored_value_bounds_v2 && !wire.stored_value_bounds {
@@ -17174,9 +17181,53 @@ mod tests {
     /// hold one, staged ones included) is stamped
     /// `CLUSTER_VERSION_RECEIVE_TASK` whatever other latch or mark is set, so
     /// a release supporting at most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`
-    /// refuses it on log reload with the cluster-version error. An entry
+    /// refuses it on log reload (fail closed; see
+    /// `receive_task_entry_fails_closed_on_a_decoder_without_the_variant`
+    /// for the actual rejection). An entry
     /// without one keeps its previous stamp, a stripped stamp is refused,
     /// and the entry's size charge covers the stamp it adds.
+    /// #2751 review: a decoder without the `ReceiveTask` variant refuses a
+    /// receive-task entry. The previous release decodes the command first, so
+    /// it fails closed with the unknown-variant error (simulated by renaming
+    /// the variant this build knows); this build checks the version first, so
+    /// a future variant past its supported version gets the cluster-version
+    /// diagnostic rather than an unknown-variant error.
+    #[test]
+    fn receive_task_entry_fails_closed_on_a_decoder_without_the_variant() {
+        let model = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="M" />
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let entry = ReplicatedCommand::new(Command::DeployProcess(model), 1);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains(r#""ReceiveTask""#), "{json}");
+        let unknown = json.replace(r#""ReceiveTask""#, r#""FutureTask""#);
+        let err = serde_json::from_str::<ReplicatedCommand>(&unknown)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("FutureTask"), "{err}");
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = unknown.replace(
+            &format!(r#""cluster_version":{CLUSTER_VERSION_RECEIVE_TASK}"#),
+            &format!(r#""cluster_version":{future_version}"#),
+        );
+        assert_ne!(future, unknown);
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(&format!("committed cluster version {future_version}"))
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn receive_task_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::{Event, InstallStage};
