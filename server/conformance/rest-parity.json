@@ -240,5 +240,68 @@
       "instancesAfter": 0,
       "compare": []
     }
+  ],
+  "_authComment": "authFixtures (#2914) are NATIVE-ONLY: the engine-wasm handle() driver has no auth gate, so only server/src/wasm_conformance_tests.rs runs them, through the production SecurityGate (static API token, remote peer) in front of the same error-parity router. `credential` is `valid` (the configured token), `invalid` (a wrong bearer) or null (no Authorization header). `grants` (optional) enables [security.authorizations] with these grants for the token principal; absent means authorizations disabled. A rejection must be an application/problem+json ProblemDetail with `title`, the fixture `status`, a non-empty detail and `instance` = the path; `wwwAuthenticate` lists the exact WWW-Authenticate values (empty for non-401). `instancesAfter` is the process-instance count afterwards (a rejected request executes nothing).",
+  "authFixtures": [
+    {
+      "name": "create-instance-valid-token",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "valid",
+      "status": 200,
+      "title": null,
+      "wwwAuthenticate": [],
+      "instancesAfter": 1
+    },
+    {
+      "name": "create-instance-missing-credentials",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": null,
+      "status": 401,
+      "title": "UNAUTHORIZED",
+      "wwwAuthenticate": [
+        "Bearer"
+      ],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-instance-invalid-token",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "invalid",
+      "status": 401,
+      "title": "UNAUTHORIZED",
+      "wwwAuthenticate": [
+        "Bearer"
+      ],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-instance-forbidden",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "valid",
+      "grants": [
+        {
+          "resourceType": "SYSTEM",
+          "permissions": [
+            "READ"
+          ]
+        }
+      ],
+      "status": 403,
+      "title": "FORBIDDEN",
+      "wwwAuthenticate": [],
+      "instancesAfter": 0
+    }
   ]
 }
