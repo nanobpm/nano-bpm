@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  e2eSubjectDirs,
   harnessSource,
   changeSource,
   classify,
@@ -1199,4 +1200,61 @@ test("upsert: a filed failure adopting a file-less issue records its file, so a 
   assert.equal(d.reopen, false);
   // A new run on that closed issue still reopens it.
   assert.equal(planUpsert(closed, { ...leaf, file: "a/one.test.mjs" }, run(5)).reopen, true);
+});
+
+test("classify: a change to the app or a bundled file: package ties its Playwright spec (#2893)", () => {
+  // The real misfiling: PR 2887 changed process-explorer/src and console/src
+  // only; every call-activity-nav spec failed and was filed as intermittent.
+  const t = {
+    name: "call-activity-nav.spec.ts > call-activity parent↔child navigation › child breadcrumb links back to parent and root, and navigates up",
+    framework: "playwright",
+    file: "call-activity-nav.spec.ts",
+  };
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json", "website/package.json"];
+  const manifest = JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" }, devDependencies: { "@nanobpm/engine-wasm": "file:../engine-wasm/pkg" } });
+  const cfg = `export default defineConfig({ testDir: "./e2e" });`;
+  const read = (p) => (p === "console/package.json" ? manifest : p === "console/playwright.config.ts" ? cfg : null);
+  const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
+  assert.deepEqual(subjectDirs, ["console", "process-explorer", "engine-wasm/pkg"]);
+  const ctx = { repoFiles, subjectDirs };
+  assert.equal(classify(t, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, false);
+  assert.equal(classify(t, ["console/src/lib/explorerSource.ts"], ctx).intermittent, false);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+  // Only a browser e2e test drives the whole app.
+  assert.equal(classify({ ...t, framework: "vitest" }, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, true);
+  // An unreadable manifest still ties the spec's own package.
+  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
+  // An unreadable config fails closed.
+  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), []);
+  // A same-package non-browser junit test (node:test outside testDir) is not tied.
+  assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
+  const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
+  const unitDirs = e2eSubjectDirs(unit.file, repoFiles, read);
+  assert.equal(classify(unit, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs: unitDirs }).intermittent, true);
+  // A non-literal testDir cannot be evaluated: fail closed.
+  for (const expr of [`{ testDir: "./e2e" + suffix }`, `{ testDir: './' + 'e2e' }`, "{ testDir: `./e2e`.concat(x) }"]) {
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? expr : null)), [], expr);
+  }
+  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? "{ testDir: path.join(__dirname, 'e2e') }" : null)), []);
+  assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
+  // A package without a playwright.config is not a browser e2e app.
+  assert.deepEqual(e2eSubjectDirs("process-explorer/src/x.test.ts", repoFiles, read), []);
+});
+
+test("classify: a real Playwright junit report flows through parseJunit and is tied to its app (#2893)", () => {
+  const xml = `<testsuites><testsuite name="call-activity-nav.spec.ts"><testcase name="navigates up" classname="e2e/call-activity-nav.spec.ts"><failure message="x"/></testcase></testsuite></testsuites>`;
+  const [t] = parseJunit(xml);
+  assert.equal(t.framework, "junit");
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json"];
+  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `{ testDir: './e2e' }` : null);
+  const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
+  assert.equal(classify(t, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs }).intermittent, false);
+});
+
+test("classify: a repository-root npm app ties its Playwright spec (#2893)", () => {
+  const t = { name: "navigation.spec.ts > nav", framework: "junit", file: "e2e/navigation.spec.ts" };
+  const repoFiles = ["package.json", "playwright.config.ts", "e2e/navigation.spec.ts", "src/App.tsx"];
+  const subjectDirs = e2eSubjectDirs("e2e/navigation.spec.ts", repoFiles, (p) => (p === "package.json" ? JSON.stringify({ dependencies: { lib: "file:./lib" } }) : "export default {}"));
+  assert.deepEqual(subjectDirs, ["", "lib"]);
+  assert.equal(classify(t, ["src/App.tsx"], { repoFiles, subjectDirs }).intermittent, false);
 });
