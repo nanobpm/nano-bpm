@@ -32,11 +32,24 @@ cargo test --release --lib spill_backstop_shed_latency_profile -- --ignored --no
 |---------|-----|---------|-----|-----|-------|--------|------------------|------------|
 | 750k | 262,144 | before (one ~32k batch) | 5 µs | 16 µs | 106 µs | 5.3 ms | **255 ms** (shed p50 91 ms) | 15 |
 | 750k | 262,144 | after (4k chunks + early-stop pick) | 5 µs | 11 µs | 30 µs | 5.5 ms | **45 ms** (shed p50 32 ms) | 15 |
+| 750k | 262,144 | after, shed stats counting every chunk (re-run on a loaded shared host) | 5 µs | 12 µs | 522 µs | 29 ms | 149 ms (135 shed commands, shed p50 5.8 ms, p99 131 ms) | 15 |
+
+The first two rows sampled only the commands that ran a full scan, so their
+shed statistics left out the resumed chunks. The harness now counts every
+command that shed a chunk (`spill_shed_check_count`). The third row was taken
+on a host running several other builds, so its absolute tail is noisier than
+the first two; its shed p50 of 5.8 ms is the typical chunk.
 
 The remaining worst case is the first command of each plan. It runs the
 O(N) `resident_spillable_count` scan, which grows with backlog, so chunking
 does not bound it. Continuation chunks cost about 5 ms each (p99.99).
 
 The deterministic ratchet `spill_backstop_sheds_in_bounded_chunks` gates
-CI: no command may shed more than `SPILL_SHED_CHUNK` candidates, and the cap
-must still hold.
+CI: no single-create command may shed more than `SPILL_SHED_CHUNK` candidates
+(plus the one create since the last check), and the cap must still hold.
+
+A Raft entry runs one check for its whole batch, so a resumed chunk also sheds
+the candidates charged since the last check. Every chunk then makes net
+progress, and a batch adding more than `SPILL_SHED_CHUNK` candidates cannot
+grow the resident set without bound
+(`spill_backstop_chunked_shed_outpaces_large_raft_batches`).

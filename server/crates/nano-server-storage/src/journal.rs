@@ -588,6 +588,9 @@ pub struct Journal {
     /// Candidates the last backstop check shed synchronously. Read only by the
     /// chunk ratchet (#2879).
     spill_last_shed: usize,
+    /// Backstop checks that ran a shed chunk, fresh scans and resumed chunks
+    /// alike. Read only by the latency harness (#2879 review).
+    spill_shed_checks: u64,
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
@@ -853,8 +856,16 @@ struct SpillShedResume {
 /// candidate count and the planned `target`, returns the chunk's target (never
 /// below `target`) and whether the plan's target is still unreached after it,
 /// so the caller re-checks on the next command instead of arming the skip.
-fn spill_backstop_chunk(resident: usize, target: usize) -> (usize, bool) {
-    let chunk_target = resident.saturating_sub(SPILL_SHED_CHUNK).max(target);
+///
+/// `added` is the candidates charged since a resumed chunk's last check. A
+/// Raft entry checks once for its whole batch, so one check can follow more
+/// than [`SPILL_SHED_CHUNK`] additions; the chunk always sheds those additions
+/// on top of the fixed chunk, so every check makes net progress towards the
+/// target and the resident set cannot ratchet upwards (#2879 review).
+fn spill_backstop_chunk(resident: usize, target: usize, added: usize) -> (usize, bool) {
+    let chunk_target = resident
+        .saturating_sub(SPILL_SHED_CHUNK.saturating_add(added))
+        .max(target);
     (chunk_target, chunk_target > target)
 }
 
@@ -1667,6 +1678,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -1717,6 +1729,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -2064,6 +2077,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -2123,6 +2137,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -2190,6 +2205,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -2251,6 +2267,7 @@ impl Journal {
             resident_child_scans: 0,
             spill_check_skip: 0,
             spill_scans: 0,
+            spill_shed_checks: 0,
             spill_allowance: 0,
             spill_charge: 0,
             spill_last_resident: 0,
@@ -5067,25 +5084,29 @@ impl Journal {
         // Continue an unfinished chunked shed without re-counting (#2879): the
         // candidates left after the last chunk plus the window's charge bound the
         // current count from above.
-        let (resident, from, plan_target, skip) = match self.spill_shed_resume.take() {
+        // A resumed chunk also sheds the window's additions (#2879 review); a
+        // fresh scan measured them already.
+        let (resident, from, plan_target, skip, added) = match self.spill_shed_resume.take() {
             Some(r) => (
                 r.remaining.saturating_add(self.spill_charge),
                 r.from,
                 r.target,
                 r.skip,
+                self.spill_charge,
             ),
             None => {
                 self.spill_scans = self.spill_scans.saturating_add(1);
                 let resident = self.engine.resident_spillable_count();
                 let (target, skip) = spill_backstop_plan(cap, resident);
-                (resident, Key::MIN, target, skip)
+                (resident, Key::MIN, target, skip, 0)
             }
         };
         // Shed at most one bounded chunk per command (#2879); an unfinished plan
         // re-checks on the next command rather than arming the skip window.
-        let (target, more) = spill_backstop_chunk(resident, plan_target);
+        let (target, more) = spill_backstop_chunk(resident, plan_target, added);
         let (shed, next_from) = self.shed_variables_from(resident, target, from);
         self.spill_last_shed = shed;
+        self.spill_shed_checks = self.spill_shed_checks.saturating_add(1);
         let skip = spill_backstop_skip_after(target, resident, skip, shed);
         let remaining = resident.saturating_sub(shed);
         if more && shed >= resident.saturating_sub(target) {
@@ -5333,6 +5354,13 @@ impl Journal {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn spill_last_shed(&self) -> usize {
         self.spill_last_shed
+    }
+
+    /// Test hook: backstop checks that shed a chunk, including resumed chunks
+    /// (#2879 review).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn spill_shed_check_count(&self) -> u64 {
+        self.spill_shed_checks
     }
 
     /// Test hook: how many precise spillable scans the per-command backstop ran.
@@ -11331,12 +11359,13 @@ mod tests {
                 .unwrap();
             let shed = journal.spill_last_shed();
             largest = largest.max(shed);
-            if shed == super::SPILL_SHED_CHUNK {
+            if shed >= super::SPILL_SHED_CHUNK {
                 full_chunks += 1;
             }
         }
         assert!(
-            largest <= super::SPILL_SHED_CHUNK,
+            // A resumed chunk also sheds the one create since the last check.
+            largest <= super::SPILL_SHED_CHUNK + 1,
             "one command shed {largest} candidates synchronously (chunk {})",
             super::SPILL_SHED_CHUNK
         );
@@ -11355,16 +11384,28 @@ mod tests {
     fn spill_backstop_chunk_caps_the_shed_at_the_chunk() {
         let chunk = super::SPILL_SHED_CHUNK;
         assert_eq!(
-            super::spill_backstop_chunk(100_000, 90_000),
+            super::spill_backstop_chunk(100_000, 90_000, 0),
             (100_000 - chunk, true)
         );
         assert_eq!(
-            super::spill_backstop_chunk(90_000 + chunk, 90_000),
+            super::spill_backstop_chunk(90_000 + chunk, 90_000, 0),
             (90_000, false)
         );
-        assert_eq!(super::spill_backstop_chunk(90_001, 90_000), (90_000, false));
-        assert_eq!(super::spill_backstop_chunk(10, 90_000), (90_000, false));
-        assert_eq!(super::spill_backstop_chunk(0, 0), (0, false));
+        assert_eq!(
+            super::spill_backstop_chunk(90_001, 90_000, 0),
+            (90_000, false)
+        );
+        assert_eq!(super::spill_backstop_chunk(10, 90_000, 0), (90_000, false));
+        assert_eq!(super::spill_backstop_chunk(0, 0, 0), (0, false));
+        // A resumed chunk sheds the window's additions on top (#2879 review).
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, 5_120),
+            (100_000 - chunk - 5_120, true)
+        );
+        assert_eq!(
+            super::spill_backstop_chunk(100_000, 0, usize::MAX),
+            (0, false)
+        );
     }
 
     /// #2879 measurement harness (not a CI gate: wall-clock). Floods creates far
@@ -11395,14 +11436,14 @@ mod tests {
         let mut all = Vec::with_capacity(backlog);
         let mut shed_cmds = Vec::new();
         for _ in 0..backlog {
-            let scans = journal.spill_scan_count();
+            let checks = journal.spill_shed_check_count();
             let started = Instant::now();
             let _ = journal
                 .apply_synced(Command::create_instance_with("demo", vars.clone()))
                 .unwrap();
             let micros = started.elapsed().as_micros() as u64;
             all.push(micros);
-            if journal.spill_scan_count() > scans {
+            if journal.spill_shed_check_count() > checks {
                 shed_cmds.push(micros);
             }
         }
@@ -11465,6 +11506,41 @@ mod tests {
                 "entry {index}: {resident} resident spill candidates over a {CAP} cap"
             );
         }
+    }
+
+    #[test]
+    fn spill_backstop_chunked_shed_outpaces_large_raft_batches() {
+        // #2879 review: a Raft entry runs one backstop check for its whole
+        // batch, so an entry adding more candidates than SPILL_SHED_CHUNK must
+        // not out-grow a fixed-size resumed chunk and ratchet the resident set
+        // upwards without bound.
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 40_000;
+        const BATCH: usize = super::SPILL_SHED_CHUNK + 1024;
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_var_spill_adaptive(Arc::clone(&store), u64::MAX, u64::MAX, u64::MAX, 0, CAP);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let mut peak = 0usize;
+        for index in 1..=40u64 {
+            journal.begin_raft_entry();
+            for _ in 0..BATCH {
+                let _ = journal
+                    .apply_command_at(Command::create_instance_with("demo", vars.clone()), 0)
+                    .unwrap();
+            }
+            let _ = journal.commit_raft_entry(index, String::new()).unwrap();
+            peak = peak.max(journal.engine.resident_spillable_count());
+        }
+        assert!(
+            peak <= CAP + BATCH,
+            "{peak} resident spill candidates over a {CAP} cap plus one {BATCH}-create entry"
+        );
     }
 
     #[test]
