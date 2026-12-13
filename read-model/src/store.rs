@@ -1189,6 +1189,39 @@ fn correlation_gc_floor_is_set(archive: &Path) -> rusqlite::Result<bool> {
     Ok(read_correlation_gc_floors(&conn)?.is_some())
 }
 
+/// One index seek for the next distinct correlation instance key after `?1`
+/// (#2645 review): `idx_correlated_message_subscriptions_instance` answers it
+/// in O(log n), whereas `SELECT DISTINCT … LIMIT n` walks every duplicate
+/// index entry of each returned key, so one instance with many correlation
+/// rows would stretch a single GC page (and the live connection hold).
+const CORRELATION_GC_SEEK_SQL: &str = "SELECT instance_key FROM correlated_message_subscriptions \
+                                       WHERE instance_key > ?1 ORDER BY instance_key LIMIT 1";
+
+/// Up to `limit` distinct correlation instance keys strictly after `after`,
+/// ascending, fetched with one keyset seek per key so the work is bounded by
+/// `limit`, not by how many rows each instance owns.
+fn seek_distinct_correlation_keys(
+    stmt: &mut rusqlite::Statement<'_>,
+    after: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::with_capacity(limit.min(1024));
+    let mut last = after;
+    while out.len() < limit {
+        match stmt
+            .query_row(params![last], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            Some(k) => {
+                out.push(k);
+                last = k;
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
 /// Reads the correlation-GC floors from an archive connection; `None` when the
 /// floor was never established (the GC then deletes nothing: fail closed).
 fn read_correlation_gc_floors(
@@ -5286,15 +5319,15 @@ impl ReadStore {
             return Ok(CorrelationGcPage::default());
         }
         let after = cursor.map(|c| c.0).unwrap_or(i64::MIN);
-        const PAGE_SQL: &str = "SELECT DISTINCT instance_key FROM correlated_message_subscriptions \
-                                WHERE instance_key > ?1 ORDER BY instance_key LIMIT ?2";
         let (archived_keys, floors): (Vec<i64>, Option<std::collections::BTreeMap<u64, i64>>) = {
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let floors = read_correlation_gc_floors(&conn)?;
-            let mut stmt = conn.prepare(PAGE_SQL)?;
-            let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
-            (rows.collect::<rusqlite::Result<Vec<i64>>>()?, floors)
+            let mut stmt = conn.prepare(CORRELATION_GC_SEEK_SQL)?;
+            (
+                seek_distinct_correlation_keys(&mut stmt, after, limit)?,
+                floors,
+            )
         };
         // #2645: the scan covers the LIVE store's correlation keys too. A live
         // row of a provably orphaned instance is deleted alongside its archived
@@ -5302,9 +5335,8 @@ impl ReadStore {
         // live row without its archived copy, and only a union scan finds it.
         let live_keys: Vec<i64> = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare_cached(PAGE_SQL)?;
-            let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            let mut stmt = conn.prepare_cached(CORRELATION_GC_SEEK_SQL)?;
+            seek_distinct_correlation_keys(&mut stmt, after, limit)?
         };
         // Each side is the first `limit` keys after the cursor on its store, so
         // the first `limit` keys of their sorted union are exactly the first
@@ -26465,5 +26497,56 @@ mod active_counter_tests {
         drop(_held);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod correlation_gc_seek_tests {
+    use super::*;
+
+    #[test]
+    fn seek_returns_distinct_keys_in_order_and_respects_cursor_and_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE correlated_message_subscriptions(instance_key INTEGER);
+             CREATE INDEX i ON correlated_message_subscriptions(instance_key);",
+        )
+        .unwrap();
+        for (k, n) in [(5i64, 300), (2, 1), (9, 50), (7, 2)] {
+            for _ in 0..n {
+                conn.execute(
+                    "INSERT INTO correlated_message_subscriptions VALUES (?1)",
+                    params![k],
+                )
+                .unwrap();
+            }
+        }
+        let mut stmt = conn.prepare(CORRELATION_GC_SEEK_SQL).unwrap();
+        assert_eq!(
+            seek_distinct_correlation_keys(&mut stmt, i64::MIN, 10).unwrap(),
+            vec![2, 5, 7, 9]
+        );
+        assert_eq!(
+            seek_distinct_correlation_keys(&mut stmt, 2, 2).unwrap(),
+            vec![5, 7]
+        );
+        assert!(
+            seek_distinct_correlation_keys(&mut stmt, 9, 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            seek_distinct_correlation_keys(&mut stmt, i64::MIN, 0)
+                .unwrap()
+                .is_empty()
+        );
+        let plan: String = conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {CORRELATION_GC_SEEK_SQL}"),
+                params![0],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("USING COVERING INDEX"), "{plan}");
     }
 }
