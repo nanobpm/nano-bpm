@@ -1558,6 +1558,15 @@ pub struct AdHocState {
     /// `ElementInstance#isCompletionConditionFulfilled`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub completion_condition_fulfilled: bool,
+    /// Execution-path seeds keyed by the tool's `#innerInstance` key (#2906):
+    /// the activate-element variables a tool was started with, before its own
+    /// input mappings. Reconstructed from `AdHocToolActivated::path_seed`; an
+    /// entry is swept once its inner instance is no longer active.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST

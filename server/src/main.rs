@@ -36492,6 +36492,7 @@ mod adhoc_metrics_tests {
                 container_key: 2,
                 child_key: 3,
                 local_variables: Default::default(),
+                path_seed: Default::default(),
             }),
             Some("tool_activation")
         );

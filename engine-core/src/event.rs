@@ -2491,6 +2491,17 @@ pub enum Event {
         container_key: Key,
         child_key: Key,
         local_variables: BTreeMap<String, Value>,
+        /// The tool's execution-path seed (#2906): the activate-element
+        /// variables BEFORE the tool's own input mappings run. Zeebe holds
+        /// these on the tool's `#innerInstance`, which a chained follow-up
+        /// shares, so they (not the tool's task-local inputs/results) are what
+        /// an inner-flow hand-off carries. Empty below the
+        /// `adhoc-script-tools-v1` gate and in records written before #2906.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        path_seed: BTreeMap<String, Value>,
     },
     /// An ad-hoc tool child completed: its `output` (the container's evaluated
     /// `output_element`, if any) is appended to the container's accumulated

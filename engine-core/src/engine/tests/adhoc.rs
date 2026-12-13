@@ -7714,3 +7714,120 @@ fn adhoc_chain_handoff_drops_the_completing_tools_input_mapped_locals() {
     );
     assert_eq!(job_b.variables.get("toolCallResult"), Some(&Value::Int(24)));
 }
+
+fn complete_head_job(engine: &mut Engine, vars: &[(&str, Value)]) {
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            vars.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        ))
+        .unwrap();
+}
+
+fn job_b_variables(engine: &mut Engine) -> BTreeMap<String, Value> {
+    engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head")
+        .variables
+        .as_ref()
+        .clone()
+}
+
+/// Review of #2911: below the `adhoc-script-tools-v1` gate the hand-off seeds
+/// nothing, exactly as the previous release — the follow-up reads the result
+/// the completion wrote upward, never the stale seed.
+#[test]
+fn adhoc_unmarked_chain_handoff_carries_nothing() {
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    let vars = job_b_variables(&mut engine);
+    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(24)));
+}
+
+/// Review of #2911: a dotted input target overlapping a seeded object leaves
+/// the path seed intact — the follow-up keeps the call's correlation data.
+#[test]
+fn adhoc_chain_handoff_keeps_seed_beneath_dotted_input_mapping() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:input source="=99" target="toolCall.a" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    let vars = job_b_variables(&mut engine);
+    assert_eq!(vars.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
+    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(24)));
+}
+
+/// Review of #2911: a tool with output mappings hands off the PROJECTED value
+/// for a seeded name; its raw (transformed or renamed) result and unmapped
+/// completion fields stay task-local and never reach the follow-up.
+#[test]
+fn adhoc_chain_handoff_applies_output_projection() {
+    for (head, raw) in [
+        (
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+                 <zeebe:taskDefinition type="toolA" />
+                 <zeebe:ioMapping><zeebe:output source="=r * 2" target="toolCallResult" /></zeebe:ioMapping>
+               </bpmn:extensionElements></bpmn:serviceTask>"#,
+            true,
+        ),
+        (
+            r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+                 <zeebe:script expression="=24" resultVariable="r" />
+                 <zeebe:ioMapping><zeebe:output source="=r * 2" target="toolCallResult" /></zeebe:ioMapping>
+               </bpmn:extensionElements></bpmn:scriptTask>"#,
+            false,
+        ),
+    ] {
+        let mut engine = Engine::new();
+        start_ai_agent_turn(&mut engine, ai_agent_seeded_chain_process(head), "Head");
+        if raw {
+            complete_head_job(
+                &mut engine,
+                &[
+                    ("r", Value::Int(24)),
+                    ("toolCallResult", Value::Int(1)),
+                    ("extra", Value::Int(7)),
+                ],
+            );
+        }
+        let vars = job_b_variables(&mut engine);
+        assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(48)), "{head}");
+        assert_eq!(vars.get("r"), None, "raw result stays task-local: {head}");
+        assert_eq!(vars.get("extra"), None, "unmapped field stays task-local");
+    }
+}
+
+/// Review of #2911: the same-name transform (`r := r * 2`) of a SEEDED name
+/// hands off the projection, not the raw result.
+#[test]
+fn adhoc_chain_handoff_same_name_transform_is_projected() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:output source="=toolCallResult * 2" target="toolCallResult" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    let vars = job_b_variables(&mut engine);
+    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(48)));
+}
