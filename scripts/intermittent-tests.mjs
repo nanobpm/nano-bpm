@@ -856,7 +856,7 @@ export function parseCargoDeps(text) {
       const name = h[1];
       table = null;
       sub = null;
-      dev = /(?:^|\.)dev-dependencies(?:\.[A-Za-z0-9_-]+)?$/.test(name);
+      dev = new RegExp(`(?:^|\\.)dev-dependencies(?:\\.${KEY})?$`).test(name);
       let m;
       if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
       else if (name === "workspace.dependencies") table = workspaceDeps;

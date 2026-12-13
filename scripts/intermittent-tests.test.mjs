@@ -1530,3 +1530,19 @@ test("parseCargoDeps accepts quoted dependency keys and sub-table names (#2816)"
   assert.equal(deps.find((d) => d.key === "s")?.path, "../s");
   assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "../w");
 });
+
+test("parseCargoDeps marks quoted dev-dependency sub-tables as dev (#2816)", () => {
+  const { deps } = parseCargoDeps(
+    [
+      "[dev-dependencies.\"x\"]",
+      "path = '../x'",
+      "[target.'cfg(unix)'.dev-dependencies.'y']",
+      "path = '../y'",
+      "[dependencies.\"z\"]",
+      "path = '../z'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "x")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "y")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "z")?.dev, false);
+});
