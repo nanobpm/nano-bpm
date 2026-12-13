@@ -7667,3 +7667,50 @@ fn adhoc_seeded_script_tool_chain_preserves_result_across_handoff() {
     start_ai_agent_turn(&mut engine, def, "Head");
     assert_seeded_chain_follow_up_sees_result(&mut engine);
 }
+
+/// Review of #2911 (adversarial): the hand-off carries only path-local
+/// variables, never the completing tool's own input-mapped locals — in Zeebe a
+/// task's input-mapped locals die with the task, so a follow-up must not see
+/// them (they would shadow the container's value).
+#[test]
+fn adhoc_chain_handoff_drops_the_completing_tools_input_mapped_locals() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping>
+               <zeebe:input source="=&quot;head-local&quot;" target="scratch" />
+               <zeebe:input source="=1" target="nested.deep" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    assert_eq!(
+        job_a.variables.get("scratch"),
+        Some(&Value::Str("head-local".into()))
+    );
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            BTreeMap::from([("toolCallResult".to_string(), Value::Int(24))]),
+        ))
+        .unwrap();
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    assert_eq!(
+        job_b.variables.get("scratch"),
+        None,
+        "Head's input local died with Head"
+    );
+    assert_eq!(
+        job_b.variables.get("nested"),
+        None,
+        "dotted input root died with Head"
+    );
+    assert_eq!(job_b.variables.get("toolCallResult"), Some(&Value::Int(24)));
+}

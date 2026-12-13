@@ -486,6 +486,37 @@ impl Engine {
     /// for the tool-input projection shared by the tool's first activation
     /// (`activate_adhoc_tool`) and a call-activity tool's spawn retry
     /// (`respawn_adhoc_call_activity_tool`, issue #1159), so the two cannot drift.
+    /// The path-local variables a mid-chain hand-off carries from a completing
+    /// tool into its follow-up(s) (#2906): the tool's local scope (its seed and
+    /// any locally captured result) MINUS the roots of the tool's own
+    /// `zeebe:ioMapping` input targets. Input-mapped locals die with the tool in
+    /// Zeebe; carrying them would shadow the container's value in the follow-up.
+    /// The single implementation for both hand-off sites (tool completion and
+    /// inner boundary), so they cannot drift.
+    pub(super) fn adhoc_handoff_path_locals(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+        tool_eik: Key,
+    ) -> BTreeMap<String, Value> {
+        let mut locals: BTreeMap<String, Value> = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.scope_variables.get(&tool_eik))
+            .cloned()
+            .unwrap_or_default();
+        for input in self
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .inputs
+        {
+            let root = input.target.split('.').next().unwrap_or_default();
+            locals.remove(root);
+        }
+        locals
+    }
+
     pub(super) fn adhoc_tool_input_updates(
         &self,
         instance_key: Key,
@@ -1617,13 +1648,12 @@ impl Engine {
         // tool's scope, which this hand-off tears down. Carry them into each
         // follow-up's seed — one fresh copy per target, so parallel follow-ups
         // never share a scope (#2906).
-        let path_locals: BTreeMap<String, Value> = self
-            .state
-            .instances
-            .get(&instance_key)
-            .and_then(|i| i.scope_variables.get(&element_instance_key))
-            .cloned()
-            .unwrap_or_default();
+        let path_locals = self.adhoc_handoff_path_locals(
+            instance_key,
+            &container_element_id,
+            element_id,
+            element_instance_key,
+        );
         let mut followups = Vec::new();
         for target in targets {
             events.push(Event::SequenceFlowTaken {
@@ -2327,13 +2357,12 @@ impl Engine {
         // tool's scope, which this hand-off tears down. Carry them into each
         // follow-up's seed — one fresh copy per target, so parallel follow-ups
         // never share a scope (#2906).
-        let path_locals: BTreeMap<String, Value> = self
-            .state
-            .instances
-            .get(&instance_key)
-            .and_then(|i| i.scope_variables.get(&child_eik))
-            .cloned()
-            .unwrap_or_default();
+        let path_locals = self.adhoc_handoff_path_locals(
+            instance_key,
+            &container_element_id,
+            &tool_element_id,
+            child_eik,
+        );
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
