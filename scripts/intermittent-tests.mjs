@@ -885,9 +885,22 @@ export function parseCargoDeps(text) {
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
   // A Rust test builds against its crate's whole path-dependency closure.
   if (crateDirs) {
+    // A file belongs to its nearest enclosing Cargo package: a nested
+    // package outside the closure is not covered by an ancestor (e.g. the
+    // repository-root package) that is in it.
+    const pkgDirs = new Set((repoFiles ?? []).filter((g) => basename(g) === "Cargo.toml").map((g) => dirOf(g)));
+    for (const x of crateDirs) pkgDirs.add(x);
+    const owner = (f) => {
+      let d = dirOf(f);
+      for (;;) {
+        if (pkgDirs.has(d)) return d;
+        if (d === "") return undefined;
+        d = dirOf(d);
+      }
+    };
     for (const f of changedFiles) {
-      const d = [...crateDirs].find((x) => x === "" || f.startsWith(`${x}/`));
-      if (d !== undefined) return `change touches ${f}, in ${d || "repository root"}, a crate the test's crate builds against (Cargo path dependency)`;
+      const d = owner(f);
+      if (d !== undefined && crateDirs.has(d)) return `change touches ${f}, in ${d || "repository root"}, a crate the test's crate builds against (Cargo path dependency)`;
     }
   }
   // A browser e2e test drives its whole app, bundled local packages included.

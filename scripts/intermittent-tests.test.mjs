@@ -1495,6 +1495,9 @@ test("rustPathDepDirs keeps root packages and honours the crate's own patches (#
   assert.ok(root?.has("") && root.has("crates/helper"));
   const t = { framework: "nextest", binary: "rootpkg", test: "a::b", name: "rootpkg a::b" };
   assert.equal(classify(t, ["crates/helper/src/lib.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  // A nested package outside the root package's closure is unrelated.
+  assert.equal(classify(t, ["solo/src/changed.rs"], { repoFiles, crateDirs: root }).intermittent, true);
+  assert.equal(classify(t, ["src/main.rs"], { repoFiles, crateDirs: root }).intermittent, false);
   assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
   // The root dir is not a directory-name fallback match for unknown crates.
   assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
