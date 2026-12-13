@@ -3616,6 +3616,9 @@ fn prune_oldest_terminal_gated(
     let Some(hook) = archive else {
         let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let recaptured = recapture_candidates(conn, terminal_archive, &select, batch)?;
+        // Lock order write lock → `conn` → SQLite write lock: take the main
+        // connection BEFORE opening the write transaction (#2921 review).
+        let counter = lock_counter_conn(counter_conn);
         let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -3627,7 +3630,7 @@ fn prune_oldest_terminal_gated(
         )?;
         retain_archived_evictions(&tx, terminal_archive, recaptured)?;
         let summary = evict_marked_instances(&tx)?;
-        commit_reconciling_counter(tx, summary.count, counter_conn)?;
+        commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
         return Ok(summary);
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
@@ -3653,6 +3656,7 @@ fn prune_oldest_terminal_gated(
     // Re-capture exactly the phase-1 keys (the only ones phase 2 may evict).
     let phase1: Vec<Key> = keys.iter().map(|k| *k as Key).collect();
     let recaptured = rearchive_eviction_candidates(conn, terminal_archive, &phase1);
+    let counter = lock_counter_conn(counter_conn);
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
@@ -3672,7 +3676,7 @@ fn prune_oldest_terminal_gated(
     }
     retain_archived_evictions(&tx, terminal_archive, recaptured)?;
     let summary = evict_marked_instances(&tx)?;
-    commit_reconciling_counter(tx, summary.count, counter_conn)?;
+    commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
     Ok(summary)
 }
 
@@ -3681,20 +3685,22 @@ fn prune_oldest_terminal_gated(
 /// pruner's connection does not fire the main connection's `TEMP` triggers,
 /// so the delta is applied here: `t -= evicted`. `n` (active) is unchanged
 /// because eviction only selects terminal rows ([`terminal_state_predicate`]).
-/// `counter_conn`'s lock is held across commit + update, so a concurrent
-/// count never observes the committed delete with the stale counter. Lock
-/// order is write lock → `conn`, as everywhere else. If the counter is not
+/// The caller holds `counter`'s lock (via [`lock_counter_conn`]) from BEFORE
+/// opening `tx` through commit + update, so a concurrent count never observes
+/// the committed delete with the stale counter, and the pruner never holds
+/// SQLite's write lock while waiting for `conn` (which a main-connection
+/// writer may hold while waiting for SQLite: a lock inversion). Lock order is
+/// write lock → `conn` → SQLite write lock, as everywhere else. If the counter is not
 /// installed the update fails harmlessly and the triggers are dropped, so the
 /// next count re-seeds from a scan.
 #[cfg(feature = "native")]
 fn commit_reconciling_counter(
     tx: rusqlite::Transaction<'_>,
     evicted: usize,
-    counter_conn: Option<&Mutex<Connection>>,
+    counter: Option<&Connection>,
 ) -> rusqlite::Result<()> {
-    let guard = counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     tx.commit()?;
-    if let Some(conn) = guard.as_deref()
+    if let Some(conn) = counter
         && evicted > 0
         && conn
             .execute(
@@ -3710,6 +3716,15 @@ fn commit_reconciling_counter(
         );
     }
     Ok(())
+}
+
+/// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
+/// Must be called BEFORE the prune opens its write transaction.
+#[cfg(feature = "native")]
+fn lock_counter_conn(
+    counter_conn: Option<&Mutex<Connection>>,
+) -> Option<std::sync::MutexGuard<'_, Connection>> {
+    counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Re-captures the current `select` eviction candidates into the terminal
@@ -4825,6 +4840,9 @@ impl ReadStore {
         if max_keep == 0 {
             return Ok(EvictionSummary::default());
         }
+        // Main-connection writers serialize through `write_lock` before
+        // `conn` (#2921 review), so they never contend with the pruner.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let del_limit: i64 = if max_delete == 0 {
             -1
@@ -5161,6 +5179,9 @@ impl ReadStore {
     /// exactly once. Returns the number of rows reconciled — the amount by which
     /// the in-flight gauge was over-counting.
     pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+        // Lock order write lock → `conn` (#2921 review): never write on the
+        // main connection outside the shared write gate.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let active: Vec<i64> = {
             let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
@@ -26859,6 +26880,63 @@ mod active_counter_tests {
         assert_eq!(store.total_count_pair(), (3, 3));
         assert_eq!(store.active_count_pair(), (3, 3));
         drop(conn);
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// #2921 review: the pruner must take the main connection's mutex BEFORE
+    /// opening its SQLite write transaction. Otherwise a main-connection
+    /// writer holding `conn` (e.g. `reconcile_orphaned_active`) waits on the
+    /// pruner's SQLite write lock while the pruner waits on `conn`: a lock
+    /// inversion that ends in a busy-timeout failure.
+    #[test]
+    fn prune_does_not_hold_sqlite_write_lock_while_waiting_for_conn() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-prune-lockorder-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=4u64 {
+            store
+                .export(&[
+                    &created(k),
+                    &Event::ProcessInstanceCompleted { instance_key: k },
+                ])
+                .unwrap();
+        }
+        store.export(&[&created(9)]).unwrap();
+        let mut prune_conn = store.prune_connection().unwrap().expect("file-backed");
+        std::thread::scope(|s| {
+            let held = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let store_ref = &store;
+            let pruner = s.spawn(move || {
+                store_ref
+                    .adaptive_prune_once(&mut prune_conn, 1, 10, 10, 4096, None)
+                    .unwrap()
+                    .count
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let started = std::time::Instant::now();
+            let wrote = held.execute(
+                "UPDATE process_instances SET state = state WHERE key = 9",
+                [],
+            );
+            let waited = started.elapsed();
+            drop(held);
+            assert!(wrote.is_ok(), "main-conn write failed: {wrote:?}");
+            assert!(
+                waited < std::time::Duration::from_secs(2),
+                "main-conn write blocked {waited:?} on the pruner's SQLite lock"
+            );
+            assert_eq!(pruner.join().unwrap(), 4);
+        });
+        assert_eq!(store.total_count_pair(), (1, 1));
         drop(store);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
