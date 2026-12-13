@@ -2343,13 +2343,25 @@ async fn handle_client_frame(
             instance_key,
             operation_reference,
         } => {
-            let instance_key = instance_key.parse::<u64>();
+            // An empty `instance_key` (#2478 review): the gateway holds no row
+            // of the evaluation, so this owner resolves it from its read
+            // model (forwarding on to the partition leader if needed).
+            let instance_key = (!instance_key.is_empty()).then(|| instance_key.parse::<u64>());
             forward_by_key_reply(conn, corr, &decision_evaluation_key, |key| async move {
-                let instance_key = instance_key
-                    .map_err(|_| (404, "Instance key is not a valid key.".to_string()))?;
-                server
-                    .delete_decision_instance_local(instance_key, key, operation_reference)
-                    .await
+                match instance_key {
+                    None => {
+                        server
+                            .delete_decision_instance_core(key, operation_reference)
+                            .await
+                    }
+                    Some(parsed) => {
+                        let instance_key = parsed
+                            .map_err(|_| (404, "Instance key is not a valid key.".to_string()))?;
+                        server
+                            .delete_decision_instance_local(instance_key, key, operation_reference)
+                            .await
+                    }
+                }
             })
             .await;
         }

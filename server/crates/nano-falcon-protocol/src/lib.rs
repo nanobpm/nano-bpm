@@ -1082,7 +1082,9 @@ pub enum ClientFrame {
     /// **Intra-cluster only.** A gateway forwards a decision-instance deletion
     /// (#2478) to the Raft leader of the partition that owns the evaluation,
     /// with the owning `instance_key` (`0` for a standalone evaluation) it
-    /// resolved from its read model. Answered by a `CommandResult` (204 on
+    /// resolved from its read model — or an empty `instance_key` when the
+    /// gateway holds no row of the evaluation, sent to the partition's static
+    /// owner, which resolves it from its own read model. Answered by a `CommandResult` (204 on
     /// success, 5xx otherwise). Only sent to a leader advertising
     /// `FEATURE_DECISION_INSTANCE_DELETION_FORWARD`, so an older peer never
     /// receives a variant it cannot decode (ADR 0066).

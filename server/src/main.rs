@@ -2368,6 +2368,11 @@ pub struct ServerImpl {
     /// mixed-version test sets it to model the previous release, which has
     /// every older capability but not the ones named here.
     withheld_cluster_features: Arc<std::sync::RwLock<Vec<&'static str>>>,
+    /// Test seam (#2478 review): when set, [`Self::owned_partitions_raft_fence`]
+    /// fails 503, modelling a replica that lags its partition leader, so the
+    /// production `deleteHistory` path's use of the fence is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -3248,6 +3253,8 @@ impl ServerImpl {
             pipeline_bytes_watermark,
             advertise_cluster_features: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             withheld_cluster_features: Arc::new(std::sync::RwLock::new(Vec::new())),
+            #[cfg(test)]
+            owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -17258,9 +17265,8 @@ impl ServerImpl {
     /// partition (resolved from the local read-model row), so the row is deleted in
     /// the same shard that projected it and the deletion survives replay/rebuild.
     ///
-    /// Scoped to this node's read model (like the decision-instance query
-    /// endpoints, which do not scatter-gather across peers): a `decisionEvaluationKey`
-    /// whose rows live only on a peer node returns 404 here.
+    /// An evaluation whose partition this node does not own is forwarded to
+    /// that partition's owner, which resolves it from its read model (#2478).
     async fn delete_decision_instance_impl(
         &self,
         path_params: &models::DeleteDecisionInstancePathParams,
@@ -17310,18 +17316,36 @@ impl ServerImpl {
     /// `DELETE_DECISION_INSTANCE` batch (a `deleteHistory` deletion of a
     /// decision requirements definition, #2306). A 404 when this node's read
     /// model holds no row of the evaluation.
-    async fn delete_decision_instance_core(
+    pub(crate) async fn delete_decision_instance_core(
         &self,
         decision_evaluation_key: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         // Resolve the owning process instance from the read model so the deletion
         // event is journaled on the shard that holds the rows. No rows => 404.
-        // An indexed lookup (#2478), never a decision-table scan.
+        // An indexed lookup (#2478), never a decision-table scan; archive-aware
+        // (#2478 review) so an evaluation of a retention-pruned instance is
+        // still deletable. An unreadable archive is a 503, never a 404.
         let rows = self
             .store
-            .decision_instances_by_evaluation_key(decision_evaluation_key);
+            .try_decision_instances_by_evaluation_key(decision_evaluation_key)
+            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
         let Some(instance_key) = rows.first().map(|r| r.instance_key) else {
+            // #2478 review: only a partition's static owner projects its rows,
+            // so a gateway that does not host the evaluation's partition (the
+            // evaluation key is minted on it) has none. Forward the by-key
+            // deletion there, letting the owner resolve the instance from its
+            // own read model, rather than answering a false 404.
+            if let Some(node) = self.read_route(decision_evaluation_key) {
+                return self
+                    .forward_decision_instance_deletion(
+                        node,
+                        None,
+                        decision_evaluation_key,
+                        operation_reference,
+                    )
+                    .await;
+            }
             return Err((
                 404,
                 format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
@@ -17339,7 +17363,7 @@ impl ServerImpl {
             return self
                 .forward_decision_instance_deletion(
                     node,
-                    instance_key,
+                    Some(instance_key),
                     decision_evaluation_key,
                     operation_reference,
                 )
@@ -17353,15 +17377,18 @@ impl ServerImpl {
         .await
     }
 
-    /// Forwards a decision-instance deletion to `node`, the owning
-    /// partition's leader (#2478), over the `DeleteDecisionInstance` frame.
+    /// Forwards a decision-instance deletion to `node` (#2478) over the
+    /// `DeleteDecisionInstance` frame: to the owning partition's leader with
+    /// the resolved `instance_key`, or — `None`, when this gateway holds no
+    /// row of the evaluation — to the partition's static owner, which
+    /// resolves the instance from its own read model.
     /// A leader that does not advertise
     /// `FEATURE_DECISION_INSTANCE_DELETION_FORWARD` (rolling upgrade) is a
     /// retryable 503, never a frame it cannot decode.
     async fn forward_decision_instance_deletion(
         &self,
         node: u32,
-        instance_key: u64,
+        instance_key: Option<u64>,
         decision_evaluation_key: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
@@ -17384,7 +17411,7 @@ impl ServerImpl {
         match link
             .delete_decision_instance(
                 decision_evaluation_key.to_string(),
-                instance_key.to_string(),
+                instance_key.map(|k| k.to_string()).unwrap_or_default(),
                 operation_reference,
             )
             .await
@@ -20742,7 +20769,18 @@ impl ServerImpl {
                 ))
             }
             (true, nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements) => {
-                let items = self.decision_requirements_history_batch_items(resource_key);
+                let items = match self.decision_requirements_history_batch_items(resource_key) {
+                    Ok(items) => items,
+                    Err((status, detail)) => {
+                        return Ok(fail((
+                            status,
+                            format!(
+                                "resource '{resource_key}' was deleted, but its decision history \
+                                 could not be enumerated: {detail}"
+                            ),
+                        )));
+                    }
+                };
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteDecisionInstance,
                     items,
@@ -20940,6 +20978,13 @@ impl ServerImpl {
         &self,
         timeout: std::time::Duration,
     ) -> Result<(), (u16, String)> {
+        #[cfg(test)]
+        if self
+            .owned_partitions_raft_fence_fault
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err((503, "injected: partition lags its leader".to_string()));
+        }
         let replicated = self.raft_replicated();
         for p in 0..self.engine.partition_count() as u64 {
             if self.engine.owner_of(p).is_some() {
@@ -21117,16 +21162,23 @@ impl ServerImpl {
     fn decision_requirements_history_batch_items(
         &self,
         decision_requirements_key: u64,
-    ) -> Vec<BatchItem> {
-        // An indexed lookup (#2478), never a decision-table scan.
-        self.store
-            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+    ) -> Result<Vec<BatchItem>, (u16, String)> {
+        // An indexed lookup (#2478), never a decision-table scan. Live store
+        // AND terminal archive (#2478 review): an evaluation whose owning
+        // instance retention pruned is still history archive replay would
+        // restore. An unreadable archive fails closed (503), never a partial
+        // batch.
+        let keys = self
+            .store
+            .try_decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+        Ok(keys
             .into_iter()
             .map(|key| BatchItem {
                 item_key: key,
                 process_instance_key: None,
             })
-            .collect()
+            .collect())
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,

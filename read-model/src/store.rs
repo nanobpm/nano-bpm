@@ -6048,6 +6048,90 @@ impl ReadStore {
         keys
     }
 
+    /// Archive-aware [`Self::decision_instances_by_evaluation_key`] (#2478
+    /// review): the live rows, or — once retention pruned the owning
+    /// instance — the rows retained in the terminal archive. An evaluation
+    /// already queued for archive retraction (its deletion projected, the
+    /// drain pending) is deleted history and yields no rows. An unreadable
+    /// archive is an error, never an empty (not-found) answer.
+    pub fn try_decision_instances_by_evaluation_key(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
+        if !live.is_empty() {
+            return Ok(live);
+        }
+        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+            return Ok(live);
+        };
+        let pending = self.pending_decision_retraction_evaluations()?;
+        if pending.contains(&decision_evaluation_key) {
+            return Ok(Vec::new());
+        }
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![decision_evaluation_key as i64],
+                map_decision_instance,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
+    /// (#2478 review): the union of the live store and the terminal archive,
+    /// so a DRD `deleteHistory` also covers evaluations whose owning instance
+    /// retention already pruned (archive replay would otherwise restore
+    /// them). Evaluations queued for archive retraction are already deleted
+    /// and excluded. Both sides are indexed
+    /// (`idx_decision_instances_requirements`; the archive shares the
+    /// schema). An unreadable archive is an error, never a partial answer.
+    pub fn try_decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let mut keys: std::collections::BTreeSet<Key> = self
+            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .into_iter()
+            .collect();
+        if let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) {
+            let pending = self.pending_decision_retraction_evaluations()?;
+            let conn =
+                Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+                 WHERE decision_requirements_key = ?1",
+            )?;
+            for k in stmt.query_map(params![decision_requirements_key as i64], |r| {
+                r.get::<_, i64>(0)
+            })? {
+                let k = k? as Key;
+                if !pending.contains(&k) {
+                    keys.insert(k);
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// Evaluation keys queued in the archive-retraction outbox (#2478).
+    fn pending_decision_retraction_evaluations(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashSet<Key>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(pending_archive_decision_retractions(&conn)?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect())
+    }
+
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // Return EVERY deployed version (Camunda/Zeebe parity: each version is a
@@ -17588,6 +17672,64 @@ mod decision_deletion_tests {
             assert!(
                 store.decision_instances_by_evaluation_key(100).is_empty(),
                 "archive still holds the deleted evaluation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: once retention prunes a completed instance, its
+    /// evaluations live only in the terminal archive. The DRD `deleteHistory`
+    /// enumeration and the per-evaluation lookup must still find them (else
+    /// the batch completes and archive replay restores the history), and must
+    /// stop finding them once their deletion is projected.
+    #[cfg(feature = "native")]
+    #[test]
+    fn archive_aware_decision_lookups_cover_pruned_instances() {
+        let dir = temp_dir("pruned");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [c5, d5] = instance(5);
+            let [c6, d6] = instance(6);
+            store
+                .export(&[&c5, &evaluated_event(5, 100, 2), &d5])
+                .unwrap();
+            store
+                .export(&[&c6, &evaluated_event(6, 200, 1), &d6])
+                .unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(
+                store.decision_instances_by_evaluation_key(100).is_empty(),
+                "precondition: instance 5 pruned from the live store"
+            );
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![100, 200],
+                "pruned evaluation missing from the DRD history enumeration"
+            );
+            let rows = store.try_decision_instances_by_evaluation_key(100).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].instance_key, 5);
+
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![200]
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

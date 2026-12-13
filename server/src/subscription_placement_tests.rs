@@ -6786,3 +6786,48 @@ async fn decision_history_barrier_is_raft_fenced() {
         .expect_err("an unconfirmed Raft replica must fail the barrier");
     assert_eq!(err.0, 503, "{err:?}");
 }
+
+/// #2478 review: a gateway that does not host the evaluation's partition
+/// holds none of its rows (only the static owner projects them). The
+/// deletion must still reach the owner — which resolves the instance from
+/// its own read model — instead of answering a false 404. No rows are
+/// injected into the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
+    let (n0, n1) = two_node_cluster().await;
+    let p = n1.engine.topology().local_partitions()[0];
+    let eval = nanobpmn_engine_core::compose_key(p, 4_244);
+    n1.store
+        .shard_for_partition(p)
+        .expect("owner shard")
+        .export(&[&standalone_evaluation(eval)])
+        .expect("owner rows");
+    assert!(
+        n0.store
+            .decision_instances_by_evaluation_key(eval)
+            .is_empty(),
+        "precondition: the gateway holds no row"
+    );
+    n0.delete_decision_instance_core(eval, None)
+        .await
+        .expect("the deletion is forwarded to the owner");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(eval)
+            .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(deleted, "the owner projects the forwarded deletion");
+    let unknown = nanobpmn_engine_core::compose_key(p, 4_245);
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("an evaluation the owner does not know is not found");
+    assert_eq!(err.0, 404, "{err:?}");
+}

@@ -1140,3 +1140,119 @@ async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not
         "the release was acknowledged"
     );
 }
+
+/// #2478 review: the production DRD `deleteHistory` path runs the
+/// owned-partition Raft fence before enumerating evaluations. A replica that
+/// lags its leader (fence fails) answers 503 without scheduling a partial
+/// history batch; once the fence passes, a retry re-drives the cleanup and
+/// the batch covers every evaluation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drd_delete_history_fails_closed_on_a_lagging_raft_fence() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+    let server = ServerImpl::default();
+    let xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="fence-drg" name="fence-drg">
+          <decision id="fenced" name="fenced">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+    let drg = nanobpmn_engine_core::dmn::parse_dmn(xml).expect("valid DMN");
+    let mut drg_names = std::collections::HashMap::new();
+    drg_names.insert(drg.id.clone(), "fence-drg.dmn".to_string());
+    server
+        .deploy_resources_locally(
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            vec![drg],
+            &drg_names,
+            "<default>",
+        )
+        .await
+        .expect("dmn deploy succeeds");
+    let drd_key = || {
+        server
+            .store
+            .decision_requirements()
+            .into_iter()
+            .find(|d| d.drg_id == "fence-drg")
+            .map(|d| d.drg_key)
+    };
+    eventually("drd projects", || drd_key().is_some()).await;
+    let drd = drd_key().expect("drd projected");
+    for _ in 0..2 {
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+        );
+        let mut by_id = models::DecisionEvaluationById::new("fenced".to_string());
+        by_id.variables = Some(variables);
+        let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+        match server
+            .evaluate_decision_impl(&body)
+            .await
+            .expect("response")
+        {
+            EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+            other => panic!("expected 200 evaluation, got {other:?}"),
+        }
+    }
+    let instances = || {
+        server
+            .store
+            .decision_instances()
+            .into_iter()
+            .filter(|r| r.decision_requirements_key == drd)
+            .count()
+    };
+    eventually("decision instances project", || instances() == 2).await;
+
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    match delete(&server, &drd.to_string(), true).await {
+        Resp::Status503_TheServiceIsCurrentlyUnavailable(_) => {}
+        other => panic!("a lagging fence must fail the deletion 503, got {other:?}"),
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(instances(), 2, "no partial history batch may run");
+
+    server
+        .owned_partitions_raft_fence_fault
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let batch = match delete(&server, &drd.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+            types::Nullable::Present(b) => b,
+            types::Nullable::Null => panic!("the retry must schedule the history batch"),
+        },
+        other => panic!("retry must re-drive the DRD cleanup, got {other:?}"),
+    };
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(
+        settled.operations_total_count, 2,
+        "every evaluation enumerated"
+    );
+    assert_eq!(settled.operations_failed_count, 0);
+    eventually("the DRD's history is gone", || instances() == 0).await;
+}
