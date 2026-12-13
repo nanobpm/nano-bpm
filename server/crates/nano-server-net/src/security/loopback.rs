@@ -49,10 +49,12 @@ impl AuthProvider for LoopbackProvider {
     }
 }
 
-/// Paths admitted without a credential (webhook ingress, optionally
-/// `/metrics`). Abstains on every other path.
+/// Requests admitted without a credential (webhook ingress, an app's
+/// agentic WebSocket upgrade, optionally `/metrics`). Abstains on every other
+/// request. The predicate sees the whole [`RequestParts`] so an exemption can
+/// be scoped to a method and headers, not just a path.
 pub struct ExemptPaths {
-    pub exempt: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    pub exempt: Box<dyn Fn(&RequestParts<'_>) -> bool + Send + Sync>,
 }
 
 /// The provider name recorded for an exempt request.
@@ -64,7 +66,7 @@ impl AuthProvider for ExemptPaths {
     }
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
-        (self.exempt)(req.path).then(|| {
+        (self.exempt)(req).then(|| {
             Ok(Principal::builtin(
                 "anonymous",
                 PrincipalKind::Anonymous,

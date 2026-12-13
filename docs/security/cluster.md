@@ -53,7 +53,7 @@ next    = "a-secret-this-node-also-accepts"
 - The node rereads the file every poll period (2 s by default), so it needs no restart. A change applies to new `/cluster` connections. Links that are already established stay up.
 - If a reread finds the file unreadable or malformed, the node **keeps the last good set** and logs an error. The error names the path, never the contents. At startup, a missing or malformed file stops the node.
 - If both the file and `NANOBPMN_CLUSTER_SECRET` are set, the file wins and a startup warning names the variable (never its value).
-- Format: a strict TOML subset. Only the keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed, each at most once. Values are double-quoted strings of visible ASCII (no spaces, control characters or non-ASCII; no `"` or `\`), so they fit in the cluster-secret HTTP header. Blank lines and whole-line `#` comments are allowed; a trailing comment after a value is not.
+- Format: a TOML document, parsed by a real TOML parser. Only the top-level keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed; any other key or table is refused, and a duplicated key is refused. Values may use any TOML string form (basic, literal or multi-line, with escapes), but the decoded value must be visible ASCII only (`0x21`–`0x7E`: no spaces, control characters or non-ASCII), so it fits in the cluster-secret HTTP header. Comments (whole-line or trailing) and blank lines are allowed.
 
 Protect the file like a private key: `chmod 600`, owned by the service user.
 
