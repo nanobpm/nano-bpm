@@ -5256,14 +5256,17 @@ impl ReadStore {
     /// from discarded history (a journal-start replay after a truncated log) and
     /// rows on a message shard whose instance lives on another shard (and was
     /// later history-deleted there) would be retained forever. This scans at
-    /// most `limit` distinct instance keys of this shard's archived correlation
-    /// rows, strictly after `cursor`, asks `provably_absent` — which must route
-    /// each key to its OWNING shard's [`Self::instances_provably_absent`] and
-    /// answer `false` for any shard it cannot consult — and deletes the archived
-    /// rows of the instances it reports provably absent. A row the live store
-    /// still holds is never deleted (it is not the archive's sole copy anyway
-    /// and is re-archived on the next reseed). The predicate is called without
-    /// this store's locks held, so it may consult this very store.
+    /// most `limit` distinct instance keys from the union of this shard's live
+    /// and archived correlation rows (#2645), strictly after `cursor`, asks
+    /// `provably_absent` — which must route each key to its OWNING shard's
+    /// [`Self::instances_provably_absent`] and answer `false` for any shard it
+    /// cannot consult — and deletes both the live and the archived correlation
+    /// rows of the instances it reports provably absent. Only instances whose
+    /// process instance this shard holds live are kept (the owner veto); a live
+    /// correlation row of a proven orphan is deleted, since a message shard's
+    /// row for an instance owned and history-deleted elsewhere would otherwise
+    /// be re-archived forever. The predicate is called without this store's
+    /// locks held, so it may consult this very store.
     ///
     /// `next` is `None` once the scan reached the last key (the caller restarts
     /// from the beginning on its next cycle).
