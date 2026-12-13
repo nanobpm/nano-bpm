@@ -3031,6 +3031,10 @@ impl Event {
             Event::DeploymentInstallStaged { records, .. } => {
                 records.iter().any(Event::carries_adhoc_script_tools)
             }
+            // Seeded execution state (a marked activation's path seed) is
+            // only readable by a script-tools-aware build, whatever the tool
+            // kind, so it latches the fence too (#2911 review).
+            Event::AdHocToolActivated { path_seed, .. } => !path_seed.is_empty(),
             _ => false,
         }
     }

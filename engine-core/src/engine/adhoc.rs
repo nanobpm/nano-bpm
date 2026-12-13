@@ -539,7 +539,13 @@ impl Engine {
             .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
             .inputs
             .iter()
-            .map(|i| i.target.split('.').next().unwrap_or_default().to_string())
+            .map(|i| {
+                crate::engine::resolve::io_target_segments(&i.target)
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect();
         let scope = instance.scope_variables.get(&tool_eik);
         for (name, value) in carried.iter_mut() {

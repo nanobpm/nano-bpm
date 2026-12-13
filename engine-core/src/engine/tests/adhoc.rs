@@ -7761,18 +7761,89 @@ fn adhoc_unmarked_chain_handoff_carries_nothing() {
 /// the path seed intact — the follow-up keeps the call's correlation data.
 #[test]
 fn adhoc_chain_handoff_keeps_seed_beneath_dotted_input_mapping() {
+    // The leading-dot alias segments canonically (`resolve::io_target_segments`).
+    for target in ["toolCall.a", ".toolCall.a"] {
+        let mut engine = Engine::new();
+        let def = ai_agent_seeded_chain_process(&format!(
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" />
+             <zeebe:ioMapping><zeebe:input source="=99" target="{target}" /></zeebe:ioMapping>
+           </bpmn:extensionElements></bpmn:serviceTask>"#
+        ));
+        start_ai_agent_turn(&mut engine, def, "Head");
+        complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+        let vars = job_b_variables(&mut engine);
+        assert_eq!(
+            vars.get("toolCall"),
+            Some(&tool_call("call-1", 3, 5)),
+            "{target}"
+        );
+        assert_eq!(
+            vars.get("toolCallResult"),
+            Some(&Value::Int(24)),
+            "{target}"
+        );
+    }
+}
+
+/// Review of #2911: a service-only seeded chain (no script tool deployed)
+/// still records path seeds, so the activation latches the script-tools
+/// fence: the snapshot carries the current format and a replay re-latches.
+#[test]
+fn adhoc_seeded_service_only_activation_latches_the_fence() {
     let mut engine = Engine::new();
     let def = ai_agent_seeded_chain_process(
         r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
-             <zeebe:taskDefinition type="toolA" />
-             <zeebe:ioMapping><zeebe:input source="=99" target="toolCall.a" /></zeebe:ioMapping>
-           </bpmn:extensionElements></bpmn:serviceTask>"#,
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
     );
-    start_ai_agent_turn(&mut engine, def, "Head");
-    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
-    let vars = job_b_variables(&mut engine);
-    assert_eq!(vars.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
-    assert_eq!(vars.get("toolCallResult"), Some(&Value::Int(24)));
+    assert!(!def.has_adhoc_script_tools());
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    create_instance_key(&mut engine, "p");
+    let before = engine.state().snapshot_format_version();
+    assert!(before < crate::SNAPSHOT_FORMAT_VERSION);
+    assert!(!engine.adhoc_script_tools_required());
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent job");
+    let events = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element_with(
+                    "Head",
+                    &[("toolCall", tool_call("call-1", 3, 5))],
+                )],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let seeded: Vec<&Event> = events
+        .iter()
+        .filter(
+            |e| matches!(e, Event::AdHocToolActivated { path_seed, .. } if !path_seed.is_empty()),
+        )
+        .collect();
+    assert!(
+        !seeded.is_empty(),
+        "the marked activation records a path seed"
+    );
+    assert!(seeded.iter().all(|e| e.carries_adhoc_script_tools()));
+    assert!(engine.adhoc_script_tools_required(), "seeded state latches");
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    // An empty seed (unmarked engine, legacy record) does not latch.
+    let empty = Event::AdHocToolActivated {
+        instance_key: 1,
+        container_key: 2,
+        child_key: 3,
+        local_variables: BTreeMap::new(),
+        path_seed: BTreeMap::new(),
+    };
+    assert!(!empty.carries_adhoc_script_tools());
 }
 
 /// Review of #2911: a tool with output mappings hands off the PROJECTED value
