@@ -413,9 +413,145 @@ pub struct BoundedArchive {
     results: std::sync::mpsc::Receiver<io::Result<()>>,
     timeout: std::time::Duration,
     stalled: bool,
+    /// The archive directory whose in-flight appends this archive registers
+    /// (#2716), so the tombstone sweep can wait them out.
+    tracked: Option<PathBuf>,
+}
+
+/// Per archive directory: how many [`BoundedArchive`] appends are captured but
+/// not yet finished by their worker (#2716). A captured append that outlived
+/// its timeout can still acknowledge its batch later, so a record deleted in
+/// the meantime may yet become manifest-listed: the tombstone sweep must not
+/// reclaim tombstones for that directory while any such append is pending.
+///
+/// A directory may also be claimed by a running tombstone sweep (see
+/// [`exclusive_sweep`]); registering a new capture or append is then refused
+/// (never waited for: the pruner thread must keep checkpointing even when a
+/// sweep is stuck on a stalled archive mount), so a capture can never start
+/// mid-sweep.
+#[derive(Default)]
+struct InFlight {
+    counts: std::collections::BTreeMap<PathBuf, usize>,
+    sweeping: std::collections::BTreeSet<PathBuf>,
+}
+
+static IN_FLIGHT: std::sync::Mutex<InFlight> = std::sync::Mutex::new(InFlight {
+    counts: std::collections::BTreeMap::new(),
+    sweeping: std::collections::BTreeSet::new(),
+});
+static IN_FLIGHT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn in_flight_lock() -> std::sync::MutexGuard<'static, InFlight> {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The registry key for `dir`: canonical when resolvable, so the pruner and
+/// the sweeper agree however each spelled the path.
+fn in_flight_key(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// Registers one capture/append against `key`, or refuses (`false`) without
+/// waiting while a tombstone sweep holds the directory (#2716): admission is
+/// nonblocking so a sweep stuck in archive filesystem calls can never stall
+/// the pruner thread's WAL checkpoint.
+fn in_flight_try_register(key: &Path) -> bool {
+    let mut st = in_flight_lock();
+    if st.sweeping.contains(key) {
+        return false;
+    }
+    let n = st.counts.entry(key.to_path_buf()).or_insert(0);
+    *n = n.saturating_add(1);
+    true
+}
+
+fn in_flight_release(key: &Path) {
+    let mut st = in_flight_lock();
+    if let Some(n) = st.counts.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            st.counts.remove(key);
+        }
+    }
+    drop(st);
+    IN_FLIGHT_CHANGED.notify_all();
+}
+
+fn sweep_in_progress() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "history archive directory is held by a tombstone sweep",
+    )
+}
+
+/// Runs `sweep` with `dir` claimed exclusively against archive captures and
+/// appends (#2716): `None` (and `sweep` not run) when any is in flight;
+/// otherwise no new one can register until `sweep` returns, so the zero check,
+/// the retained-range read and the tombstone reclamation are one atomic step
+/// with respect to captures. Concurrent sweeps of one directory serialize.
+pub fn exclusive_sweep<R>(dir: &Path, sweep: impl FnOnce() -> R) -> Option<R> {
+    let key = in_flight_key(dir);
+    {
+        let mut st = in_flight_lock();
+        while st.sweeping.contains(&key) {
+            st = IN_FLIGHT_CHANGED
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if st.counts.get(&key).copied().unwrap_or(0) > 0 {
+            return None;
+        }
+        st.sweeping.insert(key.clone());
+    }
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            in_flight_lock().sweeping.remove(&self.0);
+            IN_FLIGHT_CHANGED.notify_all();
+        }
+    }
+    let _release = Release(key);
+    Some(sweep())
+}
+
+/// How many archive appends to the directory `dir` are captured but not yet
+/// finished (#2716), including ones whose caller already gave up on timeout.
+pub fn in_flight_appends(dir: &Path) -> usize {
+    let key = in_flight_key(dir);
+    in_flight_lock().counts.get(&key).copied().unwrap_or(0)
+}
+
+/// RAII registration of a prune pass's capture window as in flight against
+/// an archive directory (#2716): records captured for an append are not yet
+/// handed to the worker, so the sweep must not reclaim tombstones until the
+/// pass ends. Dropping it releases the registration; the append itself
+/// registers separately for its hand-off and worker lifetime.
+#[must_use = "the capture is only registered while the guard is held"]
+pub struct CaptureGuard {
+    key: PathBuf,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        in_flight_release(&self.key);
+    }
 }
 
 impl BoundedArchive {
+    /// Registers a capture window (see [`CaptureGuard`]) for a tracked
+    /// archive; `Ok(None)` for untracked targets. Take it **before** capturing
+    /// records and hold it until the pass's appends have returned. Never
+    /// blocks: while a tombstone sweep holds the directory it returns
+    /// [`io::ErrorKind::WouldBlock`], and the caller must skip the prune pass
+    /// (never capture unregistered) but keep checkpointing.
+    pub fn begin_capture(&self) -> io::Result<Option<CaptureGuard>> {
+        match &self.tracked {
+            None => Ok(None),
+            Some(key) if in_flight_try_register(key) => Ok(Some(CaptureGuard { key: key.clone() })),
+            Some(_) => Err(sweep_in_progress()),
+        }
+    }
+
     /// Wraps a [`DirArchive`]; each batch is stamped with `now_ms()` when the
     /// worker appends it.
     pub fn new(
@@ -423,9 +559,11 @@ impl BoundedArchive {
         timeout: std::time::Duration,
         now_ms: fn() -> u64,
     ) -> io::Result<Self> {
-        Self::spawn(
+        let dir = archive.dir().to_path_buf();
+        Self::spawn_tracked(
             Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
             timeout,
+            Some(&dir),
         )
     }
 
@@ -455,7 +593,20 @@ impl BoundedArchive {
     }
 
     /// Wraps any append function (the seam the tests use to simulate a hang).
-    pub fn spawn(mut append: AppendFn, timeout: std::time::Duration) -> io::Result<Self> {
+    pub fn spawn(append: AppendFn, timeout: std::time::Duration) -> io::Result<Self> {
+        Self::spawn_tracked(append, timeout, None)
+    }
+
+    /// Like [`Self::spawn`], registering every append as in flight against
+    /// the archive directory `dir` (see [`in_flight_appends`]) from capture
+    /// until its worker finishes, timeout or not (#2716).
+    pub fn spawn_tracked(
+        mut append: AppendFn,
+        timeout: std::time::Duration,
+        dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let tracked = dir.map(in_flight_key);
+        let worker_tracked = tracked.clone();
         let (requests, worker_requests) = std::sync::mpsc::sync_channel::<Vec<String>>(1);
         let (worker_results, results) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -463,7 +614,12 @@ impl BoundedArchive {
             .spawn(move || {
                 // Ends when the BoundedArchive (the sender) is dropped.
                 while let Ok(lines) = worker_requests.recv() {
-                    if worker_results.send(append(&lines)).is_err() {
+                    let result = append(&lines);
+                    // Finished (acknowledged or not): no longer in flight.
+                    if let Some(key) = &worker_tracked {
+                        in_flight_release(key);
+                    }
+                    if worker_results.send(result).is_err() {
                         break;
                     }
                 }
@@ -473,6 +629,7 @@ impl BoundedArchive {
             results,
             timeout,
             stalled: false,
+            tracked,
         })
     }
 
@@ -501,9 +658,19 @@ impl BoundedArchive {
                 "history archive still blocked on an earlier append",
             ));
         }
-        self.requests
-            .send(lines.to_vec())
-            .map_err(|_| worker_gone())?;
+        // Registered before the hand-off so the sweep can never observe the
+        // batch neither in flight nor manifest-listed (#2716).
+        if let Some(key) = &self.tracked
+            && !in_flight_try_register(key)
+        {
+            return Err(sweep_in_progress());
+        }
+        if self.requests.send(lines.to_vec()).is_err() {
+            if let Some(key) = &self.tracked {
+                in_flight_release(key);
+            }
+            return Err(worker_gone());
+        }
         match self.results.recv_timeout(self.timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {

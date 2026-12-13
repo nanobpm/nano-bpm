@@ -789,7 +789,7 @@ impl Engine {
             .user_tasks
             .values()
             .filter(move |t| t.instance_key == child && user_task_live(t))
-            .map(move |t| user_task_cancel_event(t, child));
+            .map(move |t| user_task_cancel_event(t, child, now));
         jobs.chain(timers)
             .chain(messages)
             .chain(signals)
@@ -901,6 +901,7 @@ impl Engine {
                     .map(move |(key, _, _, _)| Event::UserTaskCanceled {
                         user_task_key: key,
                         instance_key,
+                        canceled_at: now,
                     }),
             ),
             // Terminating the instance terminates every element carrying an
