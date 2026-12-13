@@ -474,12 +474,36 @@ impl Registry {
     /// fan out to). Feeds the ~1 Hz worker-provisioning monitor so a job type
     /// with waiting jobs but zero workers can be flagged as starved. A cheap
     /// snapshot under the `by_type` lock; called off the hot path.
+    ///
+    /// Only subscriptions whose tenant scope admits the engine's jobs
+    /// (`serves_tenant`, #2620) count: a worker scoped to another tenant is
+    /// never a dispatch target, so counting it would mask a zero-worker type.
+    /// Decided from each connection's *current* subscription, so a re-subscribe
+    /// that changes the scope is reflected immediately.
     pub fn workers_per_type(&self) -> HashMap<String, usize> {
-        self.by_type
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // Lock order `conns → by_type` matches `index` / `dispatch_plan`.
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let by_type = self.by_type.lock().unwrap_or_else(|e| e.into_inner());
+        by_type
             .iter()
-            .map(|(job_type, ids)| (job_type.clone(), ids.len()))
+            .map(|(job_type, ids)| {
+                let serving = ids
+                    .iter()
+                    .filter(|id| {
+                        // An indexed id with no recorded subscription keeps the
+                        // roster count (index always follows the subscription
+                        // insert); only an explicit tenant exclusion drops it.
+                        conns.get(id).is_none_or(|conn| {
+                            conn.subs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(job_type)
+                                .is_none_or(|sub| sub.serves_tenant)
+                        })
+                    })
+                    .count();
+                (job_type.clone(), serving)
+            })
             .collect()
     }
 
@@ -4807,6 +4831,38 @@ mod registry_tests {
     }
 
     #[test]
+    fn workers_per_type_excludes_tenant_excluded_subscriptions() {
+        // #2620: a worker scoped only to another tenant is never a dispatch
+        // target, so it must not mask the zero-worker (starved) condition.
+        let registry = Registry::new();
+        let job = "tenant-type";
+        let scoped = test_connection_with_rx(1, 8).0;
+        subscribe(&registry, &scoped, job, 5);
+        let excluded = |conn: &Arc<Connection>, serves_tenant: bool| {
+            conn.subs.lock().unwrap().insert(
+                job.to_string(),
+                Arc::new(Subscription {
+                    worker: "w".to_string(),
+                    timeout: 0,
+                    fetch_variable: None,
+                    with_lease: false,
+                    credits: AtomicI64::new(5),
+                    serves_tenant,
+                }),
+            );
+        };
+        // Initial subscription scoped away from the default tenant.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
+        // Scope change back to admitting the default tenant.
+        excluded(&scoped, true);
+        assert_eq!(registry.workers_per_type().get(job), Some(&1));
+        // And scoped away again.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
+    }
+
+    #[test]
     fn dispatch_plan_never_targets_a_zero_credit_subscriber() {
         // Issue #468: a subscriber that dies mid-flight stops replenishing credits,
         // so its credits drain to zero. The round-robin must PROVABLY never build a
@@ -6131,6 +6187,9 @@ mod asyncapi_spec_guard {
     /// equal a Rust enum's value set.
     fn ts_literal_set_in(src: &str, ty: &str) -> Option<BTreeSet<String>> {
         let ty = ty.trim();
+        // A nullable alias (`Alias | null`) is a valid optional wire type: the
+        // `null` arm is absence, not a value, so strip it before resolving.
+        let ty = ty.strip_suffix("| null").map_or(ty, str::trim);
         let resolved = src
             .lines()
             .find_map(|l| {
@@ -6160,7 +6219,9 @@ mod asyncapi_spec_guard {
             ts_literal_set_in(src, "'green' | 'red'"),
             Some(want.clone())
         );
+        assert_eq!(ts_literal_set_in(src, "Level | null"), Some(want.clone()));
         assert_eq!(ts_literal_set_in(src, "string"), None);
+        assert_eq!(ts_literal_set_in(src, "string | null"), None);
         assert_ne!(ts_literal_set_in(src, "'red'"), Some(want.clone()));
         assert_ne!(ts_literal_set_in(src, "Wide"), Some(want.clone()));
         assert_ne!(
