@@ -149,13 +149,32 @@ pub fn agentic_mode_of(manifest: &serde_json::Value) -> AgenticMode {
     }
 }
 
+/// Read the app's own runtime report of its agentic mode, the body of its
+/// loopback-only `GET /agentic/mode` (issue #2917): `{"mode": "secure" |
+/// "local"}`. Exact, case-sensitive values only; anything else (including a
+/// missing endpoint, mapped by the caller to `None`) is
+/// [`AgenticMode::Undeclared`] (fail closed).
+pub fn reported_agentic_mode_of(report: &serde_json::Value) -> AgenticMode {
+    match report.get("mode").and_then(|m| m.as_str()) {
+        Some("secure") => AgenticMode::Secure,
+        Some("local") => AgenticMode::Local,
+        _ => AgenticMode::Undeclared,
+    }
+}
+
 /// Whether a remote (non-loopback) peer may reach an app's `/agentic`
-/// WebSocket (issue #2917 review): only when the app declares SECURE mode, or
-/// when the request presented valid gateway credentials
-/// (`gateway_credentialed`, see [`has_gateway_credentials`]). A console session
-/// alone is not enough; LOCAL and undeclared modes are refused (fail closed).
-pub fn remote_agentic_allowed(mode: AgenticMode, gateway_credentialed: bool) -> bool {
-    gateway_credentialed || mode == AgenticMode::Secure
+/// WebSocket (issue #2917): when the request presented valid gateway
+/// credentials (`gateway_credentialed`, see [`has_gateway_credentials`]), or
+/// when the manifest declares SECURE mode **and** the running app reports
+/// exactly SECURE through `GET /agentic/mode` (`reported`), so a runtime
+/// override to LOCAL cannot open the channel. A console session alone is not
+/// enough; every other combination is refused (fail closed).
+pub fn remote_agentic_allowed(
+    declared: AgenticMode,
+    reported: AgenticMode,
+    gateway_credentialed: bool,
+) -> bool {
+    gateway_credentialed || (declared == AgenticMode::Secure && reported == AgenticMode::Secure)
 }
 
 /// Whether the gateway admitted this request on an `Authorization` credential
@@ -808,12 +827,35 @@ mod tests {
         ];
         for (m, want) in cases {
             assert_eq!(agentic_mode_of(&m), want, "{m}");
-            assert_eq!(
-                remote_agentic_allowed(want, false),
-                want == AgenticMode::Secure
-            );
-            // A request with verified gateway credentials is never refused by mode.
-            assert!(remote_agentic_allowed(want, true), "{m}");
+        }
+        // The app's runtime report is parsed just as strictly.
+        let reports = [
+            (json!({"mode": "secure"}), AgenticMode::Secure),
+            (json!({"mode": "local"}), AgenticMode::Local),
+            (json!({"mode": "SECURE"}), AgenticMode::Undeclared),
+            (json!({"mode": 1}), AgenticMode::Undeclared),
+            (json!("secure"), AgenticMode::Undeclared),
+            (json!({}), AgenticMode::Undeclared),
+        ];
+        for (r, want) in reports {
+            assert_eq!(reported_agentic_mode_of(&r), want, "{r}");
+        }
+        // Exhaustive: only declared SECURE + reported SECURE, or verified
+        // gateway credentials, allow a remote peer.
+        let all = [
+            AgenticMode::Secure,
+            AgenticMode::Local,
+            AgenticMode::Undeclared,
+        ];
+        for d in all {
+            for r in all {
+                assert_eq!(
+                    remote_agentic_allowed(d, r, false),
+                    d == AgenticMode::Secure && r == AgenticMode::Secure,
+                    "{d:?} {r:?}"
+                );
+                assert!(remote_agentic_allowed(d, r, true), "{d:?} {r:?}");
+            }
         }
     }
 

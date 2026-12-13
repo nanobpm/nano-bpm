@@ -1570,24 +1570,30 @@ async fn app_view_proxy_inner(
         return (StatusCode::BAD_REQUEST, "invalid project name").into_response();
     }
 
-    // Issue #2917 review: a remote peer may reach an app's `/agentic` channel
-    // only when the app declares SECURE agentic mode. A LOCAL-mode app accepts
-    // the well-known `nano-local` token, which must never authorise a remote
-    // connection; a missing or unreadable declaration fails closed. Valid
-    // gateway credentials (an `Authorization` the chain verified) also allow
-    // it; a console session alone does not.
+    // Issue #2917: a remote peer may reach an app's `/agentic` channel only
+    // when the app declares SECURE agentic mode in its manifest AND the
+    // running app reports exactly SECURE on its loopback-only
+    // `GET /agentic/mode` (so a runtime override to LOCAL, whose well-known
+    // `nano-local` token must never authorise a remote connection, keeps it
+    // closed). A missing endpoint, an unreadable manifest or report, or any
+    // other value fails closed. Valid gateway credentials (an `Authorization`
+    // the chain verified) also allow it; a console session alone does not.
     if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
-        let mode = triggers::read_manifest(&name)
+        let credentialed = local_operator::has_gateway_credentials(principal.as_ref(), &headers);
+        let declared = triggers::read_manifest(&name)
             .map(|m| local_operator::agentic_mode_of(&m))
             .unwrap_or(local_operator::AgenticMode::Undeclared);
-        if !local_operator::remote_agentic_allowed(
-            mode,
-            local_operator::has_gateway_credentials(principal.as_ref(), &headers),
-        ) {
+        let reported = if !credentialed && declared == local_operator::AgenticMode::Secure {
+            app_reported_agentic_mode(&name).await
+        } else {
+            local_operator::AgenticMode::Undeclared
+        };
+        if !local_operator::remote_agentic_allowed(declared, reported, credentialed) {
             return (
                 StatusCode::FORBIDDEN,
                 "remote access to this app's agentic channel requires the app to \
-                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json, or valid gateway credentials",
+                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json and \
+                 report {\"mode\":\"secure\"} on GET /agentic/mode, or valid gateway credentials",
             )
                 .into_response();
         }
@@ -1726,6 +1732,40 @@ async fn app_view_proxy_inner(
 /// the ADR 0057 guards in the same order: `is_running` → 503, then the app must
 /// declare a reachable UI port → else 404 (headless). The safe-name check
 /// happens earlier, in `app_view_proxy_inner`.
+/// Ask the running app for its effective agentic mode on its loopback-only
+/// `GET /agentic/mode` (issue #2917). Any failure (app not running, no
+/// endpoint, non-200, oversized or unparsable body, timeout) is
+/// [`local_operator::AgenticMode::Undeclared`], so the caller fails closed.
+async fn app_reported_agentic_mode(name: &str) -> local_operator::AgenticMode {
+    const UNKNOWN: local_operator::AgenticMode = local_operator::AgenticMode::Undeclared;
+    let Ok(port) = app_view_resolve_port(name).await else {
+        return UNKNOWN;
+    };
+    let Ok(client) = nano_tls::reqwest_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return UNKNOWN;
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/agentic/mode"))
+        .send()
+        .await
+    else {
+        return UNKNOWN;
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return UNKNOWN;
+    }
+    let Ok(body) = read_capped(resp, 4096).await else {
+        return UNKNOWN;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|v| local_operator::reported_agentic_mode_of(&v))
+        .unwrap_or(UNKNOWN)
+}
+
 async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
     let sup = projects::supervisor();
     if !sup.is_running(name).await {
@@ -6196,12 +6236,32 @@ mod app_view_ws_tests {
     /// A mock app in SECURE agentic mode: accepts the upgrade, then closes
     /// with 4401 unless the query carries `token=app-secret` and the request
     /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
-    async fn start_secure_agentic_upstream() -> u16 {
+    /// `GET /agentic/mode` answers `{"mode": <reported>}` (the app's runtime
+    /// report, issue #2917), or 404 when `reported` is `None`.
+    async fn start_secure_agentic_upstream(reported: Option<&'static str>) -> u16 {
+        use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
+                    let mut head = [0u8; 32];
+                    let n = stream.peek(&mut head).await.unwrap_or(0);
+                    if head[..n].starts_with(b"GET /agentic/mode ") {
+                        let resp = match reported {
+                            Some(m) => {
+                                let body = format!(r#"{{"mode":"{m}"}}"#);
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
                     let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let ok2 = ok.clone();
                     let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -6318,11 +6378,30 @@ mod app_view_ws_tests {
             ("ws_agentic_undeclared", Some(r#"{"name":"x"}"#)),
             ("ws_agentic_bogus", Some(r#"{"agentic":{"mode":"SECURE"}}"#)),
             ("ws_agentic_nomanifest", None),
+            // Declared SECURE, but the running app reports LOCAL (a runtime
+            // override) or has no `/agentic/mode` endpoint: still refused.
+            (
+                "ws_agentic_override",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_noreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_badreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
         ];
         let root = agentic_projects_root(&cases);
         let console = start_gated_console().await;
         for (name, _) in cases {
-            let upstream = start_echo_upstream(None).await;
+            let upstream = match name {
+                "ws_agentic_override" => start_secure_agentic_upstream(Some("local")).await,
+                "ws_agentic_noreport" => start_secure_agentic_upstream(None).await,
+                "ws_agentic_badreport" => start_secure_agentic_upstream(Some("Secure")).await,
+                _ => start_echo_upstream(None).await,
+            };
             super::projects::supervisor()
                 .test_force_running(name, upstream)
                 .await;
@@ -6399,7 +6478,7 @@ mod app_view_ws_tests {
         let _env = super::projects::env_lock();
         let name = "ws_remote_agentic";
         let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
-        let upstream = start_secure_agentic_upstream().await;
+        let upstream = start_secure_agentic_upstream(Some("secure")).await;
         super::projects::supervisor()
             .test_force_running(name, upstream)
             .await;
