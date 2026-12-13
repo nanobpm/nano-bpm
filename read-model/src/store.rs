@@ -7587,8 +7587,8 @@ fn project_engine_state(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
              (SELECT business_id FROM process_instances WHERE key = ?2), ?18) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
-             completion_date_ms = COALESCE(user_tasks.completion_date_ms, \
-             excluded.completion_date_ms)",
+             completion_date_ms = CASE WHEN excluded.state = 0 THEN NULL \
+             ELSE COALESCE(user_tasks.completion_date_ms, excluded.completion_date_ms) END",
             params![
                 ut.key as i64,
                 ut.instance_key as i64,
@@ -21786,6 +21786,66 @@ mod read_surface_tests {
             assert_eq!(t.state, UserTaskState::Created);
             assert_eq!(t.completion_date_ms, None, "reopened task {k} has no date");
         }
+    }
+
+    /// #2924: a snapshot reseed that holds a task as CREATED over an existing
+    /// terminal row (an older snapshot, rollback/replay) reopens the row, so it
+    /// must clear the completion date (state CREATED <=> no date); a terminal
+    /// snapshot keeps the first terminal instant.
+    #[test]
+    fn reseed_reopening_a_terminal_user_task_clears_its_completion_date() {
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&[
+                &user_task_created(100, 1, "review"),
+                &user_task_created(101, 2, "approve"),
+            ])
+            .expect("project tasks");
+        let done = |k| Event::UserTaskCompleted {
+            user_task_key: k,
+            instance_key: k - 99,
+        };
+        store.export(&[&done(100), &done(101)]).expect("complete");
+        let kept = store
+            .user_task(101)
+            .unwrap()
+            .completion_date_ms
+            .expect("dated");
+
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st) in [
+            (100, UserTaskState::Created),
+            (101, UserTaskState::Completed),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 99,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at: 1,
+                    pending: None,
+                },
+            );
+        }
+        store.seed_from_engine_state(&state).expect("reseed");
+        let reopened = store.user_task(100).unwrap();
+        assert_eq!(reopened.state, UserTaskState::Created);
+        assert_eq!(
+            reopened.completion_date_ms, None,
+            "reopened task has no date"
+        );
+        assert_eq!(store.user_task(101).unwrap().completion_date_ms, Some(kept));
     }
 
     /// #2924: upgrading a pre-v34 store (no `completion_date_ms` column)
