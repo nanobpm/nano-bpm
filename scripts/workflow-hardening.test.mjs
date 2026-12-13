@@ -596,3 +596,100 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
   });
   assert.deepEqual(bad, []);
 });
+
+/**
+ * Concurrency rule (#2768): a workflow triggered by `pull_request` must not let
+ * its top-level concurrency cancel PR runs, running or pending.
+ * - `cancel-in-progress` must be exactly `false` or exactly the known-safe
+ *   `${{ github.event_name != 'pull_request' }}`. Anything else (e.g.
+ *   `${{ github.event_name != 'pull_request' || true }}`) fails closed.
+ * - The group must contain `github.run_id`. GitHub keeps only one pending run
+ *   per group, so any shared group (head SHA, ref, PR number) lets a third
+ *   overlapping run replace (cancel) the pending second one, even with
+ *   `cancel-in-progress: false`. Fail closed: only the heavy workflows listed
+ *   in PR_QUEUE_EXEMPT may use a deliberate shared per-PR queue.
+ * Otherwise a duplicate run on the same head (`opened` then `ready_for_review`,
+ * or a draft toggle) is cancelled, and its CANCELLED checks block the merge.
+ */
+const SAFE_CANCEL = new Set(['false', "${{ github.event_name != 'pull_request' }}"]);
+// Heavy nightly/daily suites that intentionally queue per PR (one run at a time).
+export const PR_QUEUE_EXEMPT = new Set([
+  '.github/workflows/kani-nightly.yml',
+  '.github/workflows/parity-camunda-daily.yml',
+  '.github/workflows/parity-exhaustive-nightly.yml',
+  '.github/workflows/parity-fuzz-nightly.yml',
+  '.github/workflows/parity-identity-daily.yml',
+  '.github/workflows/parity-mutation-nightly.yml',
+  '.github/workflows/zeebe-conformance-nightly.yml',
+  '.github/workflows/zeebe-fuzz-nightly.yml',
+]);
+export function prConcurrencyViolations(name, text, exempt = PR_QUEUE_EXEMPT) {
+  if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text)) return [];
+  const m = text.match(/^concurrency:\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
+  if (!m) return [];
+  const block = m[1];
+  const cancel = ((block.match(/^\s+cancel-in-progress:\s*(.+)$/m) || [])[1] || 'false').trim();
+  const group = ((block.match(/^\s+group:\s*(.+)$/m) || [])[1] || '').trim();
+  const bad = [];
+  if (!SAFE_CANCEL.has(cancel)) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
+  // For `event_name == 'pull_request' && A || B`, run_id must be in the PR branch A:
+  // run_id only in the non-PR fallback B still gives PRs a shared group.
+  const ternary = group.match(/github\.event_name\s*==\s*'pull_request'\s*&&([\s\S]*?)\|\|/);
+  const prBranch = ternary ? ternary[1] : group;
+  if (!/github\.run_id\b/.test(prBranch) && !exempt.has(name)) {
+    bad.push(`${name}: concurrency group (${group}) is shared across runs, so a newer run replaces a pending one; key PR runs by github.run_id`);
+  }
+  return bad;
+}
+
+test('pull_request concurrency never cancels a duplicate run on the same head (#2768)', () => {
+  const bad = yamlFiles()
+    .filter((f) => f.workflow)
+    .flatMap((f) => prConcurrencyViolations(f.name, readFileSync(f.path, 'utf8')));
+  assert.deepEqual(bad, []);
+});
+
+test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-cancelling concurrency', () => {
+  const on = 'on:\n  pull_request:\n    types: [opened]\n';
+  assert.equal(prConcurrencyViolations('a', `${on}concurrency:\n  group: ci-\${{ github.run_id }}\n  cancel-in-progress: true\n`).length, 1);
+  assert.equal(
+    prConcurrencyViolations('b', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('c', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' }}\n`),
+    [],
+  );
+  // Fail closed on an expression that merely contains the safe clause.
+  assert.equal(
+    prConcurrencyViolations('e', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' || true }}\n`).length,
+    1,
+  );
+  // Head-SHA keying lets a third run replace the pending second run.
+  assert.equal(
+    prConcurrencyViolations('f', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.head.sha }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  // A shared ref group fails even without cancel-in-progress (third run replaces the pending second).
+  assert.equal(
+    prConcurrencyViolations('h', `${on}concurrency:\n  group: ci-\${{ github.ref }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  // run_id only in the non-PR fallback branch still shares a per-PR group.
+  assert.equal(
+    prConcurrencyViolations('i', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}', github.event.pull_request.number) || format('x-{0}', github.run_id) }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('j', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}-{1}', github.event.pull_request.number, github.run_id) || format('x-{0}', github.ref) }}\n  cancel-in-progress: false\n`),
+    [],
+  );
+  // A per-PR queue fails unless the workflow is explicitly exempt.
+  const queue = `${on}concurrency:\n  group: x-\${{ github.event.pull_request.number || 'main' }}\n  cancel-in-progress: false\n`;
+  assert.equal(prConcurrencyViolations('g', queue).length, 1);
+  assert.deepEqual(prConcurrencyViolations('g', queue, new Set(['g'])), []);
+  // Every exemption names an existing workflow (no stale entries).
+  const names = new Set(yamlFiles().filter((f) => f.workflow).map((f) => f.name));
+  for (const n of PR_QUEUE_EXEMPT) assert.ok(names.has(n), `stale PR_QUEUE_EXEMPT entry ${n}`);
+  assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
+});
