@@ -1343,6 +1343,15 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `{ testDir: "./e2e" }`, // no export at all
     `export default { testDir: "./e2e"`, // syntax error
     `const c = require("./c");\nmodule.exports = { ...c, testDir: "./e2e" };`,
+    // Mutation or reassignment after the initializer: the initializer is not the value.
+    `const c = { testDir: "./e2e" };\nc.testDir = "./src";\nexport default c;`,
+    `let dir = "./e2e";\ndir = "./src";\nexport default { testDir: dir };`,
+    `import shared from "./shared";\nconst c = { testDir: "./e2e" };\nObject.assign(c, shared);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nif (x) { c.testDir = "./src"; }\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nconst d = mutate(c);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nfunction f() { c["testDir"] = "./src"; }\nf();\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nconst x = Object.assign(c, { testDir: "./src" });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\ndelete c.testDir;\nexport default c;`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);

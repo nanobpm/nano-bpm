@@ -749,12 +749,42 @@ export function playwrightTestDirs(text) {
     } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const l = st.expression.left;
       if (ts.isPropertyAccessExpression(l) && ts.isIdentifier(l.expression) && l.expression.text === "module" && l.name.text === "exports") exported = st.expression.right;
+      else return null; // any other top-level assignment may change a followed binding
+    } else if (ts.isExpressionStatement(st)) {
+      // A top-level call/update (`Object.assign(c, x)`, `c.testDir = …`) may mutate what the export reaches.
+      return null;
     } else if (ts.isExportDeclaration(st) && !st.isTypeOnly) {
       // `export { x as default }` / re-exports: provenance unknown.
       return null;
     }
   }
   if (!exported) return null;
+  // Mutation anywhere in the file (nested blocks, initializers, functions) makes
+  // a binding's initializer an untrustworthy witness: such locals are UNKNOWN.
+  const tainted = new Set();
+  const markRefs = (node) => {
+    if (ts.isIdentifier(node) && locals.has(node.text)) {
+      const p = node.parent;
+      const isDeclName = (ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p)) && p.name === node;
+      const isPropName = (ts.isPropertyAccessExpression(p) && p.name === node) || (ts.isPropertyAssignment(p) && p.name === node);
+      if (!isDeclName && !isPropName) {
+        let cur = node;
+        while (cur.parent && (ts.isPropertyAccessExpression(cur.parent) || ts.isElementAccessExpression(cur.parent) || ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isNonNullExpression(cur.parent)) && cur.parent.expression === cur) cur = cur.parent;
+        const q = cur.parent;
+        const written =
+          (q && ts.isBinaryExpression(q) && q.left === cur && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          (q && (ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q)) && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken)) ||
+          (q && ts.isDeleteExpression(q)) ||
+          (q && ts.isCallExpression(q) && q.expression === cur && cur !== node) || // c.mutate(...)
+          (q && ts.isCallExpression(q) && q.arguments.includes(cur) && !(ts.isIdentifier(q.expression) && q.expression.text === "defineConfig")) ||
+          (q && (ts.isForInStatement(q) || ts.isForOfStatement(q)) && q.initializer === cur);
+        if (written) tainted.add(node.text);
+      }
+    }
+    ts.forEachChild(node, markRefs);
+  };
+  markRefs(sf);
+  for (const n of tainted) locals.delete(n);
   const unwrap = (e) => {
     while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
     return e;

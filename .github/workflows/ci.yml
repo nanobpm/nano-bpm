@@ -647,7 +647,7 @@ jobs:
         # issue unless the change touches the test or its subject.
         # Playwright configs are parsed with the pinned `@typescript/typescript6` API (scripts/package.json, #2888).
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/intermittent-tests.test.mjs
       - name: No workflow is rejected at startup (#2505)
         # pull_request_target is restricted on public repos and ends in a
@@ -718,7 +718,7 @@ jobs:
         # from a branch once shipped a side-branch server in the plugin.
         # Workflows are decoded with the pinned `yaml` parser (scripts/package.json).
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/release-ref-gate.test.mjs
       - name: Release artifacts are verifiable, no long-lived publish credentials (#2288)
         # Binary releases carry SHA256SUMS + build-provenance attestations, are
@@ -726,7 +726,7 @@ jobs:
         # (not a PAT) for the plugin repo; npm provenance is never disabled.
         # Workflows are decoded with the pinned `yaml` parser (scripts/package.json, #2462).
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/release-supply-chain.test.mjs
       - name: Every publish job needs the release security gate; the gate fork stays pinned (#2673)
         # Any job that publishes (scripts/lib-publish-jobs.mjs) must transitively
