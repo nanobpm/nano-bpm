@@ -70,6 +70,22 @@ pub fn attr_is_false(attrs: &[(String, String)], local: &str) -> bool {
     attr(attrs, local).is_some_and(|v| !is_true(v))
 }
 
+/// `true` only when the attribute is present and is an XML Schema boolean
+/// false spelling (`false`, any case, or `0`), surrounding whitespace ignored.
+/// Anything else — absent, `true`, `1`, or unrecognised — is not false. Used
+/// where a mis-read false would silently drop content (`isExecutable`, #2771).
+/// Only the UNQUALIFIED attribute counts: unlike [`attr`], a prefixed
+/// `vendor:isExecutable` is a foreign attribute and never drops content.
+pub fn attr_is_xsd_false(attrs: &[(String, String)], local: &str) -> bool {
+    attrs
+        .iter()
+        .find(|(k, _)| k == local)
+        .is_some_and(|(_, v)| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("false") || v == "0"
+        })
+}
+
 /// A tiny, allocation-light XML scanner. Handles elements, attributes (single or
 /// double quoted), self-closing tags, comments, processing instructions,
 /// `DOCTYPE`, and `CDATA`. It does not validate the document.
@@ -456,6 +472,19 @@ pub fn parse_tree(xml: &str) -> Result<Element, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attr_is_xsd_false_ignores_prefixed_attributes() {
+        let prefixed = vec![("vendor:x".to_string(), "false".to_string())];
+        assert!(!super::attr_is_xsd_false(&prefixed, "x"));
+        let both = vec![
+            ("vendor:x".to_string(), "false".to_string()),
+            ("x".to_string(), "true".to_string()),
+        ];
+        assert!(!super::attr_is_xsd_false(&both, "x"));
+        let plain = vec![("x".to_string(), "false".to_string())];
+        assert!(super::attr_is_xsd_false(&plain, "x"));
+    }
+
     #[test]
     fn attr_is_false_is_case_insensitive_and_absent_is_not_false() {
         let one = |v: &str| vec![("x".to_string(), v.to_string())];
