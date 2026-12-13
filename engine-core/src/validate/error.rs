@@ -15,7 +15,8 @@ pub enum ParseError {
     ProcessWithoutId,
     /// A `sequenceFlow` was missing `sourceRef`/`targetRef`.
     IncompleteSequenceFlow { process_id: String },
-    /// The XML contained no `process` elements.
+    /// The XML contained no executable `process` elements (none at all, or
+    /// only `isExecutable="false"` ones, #2771).
     NoProcess,
     /// A parsed process failed validation (e.g. no/many start events, dangling
     /// flow). Carries the underlying [`crate::BuildError`] message.
@@ -232,7 +233,7 @@ impl std::fmt::Display for ParseError {
                 f,
                 "process {process_id} has a sequenceFlow without sourceRef/targetRef"
             ),
-            ParseError::NoProcess => write!(f, "no <process> element found"),
+            ParseError::NoProcess => write!(f, "no executable <process> element found"),
             ParseError::InvalidProcess { process_id, reason } => {
                 write!(f, "invalid process {process_id}: {reason}")
             }
