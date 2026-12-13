@@ -1546,3 +1546,20 @@ test("parseCargoDeps marks quoted dev-dependency sub-tables as dev (#2816)", () 
   assert.equal(deps.find((d) => d.key === "y")?.dev, true);
   assert.equal(deps.find((d) => d.key === "z")?.dev, false);
 });
+
+// Review of PR 2934: a workspace-root package resolves `workspace = true`
+// through its own manifest, and `[patch]` comes only from the test build's
+// root (applied to sibling path deps; a dependency's own patch is ignored).
+test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2816)", () => {
+  const manifests = {
+    "app/Cargo.toml":
+      '[package]\nname = "app"\n[workspace]\n[workspace.dependencies]\nh2 = { path = "../h2" }\n[dependencies]\nh2.workspace = true\nhelper = { path = "../helper" }\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "helper/Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nopenraft = "0.9"\nserde = "1"\n[patch.crates-io]\nserde = { path = "../vendor/serde" }\n',
+    "h2/Cargo.toml": '[package]\nname = "h2"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+    "vendor/serde/Cargo.toml": '[package]\nname = "serde"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
+});

@@ -773,6 +773,18 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
     }
     return out;
   };
+  // Cargo applies `[patch]` only from the build's root manifest (the test
+  // crate's own, or its enclosing workspace root), never from a dependency's
+  // manifest: resolve that effective patch set once per test crate and apply
+  // it throughout traversal (review of PR 2934).
+  const rootPatches = [];
+  for (const r of roots) {
+    for (const a of [r, ...ancestors(r)]) {
+      const am = parse(a);
+      if (am === null) return undefined;
+      for (const pt of am.patches) rootPatches.push({ dir: a, pt });
+    }
+  }
   const seen = new Set();
   const queue = [...roots];
   const push = (r) => {
@@ -793,7 +805,8 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
       if (dep.path !== undefined) push(resolveRel(d, dep.path));
       if (dep.workspace) {
         // The nearest enclosing `[workspace.dependencies]` defining it.
-        for (const a of anc) {
+        // A workspace-root package resolves through its own manifest first.
+        for (const a of [d, ...anc]) {
           const am = parse(a);
           if (am === null) return undefined;
           const wd = am.workspaceDeps.find((w) => w.key === dep.key);
@@ -804,14 +817,9 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
           }
         }
       }
-      // `[patch]` in the crate's own manifest (a standalone crate or a
-      // workspace root package) or an enclosing workspace redirects it.
-      for (const a of [d, ...anc]) {
-        const am = parse(a);
-        if (am === null) return undefined;
-        for (const pt of am.patches) {
-          if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(a, pt.path));
-        }
+      // The test build's effective root patches redirect it.
+      for (const { dir, pt } of rootPatches) {
+        if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(dir, pt.path));
       }
     }
   }
