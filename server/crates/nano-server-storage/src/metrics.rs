@@ -2095,14 +2095,16 @@ pub fn record_read_model_export_retry() {
 /// records in one applied batch into `nanobpm_job_lock_expirations_total`
 /// (#2847). The single call site is the journal, for both the durable
 /// (journaled) and the leader-local (soft) expiry sweep.
-pub fn record_job_lock_expirations(events: &[nanobpmn_engine_core::Event]) {
+/// Returns how many it counted.
+pub fn record_job_lock_expirations(events: &[nanobpmn_engine_core::Event]) -> u64 {
     let n = events
         .iter()
         .filter(|e| matches!(e, nanobpmn_engine_core::Event::JobLockExpired { .. }))
-        .count();
+        .count() as u64;
     if n > 0 {
-        METRICS.job_lock_expirations_total.inc_by(n as u64);
+        METRICS.job_lock_expirations_total.inc_by(n);
     }
+    n
 }
 
 /// Current value of `nanobpm_job_lock_expirations_total` (#2847).
