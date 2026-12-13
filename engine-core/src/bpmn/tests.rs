@@ -8531,3 +8531,18 @@ fn should_not_validate_children_of_a_non_executable_process() {
         ["run"]
     );
 }
+
+#[test]
+fn should_ignore_a_vendor_prefixed_is_executable_false() {
+    // given: only a foreign `vendor:isExecutable` is false; the BPMN attribute
+    // is absent, so the process is executable (#2771)
+    let xml = r#"<definitions xmlns="x" xmlns:vendor="urn:vendor">
+      <process id="v" vendor:isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert!(parse_bpmn(xml).is_ok());
+}
