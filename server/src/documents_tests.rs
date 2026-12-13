@@ -1146,6 +1146,9 @@ fn link_base_url_is_validated_and_used() {
             .as_deref(),
         Some("https://docs.example.test/nano")
     );
+    for good in ["http://127.0.0.1:8080", "https://[::1]:8443/x"] {
+        assert!(cfg(good).is_ok(), "{good}");
+    }
     for bad in [
         "ftp://x",
         "docs.example.test",
@@ -1153,6 +1156,10 @@ fn link_base_url_is_validated_and_used() {
         "https://u@h",
         "https://h/?q",
         "https://h/#f",
+        "https://docs.example.test:abc",
+        "https://docs.example.test:70000",
+        "https://[broken",
+        "https://[::1",
     ] {
         assert!(cfg(bad).is_err(), "{bad}");
     }

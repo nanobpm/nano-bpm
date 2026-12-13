@@ -190,6 +190,16 @@ fn parse_link_base_url(v: &str) -> Option<String> {
     {
         return None;
     }
+    // Lexical checks alone accept `host:abc`, `host:70000`, `[broken`: a full
+    // URL parse rejects every malformed authority (bad port, bad IP literal,
+    // bad host) so no unusable base is embedded in generated links.
+    let parsed = reqwest::Url::parse(v).ok()?;
+    if parsed.host_str().is_none_or(str::is_empty)
+        || parsed.username() != ""
+        || parsed.password().is_some()
+    {
+        return None;
+    }
     Some(v.trim_end_matches('/').to_string())
 }
 
