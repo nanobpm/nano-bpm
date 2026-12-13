@@ -162,6 +162,7 @@ use crate::xml::{attr, local_name, tokenize, Token};
 
 mod build;
 mod expr_depth;
+mod ns_scope;
 mod walk;
 /// Re-exported from [`walk`] so [`parse_bpmn`] and the parser tests keep
 /// calling the streaming parse entry unqualified after the split (#1207).
