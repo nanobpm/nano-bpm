@@ -11,9 +11,9 @@
     "test": "node --test scenarios.test.mjs"
   },
   "dependencies": {
-    "@nanobpm/bojtos-kit": "^0.15.1",
-    "@nanobpm/bojtos-react": "^0.15.1",
-    "@nanobpm/engine-wasm": "^0.16.0",
+    "@nanobpm/bojtos-kit": "^0.15.4",
+    "@nanobpm/bojtos-react": "^0.15.4",
+    "@nanobpm/engine-wasm": "^0.19.0",
     "bpmn-js": "^18.33.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -23,6 +23,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   }
 }
