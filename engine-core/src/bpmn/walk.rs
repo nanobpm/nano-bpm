@@ -1308,8 +1308,21 @@ pub(crate) fn parse_with_captures(
                             // gate — otherwise its listeners would fall through to
                             // `io_stack.last()` and be dropped at process root or
                             // hoisted onto the enclosing sub-process (#1197).
+                            //
+                            // A receive task WITH a `messageRef` executes as a
+                            // message wait (#2751): `NodeKind::Receive`, built
+                            // into `ElementKind::ReceiveTask`.
                             "receiveTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::IntermediateThrow);
+                                let message_ref = attr(attrs, "messageRef").map(str::to_string);
+                                let kind = if message_ref.is_some() {
+                                    NodeKind::Receive
+                                } else {
+                                    NodeKind::IntermediateThrow
+                                };
+                                let idx = acc.add_node(attrs, kind);
+                                if let Some(i) = idx {
+                                    acc.nodes[i].message_ref = message_ref;
+                                }
                                 if !self_closing {
                                     cur_plain_task = idx;
                                     if let Some(i) = idx {

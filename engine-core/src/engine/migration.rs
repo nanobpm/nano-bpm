@@ -700,6 +700,10 @@ impl Engine {
             | ElementKind::MessageIntermediateCatchEvent {
                 message_name,
                 correlation_key,
+            }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
             } => Some(TriggerFingerprint::Message(
                 self.resolve_event_name(vars, message_name)?,
                 self.resolve_correlation_value(vars, correlation_key)?,

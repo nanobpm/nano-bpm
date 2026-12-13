@@ -1939,7 +1939,10 @@ impl Engine {
                         // re-open its subscription so the token keeps waiting.
                         if matches!(
                             self.element_kind(instance_key, &element_id),
-                            Some(ElementKind::MessageIntermediateCatchEvent { .. })
+                            Some(
+                                ElementKind::MessageIntermediateCatchEvent { .. }
+                                    | ElementKind::ReceiveTask { .. }
+                            )
                         ) {
                             queue.push_back(Step::RerunActivationBody {
                                 instance_key,

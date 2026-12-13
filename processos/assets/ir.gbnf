@@ -12,7 +12,7 @@
 root      ::= ws "process" sp string sp "{" nl indent "start" sp id nl elements flows "}" ws
 elements  ::= element*
 flows     ::= flow*
-element   ::= elem-startEvent | elem-endEvent | elem-terminateEndEvent | elem-errorEndEvent | elem-serviceTask | elem-businessRuleTask | elem-userTask | elem-exclusiveGateway | elem-parallelGateway | elem-inclusiveGateway | elem-eventBasedGateway | elem-errorBoundaryEvent | elem-timerIntermediateCatchEvent | elem-timerBoundaryEvent | elem-messageIntermediateCatchEvent | elem-messageBoundaryEvent | elem-messageStartEvent | elem-timerStartEvent | elem-conditionalStartEvent | elem-subProcess | elem-eventSubProcess | elem-escalationThrowEvent | elem-escalationBoundaryEvent | elem-intermediateThrowEvent | elem-linkIntermediateThrowEvent | elem-linkIntermediateCatchEvent | elem-task | elem-scriptTask | elem-callActivity | elem-signalIntermediateCatchEvent | elem-signalBoundaryEvent | elem-conditionalIntermediateCatchEvent | elem-conditionalBoundaryEvent | elem-compensationBoundaryEvent | elem-compensationThrowEvent | elem-compensationActivityThrowEvent
+element   ::= elem-startEvent | elem-endEvent | elem-terminateEndEvent | elem-errorEndEvent | elem-serviceTask | elem-businessRuleTask | elem-userTask | elem-exclusiveGateway | elem-parallelGateway | elem-inclusiveGateway | elem-eventBasedGateway | elem-errorBoundaryEvent | elem-timerIntermediateCatchEvent | elem-timerBoundaryEvent | elem-messageIntermediateCatchEvent | elem-messageBoundaryEvent | elem-messageStartEvent | elem-timerStartEvent | elem-conditionalStartEvent | elem-subProcess | elem-eventSubProcess | elem-escalationThrowEvent | elem-escalationBoundaryEvent | elem-intermediateThrowEvent | elem-linkIntermediateThrowEvent | elem-linkIntermediateCatchEvent | elem-receiveTask | elem-task | elem-scriptTask | elem-callActivity | elem-signalIntermediateCatchEvent | elem-signalBoundaryEvent | elem-conditionalIntermediateCatchEvent | elem-conditionalBoundaryEvent | elem-compensationBoundaryEvent | elem-compensationThrowEvent | elem-compensationActivityThrowEvent
 
 # startEvent — None start event. Pass-through; entry point of a process.
 elem-startEvent  ::= indent "startEvent" sp id (sp string)? (sp attrs-startEvent)? nl
@@ -186,6 +186,13 @@ elem-linkIntermediateCatchEvent  ::= indent "linkIntermediateCatchEvent" sp id (
 attrs-linkIntermediateCatchEvent   ::= "{" nl (indent2 attr-line-linkIntermediateCatchEvent nl)+ indent "}"
 attr-line-linkIntermediateCatchEvent  ::= attr-linkIntermediateCatchEvent-link | attr-parent | attr-retries | attr-timer | attr-input | attr-output | attr-property | attr-multiInstance
 attr-linkIntermediateCatchEvent-link  ::= "link" sp attr-str   # The `linkEventDefinition name` a matching throw hands its token to.
+
+# receiveTask — Message receive task. An activity that opens a subscription and rests until a correlated message arrives; may carry boundaries and multi-instance.
+elem-receiveTask  ::= indent "receiveTask" sp id (sp string)? (sp attrs-receiveTask)? nl
+attrs-receiveTask   ::= "{" nl (indent2 attr-line-receiveTask nl)+ indent "}"
+attr-line-receiveTask  ::= attr-receiveTask-message | attr-receiveTask-correlationKey | attr-parent | attr-retries | attr-timer | attr-input | attr-output | attr-property | attr-multiInstance
+attr-receiveTask-message  ::= "message" sp attr-str   # The BPMN message name this task subscribes to.
+attr-receiveTask-correlationKey  ::= "correlationKey" sp attr-str   # Name of the instance variable whose value identifies the target instance.
 
 # task — Abstract task (also manualTask). No execution semantics — pure pass-through.
 elem-task  ::= indent "task" sp id (sp string)? (sp attrs-task)? nl

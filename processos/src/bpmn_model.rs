@@ -65,6 +65,7 @@ fn kind_label(kind: &ElementKind) -> &'static str {
         ElementKind::LinkIntermediateThrowEvent { .. } => "linkIntermediateThrowEvent",
         ElementKind::LinkIntermediateCatchEvent { .. } => "linkIntermediateCatchEvent",
         ElementKind::Task => "task",
+        ElementKind::ReceiveTask { .. } => "receiveTask",
         ElementKind::ScriptTask { .. } => "scriptTask",
         ElementKind::CallActivity { .. } => "callActivity",
         ElementKind::SignalIntermediateCatchEvent { .. } => "signalIntermediateCatchEvent",
@@ -141,6 +142,10 @@ fn kind_extras(kind: &ElementKind) -> serde_json::Map<String, Value> {
             m.insert("repeating".into(), json!(repeating));
         }
         ElementKind::MessageIntermediateCatchEvent {
+            message_name,
+            correlation_key,
+        }
+        | ElementKind::ReceiveTask {
             message_name,
             correlation_key,
         } => {
@@ -2386,6 +2391,10 @@ fn collect_messages(def: &ProcessDefinition, registry: &mut DeclRegistry) -> Mes
                 message_name,
                 correlation_key,
             }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
+            }
             | ElementKind::MessageBoundaryEvent {
                 message_name,
                 correlation_key,
@@ -2802,6 +2811,24 @@ fn emit_element(
                 emit_multi_instance(el, out);
                 out.push_str("    </bpmn:task>\n");
             }
+        }
+        // A message receive task (#2751): `messageRef` on the task itself,
+        // plus any shared extensions and multi-instance characteristics.
+        ElementKind::ReceiveTask {
+            message_name,
+            correlation_key,
+        } => {
+            let mref = messages
+                .get(&(message_name.clone(), Some(correlation_key.clone())))
+                .cloned()
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    <bpmn:receiveTask id=\"{eid}\"{na} messageRef=\"{}\">\n",
+                xml_escape(&mref)
+            ));
+            emit_shared_extensions(el, out);
+            emit_multi_instance(el, out);
+            out.push_str("    </bpmn:receiveTask>\n");
         }
         ElementKind::ScriptTask {
             expression,
@@ -4195,6 +4222,7 @@ fn node_dims(kind: &ElementKind) -> (f64, f64) {
         ElementKind::ServiceTask { .. }
         | ElementKind::UserTask(_)
         | ElementKind::Task
+        | ElementKind::ReceiveTask { .. }
         | ElementKind::CallActivity { .. }
         // An event sub-process is a container box like an embedded sub-process.
         | ElementKind::EventSubProcess { .. }
