@@ -210,7 +210,10 @@ fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Res
             WHERE user_tasks.key = audit_logs.user_task_key)), \
          process_definition_id = COALESCE(process_definition_id, \
            (SELECT process_definition_id FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)) \
-         WHERE key = ?1 AND user_task_key IS NOT NULL",
+         WHERE key = ?1 AND remaining = 0 AND user_task_key IS NOT NULL \
+         AND (process_definition_key IS NULL OR process_definition_key = \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM user_tasks \
+            WHERE user_tasks.key = audit_logs.user_task_key))",
         params![key],
     )?;
     Ok(())
@@ -224,7 +227,22 @@ fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Res
 /// transformers copy them from the record value), so the definition filters of
 /// `searchAuditLogs` find them. Only fills absent values (`COALESCE`), never
 /// overwrites recorded ones.
+///
+/// Runs only once the entry is complete (`remaining = 0`): a command such as a
+/// migration journals records naming the *old* definition before the record
+/// naming the new one, so enriching mid-command would pin the wrong
+/// definition. A definition id is first resolved from an already-recorded
+/// definition key, and the instance row is consulted only when it agrees with
+/// that key, so the key and id filters never disagree.
 fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET process_definition_id = \
+           (SELECT process_id FROM process_definitions \
+            WHERE process_definitions.key = audit_logs.process_definition_key) \
+         WHERE key = ?1 AND remaining = 0 AND process_definition_id IS NULL \
+         AND process_definition_key IS NOT NULL",
+        params![key],
+    )?;
     conn.cexecute(
         "UPDATE audit_logs SET \
          process_definition_key = COALESCE(process_definition_key, \
@@ -233,7 +251,10 @@ fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqli
          process_definition_id = COALESCE(process_definition_id, \
            (SELECT process_definition_id FROM process_instances \
             WHERE process_instances.key = audit_logs.process_instance_key)) \
-         WHERE key = ?1 AND process_instance_key IS NOT NULL",
+         WHERE key = ?1 AND remaining = 0 AND process_instance_key IS NOT NULL \
+         AND (process_definition_key IS NULL OR process_definition_key = \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key))",
         params![key],
     )?;
     Ok(())
@@ -281,6 +302,25 @@ pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()>
            ON CONFLICT(k) DO UPDATE SET v = excluded.v; \
          DROP TABLE temp.audit_keep; DROP TABLE temp.audit_meta_keep;",
     )
+}
+
+/// Captures, before the state projection of `event` runs, audit metadata
+/// that projection destroys: a history deletion removes the instance row the
+/// open `DELETE PROCESS_INSTANCE` entry would take its definition from
+/// (#2815), so the definition is copied onto the open entry first.
+pub(super) fn pre_project_audit(tx: &rusqlite::Transaction, event: &Event) -> rusqlite::Result<()> {
+    if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+        tx.cexecute(
+            "UPDATE audit_logs SET \
+             process_definition_key = COALESCE(process_definition_key, \
+               (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances WHERE key = ?1)), \
+             process_definition_id = COALESCE(process_definition_id, \
+               (SELECT process_definition_id FROM process_instances WHERE key = ?1)) \
+             WHERE remaining > 0 AND (process_instance_key IS NULL OR process_instance_key = ?1)",
+            params![*instance_key as i64],
+        )?;
+    }
+    Ok(())
 }
 
 /// The audit-log projection of one journal record at `position`.
@@ -599,6 +639,83 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:#?}");
         assert_eq!(rows[0].operation_type, "DELETE");
         assert_eq!(rows[0].entity_key, Some(pik));
+        // The definition is captured before the deletion removes the
+        // instance row it is read from (#2815).
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("p"));
+        assert!(rows[0].facts.process_definition_key.is_some());
+    }
+
+    fn deploy_catch(engine: &mut Engine, id: &str) -> (Vec<Event>, u64) {
+        let def = ProcessBuilder::new(id)
+            .start_event("s")
+            .message_intermediate_catch_event("c", "msg", "=\"k\"")
+            .end_event("e")
+            .connect("s", "c")
+            .connect("c", "e")
+            .build()
+            .unwrap();
+        let log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let key = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        (log, key)
+    }
+
+    /// A migration disarms the source definition's catch subscription before
+    /// it journals the migration record; the entry must name the target
+    /// definition, not the source one (#2815).
+    #[test]
+    fn a_migration_entry_names_the_target_definition() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (more, target) = deploy_catch(&mut engine, "q");
+        log.extend(more);
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        log.extend(
+            engine
+                .apply_command_attributed(
+                    Command::migrate_instance(pik, target, vec![("c".into(), "c".into())]),
+                    Some(&CallerClaims::user("u")),
+                )
+                .unwrap(),
+        );
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].operation_type, "MIGRATE");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
+    }
+
+    /// A refused migration names its target definition key; the id must be
+    /// the target's too, never the source instance's (#2815).
+    #[test]
+    fn a_rejected_migration_has_consistent_definition_metadata() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (more, target) = deploy_catch(&mut engine, "q");
+        log.extend(more);
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::migrate_instance(pik, target, vec![]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
     }
 
     #[test]

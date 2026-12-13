@@ -8400,6 +8400,7 @@ fn project(
     position: u64,
     now_ms: u64,
 ) -> rusqlite::Result<i64> {
+    audit::pre_project_audit(tx, event)?;
     let delta = project_state(tx, event, position, now_ms)?;
     // After the state projection, so an audit entry naming an instance whose
     // history this very record deletes survives that deletion (#2705).
