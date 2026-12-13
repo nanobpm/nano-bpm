@@ -26,8 +26,11 @@
 //!   pass-through), `serviceTask`, `sendTask` (a job-based service task — its
 //!   throwing cousin of `receiveTask`; a message `intermediateThrowEvent` /
 //!   `endEvent` carrying a `zeebe:taskDefinition` is the same job worker),
-//!   `userTask`, `exclusiveGateway`,
-//!   `parallelGateway`, `inclusiveGateway`, `eventBasedGateway`.
+//!   `userTask`, `receiveTask` (with a `messageRef`: a message wait — an
+//!   activity that subscribes like a message catch event and completes when
+//!   the message correlates, #2751; without one, an inert pass-through),
+//!   `exclusiveGateway`, `parallelGateway`, `inclusiveGateway`,
+//!   `eventBasedGateway`.
 //! * `subProcess` (embedded): its nested flow nodes/flows are scoped to it, and
 //!   a `boundaryEvent` with an `errorEventDefinition` attached to it becomes an
 //!   interrupting error boundary on the sub-process.
