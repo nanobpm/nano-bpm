@@ -1,6 +1,6 @@
 <!-- verdict: accept -->
 <!-- oracle: a collaboration with one executable and one isExecutable="false" process; Zeebe deploys the executable one and skips the other (#2771). -->
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
   <bpmn:process id="accept_executable" isExecutable="true">
     <bpmn:startEvent id="start"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
     <bpmn:endEvent id="end"><bpmn:incoming>f0</bpmn:incoming></bpmn:endEvent>
@@ -9,4 +9,16 @@
   <bpmn:process id="external_participant" isExecutable="false">
     <bpmn:task id="unconnected" />
   </bpmn:process>
+  <bpmndi:BPMNDiagram id="accept_executable_di">
+    <bpmndi:BPMNPlane id="accept_executable_plane" bpmnElement="accept_executable">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="152" y="82" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="272" y="82" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="188" y="100" /><di:waypoint x="272" y="100" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="external_participant_di">
+    <bpmndi:BPMNPlane id="external_participant_plane" bpmnElement="external_participant">
+      <bpmndi:BPMNShape id="unconnected_di" bpmnElement="unconnected"><dc:Bounds x="150" y="60" width="100" height="80" /></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
 </bpmn:definitions>
