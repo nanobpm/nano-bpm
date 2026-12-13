@@ -389,13 +389,30 @@ test('a non-transport error in a pending scenario aborts the run instead of pass
   const nano = await fakeBackend(backend(1111111111111));
   try {
     const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nano.url };
-    // A runner bug on Nano's side of the pending scenario: a step path that throws when read.
-    const scenarios = tiny().map((s) =>
-      s.name === 'wildcard'
-        ? { ...s, steps: s.steps.map((st) => (st.path === '/v2/x' ? Object.defineProperty({ ...st }, 'path', { get() { throw new TypeError('runner bug'); } }) : st)) }
-        : s,
+    // A runner error inside playScenario on Nano's side of a pending scenario:
+    // the path passes validation but its placeholder is unbound when played.
+    const scenarios = tiny().map((s) => (s.name === 'wildcard' ? { ...s, steps: [{ method: 'GET', path: '/v2/${nope}' }] } : s));
+    await assert.rejects(
+      main({ argv: ['--include-pending', '--backend', 'nano'], env, fetchImpl: fetch, scenarios, log: () => {}, runId: 't' }),
+      /unbound scenario variable/,
     );
-    await assert.rejects(main({ argv: ['--include-pending'], env, fetchImpl: fetch, scenarios, log: () => {}, runId: 't' }), /runner bug/);
+  } finally {
+    await Promise.all([camunda.close(), nano.close()]);
+  }
+});
+
+test('a Camunda setup failure beats a Nano transport error in a pending scenario', async () => {
+  const camunda = await fakeBackend(backend(2251799813685249));
+  const nano = await fakeBackend(backend(1111111111111));
+  try {
+    const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nano.url };
+    const fetchImpl = (url, init) => (url.startsWith(nano.url) && url.includes('/v2/x') ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+    const scenarios = tiny().map((s) =>
+      s.name === 'wildcard' ? { ...s, steps: [{ method: 'GET', path: '/v2/x', compare: false, expect: 418 }, { method: 'GET', path: '/v2/topology' }] } : s,
+    );
+    const res = await main({ argv: ['--include-pending'], env, fetchImpl, scenarios, log: () => {}, runId: 't' });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.report.scenarios.find((s) => s.name === 'wildcard').verdict, 'scenario-invalid-on-camunda');
   } finally {
     await Promise.all([camunda.close(), nano.close()]);
   }

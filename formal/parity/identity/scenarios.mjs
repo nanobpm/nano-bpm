@@ -121,7 +121,7 @@ const visible = (path) => setup('GET', path, undefined, { expect: 200, until: { 
 // Create-then-search: poll the exact search a compared step will run, as an
 // authorized admin, until the created entity is indexed. A missed deadline is
 // a "not indexed" setup failure, never a parity mismatch.
-const indexed = (path, body = {}) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems: 1 }, indexed: true });
+const indexed = (path, body = {}, minItems = 1) => setup('POST', path, body, { expect: 200, until: { status: 200, minItems }, indexed: true });
 
 // A compared search page: its items and paging totals (a leaked count shows
 // in totalItems even when items match), not the backend-specific cursors.
@@ -199,11 +199,13 @@ const crossProcessSearches = (label) => {
   const out = [];
   const other = ['other process', { processDefinitionId: OTHER_PROCESS_ID }];
   // Only the process-instance filter takes an advanced (`$in`) string filter.
-  const both = ['both processes', { processDefinitionId: { $in: [PROCESS_ID, OTHER_PROCESS_ID] } }];
+  // `$in` matches one instance per process: wait for both, so a granted
+  // instance still being indexed cannot pass as filtered out.
+  const both = ['both processes', { processDefinitionId: { $in: [PROCESS_ID, OTHER_PROCESS_ID] } }, 2];
   for (const [what, path, scopes] of [['instances', '/v2/process-instances/search', [other, both]], ['definitions', '/v2/process-definitions/search', [other]]]) {
-    for (const [scope, filter] of scopes) {
+    for (const [scope, filter, minItems = 1] of scopes) {
       const body = { filter };
-      out.push(indexed(path, body), { name: `${label}: ${what} of the ${scope}`, method: 'POST', path, as: 'alice', body, fields: PAGE });
+      out.push(indexed(path, body, minItems), { name: `${label}: ${what} of the ${scope}`, method: 'POST', path, as: 'alice', body, fields: PAGE });
     }
   }
   return out;
@@ -471,12 +473,30 @@ export const SCENARIOS = [
       waitForUserTask,
       { name: 'complete an assigned task without a grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
       grant('USER', 'alice-${run}', 'USER_TASK', ['READ']),
-      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK', 'UPDATE_USER_TASK'], { resourceId: PROCESS_ID }),
-      { name: 'complete with read and update grants only', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      // Read-only: UPDATE_USER_TASK itself authorizes completion (see the
+      // update scenario below), so granting it here would consume the task.
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK'], { resourceId: PROCESS_ID }),
+      { name: 'complete with read grants only', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['COMPLETE_USER_TASK'], { resourceId: OTHER_PROCESS_ID }),
       { name: 'complete with a grant on another process', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
       grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['COMPLETE_USER_TASK'], { resourceId: PROCESS_ID }),
       { name: 'complete with the grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    // UPDATE_USER_TASK authorizes completion too (spec/user-tasks.yaml), on a
+    // fresh task so the negative probes above stay read-only.
+    name: 'user-task-completion-via-update-grant',
+    covers: 'user-task-grant-by-property',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'PROCESS_DEFINITION:UPDATE_USER_TASK authorizes completion'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      ...completeServiceTask,
+      waitForUserTask,
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK', 'UPDATE_USER_TASK'], { resourceId: PROCESS_ID }),
+      { name: 'complete with an update grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {} },
     ],
   },
   {

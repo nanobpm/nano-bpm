@@ -106,7 +106,14 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
     // On a pending scenario's Nano side it is informational, like any other
     // pending difference; anywhere else it fails the run (after the run ends).
     const transport = [camunda, nano].filter((r) => r?.transportError);
-    if (transport.length) {
+    if (camunda?.setupFailures.length) {
+      // A setup step failing on Camunda means the scenario is wrong about the
+      // reference: always a failure, pending or not, and it takes precedence
+      // over a Nano transport error in the same scenario.
+      exitCode = 1;
+      entry.verdict = 'scenario-invalid-on-camunda';
+      log(`FAIL ${scenario.name}: setup failed on Camunda: ${JSON.stringify(camunda.setupFailures)}`);
+    } else if (transport.length) {
       const nanoOnlyPending = scenario.pending && transport.every((r) => r === nano);
       const where = transport.map((r) => `${r === nano ? 'Nano' : 'Camunda'} (${r.transportError})`).join(', ');
       if (nanoOnlyPending) {
@@ -117,12 +124,6 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
         entry.verdict = 'transport-error';
         log(`FAIL ${scenario.name}: transport error on ${where}`);
       }
-    } else if (camunda?.setupFailures.length) {
-      // A setup step failing on Camunda means the scenario is wrong about the
-      // reference: always a failure, pending or not.
-      exitCode = 1;
-      entry.verdict = 'scenario-invalid-on-camunda';
-      log(`FAIL ${scenario.name}: setup failed on Camunda: ${JSON.stringify(camunda.setupFailures)}`);
     } else if (camunda && nano) {
       const cmp = compareResults(nano, camunda);
       entry.comparison = cmp;
