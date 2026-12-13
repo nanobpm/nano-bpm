@@ -5681,6 +5681,9 @@ impl ReadStore {
         let cutoff_sql = i64::try_from(cutoff).unwrap_or(i64::MAX);
         let mut dropped = 0usize;
         for chunk in doomed.chunks(TOMBSTONE_PRUNE_BATCH) {
+            // Lock order: write_lock -> conn -> SQLite, like every other
+            // main-connection writer (#2921).
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             for key in chunk {
