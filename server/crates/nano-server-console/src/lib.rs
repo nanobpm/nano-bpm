@@ -6228,10 +6228,6 @@ mod app_view_ws_tests {
     #[tokio::test]
     async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
         let _g = glock();
-        let trust_configured = !crate::parse_trusted_proxies(
-            &std::env::var(crate::TRUSTED_PROXIES_ENV).unwrap_or_default(),
-        )
-        .is_empty();
         let name = "ws_remote_agentic";
         let upstream = start_secure_agentic_upstream().await;
         super::projects::supervisor()
@@ -6279,17 +6275,15 @@ mod app_view_ws_tests {
         }
 
         // No gateway auth on any other app path: 401.
-        if !trust_configured {
-            for path in ["app/api/state", "agentic/x", "agentic/../app/api/x"] {
-                match tokio_tungstenite::connect_async(remote_request(path)).await {
-                    Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
-                        assert_eq!(r.status(), 401, "{path}")
-                    }
-                    other => panic!(
-                        "{path}: expected 401, got {:?}",
-                        other.map(|(_, r)| r.status())
-                    ),
+        for path in ["app/api/state", "agentic/x", "agentic/../app/api/x"] {
+            match tokio_tungstenite::connect_async(remote_request(path)).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+                    assert_eq!(r.status(), 401, "{path}")
                 }
+                other => panic!(
+                    "{path}: expected 401, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
             }
         }
         super::projects::supervisor().test_force_stopped(name).await;
