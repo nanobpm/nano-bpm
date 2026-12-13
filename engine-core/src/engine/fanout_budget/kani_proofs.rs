@@ -1,7 +1,7 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{plan_chunk, truncate};
+use super::{byte_capped, plan_chunk, truncate};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -111,4 +111,21 @@ fn tick_budget_is_shared_and_bounded() {
         k += 1;
     }
     kani::cover!(sum == budget && g[0] < demand[0] && g[3] > 0);
+}
+
+/// #2584: for any count cap, per-item byte bound and byte budget,
+/// `byte_capped` is total, takes at least one item and at most `cap`, and
+/// admits more than one item only when they all fit the budget. Run with
+/// `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
+#[kani::proof]
+fn fanout_byte_cap_fits_the_budget() {
+    let cap: usize = kani::any();
+    let per_item: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let n = byte_capped(cap, per_item, budget);
+    assert!(n >= 1 && n <= cap.max(1));
+    if n > 1 {
+        assert!((n as u128) * (per_item.max(1) as u128) <= budget as u128);
+    }
+    kani::cover!(n > 1 && n < cap);
 }

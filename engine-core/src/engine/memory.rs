@@ -163,6 +163,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,

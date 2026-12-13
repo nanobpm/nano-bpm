@@ -28,6 +28,7 @@ mod event_subprocess;
 mod execution_order;
 mod expression_failures;
 mod fanout;
+mod fanout_bytes;
 mod feel_fallbacks;
 mod gateway_subscriptions;
 mod identity;

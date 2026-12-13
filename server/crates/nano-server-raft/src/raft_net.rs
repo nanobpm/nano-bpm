@@ -905,13 +905,13 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING,
+        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
+        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_REPLICATED_LENIENT_COMPLETION,
+        FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
+        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1013,6 +1013,11 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             // a peer without them.
             if item.adhoc_tool_boundaries && !required.contains(&FEATURE_ADHOC_TOOL_BOUNDARIES) {
                 required.push(FEATURE_ADHOC_TOOL_BOUNDARIES);
+            }
+            // #2584: an entry marked for the fan-out emitted-bytes bound
+            // would chunk a broadcast by count only on a peer without it.
+            if item.fanout_byte_bounds && !required.contains(&FEATURE_FANOUT_BYTE_BOUNDS) {
+                required.push(FEATURE_FANOUT_BYTE_BOUNDS);
             }
             // #2701: identity records (a command, or an install carrying a
             // live copy or a whole-state sync, possibly as a fragment) are
@@ -1361,6 +1366,34 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #2584: an entry marked for the fan-out emitted-bytes bound never ships
+    /// to a peer without `fanout-byte-bounds-v1` (it would chunk a broadcast
+    /// by count only and diverge); an unmarked one requires nothing.
+    #[test]
+    fn a_fanout_byte_bounds_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_byte_bounds = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #2700: an attributed entry never ships to a peer without
     /// `caller-attribution-v1` (it would journal no `CallerAttributed` record
     /// and its digest chain would diverge); an unattributed one requires
@@ -1479,6 +1512,7 @@ mod codec_tests {
                     start_admission_shed: false,
                     fanout_bounds: false,
                     adhoc_tool_boundaries: false,
+                    fanout_byte_bounds: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -2198,6 +2232,7 @@ mod codec_tests {
                         start_admission_shed: false,
                         fanout_bounds: false,
                         adhoc_tool_boundaries: false,
+                        fanout_byte_bounds: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

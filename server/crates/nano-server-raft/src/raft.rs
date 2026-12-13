@@ -229,6 +229,19 @@ pub struct ReplicatedCommand {
     /// when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adhoc_tool_boundaries: bool,
+    /// Whether this entry is applied under the #2584 emitted-bytes bound on
+    /// fan-out chunks ([`fanout_byte_budget_for`]): a `BroadcastSignal`
+    /// chunk takes only as many recipients as their payload copies fit, so a
+    /// large payload broadcast to many catches spans several journal frames.
+    /// Decided once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_FANOUT_BYTE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_FANOUT_BYTE_BOUNDS`] so an older binary refuses it
+    /// on log reload. Additive: absent decodes as `false` and applies
+    /// unbounded in bytes, as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fanout_byte_bounds: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -298,6 +311,8 @@ struct ReplicatedCommandWireOut<'a> {
     start_admission_shed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     adhoc_tool_boundaries: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fanout_byte_bounds: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -335,6 +350,7 @@ impl Serialize for ReplicatedCommand {
             fanout_bounds: self.fanout_bounds,
             start_admission_shed: self.start_admission_shed,
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
+            fanout_byte_bounds: self.fanout_byte_bounds,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
@@ -344,6 +360,7 @@ impl Serialize for ReplicatedCommand {
                 self.caller.is_some(),
                 self.command.carries_enforcement_policy(),
                 self.adhoc_tool_boundaries,
+                self.fanout_byte_bounds,
             ),
             entry_version: self.entry_version,
         }
@@ -500,7 +517,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BYTE_BOUNDS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -538,6 +555,17 @@ pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const ADHOC_TOOL_BOUNDARIES_FIELD_BYTES: u64 = 49;
+/// The cluster version of an entry marked for the #2584 emitted-bytes bound
+/// on fan-out chunks (`fanout_byte_bounds`). A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] ignores the unknown flag and
+/// would deliver a large-payload broadcast in one chunk where upgraded
+/// replicas split it, so its journal would diverge. Stamping it past that
+/// release makes the old decoder fail closed on log reload.
+pub const CLUSTER_VERSION_FANOUT_BYTE_BOUNDS: u32 = 9;
+/// Serialized size of `,"fanout_byte_bounds":true,"cluster_version":9`
+/// (#2584): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const FANOUT_BYTE_BOUNDS_FIELD_BYTES: u64 = 46;
 /// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
 /// entry carries the policy, an upper bound whatever other latch is set.
 const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
@@ -565,8 +593,11 @@ pub fn cluster_version_for(
     caller_attributed: bool,
     enforcement_policy: bool,
     adhoc_tool_boundaries: bool,
+    fanout_byte_bounds: bool,
 ) -> u32 {
-    if adhoc_tool_boundaries {
+    if fanout_byte_bounds {
+        CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+    } else if adhoc_tool_boundaries {
         CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
     } else if enforcement_policy {
         CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
@@ -678,7 +709,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let byte_bounds = if self.fanout_byte_bounds {
+            FANOUT_BYTE_BOUNDS_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + byte_bounds
             + adhoc_boundaries
             + caller
             + policy
@@ -798,6 +835,21 @@ impl ReplicatedCommand {
         self.adhoc_tool_boundaries = true;
     }
 
+    /// Marks this command for the #2584 emitted-bytes bound on fan-out
+    /// chunks: called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_FANOUT_BYTE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS).
+    fn enable_fanout_byte_bounds(&mut self) {
+        self.fanout_byte_bounds = true;
+    }
+
+    /// The engine fan-out emitted-bytes budget this entry is applied under
+    /// (#2584): the single mapping from the wire mark, used by every apply
+    /// path.
+    pub fn fanout_byte_budget(&self) -> u64 {
+        fanout_byte_budget_for(self.fanout_byte_bounds)
+    }
+
     /// The engine fan-out cap this entry is applied under (#2578): the single
     /// mapping from the wire mark, used by every apply path.
     pub fn fanout_cap(&self) -> usize {
@@ -858,6 +910,8 @@ struct ReplicatedCommandWire {
     start_admission_shed: bool,
     #[serde(default)]
     adhoc_tool_boundaries: bool,
+    #[serde(default)]
+    fanout_byte_bounds: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -938,6 +992,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.caller.is_some(),
             legacy_command.command.carries_enforcement_policy(),
             wire.adhoc_tool_boundaries,
+            wire.fanout_byte_bounds,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -972,6 +1027,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_bounds: wire.fanout_bounds,
             start_admission_shed: wire.start_admission_shed,
             adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+            fanout_byte_bounds: wire.fanout_byte_bounds,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -997,6 +1053,7 @@ impl ReplicatedCommand {
             fanout_bounds: false,
             start_admission_shed: false,
             adhoc_tool_boundaries: false,
+            fanout_byte_bounds: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -1010,6 +1067,17 @@ pub fn fanout_cap_for(fanout_bounds: bool) -> usize {
         nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
     } else {
         usize::MAX
+    }
+}
+
+/// The engine fan-out emitted-bytes budget a replicated entry's
+/// `fanout_byte_bounds` mark selects (#2584): the budget when marked, else
+/// unbounded, exactly as the previous release ran it.
+pub fn fanout_byte_budget_for(fanout_byte_bounds: bool) -> u64 {
+    if fanout_byte_bounds {
+        nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+    } else {
+        u64::MAX
     }
 }
 
@@ -3517,6 +3585,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_bounds,
                                 start_admission_shed,
                                 adhoc_tool_boundaries,
+                                fanout_byte_bounds,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3546,6 +3615,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // #2578: the fan-out cap the leader marked,
                                 // applied as written (unmarked: unbounded).
                                 journal.set_fanout_cap(fanout_cap_for(fanout_bounds));
+                                // #2584: the fan-out emitted-bytes budget the
+                                // leader marked, applied as written
+                                // (unmarked: unbounded in bytes).
+                                journal.set_fanout_byte_budget(fanout_byte_budget_for(
+                                    fanout_byte_bounds,
+                                ));
                                 // #632: the ad-hoc tool-boundary semantics the
                                 // leader marked, applied as written (unmarked:
                                 // the previous release's routing).
@@ -5381,6 +5456,21 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
+                // Rolling-upgrade boundary of the #2584 fan-out emitted-bytes
+                // bound (`CLUSTER_VERSION` 9): a broadcast is split by bytes
+                // only once every member splits it too. Until then every
+                // replica delivers it in count-capped chunks only.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_fanout_byte_bounds);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5576,6 +5666,8 @@ impl Batcher {
                 start_admission_shed: false,
                 // Decided by the batcher at proposal time (#632).
                 adhoc_tool_boundaries: false,
+                // Decided by the batcher at proposal time (#2584).
+                fanout_byte_bounds: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -17030,7 +17122,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS,
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES + 1
         );
         assert_eq!(
             CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
@@ -17041,7 +17137,7 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false, false, false),
+            cluster_version_for(false, false, false, false, true, false, false, false, false),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -17136,6 +17232,81 @@ mod tests {
                     "{forged}"
                 );
             }
+        }
+    }
+
+    /// #2584 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES` ignores the unknown
+    /// `fanout_byte_bounds` flag, so a marked entry must carry
+    /// `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` whatever other latch or caller is
+    /// set; an unmarked entry keeps its previous stamp and shape, a stripped
+    /// stamp is refused, and the mark selects the engine byte budget.
+    #[test]
+    fn fanout_byte_bounds_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..64 {
+            let mut entry = ReplicatedCommand::new(
+                Command::BroadcastSignal {
+                    signal_name: "s".into(),
+                    variables: Default::default(),
+                    signal_key: None,
+                },
+                1,
+            );
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            entry.start_admission_shed = mask & 4 != 0;
+            if mask & 8 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 32 != 0 {
+                entry.caller = Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(!unmarked.contains("fanout_byte_bounds"), "{unmarked}");
+            assert!(
+                cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{unmarked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.fanout_byte_bounds);
+            assert_eq!(back.fanout_byte_budget(), u64::MAX);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_fanout_byte_bounds();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(marked.contains(r#""fanout_byte_bounds":true"#), "{marked}");
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_FANOUT_BYTE_BOUNDS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.fanout_byte_bounds);
+            assert_eq!(
+                back.fanout_byte_budget(),
+                nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+            );
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_BYTE_BOUNDS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
         }
     }
 

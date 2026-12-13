@@ -87,6 +87,7 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
+pub use fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
 pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;
@@ -404,6 +405,14 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// The emitted-bytes budget one fan-out chunk is sized under (#2584;
+    /// see [`fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]): a
+    /// `BroadcastSignal` chunk takes only as many recipients as their
+    /// payload copies fit, so a large payload broadcast to many catches is
+    /// split across journal frames instead of overflowing one. `u64::MAX`
+    /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
+    /// command from the Raft entry, never persisted.
+    fanout_byte_budget: u64,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

@@ -1,4 +1,6 @@
-use super::{plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
+use super::{
+    byte_capped, plan_chunk, recipient_bytes, share_tick_budget, truncate, Chunk, TICK_SOURCES,
+};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -181,4 +183,29 @@ fn oldest_source_picks_the_oldest_head() {
     assert_eq!(oldest_source([None, None, None, Some(u64::MAX)]), 3);
     assert_eq!(oldest_source([Some(5), None, Some(5), Some(5)]), 0);
     assert_eq!(oldest_source([None, Some(4), Some(2), Some(2)]), 2);
+}
+
+/// #2584: the byte cap never exceeds the count cap, never drops below one,
+/// and never admits more items than fit the budget (unless one alone).
+#[test]
+fn byte_capped_matches_reference_exhaustively() {
+    for cap in 0usize..8 {
+        for per_item in 0u64..8 {
+            for budget in 0u64..40 {
+                let got = byte_capped(cap, per_item, budget);
+                let want = (budget / per_item.max(1)).max(1).min(cap.max(1) as u64) as usize;
+                assert_eq!(got, want, "cap {cap} per_item {per_item} budget {budget}");
+                assert!(got >= 1 && got <= cap.max(1));
+                assert!(got == 1 || (got as u64) * per_item.max(1) <= budget);
+            }
+        }
+    }
+    assert_eq!(byte_capped(usize::MAX, 1, u64::MAX), u64::MAX as usize);
+    assert_eq!(byte_capped(10, u64::MAX, u64::MAX), 1);
+}
+
+#[test]
+fn recipient_bytes_saturates() {
+    assert_eq!(recipient_bytes(10, 3, 5), 35);
+    assert_eq!(recipient_bytes(u64::MAX, 2, 1), u64::MAX);
 }

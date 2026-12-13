@@ -80,6 +80,30 @@ continuation }`. That event is applied into replicated engine state
   the command it continues, and resolves the same cascade deadlines
   (`Engine::fanout_residency_proxy`).
 
+## Emitted-bytes bound (#2584)
+
+The count cap alone does not bound a chunk's journal bytes: a
+`BroadcastSignal` copies its payload into several records per recipient, so a
+large payload times `MAX_FANOUT_PER_COMMAND` recipients could exceed the
+atomic journal frame (`MAX_ATOMIC_FRAME_BYTES`). The broadcast chunk is
+therefore also sized by bytes:
+
+- Each recipient is charged a deterministic upper bound,
+  `recipient_bytes(payload, SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
+  SIGNAL_RECIPIENT_OVERHEAD_BYTES)`, from `Value::json_map_upper_bound`.
+- The pure kernel `fanout_budget::byte_capped` takes as many recipients as fit
+  `MAX_FANOUT_EMITTED_BYTES_PER_COMMAND` (`MAX_ATOMIC_FRAME_BYTES / 8`, the
+  `ENTRY_OUTPUT_AMPLIFICATION` the Raft admission bound assumes), and always at
+  least one so a chain makes progress. The rest go to the continuation.
+- Kani harness `fanout_byte_cap_fits_the_budget`; tests in
+  `engine-core/src/engine/tests/fanout_bytes.rs` measure the serialized
+  records actually emitted per recipient and per chunk.
+- Rolling upgrade: a separate replicated mark `fanout_byte_bounds`, gated on
+  `FEATURE_FANOUT_BYTE_BOUNDS` (`fanout-byte-bounds-v1`) and stamped
+  `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` (9). An unmarked entry applies with
+  an unbounded byte budget (`fanout_byte_budget_for`), as the previous release
+  did.
+
 ## Rolling upgrade
 
 A replica on the previous release runs every fan-out unbounded. The cap is

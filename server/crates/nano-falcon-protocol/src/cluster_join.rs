@@ -189,6 +189,17 @@ pub const FEATURE_CALLER_ATTRIBUTION: &str = "caller-attribution-v1";
 /// peer that does not advertise it, and it carries `CLUSTER_VERSION` 8, which
 /// a previous release refuses on log reload.
 pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
+/// Fan-out emitted-bytes bounds (#2584): this binary sizes each signal
+/// broadcast chunk by the journal bytes its recipients emit, so a large
+/// payload broadcast to many catches spans several journal frames instead of
+/// overflowing one. A previous release chunks by count only, so replicas
+/// would journal different chunks for the same command. The Raft leader
+/// marks an entry `fanout_byte_bounds` only while every member advertises
+/// this, every replica applies the entry under its mark (an unmarked entry
+/// unbounded in bytes), a marked entry never ships to a peer that does not
+/// advertise it, and it carries `CLUSTER_VERSION` 9, which a previous
+/// release refuses on log reload.
+pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -349,6 +360,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_FANOUT_BYTE_BOUNDS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

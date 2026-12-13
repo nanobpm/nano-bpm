@@ -85,6 +85,27 @@ impl InputBounds {
     }
 }
 
+/// The longest JSON rendering of a scalar [`Value`] including its enum tag
+/// (`{"Double":-1.7976931348623157e308}` is 35 bytes), rounded up (#2584).
+const JSON_SCALAR_UPPER_BOUND: u64 = 48;
+/// Brackets, enum tag and separators of a JSON container [`Value`] (#2584).
+const JSON_CONTAINER_OVERHEAD: u64 = 16;
+
+/// A string's worst-case JSON rendering: quotes plus every byte escaped as
+/// `\u00XX` (6 bytes), plus room for an enum tag. Saturating.
+fn json_str_upper_bound(s: &str) -> u64 {
+    (s.len() as u64)
+        .saturating_mul(6)
+        .saturating_add(JSON_CONTAINER_OVERHEAD)
+}
+
+/// One `"key":value,` map entry's worst-case JSON rendering. Saturating.
+fn json_entry_upper_bound(key: &str, value: &Value) -> u64 {
+    json_str_upper_bound(key)
+        .saturating_add(value.json_bytes_upper_bound())
+        .saturating_add(2)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
@@ -182,6 +203,36 @@ impl Value {
                     .sum::<u64>()
             }
         }
+    }
+
+    /// A strict upper bound on this value's JSON serialization in bytes
+    /// (#2584), whatever its content: every string byte is charged as a
+    /// worst-case `\u00XX` escape, every scalar as its longest rendering
+    /// plus the enum tag. Unlike [`Self::approx_bytes`] (a size proxy) this
+    /// may be used to bound the journal bytes a payload costs. Saturating.
+    pub fn json_bytes_upper_bound(&self) -> u64 {
+        match self {
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Double(_) => {
+                JSON_SCALAR_UPPER_BOUND
+            }
+            Value::Str(s) => json_str_upper_bound(s),
+            Value::List(items) => items.iter().fold(JSON_CONTAINER_OVERHEAD, |acc, v| {
+                acc.saturating_add(v.json_bytes_upper_bound())
+                    .saturating_add(1)
+            }),
+            Value::Map(entries) => entries.iter().fold(JSON_CONTAINER_OVERHEAD, |acc, (k, v)| {
+                acc.saturating_add(json_entry_upper_bound(k, v))
+            }),
+        }
+    }
+
+    /// [`Self::json_bytes_upper_bound`] of a variables map (#2584).
+    pub fn json_map_upper_bound(variables: &BTreeMap<String, Value>) -> u64 {
+        variables
+            .iter()
+            .fold(JSON_CONTAINER_OVERHEAD, |acc, (k, v)| {
+                acc.saturating_add(json_entry_upper_bound(k, v))
+            })
     }
 
     /// Builds a numeric value, narrowing to [`Value::Int`] when the number is a

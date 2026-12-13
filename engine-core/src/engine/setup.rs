@@ -26,6 +26,7 @@ impl Engine {
     pub fn new_unbounded_fanout() -> Self {
         let mut engine = Self::new();
         engine.set_fanout_cap(usize::MAX);
+        engine.set_fanout_byte_budget(u64::MAX);
         engine
     }
 
@@ -88,6 +89,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
@@ -259,6 +261,16 @@ impl Engine {
         } else {
             cap.max(1).min(self.fanout_cap_ceiling)
         };
+    }
+
+    /// Sets the emitted-bytes budget the NEXT commands' fan-out chunks are
+    /// sized under (#2584; see
+    /// [`super::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]). The Raft apply loop
+    /// sets it from each replicated entry's stamp, so an entry a pre-#2584
+    /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
+    /// to exercise byte-bounded chunking at small scale.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.fanout_byte_budget = budget;
     }
 
     /// Test-only: lowers every bounded fan-out cap this engine is later given
@@ -714,6 +726,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,

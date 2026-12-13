@@ -77,6 +77,31 @@ pub fn plan_chunk(keys: &[u64], cursor: Option<u64>, watermark: Option<u64>, cap
     }
 }
 
+/// The fan-out cap a byte-bounded continuation (#2584) uses: at most `cap`
+/// items, and at most as many as fit `budget` bytes when each item emits at
+/// most `per_item` bytes — but never fewer than one, so a chain always makes
+/// progress (one item whose output alone exceeds the budget still goes alone,
+/// in its own command). A zero `cap` or `per_item` is treated as one. Total:
+/// no panic, no overflow.
+pub fn byte_capped(cap: usize, per_item: u64, budget: u64) -> usize {
+    let cap = if cap == 0 { 1 } else { cap };
+    let per_item = if per_item == 0 { 1 } else { per_item };
+    let fit = budget / per_item;
+    let fit = if fit == 0 { 1 } else { fit };
+    // `fit` may exceed `usize` on a 32-bit target: then `cap` binds.
+    match usize::try_from(fit) {
+        Ok(f) if f < cap => f,
+        _ => cap,
+    }
+}
+
+/// An upper bound on the journal bytes one signal recipient emits (#2584),
+/// for a payload whose serialized size is at most `payload` bytes: `copies`
+/// payload copies plus a fixed `overhead`. Saturating; total.
+pub fn recipient_bytes(payload: u64, copies: u64, overhead: u64) -> u64 {
+    payload.saturating_mul(copies).saturating_add(overhead)
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

@@ -19,6 +19,33 @@ use crate::event::Event;
 use crate::model::{ElementId, Value};
 use crate::state::{self, Key, ProcessInstanceState};
 
+/// The journal bytes one fan-out chunk may emit (#2584): an eighth of the
+/// atomic journal frame, the same share the Raft admission bound
+/// (`nano-server-raft`'s `ENTRY_OUTPUT_AMPLIFICATION`) leaves each command
+/// of an entry, so a byte-chunked broadcast never needs more than its share
+/// of the entry's frame.
+pub const MAX_FANOUT_EMITTED_BYTES_PER_COMMAND: u64 =
+    super::install_stage::MAX_ATOMIC_FRAME_BYTES / 8;
+
+/// How many copies of a signal's payload one recipient journals at most
+/// (#2584), with headroom: the payload variable records, a boundary's or
+/// event-based gateway's staged local copy and its propagation (measured at
+/// just over three for a gateway), plus the one copy the chunk's
+/// continuation record carries to the next chunk (a chunk has at least one
+/// recipient, so charging it per recipient covers it). Not assumed:
+/// `engine::tests::fanout_bytes` measures every receiving shape against it.
+pub const SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT: u64 = 6;
+
+/// The payload-independent journal bytes one signal recipient emits at most
+/// (#2584): its correlation, element and flow records. Measured by the same
+/// regression as [`SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT`].
+pub const SIGNAL_RECIPIENT_OVERHEAD_BYTES: u64 = 16 * 1024;
+
+const _: () = assert!(
+    MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
+        && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
+);
+
 /// The records one cancel chunk cancels, in emission order.
 const CANCEL_PHASES: usize = 7;
 
@@ -236,7 +263,19 @@ impl Engine {
         let lower = cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         // Collect: matching open subscriptions in key order, at most one past
         // the cap (enough for the kernel to see whether a chunk remains).
-        let limit = self.fanout_cap.saturating_add(1);
+        // #2584: a chunk takes only as many recipients as their payload
+        // copies fit the emitted-bytes budget, so a large payload broadcast
+        // to many catches spans several journal frames.
+        let cap = fanout_budget::byte_capped(
+            self.fanout_cap,
+            fanout_budget::recipient_bytes(
+                Value::json_map_upper_bound(variables),
+                SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
+                SIGNAL_RECIPIENT_OVERHEAD_BYTES,
+            ),
+            self.fanout_byte_budget,
+        );
+        let limit = cap.saturating_add(1);
         let matched: Vec<Key> = self
             .state
             .signal_subscriptions
@@ -250,7 +289,7 @@ impl Engine {
             .take(limit)
             .collect();
         // Decide.
-        let chunk = fanout_budget::plan_chunk(&matched, cursor, Some(watermark), self.fanout_cap);
+        let chunk = fanout_budget::plan_chunk(&matched, cursor, Some(watermark), cap);
         let this_chunk: Vec<Key> = matched
             .get(chunk.start..chunk.end)
             .map(<[Key]>::to_vec)
