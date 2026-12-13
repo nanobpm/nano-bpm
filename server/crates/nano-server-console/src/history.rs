@@ -264,8 +264,9 @@ pub(crate) async fn archived_instance_detail(
     })? {
         return Ok(None);
     }
+    let store = server.store().clone();
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        history_cold::find_instance(&dir, key, b)
+        history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b)
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
@@ -323,9 +324,15 @@ fn instance_history_deleted(
     store: &nano_server_storage::readstore::ReadModel,
     key: u64,
 ) -> Result<bool, String> {
-    store
-        .try_is_instance_history_deleted(key)
-        .map_err(|e| e.to_string())
+    match store.try_is_instance_history_deleted(key) {
+        Ok(Some(deleted)) => Ok(deleted),
+        // Another node owns the key's partition: its tombstone is not here,
+        // so "not deleted" cannot be claimed (#2717).
+        Ok(None) => Err(format!(
+            "instance {key}'s partition is not owned by this node; its deletion state is unknown"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Where a get-by-key fallback reads: `Ok(None)` when no archive is
@@ -542,7 +549,8 @@ pub async fn instances_with_archive(
                 let mut rows = Vec::new();
                 let mut deferred = Vec::new();
                 let mut undecodable = 0u64;
-                let mut coverage = history_cold::scan(&dir, b, |rec, at| {
+                let owned = |p| store.owns_partition(p);
+                let mut coverage = history_cold::scan(&dir, &owned, b, |rec, at| {
                     match rec.process_instance_row() {
                         Some(row) => match instance_history_deleted(&store, row.key) {
                             // Deleted history (#1948) is not archive history.
@@ -918,7 +926,7 @@ mod tests {
         let started = std::time::Instant::now();
         let scan_dir = dir.clone();
         let cov = run_cold_in(&ADMISSION, budget, move |b| {
-            nano_server_storage::history_cold::scan(&scan_dir, b, |_, _| {
+            nano_server_storage::history_cold::scan(&scan_dir, &|_| true, b, |_, _| {
                 std::ops::ControlFlow::Continue(())
             })
         })
@@ -1033,6 +1041,19 @@ mod tests {
         assert_eq!((start, len), (999_999_990, 60));
         // No cold rows: exactly the plain hot page.
         assert_eq!(hot_window(500, 50, 0), (500, 50));
+    }
+
+    /// #2717: a key whose partition another node owns has an unknown
+    /// deletion state here — never "not deleted".
+    #[test]
+    fn an_unowned_partitions_deletion_state_is_unknown_not_live() {
+        let store = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[1]);
+        let owned = nanobpmn_engine_core::compose_key(1, 7);
+        let foreign = nanobpmn_engine_core::compose_key(2, 7);
+        assert_eq!(nanobpmn_engine_core::partition_of(foreign), 2);
+        assert_eq!(instance_history_deleted(&store, owned), Ok(false));
+        let err = instance_history_deleted(&store, foreign).unwrap_err();
+        assert!(err.contains("not owned"), "{err}");
     }
 
     #[test]
