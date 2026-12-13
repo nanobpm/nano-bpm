@@ -8331,7 +8331,7 @@ fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
 /// inside an ad-hoc sub-process), so a boundary on them is retained and armed;
 /// only a boundary on an `Other` leaf tool (e.g. a `manualTask`) is dropped.
 #[test]
-fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
+fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -8385,8 +8385,9 @@ fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
     };
     assert_eq!(
         kind_of("tool_script"),
-        Some(crate::model::AdHocToolKind::ServiceTask {
-            job_type: "tool_script".to_string()
+        Some(crate::model::AdHocToolKind::ScriptTask {
+            expression: "=1 + 1".to_string(),
+            result_variable: "two".to_string()
         })
     );
     assert_eq!(
