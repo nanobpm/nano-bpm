@@ -2126,7 +2126,9 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("nano-1783-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let key: u64 = (1u64 << 52) | 77;
+        // Partition 1 (high bits = 1 << LOCAL_BITS): the single-node topology owns
+        // only partition 1, and cold reads of unowned partitions are refused (#2717).
+        let key: u64 = (1u64 << 51) | 77;
         let line = serde_json::json!({
             "format": 1,
             "instanceKey": key,
