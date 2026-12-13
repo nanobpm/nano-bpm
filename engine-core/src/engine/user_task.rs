@@ -295,6 +295,7 @@ impl Engine {
                 events.push(Event::UserTaskCompleted {
                     user_task_key,
                     instance_key,
+                    completed_at: self.now,
                 });
                 steps.push(Step::Complete {
                     instance_key,
@@ -307,6 +308,7 @@ impl Engine {
                 events.push(Event::UserTaskCanceled {
                     user_task_key,
                     instance_key,
+                    canceled_at: self.now,
                 });
                 // If this was the last user task deferring cancellation on a
                 // terminating instance, finish the termination now (ADR 0037 §6).
