@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 33;
+const SCHEMA_VERSION: i64 = 34;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -104,6 +104,12 @@ const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
 /// a post-catch-up reconciliation from the engine snapshot
 /// ([`DELETION_RECONCILE_KEY`]).
 const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
+/// The schema version that added `user_tasks.completion_date_ms` (#2924). A
+/// store migrated across it holds terminal user tasks with no completion
+/// instant; the migration backfills them from the task's element-instance end
+/// (else its creation), so a terminal task never reports a null
+/// `completionDate`.
+const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -134,7 +140,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7352382843506394616;
+const SCHEMA_FINGERPRINT: i64 = -5015902091554088886;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -357,7 +363,10 @@ CREATE TABLE user_tasks (
     process_definition_key TEXT NOT NULL,
     process_definition_version INTEGER NOT NULL,
     form_key               INTEGER,
-    external_form_reference TEXT
+    external_form_reference TEXT,
+    -- Epoch ms of the terminal (COMPLETED/CANCELED) transition (#2924); set in
+    -- the same write that makes `state` terminal, NULL while the task is open.
+    completion_date_ms     INTEGER
 );
 CREATE TABLE variables (
     key                    INTEGER PRIMARY KEY,
@@ -2462,6 +2471,9 @@ pub struct UserTaskRow {
     /// The owning process instance's `businessId` as it stood when this
     /// artifact was created (snapshot — a later assignment does not enrich it).
     pub business_id: Option<String>,
+    /// Epoch ms of the terminal (COMPLETED/CANCELED) transition (#2924).
+    /// Always `Some` when `state` is terminal, `None` while the task is open.
+    pub completion_date_ms: Option<u64>,
 }
 
 pub struct IncidentRow {
@@ -3937,6 +3949,16 @@ impl ReadStore {
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![DELETION_RECONCILE_KEY],
+            )?;
+        }
+        if stored_version.is_none_or(|v| v < USER_TASK_COMPLETION_DATE_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE user_tasks SET completion_date_ms = MAX(created_at_ms, COALESCE( \
+                 (SELECT end_date_ms FROM element_instances e \
+                  WHERE e.element_instance_key = user_tasks.element_instance_key), \
+                 created_at_ms)) \
+                 WHERE state != 0 AND completion_date_ms IS NULL",
+                [],
             )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
@@ -6278,7 +6300,8 @@ fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
 const USER_TASK_COLS: &str = "key, instance_key, element_instance_key, element_id, state, \
      assignee, candidate_groups, candidate_users, due_date, follow_up_date, \
      priority, created_at_ms, process_definition_id, process_definition_key, \
-     process_definition_version, form_key, external_form_reference, business_id";
+     process_definition_version, form_key, external_form_reference, business_id, \
+     completion_date_ms";
 
 fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
     let candidate_groups: String = r.get(6)?;
@@ -6302,6 +6325,7 @@ fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
         form_key: r.get::<_, Option<i64>>(15)?.map(|k| k as Key),
         external_form_reference: r.get(16)?,
         business_id: r.get(17)?,
+        completion_date_ms: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
     })
 }
 
@@ -7558,10 +7582,13 @@ fn project_engine_state(
             "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
              state, assignee, candidate_groups, candidate_users, due_date, follow_up_date, \
              priority, created_at_ms, process_definition_id, process_definition_key, \
-             process_definition_version, form_key, external_form_reference, business_id) \
+             process_definition_version, form_key, external_form_reference, business_id, \
+             completion_date_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             (SELECT business_id FROM process_instances WHERE key = ?2)) \
-             ON CONFLICT(key) DO UPDATE SET state = excluded.state",
+             (SELECT business_id FROM process_instances WHERE key = ?2), ?18) \
+             ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
+             completion_date_ms = COALESCE(user_tasks.completion_date_ms, \
+             excluded.completion_date_ms)",
             params![
                 ut.key as i64,
                 ut.instance_key as i64,
@@ -7580,6 +7607,11 @@ fn project_engine_state(
                 version,
                 ut.form_key.map(|k| k as i64),
                 ut.external_form_reference.as_ref(),
+                // The engine snapshot keeps no terminal instant for a user
+                // task; a terminal task reseeded here takes the batch time
+                // (bounded by creation), so its `completionDate` is never null
+                // (#2924). An already-projected instant is kept (ON CONFLICT).
+                (ut.state != UserTaskState::Created).then(|| now_ms.max(ut.created_at) as i64),
             ],
         )?;
     }
@@ -8576,6 +8608,31 @@ fn drg_owner(
         Some(owner) => Ok(Some(owner)),
         None => row("SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1"),
     }
+}
+
+/// Moves a user task to a terminal state (#2924). The single canonical write
+/// for every terminal user-task transition: `state` and `completion_date_ms`
+/// change in ONE statement, so a terminal state never projects without its
+/// `completionDate`. The first terminal instant is kept (a replayed transition
+/// never moves it) and is bounded below by the task's creation, so
+/// `completionDate >= creationDate` holds even under a backward clock.
+fn set_user_task_terminal(
+    tx: &rusqlite::Transaction,
+    user_task_key: Key,
+    state: UserTaskState,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "UPDATE user_tasks SET state = ?2, \
+         completion_date_ms = COALESCE(completion_date_ms, MAX(created_at_ms, ?3)) \
+         WHERE key = ?1",
+        params![
+            user_task_key as i64,
+            user_task_state_code(state),
+            now_ms as i64
+        ],
+    )?;
+    Ok(())
 }
 
 fn project_event(
@@ -10093,23 +10150,11 @@ fn project_event(
         }
 
         Event::UserTaskCompleted { user_task_key, .. } => {
-            tx.cexecute(
-                "UPDATE user_tasks SET state = ?2 WHERE key = ?1",
-                params![
-                    *user_task_key as i64,
-                    user_task_state_code(UserTaskState::Completed)
-                ],
-            )?;
+            set_user_task_terminal(tx, *user_task_key, UserTaskState::Completed, now_ms)?;
         }
 
         Event::UserTaskCanceled { user_task_key, .. } => {
-            tx.cexecute(
-                "UPDATE user_tasks SET state = ?2 WHERE key = ?1",
-                params![
-                    *user_task_key as i64,
-                    user_task_state_code(UserTaskState::Canceled)
-                ],
-            )?;
+            set_user_task_terminal(tx, *user_task_key, UserTaskState::Canceled, now_ms)?;
         }
 
         Event::IncidentRaised {
@@ -21668,6 +21713,67 @@ mod read_surface_tests {
             .map(|t| t.key)
             .collect();
         assert_eq!(completed_only, vec![101]);
+    }
+
+    /// #2924: a terminal user task (COMPLETED or CANCELED) always carries its
+    /// completion instant, written in the same projection step as the terminal
+    /// state, bounded below by creation, and never moved by a replayed
+    /// transition. An open task has none.
+    #[test]
+    fn terminal_user_task_carries_its_completion_date() {
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("project tasks");
+        store
+            .export(&[&user_task_created(102, 3, "open")])
+            .expect("project open task");
+        store
+            .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 100,
+                    instance_key: 1,
+                },
+                &Event::UserTaskCanceled {
+                    user_task_key: 101,
+                    instance_key: 2,
+                },
+            ])
+            .expect("project terminal transitions");
+
+        let task = |k| store.user_task(k).expect("task projected");
+        let done = task(100);
+        assert_eq!(done.state, UserTaskState::Completed);
+        let done_at = done.completion_date_ms.expect("COMPLETED has a date");
+        assert!(done_at >= done.created_at_ms);
+        let canceled = task(101);
+        assert_eq!(canceled.state, UserTaskState::Canceled);
+        assert!(
+            canceled.completion_date_ms.expect("CANCELED has a date") >= canceled.created_at_ms
+        );
+        assert_eq!(task(102).completion_date_ms, None, "open task has no date");
+
+        // Every terminal row in the scan carries a date (the invariant).
+        assert!(
+            store
+                .user_tasks()
+                .iter()
+                .all(|t| (t.state == UserTaskState::Created) == t.completion_date_ms.is_none())
+        );
+
+        // A replayed completion keeps the first terminal instant.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+            }])
+            .expect("replay completion");
+        assert_eq!(task(100).completion_date_ms, Some(done_at));
     }
 
     /// Issue #1095 (mirrors #977 for user tasks): the root of a user task is
