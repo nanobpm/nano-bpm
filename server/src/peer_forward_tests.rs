@@ -1628,3 +1628,32 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .await
         .expect("admitted once every peer supports the shape");
 }
+
+/// #2803 review: the non-Raft startup seed restores the sticky
+/// identity-revision requirement before any peer link is used, so a cached
+/// link to an identity-v1-only peer is dropped (and its redial refused)
+/// instead of acknowledging a seed while discarding its revisions.
+#[tokio::test]
+async fn seed_requirements_drop_a_peer_lacking_identity_revisions() {
+    use nano_falcon_protocol::cluster_join::{FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION};
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    assert!(owner.peers.peer_advertises(1, FEATURE_IDENTITY).await);
+    owner.restore_seed_requirements(true).await;
+    assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    assert!(
+        !owner.peers.peer_advertises(1, FEATURE_IDENTITY).await,
+        "the identity-v1-only link is dropped"
+    );
+    assert!(
+        owner.peers.link(1).await.is_err(),
+        "no seed link is handed out"
+    );
+}

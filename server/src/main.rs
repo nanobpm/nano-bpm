@@ -21583,9 +21583,16 @@ impl ServerImpl {
         if supported {
             return Ok(true);
         }
+        // A newly elected partition-0 leader may not yet have applied a
+        // committed stamped entry, so an unset latch is trusted only after
+        // the bounded read barrier proves every prior entry applied.
+        let mut barrier_ok = true;
         let latched = if self.peers.requires_feature(feature) {
             Some(true)
         } else {
+            if self.deploys_through_raft() {
+                barrier_ok = self.partition0_read_barrier().await;
+            }
             match self.engine_handle_for(0) {
                 Some(handle) => {
                     handle
@@ -21595,7 +21602,7 @@ impl ServerImpl {
                 None => None,
             }
         };
-        identity_stamp_kernel(supported, latched)
+        identity_stamp_kernel(supported, latched, barrier_ok)
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -23862,6 +23869,20 @@ impl ServerImpl {
         }
     }
 
+    /// Re-latches, before a startup seed is sent, the peer requirements the
+    /// recovered state depends on (#2803 review): identity revisions first,
+    /// so a peer lacking `identity-revision-v1` is never dialled for a seed.
+    async fn restore_seed_requirements(&self, revision_required: bool) {
+        if revision_required {
+            self.peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION)
+                .await;
+        }
+        // Best effort for the rest: an unknown answer still latched every
+        // feature a live partition reported, and the periodic sync retries.
+        let _ = self.required_cluster_features().await;
+    }
+
     /// Spawns a background task — on the partition-0 owner of a clustered node —
     /// that broadcasts this node's current deployment definitions to every peer,
     /// retrying each until it acknowledges. Run at startup so peers receive the
@@ -23874,14 +23895,24 @@ impl ServerImpl {
         }
         let server = self.clone();
         tokio::spawn(async move {
-            let events: Vec<Event> = server
+            let (events, revision_required): (Vec<Event>, bool) = server
                 .engine
                 .deploy_partition()
-                .with(|journal| deployment_replication_events(journal))
+                .with(|journal| {
+                    (
+                        deployment_replication_events(journal),
+                        journal.engine().identity_revision_required(),
+                    )
+                })
                 .await;
             if events.is_empty() {
                 return;
             }
+            // #2803 review: a seed carrying identity revisions must never be
+            // acknowledged by a peer that decodes them away. Restore the
+            // sticky requirements BEFORE any link is handed out, so a peer
+            // lacking identity-revision-v1 is refused by the dial itself.
+            server.restore_seed_requirements(revision_required).await;
             let batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
             let topology = server.engine.topology().clone();
             for node in 0..topology.num_nodes() {
@@ -41045,12 +41076,19 @@ mod shared_shutdown_tests {
 mod audit_log_tests;
 
 /// Pure decision behind `ServerImpl::identity_stamp_decision` (#2803):
-/// `latched` is partition 0's one-way revision latch (`None` = unknown).
-fn identity_stamp_kernel(supported: bool, latched: Option<bool>) -> Result<bool, (u16, String)> {
-    match (supported, latched) {
-        (true, _) => Ok(true),
-        (false, Some(false)) => Ok(false),
-        (false, _) => Err((
+/// `latched` is partition 0's one-way revision latch (`None` = unknown);
+/// `barrier_ok` is whether partition 0's read barrier proved the latch read
+/// reflects every committed entry (always `true` off the Raft path). An
+/// unset latch read before the barrier is unknown, so it fails closed.
+fn identity_stamp_kernel(
+    supported: bool,
+    latched: Option<bool>,
+    barrier_ok: bool,
+) -> Result<bool, (u16, String)> {
+    match (supported, latched, barrier_ok) {
+        (true, _, _) => Ok(true),
+        (false, Some(false), true) => Ok(false),
+        (false, _, _) => Err((
             503,
             "identity revisions are active on partition 0, but a peer is unreachable or \
              lacks identity-revision-v1; retry once every peer is reachable"
@@ -41065,16 +41103,27 @@ mod identity_stamp_kernel_tests {
 
     #[test]
     fn stamping_is_one_way_once_latched() {
-        assert_eq!(identity_stamp_kernel(true, Some(false)), Ok(true));
-        assert_eq!(identity_stamp_kernel(true, None), Ok(true));
-        assert_eq!(identity_stamp_kernel(false, Some(false)), Ok(false));
+        assert_eq!(identity_stamp_kernel(true, Some(false), true), Ok(true));
+        assert_eq!(identity_stamp_kernel(true, None, false), Ok(true));
+        assert_eq!(identity_stamp_kernel(false, Some(false), true), Ok(false));
         // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
         assert_eq!(
-            identity_stamp_kernel(false, Some(true)).map_err(|e| e.0),
+            identity_stamp_kernel(false, Some(true), true).map_err(|e| e.0),
             Err(503)
         );
         assert_eq!(
-            identity_stamp_kernel(false, None).map_err(|e| e.0),
+            identity_stamp_kernel(false, None, true).map_err(|e| e.0),
+            Err(503)
+        );
+    }
+
+    /// #2803 review: an unset latch read by a new partition-0 leader before
+    /// its read barrier (a committed stamped entry possibly unapplied) is
+    /// unknown, so it refuses rather than permitting an unstamped change.
+    #[test]
+    fn unset_latch_without_read_barrier_fails_closed() {
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), false).map_err(|e| e.0),
             Err(503)
         );
     }
