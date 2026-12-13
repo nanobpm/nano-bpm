@@ -73,6 +73,36 @@ fn envelope_field() -> &'static str {
     }
 }
 
+/// Whether `bin` (a server binary's bytes) carries the capability literal
+/// `feature`. A binary that supports a replicated-command feature embeds its
+/// name (it advertises it in `x-nano-cluster-features`); one that predates it
+/// cannot contain it.
+fn binary_carries_feature(bin: &[u8], feature: &str) -> bool {
+    let needle = feature.as_bytes();
+    !needle.is_empty() && bin.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Precondition of every latch scenario (#2655, #2656, root cause #2691): the
+/// old binary must PREDATE the latch under test. When it already ships the
+/// feature, every member advertises it from the first boot, the latch commits
+/// immediately, and the scenario fails with a misleading safety assertion
+/// ("journaled … before the latch committed", "the old binary kept running on
+/// post-latch data") instead of naming the real defect: the harness picked
+/// the wrong old binary. Checked against the binary itself, independently of
+/// how `scripts/upgrade-harness.sh old-ref` selected it.
+fn assert_old_binary_predates_feature() {
+    let path = Bin::Old.path();
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("cannot read the old binary {}: {e}", path.display()));
+    let feature = feature();
+    assert!(
+        !binary_carries_feature(&bytes, &feature),
+        "harness precondition: the old binary {} already ships {feature:?}, so it cannot \
+         exercise the latch (the old-ref selection is wrong, not the latch)",
+        path.display()
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bin {
     Old,
@@ -1165,6 +1195,7 @@ fn drive_until_covered(
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
+    assert_old_binary_predates_feature();
     let mut c = Cluster::new("latch");
 
     // ---- Phase 0: all-old cluster.
@@ -1826,6 +1857,7 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
         );
         return;
     }
+    assert_old_binary_predates_feature();
     let mut c = Cluster::new("start-dispatch");
     for id in 0..NODES {
         c.start(id, Bin::Old);
@@ -1957,4 +1989,28 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     c.assert_no_divergence("after the latch");
     assert_latch_ordering(&c, &barrier);
     assert_starts_exactly_once(&mut c, published);
+}
+
+/// #2691 defect class: the latch precondition must recognise a binary that
+/// already ships the feature. HEAD ships every supported capability, so used
+/// as the "old" binary it must be rejected; a binary without the literal (a
+/// release predating the latch) must be accepted.
+#[test]
+fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
+    let head = std::fs::read(common::server_bin()).expect("read the HEAD server binary");
+    for feature in [
+        "message-correlation-ack-v1",
+        "message-correlation-ack-v2",
+        "start-dispatch-ack-v1",
+    ] {
+        assert!(
+            binary_carries_feature(&head, feature),
+            "HEAD must be detected as shipping {feature}"
+        );
+        assert!(!binary_carries_feature(
+            b"nanobpm message-correlation-ack-",
+            feature
+        ));
+    }
+    assert!(!binary_carries_feature(b"anything", ""));
 }
