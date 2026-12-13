@@ -1462,3 +1462,20 @@ test("rustPathDepDirs ignores root-package deps and unreachable patches (#2816)"
   // `workspace = true` resolves through `[workspace.dependencies]`.
   assert.ok(rustPathDepDirs("ws-user", repoFiles, read)?.has("engine-core"));
 });
+
+// Adversarial review of PR 2934: Cargo builds dev-dependencies only for the
+// crate under test, so a dependency's dev-dep is not in the closure.
+test("rustPathDepDirs follows dev-dependencies of the root crate only (#2816)", () => {
+  const manifests = {
+    "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nb = { path = "../b" }\n[dev-dependencies]\nt = { path = "../t" }\n',
+    "b/Cargo.toml": '[package]\nname = "b"\n[dev-dependencies]\nx = { path = "../x" }\n[target.\'cfg(unix)\'.dev-dependencies.y]\npath = "../y"\n',
+    "t/Cargo.toml": '[package]\nname = "t"\n',
+    "x/Cargo.toml": '[package]\nname = "x"\n',
+    "y/Cargo.toml": '[package]\nname = "y"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const crateDirs = rustPathDepDirs("a", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...crateDirs].sort(), ["a", "b", "t"]);
+  const t = { framework: "nextest", binary: "a", test: "m::t", name: "a m::t" };
+  assert.equal(classify(t, ["x/src/lib.rs"], { repoFiles, crateDirs }).intermittent, true);
+});

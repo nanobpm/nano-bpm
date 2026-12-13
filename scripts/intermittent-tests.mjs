@@ -782,7 +782,11 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
     const m = parse(d);
     if (m === null) return undefined;
     const anc = ancestors(d);
+    const isRoot = roots.includes(d);
     for (const dep of m.deps) {
+      // Cargo builds `[dev-dependencies]` only for the crate under test, never
+      // for its dependencies: follow them for root crates only.
+      if (dep.dev && !isRoot) continue;
       if (dep.path !== undefined) push(resolveRel(d, dep.path));
       if (dep.workspace) {
         // The nearest enclosing `[workspace.dependencies]` defining it.
@@ -813,7 +817,7 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
 /**
  * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
  * Returns `{ deps, workspaceDeps, patches }`, each a list of
- * `{ key, pkg, path?, workspace }`. `deps` covers `[dependencies]`,
+ * `{ key, pkg, path?, workspace, dev }` (`dev`: from a `[dev-dependencies]` table). `deps` covers `[dependencies]`,
  * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
  * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
  */
@@ -823,8 +827,9 @@ export function parseCargoDeps(text) {
   const patches = [];
   let table = null; // the list the current section's entries go to
   let sub = null; // `[dependencies.foo]`: the entry being filled
+  let dev = false; // the current section is a `[dev-dependencies]` table
   const entry = (list, key) => {
-    const e = { key, pkg: key, workspace: false };
+    const e = { key, pkg: key, workspace: false, dev: list === deps && dev };
     list.push(e);
     return e;
   };
@@ -844,6 +849,7 @@ export function parseCargoDeps(text) {
       const name = h[1];
       table = null;
       sub = null;
+      dev = /(?:^|\.)dev-dependencies(?:\.[A-Za-z0-9_-]+)?$/.test(name);
       let m;
       if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
       else if (name === "workspace.dependencies") table = workspaceDeps;
