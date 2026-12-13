@@ -907,7 +907,7 @@ impl IdentityState {
     /// Folds one record stamped with partition 0's `revision` (0 =
     /// unstamped). A record older than this state's revision is skipped
     /// (#2803), so a delayed sync or delta never rewinds an entity.
-    /// Returns whether the record was applied.
+    /// Returns whether the record was applied (completely, for a sync).
     pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
         use revision::{admit, Admission, RecordShape};
         // An unstamped seed (captured before the first stamped change, or
@@ -917,11 +917,23 @@ impl IdentityState {
         // with no stamped history replaces as before.
         if let IdentityRecord::Synced(state) = record {
             if state.revision == 0 && self.revision != 0 {
-                self.merge_older_sync(state);
-                return true;
+                return self.merge_older_sync(state);
             }
         }
         let entity = record.entity_key();
+        // Fail closed (#2803, decision A): once this state holds stamped
+        // history, a revision-0 create/update of an entity absent locally
+        // cannot be told apart from a stale record of a deleted one, so it
+        // is rejected rather than resurrecting the entity. A legacy create
+        // this replica genuinely missed is repaired only by an explicit full
+        // sync.
+        if revision == 0 && self.revision != 0 && record.removal().is_some() {
+            if let Some(key) = &entity {
+                if !self.entity_records().contains_key(key) {
+                    return false;
+                }
+            }
+        }
         let (current, incoming, shape) = match (record, &entity) {
             (IdentityRecord::Synced(state), _) => {
                 (self.revision, state.revision, RecordShape::Sync)
@@ -946,8 +958,7 @@ impl IdentityState {
                 // An older whole-state sync still repairs every entity this
                 // state holds no newer change to (#2803).
                 if let IdentityRecord::Synced(state) = record {
-                    self.merge_older_sync(state);
-                    return true;
+                    return self.merge_older_sync(state);
                 }
                 return false;
             }
@@ -1024,7 +1035,13 @@ impl IdentityState {
     /// sync's version (present or absent) unless this state holds a newer
     /// change to it ([`revision::local_entity_wins`]), so the repair lands
     /// and no newer local change is rewound.
-    fn merge_older_sync(&mut self, sync: &IdentityState) {
+    ///
+    /// Returns whether the sync was applied completely: `false` when it
+    /// held an unstamped entity absent locally that the merge refused to
+    /// add (fail closed, #2803 decision A). Such a seed is not acknowledged
+    /// as complete; only an explicit full sync repairs a missed legacy create.
+    fn merge_older_sync(&mut self, sync: &IdentityState) -> bool {
+        let mut complete = true;
         let mut merged = sync.clone();
         let local = self.entity_records();
         let incoming = sync.entity_records();
@@ -1064,6 +1081,7 @@ impl IdentityState {
                 if unstamped(key) && !local.contains_key(key) {
                     if let Some(removal) = r.removal() {
                         merged.fold(&removal);
+                        complete = false;
                     }
                 }
             }
@@ -1084,6 +1102,7 @@ impl IdentityState {
         merged.enforcement = self.enforcement.join(sync.enforcement);
         merged.revision = self.revision;
         *self = merged;
+        complete
     }
 
     /// Folds one admitted record. Idempotent: every create/update is an

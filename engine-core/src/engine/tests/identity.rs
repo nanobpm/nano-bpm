@@ -2219,6 +2219,83 @@ fn a_zero_revision_seed_does_not_resurrect_an_unstamped_deletion_after_activatio
     assert_eq!(replicated(&p1), replicated(&p0));
 }
 
+/// #2803 review (fail closed, decision A): with no full sync, a replica that
+/// applied Bob's unstamped create and delete and then a stamped change must
+/// reject a delayed revision-0 `UserCreated(bob)`: once it has stamped
+/// history, a revision-0 create for an entity absent locally is refused
+/// rather than restoring Bob's old password.
+#[test]
+fn a_delayed_unstamped_create_is_rejected_after_activation_without_a_full_sync() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let create_bob = unstamped(&mut p0, user("bob"));
+    install_on(&mut p1, create_bob.clone());
+    install_on(
+        &mut p1,
+        unstamped(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, create_bob);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review (fail closed, decision A): a replica that MISSED Bob's
+/// unstamped create, then saw a stamped change, cannot tell a missed legacy
+/// create from a deleted one. A revision-0 seed holding Bob is therefore not
+/// allowed to add him (no resurrection), and the seed is reported as NOT
+/// applied completely: only an explicit full sync repairs the missed create.
+#[test]
+fn a_zero_revision_seed_is_not_complete_for_an_entity_absent_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let _missed = unstamped(&mut p0, user("bob"));
+    let seed_state = p0.state().identity.clone();
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    let mut probe = p1.state().identity.clone();
+    let applied = probe.apply(
+        &crate::identity::IdentityRecord::Synced(Box::new(seed_state)),
+        0,
+    );
+    assert!(
+        !applied,
+        "a seed that skipped an absent entity is not complete"
+    );
+    assert!(!probe.users.contains_key("bob"));
+    // The explicit full sync (stamped, current) repairs the missed create.
+    install_on(&mut p1, sync_of(&p0));
+    assert!(p1.state().identity.users.contains_key("bob"));
+}
+
 /// #2803 review: identity revisions are a one-way snapshot fence. Once a
 /// stamped change lands, the snapshot is written at the current format, which
 /// a pre-#2803 reader refuses as `FormatMismatch` instead of silently
