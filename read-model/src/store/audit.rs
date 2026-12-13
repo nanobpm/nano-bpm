@@ -260,6 +260,27 @@ fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqli
     Ok(())
 }
 
+/// Fills the definition key and id of every `FAIL` entry naming instance
+/// `instance_key` that lacks them, from its (just exported) instance row.
+fn backfill_fail_entries_of_instance(
+    conn: &rusqlite::Connection,
+    instance_key: Key,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_definition_key = (SELECT CAST(process_definition_key AS INTEGER) \
+           FROM process_instances WHERE process_instances.key = audit_logs.process_instance_key), \
+         process_definition_id = (SELECT process_definition_id FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key) \
+         WHERE process_instance_key = ?1 AND result = 'FAIL' \
+         AND process_definition_key IS NULL AND process_definition_id IS NULL \
+         AND EXISTS (SELECT 1 FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key)",
+        params![instance_key as i64],
+    )?;
+    Ok(())
+}
+
 /// Stashes the audit trail before a destructive schema rebuild (#2705):
 /// audit entries are facts no engine snapshot carries, so a rebuild that is
 /// not followed by a full journal replay (`keep_success`) keeps every entry,
@@ -357,6 +378,13 @@ pub(super) fn project_audit(
             note_insert(tx, AUDIT_LOG_MAX_ROWS)?;
         }
         return Ok(());
+    }
+    // A FAIL entry recorded before this instance's creation was exported
+    // (the read model trails the engine) has no definition metadata yet:
+    // back-fill it now that the instance row exists, since a completed entry
+    // is not enriched again otherwise.
+    if let Event::ProcessInstanceCreated { instance_key, .. } = event {
+        backfill_fail_entries_of_instance(tx, *instance_key)?;
     }
     let open: Option<i64> = tx
         .prepare_cached("SELECT key FROM audit_logs WHERE remaining > 0 LIMIT 1")?
@@ -609,6 +637,33 @@ mod tests {
         );
         assert_ne!(rows[0].key, rows[1].key);
         assert!(rows.iter().all(|r| r.key >= super::AUDIT_FAIL_KEY_BASE));
+    }
+
+    #[test]
+    fn a_rejection_recorded_before_the_creation_is_exported_gets_definition_metadata() {
+        let (mut engine, mut log) = engine_with_task();
+        let alice = CallerClaims::user("alice");
+        let created = engine
+            .apply_command_attributed(Command::create_instance("p"), Some(&alice))
+            .unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        // The rejection is recorded while the creation is not yet exported.
+        let cmd = Command::cancel_instance(pik);
+        assert!(store.record_audit_rejection(&cmd, &alice, Some(pik), 3));
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert_eq!(fail.facts.process_definition_id, None);
+        log.clear();
+        log.extend(created);
+        export(&store, &log);
+        let fail = store.audit_log(fail.key).unwrap();
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(fail.facts.process_definition_key.is_some());
     }
 
     #[test]

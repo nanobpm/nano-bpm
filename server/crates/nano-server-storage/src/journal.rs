@@ -1635,6 +1635,23 @@ impl SharedWriter {
     }
 }
 
+/// A caller-issued, audited command captured before its apply, so a
+/// rejection records its `FAIL` audit entry (#2705, #2815).
+struct AuditedRejection<'c> {
+    command: Command,
+    caller: &'c nanobpmn_engine_core::CallerClaims,
+    store: Arc<nanobpmn_read_model::ReadStore>,
+    owner: Option<Key>,
+}
+
+impl AuditedRejection<'_> {
+    /// Writes the `FAIL` entry (best-effort, like every audit write).
+    fn record(self, now: u64) {
+        self.store
+            .record_audit_rejection(&self.command, self.caller, self.owner, now);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
@@ -4731,17 +4748,7 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
-        // #2705: a rejected command a caller issued is a `FAIL` audit entry.
-        // Kept only for an audited command, so nothing else pays the clone.
-        let audited = match (caller, &self.audit_store) {
-            (Some(caller), Some(store))
-                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
-            {
-                let owner = self.engine.command_target_instance(&command);
-                Some((command.clone(), caller, store, owner))
-            }
-            _ => None,
-        };
+        let audited = self.audited_rejection(&command, caller);
         let records = match self.engine.apply_command_records_attributed_at(
             command,
             now,
@@ -4751,8 +4758,8 @@ impl Journal {
         ) {
             Ok(records) => records,
             Err(e) => {
-                if let Some((command, caller, store, owner)) = audited {
-                    store.record_audit_rejection(&command, caller, owner, now);
+                if let Some(rejection) = audited {
+                    rejection.record(now);
                 }
                 return Err(e);
             }
@@ -5014,6 +5021,31 @@ impl Journal {
         self.engine.agent_instance_ownership(agent_instance_key)
     }
 
+    /// #2705: the `FAIL` audit entry a rejection of `command` by `caller`
+    /// writes, captured BEFORE the apply (the owning instance is resolved from
+    /// the pre-apply state). `None` for an unattributed or unaudited command,
+    /// so nothing else pays the clone. Every journal apply path records its
+    /// rejections through this one helper (#2815).
+    fn audited_rejection<'c>(
+        &self,
+        command: &Command,
+        caller: Option<&'c nanobpmn_engine_core::CallerClaims>,
+    ) -> Option<AuditedRejection<'c>> {
+        match (caller, &self.audit_store) {
+            (Some(caller), Some(store))
+                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
+            {
+                Some(AuditedRejection {
+                    owner: self.engine.command_target_instance(command),
+                    command: command.clone(),
+                    caller,
+                    store: Arc::clone(store),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Applies a durable command using the engine's current clock, journaling its
     /// events on success. Mirrors [`Engine::apply_command`].
     pub fn apply_command(
@@ -5025,10 +5057,20 @@ impl Journal {
         self.arm_local_start_admission(&command);
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
-        let events = Arc::new(
-            self.engine
-                .apply_command_attributed(command, caller.as_ref())?,
-        );
+        let audited = self.audited_rejection(&command, caller.as_ref());
+        let now = self.engine.now();
+        let events = match self
+            .engine
+            .apply_command_attributed(command, caller.as_ref())
+        {
+            Ok(events) => Arc::new(events),
+            Err(e) => {
+                if let Some(rejection) = audited {
+                    rejection.record(now);
+                }
+                return Err(e);
+            }
+        };
         // #2847: this entry point bypasses the shared apply body, so it
         // counts its own lock expiries.
         self.record_job_lock_expirations(&events);
@@ -7704,6 +7746,40 @@ mod tests {
         // it: the caller record is a replay no-op.
         Journal::replay_verified(0, persisted).expect("replays");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2815: a caller's command the engine rejects is a `FAIL` audit entry
+    /// on EVERY journal apply path, the clock-less `apply_command` (the local
+    /// deployment path) as much as `apply_command_at`.
+    #[test]
+    fn every_apply_path_audits_a_rejected_callers_command() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob.clone(), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::cancel_instance(4243), 5)
+                    .is_err()
+            );
+        });
+        let mut keys: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .filter_map(|r| r.entity_key)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![4242, 4243]);
     }
 
     /// #1582: a journal whose writer thread is gone reports non-durable on
