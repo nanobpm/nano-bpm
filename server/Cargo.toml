@@ -108,6 +108,9 @@ openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
 anyhow = "1.0.102"
 
 base64 = "0.22.1"
+# Document content hashes and signed document links (#2905); also the mock
+# IdP's PKCE `code_verifier` check in tests (#2706).
+sha2 = "0.10"
 tower-http = { version = "0.7.0", features = ["cors"] }
 # Security config file (epic #2533): `--security-config <path>` TOML.
 toml = "0.8"
@@ -151,8 +154,6 @@ tracing-test = "0.2"
 rcgen = "0.14"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 tempfile = "3"
-# The mock IdP checks the console login's PKCE `code_verifier` (#2706).
-sha2 = "0.10"
 
 # The self-contained single-node distribution: bundle the web console (cluster
 # console, BPMN modeler, process-instance explorer, embedded workers) into the
