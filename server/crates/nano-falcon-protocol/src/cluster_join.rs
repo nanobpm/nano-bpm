@@ -313,6 +313,13 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// previous release refuses on log reload (roll forward only).
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
 
+/// Remote leader-quorum probe (#2863, #2925 review): this binary answers the
+/// intra-cluster `ConfirmLeaderQuorum` frame. A follower's `getStatus` counts
+/// a partition healthy only when its leader confirms a live majority through
+/// this probe; a leader that does not advertise it is never probed, so the
+/// follower fails closed (reports that partition as unconfirmed).
+pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[

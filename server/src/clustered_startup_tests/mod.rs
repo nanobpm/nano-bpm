@@ -24717,14 +24717,10 @@ fn status_decision_fails_closed_on_leaderless_raft() {
         "no hosted group is DOWN"
     );
     assert!(
-        !up(&[H::LeaderWithoutQuorum, H::Leaderless], true),
-        "a known leader without quorum cannot commit: DOWN"
+        !up(&[H::LeaderUnconfirmed, H::Leaderless], true),
+        "a known but unconfirmed leader may not commit: DOWN"
     );
-    assert!(up(&[H::Leaderless, H::FollowerOfLiveLeader], true));
-    assert!(up(
-        &[H::LeaderWithoutQuorum, H::LeaderQuorumConfirmed],
-        true
-    ));
+    assert!(up(&[H::LeaderUnconfirmed, H::LeaderQuorumConfirmed], true));
 }
 
 /// #2925 review: losing quorum while the leader stays known must report the
@@ -24831,6 +24827,122 @@ async fn status_is_down_when_leader_loses_quorum() {
 
     for node in [&node0, &node1] {
         for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a FOLLOWER still hearing its leader's heartbeats must not
+/// report UP once that leader has lost its quorum. RF=4 over four nodes and
+/// four partitions: every group on two of the nodes stops, leaving partition
+/// 0's leader and one follower connected (2 of 4 voters, no majority, so no
+/// partition can commit or re-elect). The surviving
+/// follower is UP while the leader confirms its quorum over the peer probe,
+/// and DOWN once it cannot.
+#[tokio::test]
+async fn follower_status_is_down_when_its_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    const N: u32 = 4;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+
+    let metrics = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    // Every node agrees on one leader.
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes
+            .iter()
+            .map(|n| metrics(n).and_then(|m| m.current_leader))
+            .collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let others: Vec<usize> = (0..N as usize).filter(|&i| i != leader).collect();
+    let follower = others[0];
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let down = Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..100 {
+        if nodes[follower].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(healthy, "a follower of a quorum-backed leader is UP");
+
+    // Lose quorum while the leader and `follower` stay connected.
+    for &i in &others[1..] {
+        for p in 0..u64::from(N) {
+            if let Some(part) = nodes[i].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the surviving follower still hears its leader"
+    );
+    assert_eq!(
+        nodes[follower].get_status_impl().await,
+        down,
+        "a follower of a quorum-less leader cannot commit: DOWN"
+    );
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the leader stayed known throughout the check"
+    );
+
+    for node in &nodes {
+        for p in 0..u64::from(N) {
             if let Some(part) = node.raft_registry().get(p) {
                 part.raft.shutdown().await.ok();
             }

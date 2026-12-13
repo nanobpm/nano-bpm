@@ -11756,56 +11756,51 @@ impl ServerImpl {
     /// when at least one partition has a leader that can commit, else 503.
     /// The decision is [`cluster_status_up_decision`] over every configured
     /// partition's locally hosted Raft group, classified by
-    /// [`PartitionLeaderHealth`]. A group this node LEADS counts only once a
-    /// quorum round-trip (`ensure_linearizable`, bounded by
-    /// [`write_forward_timeout`]) confirms a live majority: openraft keeps a
-    /// leader that lost its quorum in `Leader` state with itself as
-    /// `current_leader`, so a known leader alone does not prove the cluster
-    /// can commit (#2925 review). A follower's known leader is
-    /// heartbeat-backed: it clears on election timeout once heartbeats stop.
+    /// [`PartitionLeaderHealth`]. A known leader never counts on its own:
+    /// openraft keeps a leader that lost its quorum in `Leader` state, and it
+    /// keeps heartbeating the followers it still reaches, so neither the
+    /// leader's nor a connected follower's view proves a majority (#2925
+    /// review). A group this node LEADS counts once a local quorum round-trip
+    /// (`ensure_linearizable`) confirms a live majority; a group this node
+    /// FOLLOWS counts once its leader answers the same check over the
+    /// `ConfirmLeaderQuorum` peer probe. All probes run concurrently under ONE
+    /// shared [`write_forward_timeout`] deadline, so a call is bounded by one
+    /// forward timeout however many partitions are hosted.
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
-        // Classify without I/O first; led groups start pessimistic
-        // (`LeaderWithoutQuorum`) and are only probed when the cheap
-        // classification is not already UP, so a healthy follower view answers
-        // with no quorum round-trip. Led groups are then probed concurrently
-        // under ONE shared deadline, so a call is bounded by a single
-        // `write_forward_timeout()` regardless of how many partitions this
-        // node leads (#2925 adversarial review).
+        let me = u64::from(self.engine.topology().node_id);
         let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
-        let mut led: Vec<(usize, _)> = Vec::new();
+        // (index into `hosted`, partition, leader node) of every group with a
+        // live leader; each must be quorum-confirmed before it counts.
+        let mut pending: Vec<(usize, u64, u64)> = Vec::new();
         for p in 0..n {
             let Some(part) = self.raft.get(p) else {
                 hosted.push(PartitionLeaderHealth::NotHosted);
                 continue;
             };
-            let (leader, is_leader) = {
-                let m = part.raft.metrics().borrow().clone();
-                (
-                    live_current_leader(&m),
-                    m.state == openraft::ServerState::Leader,
-                )
-            };
-            let health = match leader {
-                None => PartitionLeaderHealth::Leaderless,
-                Some(_) if !is_leader => PartitionLeaderHealth::FollowerOfLiveLeader,
-                Some(_) => {
-                    led.push((hosted.len(), part));
-                    PartitionLeaderHealth::LeaderWithoutQuorum
+            let leader = live_current_leader(&part.raft.metrics().borrow());
+            match leader {
+                None => hosted.push(PartitionLeaderHealth::Leaderless),
+                Some(l) => {
+                    pending.push((hosted.len(), p, l));
+                    hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
                 }
-            };
-            hosted.push(health);
+            }
         }
         let replicated = self.raft_replicated();
-        if !led.is_empty() && !cluster_status_up_decision(&hosted, replicated) {
+        if replicated && !pending.is_empty() {
             let deadline = tokio::time::Instant::now() + write_forward_timeout();
-            let probes = led.iter().map(|(idx, part)| async move {
+            let probes = pending.iter().map(|&(idx, p, leader)| async move {
                 let ok = matches!(
-                    tokio::time::timeout_at(deadline, part.raft.ensure_linearizable()).await,
-                    Ok(Ok(_))
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.leader_quorum_confirmed(p, leader, me, deadline)
+                    )
+                    .await,
+                    Ok(true)
                 );
-                (*idx, ok)
+                (idx, ok)
             });
             let confirmed = futures_util::future::join_all(probes).await;
             for (idx, _) in confirmed.into_iter().filter(|(_, ok)| *ok) {
@@ -11819,6 +11814,61 @@ impl ServerImpl {
         } else {
             Ok(Resp::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader)
         }
+    }
+
+    /// Whether Raft `partition`'s `leader` confirms a live majority before
+    /// `deadline`: a local quorum round-trip when this node (`me`) leads, else
+    /// the leader's `ConfirmLeaderQuorum` peer probe. A leader that is
+    /// unreachable, does not advertise
+    /// [`FEATURE_LEADER_QUORUM_PROBE`](nano_falcon_protocol::cluster_join::FEATURE_LEADER_QUORUM_PROBE)
+    /// or answers anything but 200 is unconfirmed (fail closed).
+    async fn leader_quorum_confirmed(
+        &self,
+        partition: u64,
+        leader: u64,
+        me: u64,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        if leader == me {
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            return self.confirm_local_leader_quorum(partition, budget).await;
+        }
+        let Ok(node) = u32::try_from(leader) else {
+            return false;
+        };
+        let Ok(link) = self.peers.link(node).await else {
+            return false;
+        };
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_LEADER_QUORUM_PROBE) {
+            return false;
+        }
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        matches!(
+            link.confirm_leader_quorum(partition, budget).await,
+            Ok(r) if r.status == 200
+        )
+    }
+
+    /// Whether this node leads Raft `partition` and a quorum round-trip
+    /// (`ensure_linearizable`) confirms a live majority within `budget`. The
+    /// local half of `getStatus` and the answer to the `ConfirmLeaderQuorum`
+    /// peer probe (#2925 review).
+    pub(crate) async fn confirm_local_leader_quorum(
+        &self,
+        partition: u64,
+        budget: std::time::Duration,
+    ) -> bool {
+        let Some(part) = self.raft.get(partition) else {
+            return false;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            Ok(Ok(_))
+        )
     }
 
     /// License status (Zeebe `getLicense`, #2863). Nano carries no Camunda
@@ -34388,21 +34438,21 @@ enum PartitionLeaderHealth {
     NotHosted,
     /// The group knows no live leader (electing, shut down or failed).
     Leaderless,
-    /// This node follows a leader it hears heartbeats from.
-    FollowerOfLiveLeader,
-    /// This node leads and a quorum round-trip just confirmed a live majority.
+    /// The group's live leader (this node or a peer) just confirmed a live
+    /// majority with a quorum round-trip.
     LeaderQuorumConfirmed,
-    /// This node still believes it leads, but no majority acknowledged it:
-    /// the group cannot commit.
-    LeaderWithoutQuorum,
+    /// The group knows a live leader, but it did not confirm a majority in
+    /// time (lost quorum, unreachable, or no probe support): it may not be
+    /// able to commit.
+    LeaderUnconfirmed,
 }
 
 /// Pure decision behind `getStatus` (#2863). With Raft off, partitions are
 /// served in-process by static ownership, so the tenant is UP iff any
-/// partition exists. With Raft on, it is UP iff some hosted group has a leader
-/// that can commit: a followed live leader or a quorum-confirmed local leader.
-/// A leaderless, shut-down or quorum-less group (or no registered group at
-/// all) never counts as healthy, so the check fails closed.
+/// partition exists. With Raft on, it is UP iff some hosted group's leader
+/// just confirmed a live majority. A leaderless, shut-down or unconfirmed
+/// group (or no registered group at all) never counts as healthy, so the
+/// check fails closed.
 fn cluster_status_up_decision(hosted: &[PartitionLeaderHealth], raft_replicated: bool) -> bool {
     if !raft_replicated {
         return !hosted.is_empty();
@@ -34410,11 +34460,10 @@ fn cluster_status_up_decision(hosted: &[PartitionLeaderHealth], raft_replicated:
     let mut i = 0;
     while i < hosted.len() {
         match hosted[i] {
-            PartitionLeaderHealth::FollowerOfLiveLeader
-            | PartitionLeaderHealth::LeaderQuorumConfirmed => return true,
+            PartitionLeaderHealth::LeaderQuorumConfirmed => return true,
             PartitionLeaderHealth::NotHosted
             | PartitionLeaderHealth::Leaderless
-            | PartitionLeaderHealth::LeaderWithoutQuorum => {}
+            | PartitionLeaderHealth::LeaderUnconfirmed => {}
         }
         i += 1;
     }

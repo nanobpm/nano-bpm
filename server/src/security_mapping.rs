@@ -386,6 +386,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::InstallDeploymentIntoPartition { .. }
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
+        | F::ConfirmLeaderQuorum { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }

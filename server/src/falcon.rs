@@ -1327,6 +1327,7 @@ async fn handle_client_frame(
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
+        ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -2421,6 +2422,30 @@ async fn handle_client_frame(
                     corr,
                     status: 200,
                     body: Some(serde_json::json!({ "outcome": outcome.as_wire() })),
+                });
+            });
+        }
+        ClientFrame::ConfirmLeaderQuorum {
+            corr,
+            partition,
+            deadline_ms,
+        } => {
+            // Leader-quorum probe (#2925 review): answered from THIS node's
+            // Raft group only (never re-forwarded). Spawned so the bounded
+            // quorum round-trip never stalls the reader loop; the deadline is
+            // capped by this node's own forward budget.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let deadline = std::time::Duration::from_millis(deadline_ms)
+                    .min(crate::write_forward_timeout());
+                let confirmed = server
+                    .confirm_local_leader_quorum(partition, deadline)
+                    .await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: if confirmed { 200 } else { 503 },
+                    body: None,
                 });
             });
         }
