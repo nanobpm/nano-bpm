@@ -70,6 +70,17 @@ pub fn attr_is_false(attrs: &[(String, String)], local: &str) -> bool {
     attr(attrs, local).is_some_and(|v| !is_true(v))
 }
 
+/// `true` only when the attribute is present and is an XML Schema boolean
+/// false spelling (`false`, any case, or `0`), surrounding whitespace ignored.
+/// Anything else — absent, `true`, `1`, or unrecognised — is not false. Used
+/// where a mis-read false would silently drop content (`isExecutable`, #2771).
+pub fn attr_is_xsd_false(attrs: &[(String, String)], local: &str) -> bool {
+    attr(attrs, local).is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("false") || v == "0"
+    })
+}
+
 /// A tiny, allocation-light XML scanner. Handles elements, attributes (single or
 /// double quoted), self-closing tags, comments, processing instructions,
 /// `DOCTYPE`, and `CDATA`. It does not validate the document.

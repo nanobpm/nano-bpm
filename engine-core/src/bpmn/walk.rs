@@ -238,7 +238,7 @@ pub(crate) fn parse_with_captures(
                     // its children are dispatched or validated (Zeebe parity,
                     // #2771); a resource left with no executable process is
                     // then rejected as `NoProcess`.
-                    || (local_name(name) == "process" && crate::xml::attr_is_false(attrs, "isExecutable"))
+                    || (local_name(name) == "process" && crate::xml::attr_is_xsd_false(attrs, "isExecutable"))
                 {
                     if !*self_closing {
                         ignored_depth += 1;

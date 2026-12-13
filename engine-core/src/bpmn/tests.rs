@@ -8465,6 +8465,44 @@ fn should_treat_is_executable_zero_as_non_executable() {
 }
 
 #[test]
+fn should_treat_true_spellings_of_is_executable_as_executable() {
+    // given: `1` and whitespace-padded `true` are XML Schema spellings of true;
+    // only a false spelling may skip the process (#2771)
+    for v in ["1", " true ", "TRUE", " 1 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+
+        // when / then
+        assert!(parse_bpmn(&xml).is_ok(), "isExecutable={v:?}");
+    }
+}
+
+#[test]
+fn should_treat_padded_false_spellings_as_non_executable() {
+    for v in [" false ", "FALSE", " 0 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+        assert_eq!(
+            parse_bpmn(&xml),
+            Err(ParseError::NoProcess),
+            "isExecutable={v:?}"
+        );
+    }
+}
+
+#[test]
 fn should_not_validate_children_of_a_non_executable_process() {
     // given: the non-executable process holds a user task that would fail the
     // parser's eager `MissingUserTaskFormId` check; it must be skipped whole,
