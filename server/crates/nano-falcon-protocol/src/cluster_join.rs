@@ -205,6 +205,14 @@ pub const FEATURE_START_ADMISSION_SHED: &str = "start-admission-shed-v1";
 /// entry carrying it never ships to a peer that does not.
 pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-history-deletion-v1";
 
+/// Decision-instance deletion forwarding (#2478): this binary decodes the
+/// intra-cluster `DeleteDecisionInstance` frame, so a gateway whose local
+/// replica of the owning partition is not the Raft leader forwards a
+/// decision-instance deletion to the leader only while that leader
+/// advertises this (ADR 0066); otherwise it answers 503.
+pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
+    "decision-instance-deletion-forward-v1";
+
 /// Process-definition suspension forwarding (#2179): this binary decodes the
 /// intra-cluster `SetProcessDefinitionSuspension` frame, so a gateway that does
 /// not own the deploy partition forwards a definition suspend/resume to the
@@ -328,6 +336,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_ACK,
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+    FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,

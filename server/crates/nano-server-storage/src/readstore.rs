@@ -838,6 +838,21 @@ impl ReadModel {
             .collect()
     }
 
+    /// The distinct decision evaluation keys evaluated from
+    /// `decision_requirements_key` across shards, ascending (#2478): each
+    /// shard answers through its index, never a decision-table scan.
+    pub fn decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> Vec<Key> {
+        let keys: std::collections::BTreeSet<Key> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.decision_evaluation_keys_by_requirements(decision_requirements_key))
+            .collect();
+        keys.into_iter().collect()
+    }
+
     pub fn variables(&self) -> Vec<VariableRow> {
         self.shards.iter().flat_map(|s| s.variables()).collect()
     }

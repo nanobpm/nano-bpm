@@ -1340,6 +1340,25 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a decision-instance deletion (#2478) to the owning
+    /// partition's leader.
+    pub async fn delete_decision_instance(
+        &self,
+        decision_evaluation_key: String,
+        instance_key: String,
+        operation_reference: Option<i64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::DeleteDecisionInstance {
+                corr,
+                decision_evaluation_key,
+                instance_key,
+                operation_reference,
+            }
+        })
+        .await
+    }
+
     /// Forwards a `resumeProcessInstance` to the peer that owns the instance.
     pub async fn resume_instance(
         &self,

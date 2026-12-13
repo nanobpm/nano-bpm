@@ -4358,8 +4358,8 @@ impl ReadStore {
         // attached (read-only, for the union walk) only for batches that carry
         // a deletion, and is retracted by the outbox drain after the commit.
         let has_history_deletion = !history_deletions(events.iter().copied()).is_empty();
-        let has_deletion = has_history_deletion
-            || !decision_deletions(events.iter().copied()).is_empty();
+        let has_deletion =
+            has_history_deletion || !decision_deletions(events.iter().copied()).is_empty();
         let archived = match self.archive_path.as_deref() {
             Some(a) if a.exists() && has_history_deletion => {
                 attach_archive(&conn, a)?;
@@ -4595,9 +4595,11 @@ impl ReadStore {
         // and queued for the archive in one transaction, then drained below.
         if !evaluations.is_empty() {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            let body = evaluations.iter().try_for_each(|&(instance_key, evaluation)| {
-                retract_decision_evaluation(&conn, "main", instance_key, evaluation)
-            });
+            let body = evaluations
+                .iter()
+                .try_for_each(|&(instance_key, evaluation)| {
+                    retract_decision_evaluation(&conn, "main", instance_key, evaluation)
+                });
             let body = body.and_then(|()| {
                 if self.archive_path.is_some() {
                     enqueue_archive_decision_retractions(&conn, &evaluations)
@@ -17616,9 +17618,12 @@ mod decision_deletion_tests {
                 .map(Result::unwrap)
                 .collect();
             assert!(
-                detail.iter().any(|d| d.contains("USING INDEX")
-                    || d.contains("USING COVERING INDEX"))
-                    && !detail.iter().any(|d| d.starts_with("SCAN decision_instances")),
+                detail
+                    .iter()
+                    .any(|d| d.contains("USING INDEX") || d.contains("USING COVERING INDEX"))
+                    && !detail
+                        .iter()
+                        .any(|d| d.starts_with("SCAN decision_instances")),
                 "{sql} is not an indexed lookup: {detail:?}"
             );
             // The instance-only index would visit every standalone row.
@@ -17646,7 +17651,11 @@ mod decision_deletion_tests {
             store.decision_evaluation_keys_by_requirements(77),
             vec![100, 200, 300]
         );
-        assert!(store.decision_evaluation_keys_by_requirements(78).is_empty());
+        assert!(
+            store
+                .decision_evaluation_keys_by_requirements(78)
+                .is_empty()
+        );
     }
 }
 

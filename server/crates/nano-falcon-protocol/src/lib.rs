@@ -1079,6 +1079,22 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
     },
+    /// **Intra-cluster only.** A gateway forwards a decision-instance deletion
+    /// (#2478) to the Raft leader of the partition that owns the evaluation,
+    /// with the owning `instance_key` (`0` for a standalone evaluation) it
+    /// resolved from its read model. Answered by a `CommandResult` (204 on
+    /// success, 5xx otherwise). Only sent to a leader advertising
+    /// `FEATURE_DECISION_INSTANCE_DELETION_FORWARD`, so an older peer never
+    /// receives a variant it cannot decode (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    DeleteDecisionInstance {
+        corr: u64,
+        decision_evaluation_key: String,
+        instance_key: String,
+        /// The REST request's `operationReference` (#1606).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
     /// or resume (#2177, #2179) to its owner, which applies it like a
@@ -1716,6 +1732,7 @@ impl ClientFrame {
             Self::CancelInstance { corr, .. } => *corr,
             Self::SuspendInstance { corr, .. } => *corr,
             Self::DeleteInstanceHistory { corr, .. } => *corr,
+            Self::DeleteDecisionInstance { corr, .. } => *corr,
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,

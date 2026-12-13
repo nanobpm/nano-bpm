@@ -17317,6 +17317,7 @@ impl ServerImpl {
     ) -> Result<(), (u16, String)> {
         // Resolve the owning process instance from the read model so the deletion
         // event is journaled on the shard that holds the rows. No rows => 404.
+        // An indexed lookup (#2478), never a decision-table scan.
         let rows = self
             .store
             .decision_instances_by_evaluation_key(decision_evaluation_key);
@@ -17326,7 +17327,89 @@ impl ServerImpl {
                 format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
             ));
         };
+        let owner = nanobpmn_engine_core::dmn::decision_instance_owner_key(
+            instance_key,
+            decision_evaluation_key,
+        );
+        // #2478: a locally hosted partition led by another Raft node (or a
+        // partition this node does not host) is deleted on its leader, the
+        // way `delete_process_instance_history_core` forwards — proposing
+        // locally on a follower is rejected 503.
+        if let Some(node) = self.route_by_leader(owner) {
+            return self
+                .forward_decision_instance_deletion(
+                    node,
+                    instance_key,
+                    decision_evaluation_key,
+                    operation_reference,
+                )
+                .await;
+        }
+        self.delete_decision_instance_local(
+            instance_key,
+            decision_evaluation_key,
+            operation_reference,
+        )
+        .await
+    }
 
+    /// Forwards a decision-instance deletion to `node`, the owning
+    /// partition's leader (#2478), over the `DeleteDecisionInstance` frame.
+    /// A leader that does not advertise
+    /// `FEATURE_DECISION_INSTANCE_DELETION_FORWARD` (rolling upgrade) is a
+    /// retryable 503, never a frame it cannot decode.
+    async fn forward_decision_instance_deletion(
+        &self,
+        node: u32,
+        instance_key: u64,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let link = self.peer_link(node).await.map_err(|(s, m)| match s {
+            503 => (503, m),
+            s => (500, format!("peer error ({s}): {m}")),
+        })?;
+        if !link.supports(
+            nano_falcon_protocol::cluster_join::FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
+        ) {
+            return Err((
+                503,
+                format!(
+                    "decision-instance deletion unavailable: the owning partition's leader \
+                     (node {node}) cannot accept a forwarded deletion yet (rolling upgrade \
+                     in progress)"
+                ),
+            ));
+        }
+        match link
+            .delete_decision_instance(
+                decision_evaluation_key.to_string(),
+                instance_key.to_string(),
+                operation_reference,
+            )
+            .await
+        {
+            Ok(r) if is_ok_status(r.status) => Ok(()),
+            Ok(r) if matches!(r.status, 404 | 503) => Err((r.status, peer_detail(&r))),
+            Ok(r) => Err((500, peer_detail(&r))),
+            // Unknown outcome is safe to retry: re-deleting an evaluation is an
+            // idempotent no-op.
+            Err(e) if e.is_retryable() => Err((503, e.to_string())),
+            Err(e) => Err((500, e.to_string())),
+        }
+    }
+
+    /// Deletes one decision evaluation on this node, the owning partition's
+    /// leader (#2478): proposes [`Command::DeleteDecisionInstance`] on the
+    /// partition `decision_instance_owner_key` names. Shared by
+    /// [`Self::delete_decision_instance_core`] and the intra-cluster
+    /// `DeleteDecisionInstance` frame so the two cannot drift.
+    pub(crate) async fn delete_decision_instance_local(
+        &self,
+        instance_key: u64,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
         // A standalone evaluation (no process instance) was journaled on the
         // partition its minted evaluation key encodes; an instance's evaluation
         // on the instance's partition.
@@ -20599,13 +20682,19 @@ impl ServerImpl {
         // of the DRD resolves, so a second barrier here is the exact cutoff.
         // A timeout is retry-safe: the durable cleanup intent makes a retried
         // `DELETE` re-drive the batch (`recover_history_cleanup_retry`).
+        // #2478: `projection_fence` only drains locally journaled events, so
+        // on a follower it could pass before the replicated evaluations (and
+        // the deletion) are applied here; the owned-partition Raft fence runs
+        // first, so the enumeration below sees every committed evaluation.
         if delete_history
             && matches!(
                 kind,
                 nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements
             )
             && self
-                .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+                .raft_fenced_read_model_projection(
+                    self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+                )
                 .await
                 .is_err()
         {
@@ -20894,6 +20983,22 @@ impl ServerImpl {
         Ok(())
     }
 
+    /// The read-model barrier behind every history enumeration (#2472,
+    /// #2478): `raft_fence` (the owned-partition Raft fence in production)
+    /// first proves every owned partition is applied through a
+    /// leader-confirmed position, then [`Self::await_read_model_projection`]
+    /// drains the local projection. The projection fence alone only covers
+    /// locally journaled events, so on a follower it can pass before a
+    /// replicated entry is applied. A failed fence fails without waiting.
+    async fn raft_fenced_read_model_projection(
+        &self,
+        raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
+    ) -> Result<(), (u16, String)> {
+        raft_fence.await?;
+        self.await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await
+    }
+
     /// [`Self::local_definition_history_keys`] with the owned-partition Raft
     /// fence injected (#2472). The fence runs BEFORE the projection barrier
     /// and the read, so the projected history includes every committed
@@ -20903,9 +21008,7 @@ impl ServerImpl {
         process_definition_keys: &[u64],
         raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
     ) -> Result<Vec<u64>, (u16, String)> {
-        raft_fence.await?;
-        self.await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await?;
+        self.raft_fenced_read_model_projection(raft_fence).await?;
         ended_definition_instance_keys(
             self.store.try_process_instances_any(),
             process_definition_keys,
@@ -21015,14 +21118,9 @@ impl ServerImpl {
         &self,
         decision_requirements_key: u64,
     ) -> Vec<BatchItem> {
-        let evaluations: std::collections::BTreeSet<u64> = self
-            .store
-            .decision_instances()
-            .into_iter()
-            .filter(|row| row.decision_requirements_key == decision_requirements_key)
-            .map(|row| row.decision_evaluation_key)
-            .collect();
-        evaluations
+        // An indexed lookup (#2478), never a decision-table scan.
+        self.store
+            .decision_evaluation_keys_by_requirements(decision_requirements_key)
             .into_iter()
             .map(|key| BatchItem {
                 item_key: key,

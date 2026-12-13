@@ -6666,3 +6666,123 @@ fn cluster_gate_probes_peers_only_without_raft() {
     assert!(super::cluster_gate_probes_peers(false, true));
     assert!(!super::cluster_gate_probes_peers(false, false));
 }
+
+/// A standalone `DecisionEvaluated` with evaluation key `eval` (#2478).
+fn standalone_evaluation(eval: u64) -> Event {
+    Event::DecisionEvaluated {
+        instance_key: 0,
+        element_instance_key: 0,
+        element_id: String::new(),
+        decision_key: 9_000,
+        decision_id: "d".to_string(),
+        decision_output: nanobpmn_engine_core::Value::Int(1),
+        evaluated_decisions: vec![nanobpmn_engine_core::dmn::EvaluatedDecision {
+            decision_id: "d".to_string(),
+            decision_name: "D".to_string(),
+            decision_type: nanobpmn_engine_core::dmn::DecisionType::DecisionTable,
+            decision_output: nanobpmn_engine_core::Value::Int(1),
+            evaluated_inputs: Vec::new(),
+            matched_rules: Vec::new(),
+            decision_key: 9_000,
+            decision_version: 1,
+        }],
+        evaluated_at: 1,
+        decision_evaluation_key: eval,
+        failure: None,
+        decision_requirements_key: 77,
+        decision_requirements_id: "drg".to_string(),
+    }
+}
+
+/// #2478 (1): a decision evaluation whose owning partition is led by another
+/// node is deleted on that leader (the `DeleteDecisionInstance` forward
+/// frame), the way process-instance history deletion forwards — not
+/// proposed on the gateway's engine. Node 0's read model holds a replica of
+/// the rows (a follower's view); the deletion lands on node 1, the owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_instance_deletion_forwards_to_the_owning_leader() {
+    let (n0, n1) = two_node_cluster().await;
+    let p = n1.engine.topology().local_partitions()[0];
+    let eval = nanobpmn_engine_core::compose_key(p, 4_242);
+    let evaluated = standalone_evaluation(eval);
+    n0.store.shards()[0]
+        .1
+        .export(&[&evaluated])
+        .expect("replica rows");
+    n1.store
+        .shard_for_partition(p)
+        .expect("owner shard")
+        .export(&[&evaluated])
+        .expect("owner rows");
+    n0.delete_decision_instance_core(eval, None)
+        .await
+        .expect("the deletion is forwarded to the owning leader");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(eval)
+            .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(deleted, "the owner projects the forwarded deletion");
+}
+
+/// #2478 (1): a leader that cannot decode the forward frame (rolling
+/// upgrade) fails the deletion with a retryable 503 instead of receiving it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_instance_deletion_forward_requires_the_feature() {
+    let (n0, n1) = two_node_cluster().await;
+    n1.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(nano_falcon_protocol::cluster_join::FEATURE_DECISION_INSTANCE_DELETION_FORWARD);
+    let p = n1.engine.topology().local_partitions()[0];
+    let eval = nanobpmn_engine_core::compose_key(p, 4_243);
+    n0.store.shards()[0]
+        .1
+        .export(&[&standalone_evaluation(eval)])
+        .expect("replica rows");
+    let err = n0
+        .delete_decision_instance_core(eval, None)
+        .await
+        .expect_err("an older leader must not receive the frame");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #2478 (3): the read-model barrier behind the DRD `deleteHistory`
+/// enumeration runs the owned-partition Raft fence before the local
+/// projection fence (which only drains locally journaled events, so a
+/// follower would pass it before the replicated deletion is applied). A
+/// failing fence fails the barrier 503; a Raft-replicated node whose group
+/// cannot confirm a leader-applied position fails the real fence closed.
+#[tokio::test]
+async fn decision_history_barrier_is_raft_fenced() {
+    let mut server =
+        build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let err = server
+        .raft_fenced_read_model_projection(async {
+            Err((503, "partition 0 lags its leader".to_string()))
+        })
+        .await
+        .expect_err("a lagging replica must fail the barrier");
+    assert_eq!(err.0, 503, "{err:?}");
+    server
+        .raft_fenced_read_model_projection(
+            server.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await
+        .expect("a non-Raft node applies synchronously");
+    server.raft_configured = true;
+    let err = server
+        .raft_fenced_read_model_projection(
+            server.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await
+        .expect_err("an unconfirmed Raft replica must fail the barrier");
+    assert_eq!(err.0, 503, "{err:?}");
+}

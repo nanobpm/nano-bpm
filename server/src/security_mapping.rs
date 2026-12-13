@@ -370,6 +370,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::BroadcastSignal { .. } => (Action::Correlate, R::Signal),
         F::CancelInstance { .. } => (Action::CancelProcessInstance, R::ProcessInstance),
         F::DeleteInstanceHistory { .. } => (Action::DeleteProcessInstance, R::ProcessInstance),
+        F::DeleteDecisionInstance { .. } => (Action::Delete, R::Decision),
         F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }

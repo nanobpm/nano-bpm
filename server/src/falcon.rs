@@ -1320,6 +1320,7 @@ async fn handle_client_frame(
         ClientFrame::SuspendInstance { .. } => "suspend_instance",
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
+        ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
         ClientFrame::DeleteResource { .. } => "delete_resource",
@@ -2332,6 +2333,22 @@ async fn handle_client_frame(
             forward_by_key_reply(conn, corr, &instance_key, |key| async move {
                 server
                     .delete_process_instance_history_local(key, operation_reference)
+                    .await
+            })
+            .await;
+        }
+        ClientFrame::DeleteDecisionInstance {
+            corr,
+            decision_evaluation_key,
+            instance_key,
+            operation_reference,
+        } => {
+            let instance_key = instance_key.parse::<u64>();
+            forward_by_key_reply(conn, corr, &decision_evaluation_key, |key| async move {
+                let instance_key = instance_key
+                    .map_err(|_| (404, "Instance key is not a valid key.".to_string()))?;
+                server
+                    .delete_decision_instance_local(instance_key, key, operation_reference)
                     .await
             })
             .await;
