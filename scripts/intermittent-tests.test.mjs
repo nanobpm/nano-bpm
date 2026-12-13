@@ -616,6 +616,22 @@ test("classify: a whole-tree guard whose failure output names a changed file is 
   assert.equal(classify(spec, ["engine-core/src/engine/fanout.rs"], { excerpt: ex2 }).intermittent, true, "a path prefix is not the path");
 });
 
+test("classify: every #2554 run named a file its own change added (server and engine-core paths)", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47613064059 (security/chain.rs) and
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47406518119 (start_dispatch_redelivery.rs):
+  // the guard reports a new cfg in a file the PR added, so the red is the change's own, not intermittent.
+  for (const path of [
+    "server/crates/nano-server-net/src/security/chain.rs",
+    "engine-core/src/engine/tests/start_dispatch_redelivery.rs",
+  ]) {
+    const log = SPEC_GUARD_LOG.replace("engine-core/src/engine/fanout_budget.rs", path);
+    const spec = parseLog(log).find((x) => x.name.startsWith("the live matrix"));
+    const excerpt = failureExcerpt(log, spec);
+    assert.equal(classify(spec, [path], { excerpt }).intermittent, false, path);
+    assert.equal(classify(spec, ["docs/x.md"], { excerpt }).intermittent, true, path);
+  }
+});
+
 test("namesPath: whole paths only, repo-relative or under the runner checkout", () => {
   assert.equal(namesPath("/home/runner/work/r/r/Cargo.toml: x", "Cargo.toml"), true);
   assert.equal(namesPath("/home/runner/work/r/r/server/Cargo.toml: x", "Cargo.toml"), false);
