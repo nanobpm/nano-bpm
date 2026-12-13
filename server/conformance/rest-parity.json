@@ -106,6 +106,16 @@
       "compare": []
     },
     {
+      "name": "fail-job-angle-bracket-error-message",
+      "method": "POST",
+      "path": "/v2/jobs/1/failure",
+      "contentType": "application/json",
+      "body": "{\"retries\":0,\"errorMessage\":\"missing GITHUB_TOKEN=<pat>; java.util.List<String> at Foo.<init>\"}",
+      "status": 404,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
       "name": "activate-jobs-text-plain",
       "method": "POST",
       "path": "/v2/jobs/activation",

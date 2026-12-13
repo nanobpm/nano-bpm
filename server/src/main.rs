@@ -24,6 +24,8 @@ mod error_parity;
 mod falcon;
 #[cfg(test)]
 mod falcon_rest_field_guard;
+#[cfg(test)]
+mod free_text_input_tests;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
