@@ -6295,11 +6295,6 @@ mod app_view_ws_tests {
     /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
     /// `GET /agentic/mode` answers `{"mode": <reported>}` (the app's runtime
     /// report, issue #2917), or 404 when `reported` is `None`.
-    ///
-    /// `restart` simulates the supervised app restarting (a new run on the
-    /// same port) for project `.0`: during the `/agentic/mode` probe when `.1`
-    /// is [`RestartAt::ModeProbe`], or on the WebSocket handshake when it is
-    /// [`RestartAt::Upgrade`].
     async fn start_secure_agentic_upstream(reported: Option<&'static str>) -> u16 {
         start_secure_agentic_upstream_with(reported, None).await
     }
@@ -6310,6 +6305,11 @@ mod app_view_ws_tests {
         Upgrade,
     }
 
+    /// [`start_secure_agentic_upstream`] with an optional simulated restart.
+    /// `restart` simulates the supervised app restarting (a new run on the
+    /// same port) for project `.0`: during the `/agentic/mode` probe when `.1`
+    /// is [`RestartAt::ModeProbe`], or on the WebSocket handshake when it is
+    /// [`RestartAt::Upgrade`].
     async fn start_secure_agentic_upstream_with(
         reported: Option<&'static str>,
         restart: Option<(&'static str, RestartAt)>,
@@ -6560,11 +6560,6 @@ mod app_view_ws_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
-    /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
-    /// without gateway credentials, and the app authenticates it: the right
-    /// token is held open, a wrong one gets 4401 from the app. Any other app
-    /// path without gateway auth still gets 401.
     /// Issue #2917: a SECURE verdict binds to the run that gave it. If the app
     /// restarts during the mode probe, or between the probe and the upstream
     /// handshake, the new run (which may be in LOCAL mode) is refused: 403.
@@ -6603,6 +6598,11 @@ mod app_view_ws_tests {
         }
     }
 
+    /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
+    /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
+    /// without gateway credentials, and the app authenticates it: the right
+    /// token is held open, a wrong one gets 4401 from the app. Any other app
+    /// path without gateway auth still gets 401.
     #[tokio::test]
     async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
         let _g = glock();
