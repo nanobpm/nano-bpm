@@ -1445,6 +1445,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/engine/install_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
+    // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed
+    // so the map-field coverage guard stays a superset.
+    include_str!("../../src/bpmn/ns_scope.rs"),
     include_str!("../../src/validate/mod.rs"),
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),
