@@ -95,7 +95,7 @@ for (const [name, attempts] of [['failed-jobs', PARTIAL], ['publish-only', PUBLI
 }
 
 /** Run ensure_openapi_generator_jar against a scripted `curl` (one response per call). */
-function fetchJar(responses) {
+function fetchJar(responses, { header = 'retry-after: ' } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'openapi-jar-'));
   try {
     const bin = join(tmp, 'bin');
@@ -112,7 +112,7 @@ while [ $# -gt 0 ]; do case "$1" in -D) shift; hdr="$1";; -o) shift; out="$1";; 
 echo "$url" >> "${tmp}/calls"
 line="$(head -n1 "${tmp}/responses")"; tail -n +2 "${tmp}/responses" > "${tmp}/responses.new" && mv "${tmp}/responses.new" "${tmp}/responses"
 code="\${line%% *}"; ra="\${line#* }"; [ "$ra" = "$line" ] && ra=""
-{ printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && [ "$ra" != trunc ] && printf 'retry-after: %s\\r\\n' "$ra"; printf '\\r\\n'; } > "$hdr"
+{ printf 'HTTP/2 %s\\r\\n' "$code"; [ -n "$ra" ] && [ "$ra" != trunc ] && printf '%s%s\\r\\n' "${header}" "$ra"; printf '\\r\\n'; } > "$hdr"
 if [ "$ra" = trunc ]; then printf %s 'fake' > "$out"; printf %s "$code"; exit 28; fi
 if [ "\${code:0:1}" = 2 ]; then printf %s '${jar}' > "$out"; else : > "$out"; fi
 printf %s "$code"
@@ -186,4 +186,25 @@ test('a far-future HTTP-date Retry-After is clamped', () => {
   const r = fetchJar([`429 ${when}`, `429 ${when}`, `429 ${when}`, '200']);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.sleeps, ['120']);
+});
+
+// #2862: whitespace after the colon is optional (RFC 9110 §5.6.3) and the field name is case-insensitive.
+for (const [header, value, want] of [
+  ['Retry-After:', '120', '120'],
+  ['retry-after: ', '50', '50'],
+  ['RETRY-AFTER:\t', '70', '70'],
+]) {
+  test(`Retry-After header ${JSON.stringify(header + value)} is honoured`, () => {
+    const r = fetchJar([`429 ${value}`, `429 ${value}`, `429 ${value}`, '200'], { header });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.sleeps, [want]);
+  });
+}
+
+test('an HTTP-date Retry-After with no space after the colon is honoured', () => {
+  const when = new Date(Date.now() + 100_000).toUTCString();
+  const r = fetchJar([`429 ${when}`, `429 ${when}`, `429 ${when}`, '200'], { header: 'Retry-After:' });
+  assert.equal(r.status, 0, r.stderr);
+  const s = Number(r.sleeps[0]);
+  assert.ok(s >= 90 && s <= 101, `slept ${s}`);
 });
