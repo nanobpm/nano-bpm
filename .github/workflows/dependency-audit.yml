@@ -29,8 +29,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependency-audit-${{ github.ref }}
-  cancel-in-progress: true
+  # PR runs are keyed by head SHA (#2768): a second run on the SAME head (e.g.
+  # `opened` then `ready_for_review`) queues instead of cancelling the first,
+  # whose CANCELLED checks would otherwise stay on the PR and block the merge.
+  group: ${{ github.event_name == 'pull_request' && format('dependency-audit-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('dependency-audit-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
 
 jobs:
   cargo-deny:

@@ -596,3 +596,44 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
   });
   assert.deepEqual(bad, []);
 });
+
+/**
+ * Concurrency rule (#2768): a workflow triggered by `pull_request` must not let
+ * its top-level concurrency cancel PR runs (key the PR group on
+ * `github.event.pull_request.head.sha` so distinct heads do not queue behind
+ * each other, and gate `cancel-in-progress` on non-PR events). Otherwise a second run on the same head
+ * (`opened` then `ready_for_review`, or a draft toggle) cancels the first, and
+ * its CANCELLED checks stay on the PR and block the merge loop.
+ */
+export function prConcurrencyViolations(name, text) {
+  if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text)) return [];
+  const m = text.match(/^concurrency:\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
+  if (!m) return [];
+  const block = m[1];
+  const cancel = ((block.match(/^\s+cancel-in-progress:\s*(.+)$/m) || [])[1] || 'false').trim();
+  const cancelsPr = cancel === 'true' || (cancel !== 'false' && !/github\.event_name\s*!=\s*'pull_request'/.test(cancel));
+  const bad = [];
+  if (cancelsPr) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
+  return bad;
+}
+
+test('pull_request concurrency never cancels a duplicate run on the same head (#2768)', () => {
+  const bad = yamlFiles()
+    .filter((f) => f.workflow)
+    .flatMap((f) => prConcurrencyViolations(f.name, readFileSync(f.path, 'utf8')));
+  assert.deepEqual(bad, []);
+});
+
+test('the PR-concurrency guard flags per-ref cancelling groups and accepts non-cancelling ones', () => {
+  const on = 'on:\n  pull_request:\n    types: [opened]\n';
+  assert.equal(prConcurrencyViolations('a', `${on}concurrency:\n  group: ci-\${{ github.ref }}\n  cancel-in-progress: true\n`).length, 1);
+  assert.equal(
+    prConcurrencyViolations('b', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.number }}\n  cancel-in-progress: \${{ github.event_name == 'pull_request' }}\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('c', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.head.sha }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' }}\n`),
+    [],
+  );
+  assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
+});

@@ -46,8 +46,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: upgrade-harness-${{ github.event.pull_request.number || 'main' }}
-  cancel-in-progress: true
+  # PR runs are keyed by head SHA (#2768): a second run on the SAME head (e.g.
+  # `opened` then `ready_for_review`) queues instead of cancelling the first,
+  # whose CANCELLED checks would otherwise stay on the PR and block the merge.
+  group: ${{ github.event_name == 'pull_request' && format('upgrade-harness-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'upgrade-harness-main' }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
 
 jobs:
   upgrade:
