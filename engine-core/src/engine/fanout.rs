@@ -41,6 +41,18 @@ pub const SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT: u64 = 6;
 /// regression as [`SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT`].
 pub const SIGNAL_RECIPIENT_OVERHEAD_BYTES: u64 = 16 * 1024;
 
+/// The extra payload copies each input or output mapping of a receiving
+/// element can journal (#2584 review): a mapping may copy the whole payload
+/// into its own target, recorded where it is written and again where it
+/// propagates. Measured by `engine::tests::fanout_bytes`.
+pub const SIGNAL_PAYLOAD_COPIES_PER_MAPPING: u64 = 2;
+
+/// The payload-independent journal bytes one element instance an
+/// interrupting signal trigger tears down emits at most (#2584 review): its
+/// termination and the cancellation of its job, user task, timers and
+/// subscriptions. Measured by `engine::tests::fanout_bytes`.
+pub const SIGNAL_TORN_DOWN_ELEMENT_BYTES: u64 = 4 * 1024;
+
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
         && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
@@ -263,31 +275,40 @@ impl Engine {
         let lower = cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         // Collect: matching open subscriptions in key order, at most one past
         // the cap (enough for the kernel to see whether a chunk remains).
-        // #2584: a chunk takes only as many recipients as their payload
-        // copies fit the emitted-bytes budget, so a large payload broadcast
-        // to many catches spans several journal frames.
-        let cap = fanout_budget::byte_capped(
-            self.fanout_cap,
-            fanout_budget::recipient_bytes(
-                Value::json_map_upper_bound(variables),
-                SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
-                SIGNAL_RECIPIENT_OVERHEAD_BYTES,
-            ),
-            self.fanout_byte_budget,
-        );
-        let limit = cap.saturating_add(1);
-        let matched: Vec<Key> = self
+        // #2584: a chunk takes only as many recipients as their output fits
+        // the emitted-bytes budget, so a large payload broadcast to many
+        // catches spans several journal frames. Each recipient is charged its
+        // own state-dependent bound (its mapping targets and the scope an
+        // interrupting trigger tears down); costs are gathered only until the
+        // budget is overrun, and the kernel picks the fitting prefix.
+        let payload = Value::json_map_upper_bound(variables);
+        let budget = self.fanout_byte_budget;
+        let limit = fanout_budget::truncate(usize::MAX, self.fanout_cap).saturating_add(1);
+        let mut matched: Vec<Key> = Vec::new();
+        let mut costs: Vec<u64> = Vec::new();
+        let mut spent = 0u64;
+        for (key, sub) in self
             .state
             .signal_subscriptions
             .range((lower, std::ops::Bound::Included(watermark)))
-            .filter(|(_, s)| {
-                s.state == state::MessageSubscriptionState::Open
-                    && s.signal_name == signal_name
-                    && !self.cancel_is_pending(s.instance_key)
-            })
-            .map(|(k, _)| *k)
-            .take(limit)
-            .collect();
+        {
+            if matched.len() >= limit {
+                break;
+            }
+            if sub.state != state::MessageSubscriptionState::Open
+                || sub.signal_name != signal_name
+                || self.cancel_is_pending(sub.instance_key)
+            {
+                continue;
+            }
+            matched.push(*key);
+            if spent <= budget {
+                let cost = self.signal_recipient_cost(sub, payload);
+                spent = spent.saturating_add(cost);
+                costs.push(cost);
+            }
+        }
+        let cap = fanout_budget::fit_prefix(&costs, self.fanout_cap, budget);
         // Decide.
         let chunk = fanout_budget::plan_chunk(&matched, cursor, Some(watermark), cap);
         let this_chunk: Vec<Key> = matched
@@ -348,6 +369,157 @@ impl Engine {
             ),
             None => self.clear_fanout(log, signal_key),
         }
+    }
+
+    /// The upper bound on the journal bytes delivering a signal to `sub`
+    /// emits (#2584 review): the per-recipient payload copies and overhead,
+    /// plus a payload copy per mapping of the receiving elements and a fixed
+    /// record budget per element instance an interrupting trigger tears down.
+    pub(super) fn signal_recipient_cost(
+        &self,
+        sub: &state::SignalSubscription,
+        payload: u64,
+    ) -> u64 {
+        fanout_budget::signal_recipient_bytes(
+            payload,
+            SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
+            self.signal_mapping_count(sub),
+            SIGNAL_PAYLOAD_COPIES_PER_MAPPING,
+            SIGNAL_RECIPIENT_OVERHEAD_BYTES,
+            self.signal_teardown_count(sub),
+            SIGNAL_TORN_DOWN_ELEMENT_BYTES,
+        )
+    }
+
+    /// How many input and output mappings the elements receiving a signal on
+    /// `sub` run: the catch event (or, for an event-based gateway, every
+    /// catch the gateway could trigger), the boundary event, or the event
+    /// sub-process and its start event.
+    fn signal_mapping_count(&self, sub: &state::SignalSubscription) -> u64 {
+        let Some(process) = self.process_of_instance(sub.instance_key) else {
+            return 0;
+        };
+        let io = |id: &str| {
+            process.element(id).map_or(0u64, |e| {
+                (e.io.inputs.len() as u64).saturating_add(e.io.outputs.len() as u64)
+            })
+        };
+        match &sub.kind {
+            state::MessageSubscriptionKind::IntermediateCatch => {
+                let gateway = self
+                    .state
+                    .instances
+                    .get(&sub.instance_key)
+                    .and_then(|i| i.active.get(&sub.element_instance_key))
+                    .filter(|id| {
+                        matches!(
+                            process.element(id).map(|e| &e.kind),
+                            Some(crate::model::ElementKind::EventBasedGateway)
+                        )
+                    });
+                match gateway {
+                    // Any one catch of the gateway may be the one triggered:
+                    // charge the most expensive.
+                    Some(gw) => process
+                        .element(gw)
+                        .map(|g| g.outgoing.iter().map(|f| io(&f.to)).max().unwrap_or(0))
+                        .unwrap_or(0)
+                        .max(io(&sub.element_id)),
+                    None => io(&sub.element_id),
+                }
+            }
+            state::MessageSubscriptionKind::InterruptingBoundary {
+                boundary_element_id,
+            }
+            | state::MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id,
+            } => io(boundary_element_id),
+            state::MessageSubscriptionKind::EventSubProcess { esp_element_id, .. } => {
+                let start = match process.element(esp_element_id).map(|e| &e.kind) {
+                    Some(crate::model::ElementKind::EventSubProcess { start_event, .. }) => {
+                        io(start_event)
+                    }
+                    _ => 0,
+                };
+                io(esp_element_id).saturating_add(start)
+            }
+        }
+    }
+
+    /// How many element instances delivering a signal on `sub` terminates:
+    /// the attached activity and everything nested in it for an interrupting
+    /// boundary, every other child of the enclosing scope for an interrupting
+    /// event sub-process — each including the live call-activity instances
+    /// (transitively) under them. Zero for a non-interrupting trigger.
+    fn signal_teardown_count(&self, sub: &state::SignalSubscription) -> u64 {
+        let Some(instance) = self.state.instances.get(&sub.instance_key) else {
+            return 0;
+        };
+        let torn: Vec<Key> = match &sub.kind {
+            state::MessageSubscriptionKind::InterruptingBoundary { .. } => {
+                let mut torn = self.scope_descendants(sub.instance_key, sub.element_instance_key);
+                torn.push(sub.element_instance_key);
+                torn
+            }
+            state::MessageSubscriptionKind::EventSubProcess {
+                interrupting: true, ..
+            } => {
+                if sub.element_instance_key == 0 {
+                    instance.active.keys().copied().collect()
+                } else {
+                    self.scope_descendants(sub.instance_key, sub.element_instance_key)
+                }
+            }
+            _ => return 0,
+        };
+        let torn_set: BTreeSet<Key> = torn.iter().copied().collect();
+        let mut count = torn.len() as u64;
+        // Call-activity instances under a torn-down element, transitively.
+        let mut frontier: Vec<Key> = self
+            .state
+            .children_by_parent
+            .get(&sub.instance_key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|child| {
+                self.state.instances.get(child).is_some_and(|i| {
+                    Self::is_live_child(i)
+                        && i.parent_element_instance_key
+                            .is_some_and(|e| torn_set.contains(&e))
+                })
+            })
+            .collect();
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        while let Some(child) = frontier.pop() {
+            if !seen.insert(child) {
+                continue;
+            }
+            let Some(inst) = self.state.instances.get(&child) else {
+                continue;
+            };
+            // Its tokens plus its own terminal record.
+            count = count
+                .saturating_add(inst.active.len() as u64)
+                .saturating_add(1);
+            for grandchild in self
+                .state
+                .children_by_parent
+                .get(&child)
+                .into_iter()
+                .flatten()
+            {
+                if self
+                    .state
+                    .instances
+                    .get(grandchild)
+                    .is_some_and(Self::is_live_child)
+                {
+                    frontier.push(*grandchild);
+                }
+            }
+        }
+        count
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.

@@ -1,7 +1,7 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{byte_capped, plan_chunk, truncate};
+use super::{fit_prefix, plan_chunk, truncate};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -113,19 +113,34 @@ fn tick_budget_is_shared_and_bounded() {
     kani::cover!(sum == budget && g[0] < demand[0] && g[3] > 0);
 }
 
-/// #2584: for any count cap, per-item byte bound and byte budget,
-/// `byte_capped` is total, takes at least one item and at most `cap`, and
-/// admits more than one item only when they all fit the budget. Run with
-/// `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
+/// #2584: for any up-to-3 per-item byte bounds, count cap and byte budget,
+/// `fit_prefix` is total, takes at least one item and at most `cap`, takes
+/// more than one item only when their summed bounds fit the budget, and stops
+/// only at the cap, the end, or the first item that would overflow it. Run
+/// with `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
 #[kani::proof]
+#[kani::unwind(5)]
 fn fanout_byte_cap_fits_the_budget() {
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    let all: [u64; 3] = kani::any();
+    let costs = &all[..len];
     let cap: usize = kani::any();
-    let per_item: u64 = kani::any();
     let budget: u64 = kani::any();
-    let n = byte_capped(cap, per_item, budget);
+    let n = fit_prefix(costs, cap, budget);
     assert!(n >= 1 && n <= cap.max(1));
-    if n > 1 {
-        assert!((n as u128) * (per_item.max(1) as u128) <= budget as u128);
+    let mut sum: u128 = 0;
+    let mut i = 0;
+    while i < n && i < len {
+        sum += all[i] as u128;
+        i += 1;
     }
-    kani::cover!(n > 1 && n < cap);
+    if n > 1 {
+        assert!(n <= len);
+        assert!(sum <= budget as u128);
+    }
+    if n < len && n < cap.max(1) {
+        assert!(sum + all[n] as u128 > budget as u128);
+    }
+    kani::cover!(n > 1 && n < len && n < cap);
 }

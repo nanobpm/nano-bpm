@@ -310,3 +310,141 @@ fn json_upper_bound_covers_the_serialized_payload() {
         }
     }
 }
+
+// ---- #2584 review: state-dependent recipient cost ------------------------
+
+const WIDE: usize = 120;
+const MAPPINGS: usize = 12;
+
+/// An interrupting signal boundary on a sub-process holding `WIDE` parallel
+/// user tasks: one trigger tears down every one of them.
+fn large_active_scope() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .connect("sig", "after")
+        .signal_boundary_event("sig", "sub", "all-clear");
+    for id in ["sub_start", "fork", "join", "sub_end"] {
+        b = b.contained_in(id, "sub");
+    }
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "sub");
+    }
+    b.build().unwrap()
+}
+
+/// A signal catch whose output mappings copy the payload into `MAPPINGS`
+/// distinct targets.
+fn amplifying_mappings() -> ProcessDefinition {
+    let outputs = (0..MAPPINGS)
+        .map(|i| crate::model::Mapping {
+            source: "=blob".into(),
+            target: format!("copy{i}"),
+        })
+        .collect();
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "end")
+        .with_io(
+            "await",
+            crate::model::IoMapping {
+                inputs: Vec::new(),
+                outputs,
+            },
+        )
+        .build()
+        .unwrap()
+}
+
+/// Each amplifying shape with the payload that makes its amplification
+/// dominate: teardown records are payload-free, mapping copies are not.
+fn amplifying_shapes() -> Vec<(&'static str, ProcessDefinition, BTreeMap<String, Value>)> {
+    let blob = vars(&[("blob", Value::Str("\u{1}".repeat(8 * 1024)))]);
+    vec![
+        ("large active scope", large_active_scope(), BTreeMap::new()),
+        ("amplifying mappings", amplifying_mappings(), blob),
+    ]
+}
+
+/// The summed state-dependent bound of every open subscription.
+fn state_bound(engine: &Engine, variables: &BTreeMap<String, Value>) -> (u64, u64) {
+    let payload = Value::json_map_upper_bound(variables);
+    let costs: Vec<u64> = engine
+        .state()
+        .signal_subscriptions
+        .values()
+        .filter(|s| s.state == crate::state::MessageSubscriptionState::Open)
+        .map(|s| engine.signal_recipient_cost(s, payload))
+        .collect();
+    (costs.iter().sum(), costs.into_iter().max().unwrap_or(0))
+}
+
+/// Red/green for the review finding: a recipient tearing down a large scope,
+/// or copying the payload through many mappings, emits more than the static
+/// per-recipient bound — and stays within its own state-dependent bound.
+#[test]
+fn amplifying_recipients_are_charged_their_state() {
+    const N: usize = 3;
+    for (shape, def, variables) in amplifying_shapes() {
+        let static_bound = fanout_budget::recipient_bytes(
+            Value::json_map_upper_bound(&variables),
+            SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
+            SIGNAL_RECIPIENT_OVERHEAD_BYTES,
+        );
+        let mut engine = engine_with(&def, N, u64::MAX);
+        let (bound, _) = state_bound(&engine, &variables);
+        let commands = drive(&mut engine, &variables);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(correlated(&commands[0]), N, "{shape}");
+        let measured = journal_bytes(&commands[0]);
+        assert!(
+            measured > static_bound * N as u64,
+            "{shape}: {measured} must exceed the static bound to exercise the finding"
+        );
+        assert!(
+            measured <= bound,
+            "{shape}: {measured} journal bytes exceed the state-dependent bound {bound}"
+        );
+    }
+}
+
+/// Chunks of amplifying recipients stay within the byte budget: the static
+/// cost would have packed several into one chunk and overrun it.
+#[test]
+fn amplifying_recipients_split_within_the_budget() {
+    const N: usize = 12;
+    for (shape, def, variables) in amplifying_shapes() {
+        let probe = engine_with(&def, N, u64::MAX);
+        let (_, max) = state_bound(&probe, &variables);
+        for budget in [max, 2 * max, 3 * max + 1] {
+            let mut engine = engine_with(&def, N, budget);
+            let commands = drive(&mut engine, &variables);
+            assert!(commands.len() > 1, "{shape}: split");
+            let mut total = 0;
+            for out in &commands {
+                let bytes = journal_bytes(out);
+                assert!(bytes <= budget, "{shape}: chunk {bytes} > budget {budget}");
+                total += correlated(out);
+            }
+            assert_eq!(total, N, "{shape}: every recipient exactly once");
+        }
+    }
+}

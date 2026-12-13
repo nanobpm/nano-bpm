@@ -88,10 +88,17 @@ large payload times `MAX_FANOUT_PER_COMMAND` recipients could exceed the
 atomic journal frame (`MAX_ATOMIC_FRAME_BYTES`). The broadcast chunk is
 therefore also sized by bytes:
 
-- Each recipient is charged a deterministic upper bound,
-  `recipient_bytes(payload, SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
-  SIGNAL_RECIPIENT_OVERHEAD_BYTES)`, from `Value::json_map_upper_bound`.
-- The pure kernel `fanout_budget::byte_capped` takes as many recipients as fit
+- Each recipient is charged its own deterministic, state-dependent upper
+  bound, `signal_recipient_bytes`: `SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT`
+  payload copies (from `Value::json_map_upper_bound`) plus
+  `SIGNAL_PAYLOAD_COPIES_PER_MAPPING` per input/output mapping of the
+  receiving elements, and `SIGNAL_RECIPIENT_OVERHEAD_BYTES` plus
+  `SIGNAL_TORN_DOWN_ELEMENT_BYTES` per element instance an interrupting
+  boundary or event sub-process tears down (call-activity descendants
+  included). One recipient whose own work exceeds the budget still goes alone;
+  splitting that work itself is https://github.com/nanobpm/nano-bpm/issues/3049.
+- The pure kernel `fanout_budget::fit_prefix` takes the longest prefix of
+  recipients whose summed bounds fit
   `MAX_FANOUT_EMITTED_BYTES_PER_COMMAND` (`MAX_ATOMIC_FRAME_BYTES / 8`, the
   `ENTRY_OUTPUT_AMPLIFICATION` the Raft admission bound assumes), and always at
   least one so a chain makes progress. The rest go to the continuation.
