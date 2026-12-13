@@ -144,3 +144,46 @@ test("ts6-api-hook resolves `typescript` to @typescript/typescript6", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// #2696: Dependabot proposed `@types/node` majors (25.x) for packages whose
+// oldest supported Node is older, and the test above then failed on those PRs
+// (the watcher filed it as intermittent). The bump itself is the defect: every
+// Dependabot npm entry for a package pinning `@types/node` must ignore its
+// semver-major updates, which move only with `engines.node` (by hand).
+const dependabotEntries = (yml) =>
+  yml
+    .split(/\n(?=\s*-\s*package-ecosystem:)/)
+    .slice(1)
+    .map((block) => ({
+      ecosystem: /package-ecosystem:\s*["']?([\w-]+)/.exec(block)?.[1],
+      directory: /\bdirectory:\s*["']?([^"'\s]+)/.exec(block)?.[1]?.replace(/(.)\/$/, "$1"),
+      block,
+    }));
+const ignoresTypesNodeMajor = (block) =>
+  /-\s*dependency-name:\s*["']@types\/node["']\s*\n\s*update-types:\s*\[\s*["']version-update:semver-major["']\s*\]/.test(
+    block,
+  );
+
+test("Dependabot never proposes an @types/node major", () => {
+  const yml = readFileSync(join(root, ".github", "dependabot.yml"), "utf8");
+  const npm = dependabotEntries(yml).filter((e) => e.ecosystem === "npm");
+  let checked = 0;
+  for (const { path, dir, pkg } of packages) {
+    if (!deps(pkg)["@types/node"]) continue;
+    const entry = npm.find((e) => e.directory === (dir === "." ? "/" : `/${dir}`));
+    if (!entry) continue; // coverage itself is scripts/dependabot-coverage.test.mjs's job
+    checked++;
+    assert.ok(
+      ignoresTypesNodeMajor(entry.block),
+      `${path}: add an ignore for "@types/node" update-types ["version-update:semver-major"] to its dependabot.yml entry`,
+    );
+  }
+  assert.ok(checked >= 1, "no @types/node package matched a dependabot npm entry");
+});
+
+test("the @types/node ignore matcher accepts the canonical form only", () => {
+  const ok = '    ignore:\n      - dependency-name: "@types/node"\n        update-types: ["version-update:semver-major"]\n';
+  assert.ok(ignoresTypesNodeMajor(ok));
+  assert.ok(!ignoresTypesNodeMajor(ok.replace("semver-major", "semver-minor")));
+  assert.ok(!ignoresTypesNodeMajor(ok.replace("@types/node", "@types/vscode")));
+});
