@@ -43,7 +43,11 @@ role, direct grants, grants through a group, a role or a mapping rule, the `*`
 wildcard, creating process instances, job operations, user-task grants by
 property, search filtering, `/v2/authentication/me`, identity CRUD validation
 errors, audit-log entries, and unauthenticated access. The registry check fails
-if an area has no scenario.
+if an area has no scenario. Completion is probed on its own: completing a job or
+a user task without the grant (`job-completion-needs-grant`,
+`user-task-completion-needs-grant`), and searches over a second, ungranted
+process (`search-does-not-leak-across-processes`) must not return its instances,
+definitions or counts.
 
 Mapping rules apply to token claims, which Basic authentication does not carry,
 so the mapping-rule scenario checks the entity wiring (rule, role assignment,
@@ -57,6 +61,15 @@ step failing there is a scenario defect and fails the run), but Nano is not
 compared. With `--include-pending` the runner also plays it on Nano and prints
 `READY <name>` when it already matches: then delete its `pending` marker in the
 PR that lands the issue, so it is enforced from then on.
+
+## Transport errors
+
+A transport error (the request never got an HTTP answer: connection refused or
+reset, DNS) is reported for that scenario only, and the run goes on with the
+next scenario. On the Nano side of a pending scenario it is informational
+(`PENDING <name>: transport error on Nano`, verdict `pending-transport-error`);
+anywhere else it is `FAIL <name>: transport error on …` (verdict
+`transport-error`) and the run exits 1 at the end.
 
 ## Running it
 

@@ -93,17 +93,33 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
     const opts = { run, actors, bpmn: BPMN };
     const entry = { name: scenario.name, pending: scenario.pending ?? null };
     const playNano = backends.nano && (!scenario.pending || values['include-pending']);
-    const camunda = backends.camunda ? await playScenario(scenario, backends.camunda, opts) : null;
-    const nano = playNano ? await playScenario(scenario, backends.nano, opts) : null;
+    const camunda = backends.camunda ? await playIsolated(scenario, backends.camunda, opts) : null;
+    const nano = playNano ? await playIsolated(scenario, backends.nano, opts) : null;
     entry.camunda = camunda;
     entry.nano = nano;
     const pendingNote = scenario.pending
       ? ` (pending on ${scenario.pending.issues.map((n) => `https://github.com/nanobpm/nano-bpm/issues/${n}`).join(', ')})`
       : '';
 
-    // A setup step failing on Camunda means the scenario is wrong about the
-    // reference: always a failure, pending or not.
-    if (camunda?.setupFailures.length) {
+    // A transport error (connection refused/reset, DNS, …) belongs to this
+    // scenario on that backend only: report it and go on with the next one.
+    // On a pending scenario's Nano side it is informational, like any other
+    // pending difference; anywhere else it fails the run (after the run ends).
+    const transport = [camunda, nano].filter((r) => r?.transportError);
+    if (transport.length) {
+      const nanoOnlyPending = scenario.pending && transport.every((r) => r === nano);
+      const where = transport.map((r) => `${r === nano ? 'Nano' : 'Camunda'} (${r.transportError})`).join(', ');
+      if (nanoOnlyPending) {
+        entry.verdict = 'pending-transport-error';
+        log(`PENDING ${scenario.name}: transport error on ${where}${pendingNote}`);
+      } else {
+        exitCode = 1;
+        entry.verdict = 'transport-error';
+        log(`FAIL ${scenario.name}: transport error on ${where}`);
+      }
+    } else if (camunda?.setupFailures.length) {
+      // A setup step failing on Camunda means the scenario is wrong about the
+      // reference: always a failure, pending or not.
       exitCode = 1;
       entry.verdict = 'scenario-invalid-on-camunda';
       log(`FAIL ${scenario.name}: setup failed on Camunda: ${JSON.stringify(camunda.setupFailures)}`);
@@ -133,6 +149,19 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   }
   if (values.out) writeFileSync(values.out, `${JSON.stringify(report, null, 2)}\n`);
   return { exitCode, report };
+}
+
+/**
+ * Plays a scenario, turning a thrown transport error (fetch rejected) into a
+ * `transportError` on the result instead of aborting the whole run.
+ */
+async function playIsolated(scenario, backend, opts) {
+  try {
+    return await playScenario(scenario, backend, opts);
+  } catch (err) {
+    const cause = err?.cause?.code ?? err?.cause?.message;
+    return { backend: backend.name, records: [], setupFailures: [], transportError: `${err?.message ?? err}${cause ? ` (${cause})` : ''}` };
+  }
 }
 
 if (isEntryPoint(import.meta.url)) {

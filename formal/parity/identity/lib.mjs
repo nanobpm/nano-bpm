@@ -137,10 +137,11 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
       headers: { accept: 'application/json', ...authHeader(step.as ?? 'admin', resolvedActors) },
     };
     if (step.deploy) {
-      // Multipart deployment of the scenario's BPMN (`scenario.bpmn`, or the
-      // `bpmn` option) — fetch sets the multipart content-type itself.
+      // Multipart deployment of the step's BPMN (`step.bpmn`, else
+      // `scenario.bpmn`, else the `bpmn` option) — fetch sets the multipart
+      // content-type itself.
       const form = new FormData();
-      const xml = substitute(scenario.bpmn ?? bpmn, ctx.vars);
+      const xml = substitute(step.bpmn ?? scenario.bpmn ?? bpmn, ctx.vars);
       form.append('resources', new Blob([xml], { type: 'application/xml' }), `identity-parity-${run}.bpmn`);
       init.body = form;
     } else if (step.body !== undefined) {

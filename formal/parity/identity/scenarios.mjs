@@ -38,16 +38,18 @@ const FILTERED = 2704; // search/get filtered by READ
 const AUDIT = 2705; // user-operations audit log
 
 export const PROCESS_ID = 'identity-parity-${run}';
+/** A second process, so a search can show whether results leak across processes. */
+export const OTHER_PROCESS_ID = 'identity-parity-other-${run}';
 
 /** A service task then a user task, with DI (AGENTS.md: BPMN models need DI). */
-export const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
+export const bpmnFor = (processId) => `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
   xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
   xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
   xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
   id="Definitions_identity" targetNamespace="http://bpmn.io/schema/bpmn">
-  <bpmn:process id="${PROCESS_ID}" isExecutable="true">
+  <bpmn:process id="${processId}" isExecutable="true">
     <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
     <bpmn:serviceTask id="work" name="Work">
       <bpmn:extensionElements><zeebe:taskDefinition type="identity-parity-\${run}" /></bpmn:extensionElements>
@@ -62,7 +64,7 @@ export const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
     <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="review" />
     <bpmn:sequenceFlow id="f3" sourceRef="review" targetRef="end" />
   </bpmn:process>
-  <bpmndi:BPMNDiagram id="d"><bpmndi:BPMNPlane id="p" bpmnElement="${PROCESS_ID}">
+  <bpmndi:BPMNDiagram id="d"><bpmndi:BPMNPlane id="p" bpmnElement="${processId}">
     <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
     <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
     <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="340" y="78" width="100" height="80" /></bpmndi:BPMNShape>
@@ -73,6 +75,7 @@ export const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
   </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
 </bpmn:definitions>
 `;
+export const BPMN = bpmnFor(PROCESS_ID);
 
 // ---- step helpers (setup steps are never compared) ----
 
@@ -188,6 +191,23 @@ const USER_TASK_PATHS = [
     ...taskOps(label),
   ],
 }));
+
+// Process-instance and process-definition searches as alice, granted READ on
+// PROCESS_ID only: a search over the other process (alone, or together with
+// the granted one) must not return its instances, definitions or counts.
+const crossProcessSearches = (label) => {
+  const out = [];
+  const other = ['other process', { processDefinitionId: OTHER_PROCESS_ID }];
+  // Only the process-instance filter takes an advanced (`$in`) string filter.
+  const both = ['both processes', { processDefinitionId: { $in: [PROCESS_ID, OTHER_PROCESS_ID] } }];
+  for (const [what, path, scopes] of [['instances', '/v2/process-instances/search', [other, both]], ['definitions', '/v2/process-definitions/search', [other]]]) {
+    for (const [scope, filter] of scopes) {
+      const body = { filter };
+      out.push(indexed(path, body), { name: `${label}: ${what} of the ${scope}`, method: 'POST', path, as: 'alice', body, fields: PAGE });
+    }
+  }
+  return out;
+};
 
 export const SCENARIOS = [
   {
@@ -416,6 +436,62 @@ export const SCENARIOS = [
         body: { filter: { entityType: 'USER', entityKey: 'alice-${run}' } },
         fields: PAGE,
       },
+    ],
+  },
+  {
+    // Completing a job is a write on the instance: a worker that holds a job
+    // key it did not activate must still be denied without the grant.
+    name: 'job-completion-needs-grant',
+    covers: 'job-operations',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'PROCESS_DEFINITION:UPDATE_PROCESS_INSTANCE checks on job completion'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      completeServiceTask[0],
+      { name: 'complete a job without a grant', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      { name: 'fail a job without a grant', method: 'POST', path: '/v2/jobs/${jobKey}/failure', as: 'alice', body: { retries: 1, errorMessage: 'x' }, fields: ['status', 'title'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      { name: 'complete a job with only a read grant', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['UPDATE_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      { name: 'complete a job with the grant', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    // The task is assigned to alice; being the assignee is not itself a
+    // permission, and a read grant does not imply complete.
+    name: 'user-task-completion-needs-grant',
+    covers: 'user-task-grant-by-property',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'USER_TASK:COMPLETE checks on completion'),
+    steps: [
+      createAlice,
+      deploy,
+      startInstance,
+      ...completeServiceTask,
+      waitForUserTask,
+      { name: 'complete an assigned task without a grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      grant('USER', 'alice-${run}', 'USER_TASK', ['READ']),
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_USER_TASK', 'UPDATE_USER_TASK'], { resourceId: PROCESS_ID }),
+      { name: 'complete with read and update grants only', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['COMPLETE_USER_TASK'], { resourceId: OTHER_PROCESS_ID }),
+      { name: 'complete with a grant on another process', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {}, fields: ['status', 'title'] },
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['COMPLETE_USER_TASK'], { resourceId: PROCESS_ID }),
+      { name: 'complete with the grant', method: 'POST', path: '/v2/user-tasks/${userTaskKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    name: 'search-does-not-leak-across-processes',
+    covers: 'search-filtering',
+    pending: pending([ENTITIES, ENDPOINTS, FILTERED], 'READ filtering of search results per process'),
+    steps: [
+      createAlice,
+      deploy,
+      { ...deploy, bpmn: bpmnFor(OTHER_PROCESS_ID) },
+      setup('POST', '/v2/process-instances', { processDefinitionId: PROCESS_ID }, { expect: 200 }),
+      setup('POST', '/v2/process-instances', { processDefinitionId: OTHER_PROCESS_ID }, { expect: 200 }),
+      ...crossProcessSearches('no grant'),
+      grant('USER', 'alice-${run}', 'PROCESS_DEFINITION', ['READ_PROCESS_DEFINITION', 'READ_PROCESS_INSTANCE'], { resourceId: PROCESS_ID }),
+      ...crossProcessSearches('grant on one process'),
     ],
   },
   ...BUILT_IN_ROLE_PROBES,

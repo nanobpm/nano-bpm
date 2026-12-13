@@ -335,3 +335,51 @@ test('every compared job activation compares job identity, not the 200 status al
     assert.ok(!st.fields.some((f) => f.endsWith('deadline')), st.name);
   }
 });
+
+test('a transport error in a pending scenario is reported for that scenario only; the run continues', async () => {
+  const camunda = await fakeBackend(backend(2251799813685249));
+  const nano = await fakeBackend(backend(1111111111111));
+  try {
+    const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nano.url };
+    // Nano drops the connection only for the pending scenario's path.
+    const fetchImpl = (url, init) => (url.startsWith(nano.url) && url.endsWith('/v2/x') ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+    const lines = [];
+    const scenarios = [...tiny(), { name: 'after', covers: COVERAGE[0], steps: [{ method: 'GET', path: '/v2/users/1' }] }];
+    const res = await main({ argv: ['--include-pending'], env, fetchImpl, scenarios, log: (l) => lines.push(l), runId: 't' });
+    assert.equal(res.exitCode, 0, lines.join('\n'));
+    const wildcard = res.report.scenarios.find((s) => s.name === 'wildcard');
+    assert.equal(wildcard.verdict, 'pending-transport-error');
+    assert.match(wildcard.nano.transportError, /fetch failed/);
+    assert.ok(lines.some((l) => l.startsWith('PENDING wildcard: transport error on Nano')), lines.join('\n'));
+    assert.equal(res.report.scenarios.find((s) => s.name === 'after').verdict, 'match');
+  } finally {
+    await Promise.all([camunda.close(), nano.close()]);
+  }
+});
+
+test('a transport error in a non-pending scenario fails it but the run continues', async () => {
+  const camunda = await fakeBackend(backend(2251799813685249));
+  const nano = await fakeBackend(backend(1111111111111));
+  try {
+    const env = { CAMUNDA_REST_ADDRESS: camunda.url, NANO_REST_ADDRESS: nano.url };
+    const fetchImpl = (url, init) => (url.startsWith(nano.url) && url.includes('/v2/users/') ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+    const scenarios = [...tiny(), { name: 'after', covers: COVERAGE[0], steps: [{ method: 'GET', path: '/v2/topology' }] }];
+    const res = await main({ argv: [], env, fetchImpl, scenarios, log: () => {}, runId: 't' });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.report.scenarios.find((s) => s.name === 'only').verdict, 'transport-error');
+    assert.equal(res.report.scenarios.find((s) => s.name === 'after').verdict, 'match');
+  } finally {
+    await Promise.all([camunda.close(), nano.close()]);
+  }
+});
+
+test('completion authorization and cross-process search leaks are covered', () => {
+  const byName = (n) => SCENARIOS.find((s) => s.name === n);
+  const job = byName('job-completion-needs-grant');
+  assert.ok(job.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/v2\/jobs\/.*\/completion$/.test(st.path)));
+  const task = byName('user-task-completion-needs-grant');
+  assert.ok(task.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/completion$/.test(st.path)));
+  const leak = byName('search-does-not-leak-across-processes');
+  assert.equal(leak.steps.filter((st) => st.deploy).length, 2);
+  assert.ok(leak.steps.filter((st) => st.compare !== false && st.as === 'alice' && st.path.endsWith('/search')).length >= 2);
+});
