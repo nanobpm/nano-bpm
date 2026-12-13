@@ -736,7 +736,10 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
  */
 export function rustPathDepDirs(crate, repoFiles, readFile) {
   const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
-  const dirs = [...manifests].map(dirOf).filter((d) => d !== "");
+  // The repository root ("") is a valid package directory: keep it for the
+  // `[package] name` lookup, but not for the directory-name fallback, which
+  // would match every crate at the root (review of PR 2934).
+  const dirs = [...manifests].map(dirOf);
   // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
   // `nano-search`); fall back to the directory-name heuristic.
   const norm = (n) => n.replace(/_/g, "-");
@@ -746,7 +749,7 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
     const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*"([^"]+)"/m) : null;
     if (pkg && norm(pkg[1]) === norm(crate)) byName.push(d);
   }
-  const roots = byName.length > 0 ? byName : dirs.filter((d) => crateDirMatches(d, crate));
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
   if (roots.length === 0) return undefined;
   // Parse each manifest once into its dependency tables, so a workspace
   // root's own `[dependencies]` never leak into a member's closure (review of
@@ -801,8 +804,9 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
           }
         }
       }
-      // `[patch]` in an enclosing workspace redirects this dependency.
-      for (const a of anc) {
+      // `[patch]` in the crate's own manifest (a standalone crate or a
+      // workspace root package) or an enclosing workspace redirects it.
+      for (const a of [d, ...anc]) {
         const am = parse(a);
         if (am === null) return undefined;
         for (const pt of am.patches) {
@@ -882,8 +886,8 @@ function classifyByContext(t, changedFiles, { workflowPath, workflowSource, exce
   // A Rust test builds against its crate's whole path-dependency closure.
   if (crateDirs) {
     for (const f of changedFiles) {
-      const d = [...crateDirs].find((x) => f.startsWith(`${x}/`));
-      if (d !== undefined) return `change touches ${f}, in ${d}, a crate the test's crate builds against (Cargo path dependency)`;
+      const d = [...crateDirs].find((x) => x === "" || f.startsWith(`${x}/`));
+      if (d !== undefined) return `change touches ${f}, in ${d || "repository root"}, a crate the test's crate builds against (Cargo path dependency)`;
     }
   }
   // A browser e2e test drives its whole app, bundled local packages included.

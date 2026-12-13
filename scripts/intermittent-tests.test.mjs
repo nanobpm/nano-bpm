@@ -1479,3 +1479,23 @@ test("rustPathDepDirs follows dev-dependencies of the root crate only (#2816)", 
   const t = { framework: "nextest", binary: "a", test: "m::t", name: "a m::t" };
   assert.equal(classify(t, ["x/src/lib.rs"], { repoFiles, crateDirs }).intermittent, true);
 });
+
+// Review of PR 2934 (round 5): a package at the repository root, and a
+// crate's own `[patch]` table (standalone crate / workspace root package).
+test("rustPathDepDirs keeps root packages and honours the crate's own patches (#2816)", () => {
+  const repoFiles = ["Cargo.toml", "crates/helper/Cargo.toml", "solo/Cargo.toml", "vendor/openraft/Cargo.toml"];
+  const manifests = {
+    "Cargo.toml": '[package]\nname = "rootpkg"\n[dependencies]\nhelper = { path = "crates/helper" }\n',
+    "crates/helper/Cargo.toml": '[package]\nname = "helper"\n',
+    "solo/Cargo.toml": '[package]\nname = "solo"\n[dependencies]\nopenraft = "0.9.24"\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const root = rustPathDepDirs("rootpkg", repoFiles, read);
+  assert.ok(root?.has("") && root.has("crates/helper"));
+  const t = { framework: "nextest", binary: "rootpkg", test: "a::b", name: "rootpkg a::b" };
+  assert.equal(classify(t, ["crates/helper/src/lib.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
+  // The root dir is not a directory-name fallback match for unknown crates.
+  assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
+});
