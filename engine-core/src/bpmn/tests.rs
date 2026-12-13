@@ -8324,3 +8324,74 @@ fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
         }
     );
 }
+
+/// Pins the ad-hoc tool claims in `docs/camunda-compatibility.md` (#2759):
+/// script, business-rule and send-task tools are all classified as job-based
+/// `ServiceTask` tools (an inline `zeebe:script` is NOT evaluated in-engine
+/// inside an ad-hoc sub-process), so a boundary on them is retained and armed;
+/// only a boundary on an `Other` leaf tool (e.g. a `manualTask`) is dropped.
+#[test]
+fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="agent">
+      <bpmn:extensionElements>
+        <zeebe:adHoc activeElementsCollection="=tools" />
+      </bpmn:extensionElements>
+      <bpmn:scriptTask id="tool_script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=1 + 1" resultVariable="two" />
+        </bpmn:extensionElements>
+      </bpmn:scriptTask>
+      <bpmn:sendTask id="tool_send">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="send" />
+        </bpmn:extensionElements>
+      </bpmn:sendTask>
+      <bpmn:manualTask id="tool_manual" />
+      <bpmn:boundaryEvent id="b_script" attachedToRef="tool_script">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_send" attachedToRef="tool_send">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_manual" attachedToRef="tool_manual">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let def = &parse_bpmn(xml).unwrap()[0];
+    let kind_of = |id: &str| {
+        def.adhoc[0]
+            .tools
+            .iter()
+            .find(|t| t.element_id == id)
+            .map(|t| t.kind.clone())
+    };
+    assert_eq!(
+        kind_of("tool_script"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_script".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_send"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "send".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_manual"),
+        Some(crate::model::AdHocToolKind::Other)
+    );
+    assert!(def.element("b_script").is_some());
+    assert!(def.element("b_send").is_some());
+    assert!(def.element("b_manual").is_none());
+}
