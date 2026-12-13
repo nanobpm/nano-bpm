@@ -34322,12 +34322,6 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
 
-/// Pure decision behind `getStatus` (#2863). `hosted[p]` is `None` when no Raft
-/// group for partition `p` is hosted here, else `Some(current_leader)`. With
-/// Raft off, partitions are served in-process by static ownership, so the
-/// tenant is UP iff any partition exists. With Raft on, it is UP iff some
-/// hosted group has a known leader: a leaderless or shut-down group (or no
-/// registered group at all) never counts as healthy, so the check fails closed.
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
 /// the core has shut down or its main loop failed, because a stopped core keeps
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
@@ -34340,6 +34334,12 @@ fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> O
     m.current_leader
 }
 
+/// Pure decision behind `getStatus` (#2863). `hosted[p]` is `None` when no Raft
+/// group for partition `p` is hosted here, else `Some(current_leader)`. With
+/// Raft off, partitions are served in-process by static ownership, so the
+/// tenant is UP iff any partition exists. With Raft on, it is UP iff some
+/// hosted group has a known leader: a leaderless or shut-down group (or no
+/// registered group at all) never counts as healthy, so the check fails closed.
 fn cluster_status_up_decision(hosted: &[Option<Option<u64>>], raft_replicated: bool) -> bool {
     if !raft_replicated {
         return !hosted.is_empty();
