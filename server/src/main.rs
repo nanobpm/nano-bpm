@@ -5671,6 +5671,19 @@ fn spawn_adaptive_pruner(
                     Some(a) => {
                         // Bounded (#2304): a hung target times out instead of
                         // stalling this thread, which also reclaims the WAL below.
+                        // Registered before capture (#2716): the sweep must not
+                        // reclaim tombstones between capture and the append's own
+                        // in-flight registration.
+                        // Nonblocking: while a tombstone sweep holds the
+                        // archive directory, skip this pass (never capture
+                        // unregistered) but still reclaim the WAL.
+                        let _capture = match a.begin_capture() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                store.maybe_checkpoint_wal(&conn);
+                                continue;
+                            }
+                        };
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
@@ -5936,13 +5949,20 @@ const DEPLOY_INVALID: &str = "Invalid deployment";
 /// retryable — #2224).
 const DEPLOY_PARTITION_UNAVAILABLE: &str = "Deployment partition unavailable";
 
+/// Title of a deployment carrying a model shape a peer does not support yet
+/// (503, retryable once the rolling upgrade completes — #2750).
+const DEPLOY_MODEL_CAPABILITY_UNAVAILABLE: &str = "Deployment model capability unavailable";
+
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED || title == DEPLOY_PARTITION_UNAVAILABLE {
+    if title == DEPLOY_OWNERS_SATURATED
+        || title == DEPLOY_PARTITION_UNAVAILABLE
+        || title == DEPLOY_MODEL_CAPABILITY_UNAVAILABLE
+    {
         503
     } else {
         400
@@ -7798,8 +7818,14 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     &dir,
                     nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
                 ) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
+                    // Deferred (#2716): an archive append is still in flight;
+                    // retry soon rather than skipping a whole interval.
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        continue;
+                    }
+                    Ok(Some(0)) => {}
+                    Ok(Some(n)) => tracing::info!(
                         dropped = n,
                         "dropped instance-history tombstones no archive segment still covers"
                     ),
@@ -21747,6 +21773,29 @@ impl ServerImpl {
         Ok(())
     }
 
+    /// Deployment admission of model shapes (#2750): `Err` names the first
+    /// capability (per `capability_of`) that `processes` need and a peer
+    /// does not advertise. Trivially ready on a single node.
+    pub(crate) async fn model_capabilities_ready(
+        &self,
+        processes: &[ProcessDefinition],
+        capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
+    ) -> Result<(), String> {
+        for cap in nanobpmn_engine_core::model_capability::definitions_capabilities(
+            processes,
+            capability_of,
+        ) {
+            if !self.peers.all_peers_support(cap).await {
+                return Err(format!(
+                    "the deployment uses a model element that needs cluster capability \
+                     `{cap}`, which a peer does not support yet (rolling upgrade in progress) \
+                     or is unreachable; retry once every node is upgraded"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this node is where partition 0 accepts writes: its Raft
     /// leader, or (without Raft) its local owner.
     fn writes_partition0(&self) -> bool {
@@ -23284,6 +23333,15 @@ impl ServerImpl {
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
         check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
             .map_err(|detail| ("Deployment too large", detail))?;
+        // #2750: a model shape newer than a peer's release would stall its
+        // replication, so admission refuses it (retryable) until every peer
+        // advertises the capability the shape was introduced under.
+        self.model_capabilities_ready(
+            &processes,
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .await
+        .map_err(|detail| (DEPLOY_MODEL_CAPABILITY_UNAVAILABLE, detail))?;
         // The owner returns, besides the emitted events and commit, the
         // resolved (key, version) for every *requested* resource, read from the
         // state the deployment's own apply produced (#2244). An idempotent redeploy emits no event but must still
@@ -26885,9 +26943,21 @@ impl ServerImpl {
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
             .collect();
-        if required.len() == FEATURES.len() {
-            return Some(required);
-        }
+        // #2750: no early return once every fixed feature is required — the
+        // model-shape capabilities of the retained state (definitions a
+        // snapshot holds after their deploy entry is compacted, staged
+        // records and fragment stamps) must still be probed and required.
+        // Seeded from every model capability ALREADY latched in the peer set
+        // (e.g. by the transport for a not-yet-applied deployment, or the
+        // fail-closed unknown sentinel), so `/cluster` admission never
+        // accepts a peer the outbound transport already rejects.
+        let mut models: Vec<&'static str> =
+            nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+                .iter()
+                .copied()
+                .chain([nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN])
+                .filter(|cap| self.peers.requires_feature(cap))
+                .collect();
         let mut unknown = false;
         for p in 0..self.engine.topology().num_partitions {
             let Some(handle) = self.engine_handle_for(p) else {
@@ -26901,7 +26971,7 @@ impl ServerImpl {
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let engine = journal.engine();
-                    [
+                    let flags = [
                         engine.replicated_lenient_completion(),
                         engine.cluster_variables_ever_used(),
                         engine.message_buffering_ever_used(),
@@ -26936,12 +27006,18 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
-                    ]
+                    ];
+                    (flags, engine.model_capabilities_required())
                 }),
             )
             .await
             {
-                Ok(Some(flags)) => {
+                Ok(Some((flags, caps))) => {
+                    for cap in caps {
+                        if !models.contains(&cap) {
+                            models.push(cap);
+                        }
+                    }
                     for (feature, set) in FEATURES.into_iter().zip(flags) {
                         if set && !required.contains(&feature) {
                             self.peers.require_feature(feature).await;
@@ -26954,6 +27030,14 @@ impl ServerImpl {
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
         required.sort_by_key(|f| FEATURES.iter().position(|g| g == f));
+        // Model-shape capabilities follow, in discovery order; sticky like
+        // the fixed features, so a later probe never drops one.
+        for cap in models {
+            if !required.contains(&cap) {
+                self.peers.require_feature(cap).await;
+                required.push(cap);
+            }
+        }
         if unknown { None } else { Some(required) }
     }
 
@@ -30755,6 +30839,15 @@ impl ServerImpl {
     /// maintained for admission control. Used as a per-node backlog proxy for
     /// Stage 2 fairness routing (piggybacked to peers on activation responses). A
     /// relaxed atomic load; no engine round-trip.
+    ///
+    /// It counts PROJECTED instances: the read-model exporter moves it by each
+    /// batch's net create/terminal delta, so it trails the engine by the
+    /// exporter queue (#2847). During a large drain with the exporter still
+    /// projecting a pre-created backlog, the gauge holds while jobs complete,
+    /// then falls stepwise as their terminals are projected; it is not a
+    /// missed decrement (each completed single-task instance moves it by -1,
+    /// pinned by the read model's
+    /// `export_inflight_delta_falls_by_one_per_completed_single_task_instance`).
     pub(crate) fn active_backlog(&self) -> i64 {
         self.inflight.load(Ordering::Relaxed) as i64
     }

@@ -610,6 +610,18 @@ pub fn check_join(
 mod tests {
     use super::*;
 
+    /// #2750: every model-shape capability the engine can require is
+    /// advertised, so a deployment this binary admits never waits on itself.
+    #[test]
+    fn every_model_capability_is_advertised() {
+        for cap in nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES {
+            assert!(
+                LOCAL_CLUSTER_FEATURES.contains(cap),
+                "{cap} is not advertised"
+            );
+        }
+    }
+
     /// #2471: a withholding header is the local one minus exactly the named
     /// features, so a modelled previous release keeps every older capability.
     #[test]

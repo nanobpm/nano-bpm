@@ -8559,6 +8559,21 @@ impl ProjectSupervisor {
         ui
     }
 
+    /// The identity of `name`'s current run — its process id and start
+    /// time — or `None` when it is not tracked, not running, or has no pid
+    /// yet. Two equal identities name the same supervised run, so a caller
+    /// can bind a decision taken against one run to a later action on it
+    /// (issue #2917: the agentic mode probe and the WebSocket upgrade).
+    pub async fn run_identity(&self, name: &str) -> Option<(u32, u64)> {
+        let inner = self.existing_entry(name).await?;
+        if inner.phase.lock().await.is_terminal() {
+            return None;
+        }
+        let pid = inner.pid.load(Ordering::Relaxed);
+        let started = (*inner.started_at_ms.lock().await)?;
+        (pid != 0).then_some((pid, started))
+    }
+
     pub async fn is_running(&self, name: &str) -> bool {
         // Read-only probe: use `existing_entry` rather than `entry` so gating an
         // arbitrary/nonexistent project name (e.g. via `console_app_running_guard`)
@@ -8599,6 +8614,12 @@ impl ProjectSupervisor {
         inner
             .detected_port
             .store(u32::from(port), Ordering::Relaxed);
+        // Each forced start is a distinct run (see `run_identity`).
+        static NEXT_RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        inner
+            .pid
+            .store(NEXT_RUN.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        *inner.started_at_ms.lock().await = Some(now_ms());
     }
 
     /// Test-only: return `name` to the stopped state seeded by

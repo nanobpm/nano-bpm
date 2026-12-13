@@ -56,8 +56,9 @@ pub struct GateInputs {
     pub api_token_env: Option<String>,
     /// Loopback allow lists.
     pub loopback: LoopbackProvider,
-    /// Paths served without authentication (`/health`, webhook ingress).
-    pub exempt: fn(&str) -> bool,
+    /// Requests served without authentication (`/health`, webhook ingress,
+    /// an app's agentic WebSocket upgrade).
+    pub exempt: fn(&RequestParts<'_>) -> bool,
     /// The cluster secret set admitting peers on `/cluster`.
     pub cluster_secrets: Option<Arc<SharedClusterSecrets>>,
     /// The cluster secret header name.
@@ -103,8 +104,8 @@ impl SecurityGate {
         let exempt = inputs.exempt;
         let login = built.console_login.is_some();
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
-            exempt: Box::new(move |path: &str| {
-                exempt(path) || (login && console_login::is_auth_path(path))
+            exempt: Box::new(move |req: &RequestParts<'_>| {
+                exempt(req) || (login && console_login::is_auth_path(req.path))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -210,16 +211,17 @@ impl RequestGate for SecurityGate {
     }
 }
 
-/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925), and the
-/// webhook ingresses, which authenticate producers with their own per-trigger
-/// secret.
-pub(crate) fn remote_auth_exempt(path: &str) -> bool {
-    // A signed document link carries its own credential (#2905).
-    path == "/health"
-        || is_public_api_path(path)
-        || is_webhook_ingress_path(path)
-        || path.starts_with(crate::documents::LINK_PREFIX)
+/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925), a signed
+/// document link, which carries its own credential (#2905), and the
+/// self-authenticating console routes (the webhook ingresses, which carry their
+/// own per-trigger secret, and an app's agentic WebSocket upgrade, which the
+/// app authenticates, issue #2917).
+pub(crate) fn remote_auth_exempt(req: &RequestParts<'_>) -> bool {
+    req.path == "/health"
+        || is_public_api_path(req.path)
+        || req.path.starts_with(crate::documents::LINK_PREFIX)
+        || is_self_authenticating_request(req)
 }
 
 /// The v2 routes Camunda serves unauthenticated (`SecurityPaths`
@@ -239,17 +241,17 @@ fn is_public_api_path(path: &str) -> bool {
     rest.is_some_and(|r| PUBLIC_API_ROUTES.contains(&r))
 }
 
-/// Webhook ingresses exist only with the `console` feature. Gating a helper
+/// Those routes exist only with the `console` feature. Gating a helper
 /// (rather than a statement inside `remote_auth_exempt`) keeps both feature
 /// builds a single boolean expression, which `clippy::needless_bool` (Rust
 /// 1.100, #2540) otherwise flags in the default build.
 #[cfg(feature = "console")]
-fn is_webhook_ingress_path(path: &str) -> bool {
-    nano_server_console::local_operator::is_webhook_ingress_path(path)
+fn is_self_authenticating_request(req: &RequestParts<'_>) -> bool {
+    nano_server_console::local_operator::is_self_authenticating_request(req)
 }
 
 #[cfg(not(feature = "console"))]
-fn is_webhook_ingress_path(_path: &str) -> bool {
+fn is_self_authenticating_request(_req: &RequestParts<'_>) -> bool {
     false
 }
 

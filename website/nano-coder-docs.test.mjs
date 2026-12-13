@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildSite } from "./test-build.mjs";
-import { fetchLatestDocs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
+import { describeGhError, fetchLatestDocs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./test-fixtures/nano-coder-docs/", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -216,4 +216,33 @@ test("HTML comments are stripped from prose but kept in code (generated-block ma
   assert.match(content, /&lt;!-- keep-quoted --&gt;/);
   assert.match(content, /&lt;!-- keep-list-fence --&gt;/);
   assert.match(content, /<code>&lt;!-- keep-\swrapped --&gt;<\/code>/);
+});
+
+test("a non-2xx release response reports its cause: status, token, rate limit, message (#3035)", async () => {
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ message: "API rate limit exceeded for installation ID 1." }), {
+      status: 403,
+      headers: {
+        "x-ratelimit-limit": "1000",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": "1765000000",
+        "x-ratelimit-resource": "core",
+      },
+    });
+  await assert.rejects(
+    resolveNanoCoderDocs({ env: { CI: "true", GITHUB_TOKEN: "t" }, fetchImpl, warn: () => {} }),
+    (e) => {
+      assert.match(e.message, /releases\/latest: HTTP 403/);
+      assert.match(e.message, /token: yes/);
+      assert.match(e.message, /x-ratelimit-remaining: 0\/1000/);
+      assert.match(e.message, /resource: core/);
+      assert.match(e.message, /API rate limit exceeded/);
+      return true;
+    },
+  );
+});
+
+test("describeGhError: non-JSON body and no rate-limit headers", async () => {
+  const msg = await describeGhError("tarball v1", new Response("nope", { status: 403 }));
+  assert.equal(msg, 'tarball v1: HTTP 403; token: no; message: "nope"');
 });
