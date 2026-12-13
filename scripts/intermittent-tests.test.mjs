@@ -1306,3 +1306,25 @@ test("classify: a spec in a testDir subfolder resolves to its source and is tied
   const changed = ["process-explorer/src/Explorer.tsx", "console/src/lib/explorerSource.ts", "console/e2e/fixtures.ts"];
   assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false);
 });
+
+// #2776: identities are keyed by reporter plus fully qualified test, so two
+// different failures (one JUnit, one log-only) sharing a leaf never read each
+// other's diagnostics: a change to a file one names never suppresses the other.
+test("two different failures from different reporters sharing a diagnostic file stay apart", () => {
+  const junit = { name: "A > leaf", framework: "junit", file: "a/one.test.mjs" };
+  const logged = { name: "leaf", framework: "node", file: "b/two.test.mjs" };
+  const log = ["\u2716 leaf (1.2ms)", "  Error: broken at b/subject.mjs:3:1", "\u2714 other (0.1ms)"].join("\n");
+  const all = [junit, logged];
+  assert.equal(failureExcerpt(log, junit, all), "", "the JUnit failure never reads the log-only failure's diagnostics");
+  assert.equal(failureExcerpt(log, logged, all), "", "nor the reverse");
+  const out = classifyFailures(all, (t) => classify(t, ["b/subject.mjs"], { excerpt: failureExcerpt(log, t, all) }));
+  assert.equal(out.length, 2, "two identities");
+  assert.equal(out.find((o) => o.t.file === "a/one.test.mjs").c.intermittent, true, "the unrelated JUnit recurrence is kept");
+});
+
+test("a JUnit failure and its own log-only alias still share diagnostics", () => {
+  const junit = { name: "A > leaf", framework: "junit", file: "a/one.test.mjs" };
+  const logged = { name: "leaf", framework: "node", file: "a/one.test.mjs" };
+  const log = ["\u2716 leaf (1.2ms)", "  Error: broken at a/subject.mjs:3:1"].join("\n");
+  assert.match(failureExcerpt(log, junit, [junit, logged]), /a\/subject\.mjs/);
+});
