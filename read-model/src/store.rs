@@ -10072,7 +10072,8 @@ fn project_event(
                  process_definition_version, form_key, external_form_reference, business_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
                  (SELECT business_id FROM process_instances WHERE key = ?2)) \
-                 ON CONFLICT(key) DO UPDATE SET state = excluded.state",
+                 ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
+                 completion_date_ms = NULL",
                 params![
                     *user_task_key as i64,
                     *instance_key as i64,
@@ -21774,6 +21775,17 @@ mod read_surface_tests {
             }])
             .expect("replay completion");
         assert_eq!(task(100).completion_date_ms, Some(done_at));
+
+        // A replayed creation-only prefix reopens the task: the reopened row
+        // must not keep a completion date (state CREATED <=> no date).
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("replay creation prefix");
+        for k in [100, 101] {
+            let t = task(k);
+            assert_eq!(t.state, UserTaskState::Created);
+            assert_eq!(t.completion_date_ms, None, "reopened task {k} has no date");
+        }
     }
 
     /// #2924: upgrading a pre-v34 store (no `completion_date_ms` column)
