@@ -288,6 +288,21 @@ pub(crate) async fn archived_instance_detail(
     let Some(dir) = lookup_dir(server.history_cold())? else {
         return Ok(None);
     };
+    // A tombstoned key is authoritatively deleted (404) whatever the archive
+    // holds, so decide it before a cold read that may be unavailable (503).
+    // An unowned partition (`None`) is decided after the read (#2717).
+    if server
+        .store()
+        .try_is_instance_history_deleted(key)
+        .map_err(|e| {
+            ArchiveLookupIncomplete(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ))
+        })?
+        == Some(true)
+    {
+        return Ok(None);
+    }
     let store = server.store().clone();
     // Decoding the archived child rows (per-row binding) runs on the admitted
     // blocking task under the read's deadline too, not on the async worker

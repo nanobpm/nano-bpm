@@ -1112,6 +1112,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
         [],
     )?;
+    // #2715: a store created with the tombstone table covers every archived
+    // record. Explicit, so an absent marker can mean "unknown" (fail closed).
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, 0) ON CONFLICT(k) DO NOTHING",
+        params![INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+    )?;
     Ok(())
 }
 
@@ -2338,13 +2344,15 @@ fn rebuild_schema_preserving_retractions(
         // dropping one would resurrect deleted history from the archive.
         // A pre-v32 database has no tombstone table (nothing to carry); any
         // other read failure propagates rather than silently dropping them.
-        // #2715: so is the instant from which they are complete; a pre-v32
-        // database starts its coverage now.
+        // #2715: so is the instant from which they are complete. A pre-v32
+        // database, or one whose table carries no coverage marker (e.g. a
+        // failed or interrupted migration created it empty), starts its
+        // coverage now: an absent marker is never read as complete coverage.
         let (instance_tombstones, coverage_from) =
             if table_exists(conn, "deleted_process_instances")? {
                 (
                     instance_history_tombstones(conn)?,
-                    instance_history_deletion_coverage_from(conn)?,
+                    instance_history_deletion_coverage_from(conn)?.unwrap_or_else(now_ms),
                 )
             } else {
                 (Vec::new(), now_ms())
@@ -2369,9 +2377,7 @@ fn rebuild_schema_preserving_retractions(
                 params![key, at],
             )?;
         }
-        if coverage_from > 0 {
-            stamp_instance_history_deletion_coverage(conn, coverage_from)?;
-        }
+        stamp_instance_history_deletion_coverage(conn, coverage_from)?;
         for key in &tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
@@ -2423,8 +2429,9 @@ fn instance_history_tombstones(conn: &Connection) -> rusqlite::Result<Vec<(i64, 
 }
 
 /// The instant from which `conn`'s instance-history tombstones are complete
-/// (#2715, [`INSTANCE_HISTORY_DELETION_COVERAGE_KEY`]); `0` when always.
-fn instance_history_deletion_coverage_from(conn: &Connection) -> rusqlite::Result<u64> {
+/// (#2715, [`INSTANCE_HISTORY_DELETION_COVERAGE_KEY`]); `Some(0)` when
+/// always, `None` when unknown (no marker: callers must fail closed).
+fn instance_history_deletion_coverage_from(conn: &Connection) -> rusqlite::Result<Option<u64>> {
     let v: Option<i64> = conn
         .query_row(
             "SELECT v FROM meta WHERE k = ?1",
@@ -2432,7 +2439,7 @@ fn instance_history_deletion_coverage_from(conn: &Connection) -> rusqlite::Resul
             |r| r.get(0),
         )
         .optional()?;
-    Ok(v.map_or(0, |v| u64::try_from(v).unwrap_or(0)))
+    Ok(v.map(|v| u64::try_from(v).unwrap_or(0)))
 }
 
 /// Records that `conn`'s instance-history tombstones are complete only from
@@ -4739,12 +4746,19 @@ impl ReadStore {
             })
             .optional()
             .unwrap_or(None);
+        // #2715: a store with no deletion-coverage marker — v31 or older (no
+        // tombstone table), one upgraded by a build that predates the marker
+        // (including an already-current one), or one whose migration failed or
+        // was interrupted after creating the table — has deletions its
+        // tombstones can never learn about. Start its coverage now, before the
+        // already-current fast path and before any reconcile, so no path reads
+        // a missing marker as complete coverage.
+        if table_exists(conn, "meta")? && instance_history_deletion_coverage_from(conn)?.is_none() {
+            stamp_instance_history_deletion_coverage(conn, now_ms())?;
+        }
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
-        // #2715: a store without the instance-history tombstone table (v31 or
-        // older) has deletions the table can never learn about.
-        let lacks_instance_tombstones = !table_exists(conn, "deleted_process_instances")?;
         // Older (or legacy fingerprint-only) database: migrate forward without
         // dropping any data. If the live schema is genuinely incompatible with an
         // additive migration (e.g. a foreign table missing a NOT NULL column that
@@ -4875,9 +4889,6 @@ impl ReadStore {
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![DELETION_RECONCILE_KEY],
             )?;
-        }
-        if lacks_instance_tombstones {
-            stamp_instance_history_deletion_coverage(conn, now_ms())?;
         }
         if stored_version.is_none_or(|v| v < USER_TASK_COMPLETION_DATE_SCHEMA_VERSION) {
             conn.execute(
@@ -6624,7 +6635,8 @@ impl ReadStore {
         archived_at_ms: u64,
     ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(archived_at_ms >= instance_history_deletion_coverage_from(&conn)?)
+        Ok(instance_history_deletion_coverage_from(&conn)?
+            .is_some_and(|from| archived_at_ms >= from))
     }
 
     /// Drops every instance-history tombstone at least `min_age_ms` old whose
@@ -14762,6 +14774,82 @@ mod definition_xml_tests {
                     .unwrap()
             );
             assert!(store.try_instance_history_deletion_covers(after).unwrap());
+        }
+    }
+
+    /// #2715 review: a store already at the current version (or upgraded by
+    /// a build that predates the coverage marker) has the tombstone table but
+    /// no marker. An absent marker must never read as complete coverage: the
+    /// next open starts coverage now.
+    #[test]
+    fn an_unmarked_current_store_reports_older_archive_records_uncovered() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(
+            !store.try_instance_history_deletion_covers(0).unwrap(),
+            "no marker is unknown coverage, not complete"
+        );
+        let before = super::now_ms();
+        store.ensure_schema().unwrap();
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(before - 1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(u64::MAX)
+                .unwrap()
+        );
+    }
+
+    /// #2715 review: a v31 migration that failed or was interrupted after
+    /// creating the (empty) tombstone table must not be mistaken for full
+    /// coverage, by the additive path or by the rebuild fallback.
+    #[test]
+    fn a_partially_migrated_v31_store_reports_older_archive_records_uncovered() {
+        for rebuild in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            downgrade_to_v31(&store);
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE deleted_process_instances \
+                     (key INTEGER PRIMARY KEY, deleted_at_ms INTEGER NOT NULL)",
+                )
+                .unwrap();
+            }
+            let before = super::now_ms();
+            {
+                let conn = store.conn.lock().unwrap();
+                if rebuild {
+                    super::rebuild_schema_preserving_retractions(
+                        &conn,
+                        super::RebuildKeep::CorrelationSnapshots,
+                    )
+                    .unwrap();
+                } else {
+                    ReadStore::ensure_schema_on(&conn).unwrap();
+                }
+            }
+            assert!(
+                !store
+                    .try_instance_history_deletion_covers(before - 1)
+                    .unwrap(),
+                "rebuild={rebuild}"
+            );
+            assert!(
+                store
+                    .try_instance_history_deletion_covers(u64::MAX)
+                    .unwrap()
+            );
         }
     }
 
