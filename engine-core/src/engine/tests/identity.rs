@@ -2031,3 +2031,42 @@ fn an_unstamped_identity_command_emits_revision_zero() {
     let stamped = ok(&mut p0, user("carol"));
     assert!(stamped.iter().all(Event::carries_identity_revision));
 }
+
+/// #2803 review: a revision-0 seed captured before the first stamped change,
+/// retried after a stamped deletion, neither restores the deleted user nor
+/// erases its revision tombstone.
+#[test]
+fn a_zero_revision_seed_does_not_resurrect_a_stamped_deletion() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed = sync_of(&p0);
+    assert_eq!(p0.state().identity.revision, 0);
+    install_on(
+        &mut p1,
+        ok(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    let tombstones = p1.state().identity.entity_revisions.clone();
+    assert!(!tombstones.is_empty());
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity.entity_revisions, tombstones);
+    assert_eq!(p1.state().identity, p0.state().identity);
+}

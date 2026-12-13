@@ -21500,13 +21500,6 @@ impl ServerImpl {
         self.identity_cluster_ready(&command)
             .await
             .map_err(|(status, message)| (status, message, None))?;
-        // #2803: stamp identity revisions only once every peer decodes them;
-        // the decision rides the command, so every replica emits the same
-        // events, and the transport keeps a stamped entry off a legacy peer.
-        let stamp_revisions = self
-            .peers
-            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION)
-            .await;
         let owner = self.clone();
         // The detached owner task does not inherit the request's task-local
         // caller: carry it into the authoritative apply only, so the command
@@ -21515,6 +21508,12 @@ impl ServerImpl {
         let caller = nano_server_storage::caller_scope::current();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            // #2803: decided under the pipeline lock, so no proposal queued
+            // behind a stamped one carries a stale decision.
+            let stamp_revisions = owner
+                .identity_stamp_decision()
+                .await
+                .map_err(|(status, message)| (status, message, None))?;
             let events = Arc::new(
                 nano_server_storage::caller_scope::scope(
                     caller,
@@ -21568,6 +21567,35 @@ impl ServerImpl {
                 None,
             )),
         }
+    }
+
+    /// Whether partition 0 stamps the next identity command's records with
+    /// revisions (#2803). Stamping starts once every peer decodes revisions,
+    /// and is one-way: once partition 0 holds a stamped change (the sticky
+    /// `identity_revision_required` latch, or the peer registry already
+    /// requiring the feature), an unreachable or legacy peer refuses the
+    /// command 503 rather than falling back to revision 0, which an earlier
+    /// sync at the same revision could undo. Unknown latch state also fails
+    /// closed. Call under `deploy_pipeline`.
+    async fn identity_stamp_decision(&self) -> Result<bool, (u16, String)> {
+        let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
+        let supported = self.peers.all_peers_support(feature).await;
+        if supported {
+            return Ok(true);
+        }
+        let latched = if self.peers.requires_feature(feature) {
+            Some(true)
+        } else {
+            match self.engine_handle_for(0) {
+                Some(handle) => {
+                    handle
+                        .try_with(|journal| journal.engine().identity_revision_required())
+                        .await
+                }
+                None => None,
+            }
+        };
+        identity_stamp_kernel(supported, latched)
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -41015,3 +41043,39 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+/// Pure decision behind `ServerImpl::identity_stamp_decision` (#2803):
+/// `latched` is partition 0's one-way revision latch (`None` = unknown).
+fn identity_stamp_kernel(supported: bool, latched: Option<bool>) -> Result<bool, (u16, String)> {
+    match (supported, latched) {
+        (true, _) => Ok(true),
+        (false, Some(false)) => Ok(false),
+        (false, _) => Err((
+            503,
+            "identity revisions are active on partition 0, but a peer is unreachable or \
+             lacks identity-revision-v1; retry once every peer is reachable"
+                .to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod identity_stamp_kernel_tests {
+    use super::identity_stamp_kernel;
+
+    #[test]
+    fn stamping_is_one_way_once_latched() {
+        assert_eq!(identity_stamp_kernel(true, Some(false)), Ok(true));
+        assert_eq!(identity_stamp_kernel(true, None), Ok(true));
+        assert_eq!(identity_stamp_kernel(false, Some(false)), Ok(false));
+        // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
+        assert_eq!(
+            identity_stamp_kernel(false, Some(true)).map_err(|e| e.0),
+            Err(503)
+        );
+        assert_eq!(
+            identity_stamp_kernel(false, None).map_err(|e| e.0),
+            Err(503)
+        );
+    }
+}

@@ -888,6 +888,17 @@ impl IdentityState {
     /// Returns whether the record was applied.
     pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
         use revision::{admit, Admission, RecordShape};
+        // An unstamped seed (captured before the first stamped change, or
+        // from an older binary) reaching a state that holds stamped changes
+        // merges like an older sync, so it never restores an entity deleted
+        // at a stamped revision nor erases its tombstone (#2803). A receiver
+        // with no stamped history replaces as before.
+        if let IdentityRecord::Synced(state) = record {
+            if state.revision == 0 && self.revision != 0 {
+                self.merge_older_sync(state);
+                return true;
+            }
+        }
         let entity = record.entity_key();
         let (current, incoming, shape) = match (record, &entity) {
             (IdentityRecord::Synced(state), _) => {
