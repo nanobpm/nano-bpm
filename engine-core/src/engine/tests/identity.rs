@@ -145,7 +145,7 @@ fn records(events: &[Event]) -> Vec<IdentityRecord> {
     events
         .iter()
         .map(|e| match e {
-            Event::IdentityChanged { record } => record.clone(),
+            Event::IdentityChanged { record, .. } => record.clone(),
             other => panic!("non-identity event {other:?}"),
         })
         .collect()
@@ -908,6 +908,7 @@ fn password_hashes_never_leave_the_log() {
         match exported.as_ref() {
             Event::IdentityChanged {
                 record: IdentityRecord::UserCreated(u),
+                ..
             } => assert!(u.password_hash.is_empty()),
             other => panic!("{other:?}"),
         }
@@ -995,6 +996,7 @@ fn a_whole_state_sync_repairs_a_partition_that_missed_a_copy() {
     assert_ne!(p1.state().identity, p0.state().identity);
     let sync = Event::IdentityChanged {
         record: IdentityRecord::Synced(Box::new(p0.state().identity.clone())),
+        revision: 0,
     };
     install(&mut p1, vec![sync.clone()]);
     assert_eq!(p1.state().identity, p0.state().identity);
@@ -1006,11 +1008,172 @@ fn a_whole_state_sync_repairs_a_partition_that_missed_a_copy() {
     match sync.redacted_for_export().as_ref() {
         Event::IdentityChanged {
             record: IdentityRecord::Synced(s),
+            ..
         } => assert!(s.users.values().all(|u| u.password_hash.is_empty())),
         other => panic!("{other:?}"),
     }
     // Its key covers every entity key, so a replica's allocator stays ahead.
     assert_eq!(sync.max_key(), p0.state().identity.max_key());
+}
+
+/// #2803: installs a batch on a non-zero partition, as the deploy pipeline does.
+fn install_on(p: &mut Engine, events: Vec<Event>) {
+    p.apply_command(Command::InstallDeployment {
+        events,
+        stage: Default::default(),
+        fragment: None,
+    })
+    .expect("an install is never rejected");
+}
+
+/// The whole-state sync partition 0 would seed right now.
+fn sync_of(p0: &Engine) -> Vec<Event> {
+    p0.state()
+        .identity
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect()
+}
+
+/// #2803: partition 0 stamps every change with a strictly increasing
+/// revision, and its state's revision follows the last one.
+#[test]
+fn identity_changes_carry_monotonic_partition_zero_revisions() {
+    let mut p0 = Engine::new();
+    let mut events = ok(&mut p0, IdentityCommand::Initialize(init_config()));
+    events.extend(ok(&mut p0, user("bob")));
+    events.extend(ok(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    ));
+    let revisions: Vec<u64> = events
+        .iter()
+        .map(|e| match e {
+            Event::IdentityChanged { revision, .. } => *revision,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(revisions.windows(2).all(|w| w[0] < w[1]), "{revisions:?}");
+    assert_eq!(revisions.first(), Some(&1));
+    assert_eq!(Some(&p0.state().identity.revision), revisions.last());
+    // Replay rebuilds the same revision.
+    let mut replayed = Engine::new();
+    replayed.apply_replayed_events(events);
+    assert_eq!(replayed.state().identity, p0.state().identity);
+}
+
+/// #2803: a sync captured before a delete, delivered after it (the startup
+/// seed retried outside the deploy pipeline), must not restore the user.
+#[test]
+fn a_stale_sync_cannot_restore_a_deleted_user() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, user("bob")));
+    let stale = sync_of(&p0);
+    install_on(
+        &mut p1,
+        ok(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, stale);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity, p0.state().identity);
+    // A current sync still installs.
+    install_on(&mut p1, sync_of(&p0));
+    assert_eq!(p1.state().identity, p0.state().identity);
+}
+
+/// #2803: a delayed delta for the same entity (an old password, a revoked
+/// membership) never overwrites the newer change already installed.
+#[test]
+fn a_delayed_delta_cannot_overwrite_a_newer_change_to_the_same_entity() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, group("team")));
+    let old_password = ok(&mut p0, user("bob"));
+    let added = ok(
+        &mut p0,
+        IdentityCommand::AddMember(member(
+            MembershipTarget::Group,
+            "team",
+            EntityType::User,
+            "bob",
+        )),
+    );
+    let removed = ok(
+        &mut p0,
+        IdentityCommand::RemoveMember(member(
+            MembershipTarget::Group,
+            "team",
+            EntityType::User,
+            "bob",
+        )),
+    );
+    let new_password = ok(
+        &mut p0,
+        IdentityCommand::UpdateUser {
+            username: "bob".into(),
+            name: None,
+            email: None,
+            password_hash: Some("new-hash".into()),
+        },
+    );
+    // Newer changes arrive first (a delivery from a deposed leader lags).
+    install_on(&mut p1, old_password.clone());
+    install_on(&mut p1, removed);
+    install_on(&mut p1, new_password);
+    install_on(&mut p1, added);
+    install_on(&mut p1, old_password);
+    assert_eq!(p1.state().identity, p0.state().identity);
+    assert_eq!(p1.state().identity.users["bob"].password_hash, "new-hash");
+    assert!(
+        !p1.state()
+            .identity
+            .memberships
+            .iter()
+            .any(|m| m.target_id == "team"),
+        "the revoked membership stays revoked"
+    );
+}
+
+/// #2803: unstamped (pre-revision) records still install, so old journals
+/// and old-binary seeds replay unchanged.
+#[test]
+fn unstamped_identity_records_still_apply() {
+    let mut p0 = Engine::new();
+    let created = ok(&mut p0, user("bob"));
+    let unstamped: Vec<Event> = created
+        .into_iter()
+        .map(|e| match e {
+            Event::IdentityChanged { record, .. } => Event::IdentityChanged {
+                record,
+                revision: 0,
+            },
+            other => other,
+        })
+        .collect();
+    let mut p1 = Engine::with_partition(1);
+    install_on(&mut p1, unstamped);
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity.revision, 0);
 }
 
 /// Behavioural parity with Camunda's identity processors (ADR 0071,
@@ -1551,7 +1714,8 @@ mod enforcement_policy {
         assert_eq!(
             events,
             vec![Event::IdentityChanged {
-                record: IdentityRecord::EnforcementPolicySet(AUTHZ)
+                record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                revision: 1,
             }]
         );
         assert_eq!(engine.state().identity.enforcement, AUTHZ);
@@ -1590,6 +1754,7 @@ mod enforcement_policy {
             .apply_command(Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
                     record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                    revision: 0,
                 }],
                 stage: crate::InstallStage::Begin { unit: 7 },
                 fragment: None,
@@ -1660,12 +1825,16 @@ mod enforcement_policy {
             .identity
             .sync_records()
             .into_iter()
-            .map(|record| Event::IdentityChanged { record })
+            .map(|record| Event::IdentityChanged {
+                record,
+                revision: 0,
+            })
             .collect();
         assert_eq!(sync.len(), 2, "sync then the policy record");
         match &sync[0] {
             Event::IdentityChanged {
                 record: IdentityRecord::Synced(s),
+                ..
             } => assert!(s.enforcement.is_off(), "the sync omits the policy"),
             other => panic!("{other:?}"),
         }
@@ -1698,7 +1867,10 @@ mod enforcement_policy {
             local_users_enabled: false,
         };
         assert!(!other.carries_enforcement_policy());
-        let record = |record| Event::IdentityChanged { record };
+        let record = |record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        };
         let installs = |events: Vec<Event>| Command::InstallDeployment {
             events,
             stage: Default::default(),

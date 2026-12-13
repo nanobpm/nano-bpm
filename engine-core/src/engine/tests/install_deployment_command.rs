@@ -1045,6 +1045,7 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
     let whole = Event::DeploymentInstallStaged {
         records: vec![Event::IdentityChanged {
             record: IdentityRecord::Initialized,
+            revision: 0,
         }],
         unit: 7,
         seq: 0,
@@ -1099,9 +1100,11 @@ fn direct_identity_records_latch_identity_ever_used_across_snapshot() {
     engine.apply_replayed_events([
         Event::IdentityChanged {
             record: IdentityRecord::UserCreated(user.clone()),
+            revision: 0,
         },
         Event::IdentityChanged {
             record: IdentityRecord::UserDeleted(user),
+            revision: 0,
         },
     ]);
     assert!(

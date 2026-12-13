@@ -7791,12 +7791,17 @@ mod tests {
         let seed: Vec<Event> = state
             .sync_records()
             .into_iter()
-            .map(|record| Event::IdentityChanged { record })
+            .map(|record| Event::IdentityChanged {
+                record,
+                revision: 0,
+            })
             .collect();
         assert!(matches!(
             seed.last(),
             Some(Event::IdentityChanged {
-                record: IdentityRecord::EnforcementPolicySet(_)
+                revision: 0,
+                record: IdentityRecord::EnforcementPolicySet(_),
+                ..
             })
         ));
         let admits = |batch: &InstallBatch, limit: u64| {
@@ -16841,6 +16846,7 @@ mod tests {
             },
             Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
+                    revision: 0,
                     record: IdentityRecord::EnforcementPolicySet(policy),
                 }],
                 stage: Default::default(),
@@ -17366,6 +17372,7 @@ mod install_fragment_identity_tests {
         use nanobpmn_engine_core::Event;
         use nanobpmn_engine_core::identity::IdentityRecord;
         let id = Event::IdentityChanged {
+            revision: 0,
             record: IdentityRecord::Initialized,
         };
         let other = Event::DeploymentInstallFragmentStaged {

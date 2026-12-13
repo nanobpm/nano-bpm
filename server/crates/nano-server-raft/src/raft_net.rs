@@ -1943,6 +1943,7 @@ mod codec_tests {
             use nanobpmn_engine_core::Event;
             use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
             let id_event = Event::IdentityChanged {
+                revision: 0,
                 record: IdentityRecord::Initialized,
             };
             let install = |events: Vec<Event>, fragment| Command::InstallDeployment {
@@ -1989,6 +1990,7 @@ mod codec_tests {
                     multi_tenancy_checks_enabled: false,
                 };
                 let policy_event = Event::IdentityChanged {
+                    revision: 0,
                     record: IdentityRecord::EnforcementPolicySet(policy),
                 };
                 for command in [

@@ -3823,7 +3823,12 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
                 .identity
                 .sync_records()
                 .into_iter()
-                .map(|record| Event::IdentityChanged { record }),
+                // #2803: a sync's revision rides inside the synced state, so
+                // a seed captured before a later change is skipped as stale.
+                .map(|record| Event::IdentityChanged {
+                    record,
+                    revision: 0,
+                }),
         );
     }
     seeded

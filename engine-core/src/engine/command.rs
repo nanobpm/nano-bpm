@@ -479,7 +479,10 @@ impl Engine {
                     Ok(records) => {
                         self.next_local = next;
                         for record in records {
-                            self.emit(&mut log, Event::IdentityChanged { record });
+                            // #2803: stamp partition 0's next revision; the
+                            // emit folds it, so each record gets its own.
+                            let revision = self.state.identity.next_revision();
+                            self.emit(&mut log, Event::IdentityChanged { record, revision });
                         }
                     }
                     Err(r) => {

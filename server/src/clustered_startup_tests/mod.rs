@@ -2407,6 +2407,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     let journal = Journal::in_memory_from_events(
         0,
         vec![Event::IdentityChanged {
+            revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
                 nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
                     authorizations_enabled: true,

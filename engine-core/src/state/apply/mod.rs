@@ -88,13 +88,13 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
-        Event::IdentityChanged { record } => {
+        Event::IdentityChanged { record, revision } => {
             // Latch (#2701): a create-then-delete nets `identity` back to
             // unused, but a snapshot retained in between still holds it.
             state.staged_identity_ever_used = true;
             // #2827: one-way policy fence (the policy itself only joins).
             state.enforcement_policy_latched |= record.carries_enforcement_policy();
-            state.identity.apply(record)
+            state.identity.apply(record, *revision);
         }
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.

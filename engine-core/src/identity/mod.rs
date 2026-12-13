@@ -34,6 +34,7 @@ pub mod authz;
 pub mod authz_kernel;
 mod permissions;
 mod policy_transition;
+pub mod revision;
 mod validate;
 
 #[cfg(test)]
@@ -565,8 +566,9 @@ pub enum IdentityRecord {
     /// receiver's. Only the deployment reconcile and replica seed emit it
     /// (never a command), so a partition that missed a live copy converges;
     /// live copies are idempotent and installed in partition 0's commit order
-    /// under the deployment pipeline, so a late one re-applied after a sync
-    /// ends at partition 0's state.
+    /// under the deployment pipeline. Ordering across leader changes is not
+    /// guaranteed, so both carry partition 0's revision (#2803): a sync older
+    /// than the receiver's state, or a delta not newer, is skipped.
     Synced(Box<IdentityState>),
     /// The enforcement policy now in force (#2827): the full post-change
     /// policy, so re-applying it is idempotent. Additive new variant.
@@ -709,6 +711,21 @@ pub struct IdentityState {
         serde(default, skip_serializing_if = "authz::AuthorizationPolicy::is_off")
     )]
     pub enforcement: authz::AuthorizationPolicy,
+    /// Partition 0's identity revision this state reflects (#2803): the
+    /// revision of the last stamped change folded in, carried by a
+    /// [`IdentityRecord::Synced`] so a stale sync or delta is rejected
+    /// ([`revision::admit`]). 0 (unstamped) is omitted, so states written
+    /// before it keep their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "revision_is_unstamped")
+    )]
+    pub revision: u64,
+}
+
+#[cfg(feature = "serde")]
+fn revision_is_unstamped(r: &u64) -> bool {
+    *r == 0
 }
 
 impl IdentityState {
@@ -765,9 +782,36 @@ impl IdentityState {
         n
     }
 
-    /// Folds one record. Idempotent: every create/update is an upsert of the
-    /// full entity and every delete a removal.
-    pub fn apply(&mut self, record: &IdentityRecord) {
+    /// The revision partition 0 stamps on the next change it commits.
+    pub fn next_revision(&self) -> u64 {
+        self.revision.saturating_add(1)
+    }
+
+    /// Folds one record stamped with partition 0's `revision` (0 =
+    /// unstamped). A record older than this state's revision is skipped
+    /// (#2803), so a delayed sync or delta never rewinds an entity.
+    /// Returns whether the record was applied.
+    pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
+        use revision::{admit, Admission, RecordShape};
+        let (incoming, shape) = match record {
+            IdentityRecord::Synced(state) => (state.revision, RecordShape::Sync),
+            IdentityRecord::Initialized | IdentityRecord::EnforcementPolicySet(_) => {
+                (revision, RecordShape::Monotonic)
+            }
+            _ => (revision, RecordShape::Delta),
+        };
+        let next = match admit(self.revision, incoming, shape) {
+            Admission::Apply(next) => next,
+            Admission::Stale => return false,
+        };
+        self.fold(record);
+        self.revision = next;
+        true
+    }
+
+    /// Folds one admitted record. Idempotent: every create/update is an
+    /// upsert of the full entity and every delete a removal.
+    fn fold(&mut self, record: &IdentityRecord) {
         match record {
             IdentityRecord::UserCreated(u) | IdentityRecord::UserUpdated(u) => {
                 self.users.insert(u.username.clone(), u.clone());

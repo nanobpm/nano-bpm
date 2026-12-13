@@ -1886,7 +1886,7 @@ fn identity_witnesses() -> Vec<Event> {
         IdentityRecord::MemberAdded(member),
         IdentityRecord::Initialized,
     ] {
-        state.apply(&r);
+        state.apply(&r, 0);
     }
     assert!(
         !state.is_unused(),
@@ -1894,10 +1894,26 @@ fn identity_witnesses() -> Vec<Event> {
     );
     let mut out: Vec<Event> = records
         .into_iter()
-        .map(|record| Event::IdentityChanged { record })
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
         .collect();
     out.push(Event::IdentityChanged {
-        record: IdentityRecord::Synced(Box::new(state)),
+        record: IdentityRecord::Synced(Box::new(state.clone())),
+        revision: 0,
+    });
+    // #2803: a delta stamped with partition 0's revision, and a sync
+    // carrying the revision of the state it captured.
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Initialized,
+        revision: 7,
+    });
+    let mut revised = state;
+    revised.revision = 7;
+    out.push(Event::IdentityChanged {
+        record: IdentityRecord::Synced(Box::new(revised)),
+        revision: 0,
     });
     // #2827: the replicated enforcement policy record.
     out.push(Event::IdentityChanged {
@@ -1907,6 +1923,7 @@ fn identity_witnesses() -> Vec<Event> {
                 multi_tenancy_checks_enabled: false,
             },
         ),
+        revision: 0,
     });
     out
 }

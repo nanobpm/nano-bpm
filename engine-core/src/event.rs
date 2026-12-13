@@ -574,6 +574,13 @@ pub enum Event {
     /// belongs to partition 0. Additive, replay-safe new variant.
     IdentityChanged {
         record: crate::identity::IdentityRecord,
+        /// Partition 0's monotonic identity revision of this change (#2803),
+        /// so a partition skips a delayed copy older than what it holds.
+        /// 0 = unstamped (written before #2803, or a whole-state seed, whose
+        /// revision rides inside the synced state); omitted when 0, so
+        /// older records keep their encoding. Additive.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
     },
 
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
@@ -3012,7 +3019,7 @@ impl Event {
     /// the install chunk sizing.
     pub fn carries_enforcement_policy(&self) -> bool {
         match self {
-            Event::IdentityChanged { record } => record.carries_enforcement_policy(),
+            Event::IdentityChanged { record, .. } => record.carries_enforcement_policy(),
             Event::DeploymentInstallStaged { records, .. } => {
                 records.iter().any(Event::carries_enforcement_policy)
             }
@@ -3030,7 +3037,7 @@ impl Event {
             Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
             Event::FormDeployed { schema, .. } => schema.len() as u64,
             Event::GenericResourceDeployed { content, .. } => content.len() as u64,
-            Event::IdentityChanged { record } => record.approx_bytes(),
+            Event::IdentityChanged { record, .. } => record.approx_bytes(),
             _ => 64,
         }
     }
@@ -3053,8 +3060,9 @@ impl Event {
     pub fn redacted_for_export(&self) -> std::borrow::Cow<'_, Event> {
         use std::borrow::Cow;
         match self {
-            Event::IdentityChanged { record } => Cow::Owned(Event::IdentityChanged {
+            Event::IdentityChanged { record, revision } => Cow::Owned(Event::IdentityChanged {
                 record: record.redacted(),
+                revision: *revision,
             }),
             Event::DeploymentInstallStaged {
                 records,
@@ -3635,7 +3643,7 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
-            Event::IdentityChanged { record } => m = m.max(record.key()),
+            Event::IdentityChanged { record, .. } => m = m.max(record.key()),
             // Staged install records (#2387) carry the keys of the records
             // they stage, exactly as the published records will.
             Event::DeploymentInstallStaged { records, .. } => {

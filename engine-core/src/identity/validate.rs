@@ -982,7 +982,7 @@ fn initialize(
                 }
             })?;
         for r in &records {
-            scratch.apply(r);
+            scratch.apply(r, 0);
             index.apply(r);
         }
         out.extend(records);

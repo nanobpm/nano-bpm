@@ -28,7 +28,7 @@ fn run(state: &mut IdentityState, cmd: IdentityCommand) {
         })
         .expect("identity command accepted");
     for r in &records {
-        state.apply(r);
+        state.apply(r, 0);
     }
 }
 
@@ -693,9 +693,10 @@ fn arb_state() -> impl Strategy<Value = IdentityState> {
                     EntityType::Group,
                     EntityType::MappingRule,
                 ][e];
-                s.apply(&IdentityRecord::MemberAdded(member(
-                    target, IDS[tid], entity, IDS[eid],
-                )));
+                s.apply(
+                    &IdentityRecord::MemberAdded(member(target, IDS[tid], entity, IDS[eid])),
+                    0,
+                );
             }
             s
         })
