@@ -8323,6 +8323,8 @@ fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
             duration_millis: 1_000
         }
     );
+}
+
 #[test]
 fn should_skip_a_non_executable_process() {
     // given: a collaboration-style model whose second process is documentation
