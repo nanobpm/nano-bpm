@@ -91,7 +91,7 @@ _openapi_generator_fetch() {
       rm -f "${headers}"
       return 0
     fi
-    ra="$(tr -d '\r' <"${headers}" | awk 'tolower($1)=="retry-after:"{sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); v=$0} END{print v}')"
+    ra="$(tr -d '\r' <"${headers}" | awk 'tolower($0) ~ /^retry-after[ \t]*:/ {sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); v=$0} END{print v}')"
     rm -f "${headers}"
     if [[ -n "${ra}" && ! "${ra}" =~ ^[0-9]+$ ]]; then
       ra="$(_openapi_generator_http_date_delay "${ra}")"
