@@ -945,6 +945,12 @@ impl Engine {
                 suppress,
             ) {
                 super::equal_write::ScriptResultRoute::Propagate => {
+                    // The tool's completion (and its `outputElement`) is queued,
+                    // so a sibling tool activated in the same turn may propagate
+                    // the same variable before this one is collected. Keep a
+                    // local copy in the tool's own scope so its `outputElement`
+                    // reads ITS result, while the write still propagates upward.
+                    script_local_write = Some(update.clone());
                     script_propagation = Some(update);
                 }
                 super::equal_write::ScriptResultRoute::WriteLocal => {

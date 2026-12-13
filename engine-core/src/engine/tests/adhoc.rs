@@ -7250,6 +7250,58 @@ fn adhoc_script_task_tool_undeclared_result_propagates_to_root() {
     assert_eq!(io_var(&engine, inst, "toolCallResult"), Some(Value::Int(6)));
 }
 
+/// Review of #2911: two script-tool calls in ONE turn whose shared result
+/// variable no scope declares both propagate upward before either queued
+/// completion evaluates `outputElement`. Each call must still collect its OWN
+/// result (24 and 30), not the last propagated value twice.
+#[test]
+fn adhoc_script_task_tools_in_one_turn_each_collect_their_own_result() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ai_agent_tool_process("")))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![
+                    activate_element_with(
+                        "SuperfluxProduct",
+                        &[("toolCall", tool_call("call-1", 3, 5))],
+                    ),
+                    activate_element_with(
+                        "SuperfluxProduct",
+                        &[("toolCall", tool_call("call-2", 4, 6))],
+                    ),
+                ],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("the agent job is re-emitted once both script tools complete");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![
+            tool_result_entry("call-1", Value::Int(24)),
+            tool_result_entry("call-2", Value::Int(30)),
+        ])),
+        "each tool call collects its own result"
+    );
+    assert!(
+        io_var(&engine, inst, "toolCallResult").is_some(),
+        "the undeclared result still propagates upward"
+    );
+}
+
 /// A script-task tool with output mappings projects through them only.
 #[test]
 fn adhoc_script_task_tool_with_output_mapping_projects_the_result() {

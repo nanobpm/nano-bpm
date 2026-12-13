@@ -6902,7 +6902,10 @@ fn definition_element_rows(
 /// `SERVICE_TASK` to `AD_HOC_SUB_PROCESS`, in `definition_elements` and in
 /// `element_instances` (live and completed history alike). A container is
 /// identified by its synthetic `<container>#innerInstance` row, which every
-/// deployed ad-hoc container contributes to `definition_elements`. Only the
+/// deployed ad-hoc container contributes to `definition_elements`. An instance
+/// whose definition was deleted before the upgrade (its `definition_elements`
+/// rows are gone, its history is kept) is identified instead by a retained
+/// `<container>#innerInstance` child row scoped to it. Only the
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
@@ -6917,12 +6920,17 @@ fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     conn.execute(
         "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
-         WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
+         WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
            SELECT 1 FROM definition_elements d \
            WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
              AND d.element_id = element_instances.element_id \
-             AND d.element_type = 'AD_HOC_SUB_PROCESS')",
-        [],
+             AND d.element_type = 'AD_HOC_SUB_PROCESS') \
+         OR EXISTS ( \
+           SELECT 1 FROM element_instances inner_ei \
+           WHERE inner_ei.scope_key = element_instances.element_instance_key \
+             AND inner_ei.instance_key = element_instances.instance_key \
+             AND inner_ei.element_id = element_instances.element_id || ?1))",
+        params![postfix],
     )?;
     Ok(())
 }
@@ -12125,6 +12133,12 @@ mod writability_tests {
                    (102, 2, 'p', '5', 'AI_Agent', 'Agent', 'SERVICE_TASK', 1, 10, 20), \
                    (103, 1, 'p', '5', 'Plain', NULL, 'SERVICE_TASK', 0, 10, NULL), \
                    (104, 3, 'q', '6', 'AI_Agent', NULL, 'SERVICE_TASK', 0, 10, NULL);
+                 INSERT INTO element_instances (element_instance_key, instance_key, \
+                   process_definition_id, process_definition_key, element_id, element_name, \
+                   element_type, state, start_date_ms, end_date_ms, scope_key) VALUES \
+                   (105, 4, 'r', '9', 'AI_Agent', NULL, 'SERVICE_TASK', 1, 10, 20, 4), \
+                   (106, 4, 'r', '9', 'AI_Agent#innerInstance', NULL, \
+                    'AD_HOC_SUB_PROCESS_INNER_INSTANCE', 1, 11, 19, 105);
                  UPDATE meta SET v = 7 WHERE k = 'exported_position';
                  UPDATE meta SET v = 33 WHERE k = 'schema_version';",
             )
@@ -12140,6 +12154,14 @@ mod writability_tests {
         assert_eq!(ei(103).element_type, "SERVICE_TASK");
         // No `#innerInstance` row for definition 6: not an ad-hoc container.
         assert_eq!(ei(104).element_type, "SERVICE_TASK");
+        // Definition 9 was deleted before the upgrade (no `definition_elements`
+        // rows); its retained `#innerInstance` child identifies the container.
+        assert_eq!(
+            ei(105).element_type,
+            "AD_HOC_SUB_PROCESS",
+            "deleted-definition history retyped"
+        );
+        assert_eq!(ei(106).element_type, "AD_HOC_SUB_PROCESS_INNER_INSTANCE");
         let def_ty = |k: i64, id: &str| -> String {
             store
                 .conn
