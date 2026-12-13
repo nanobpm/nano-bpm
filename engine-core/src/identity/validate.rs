@@ -981,8 +981,12 @@ fn initialize(
                     ),
                 }
             })?;
+        // Planning, not delivery: these records were just decided against
+        // `scratch`, so fold them directly. Delivery admission (`apply`)
+        // would reject a revision-0 create once stamped history exists
+        // (#2803) and fail the default-role memberships with NOT_FOUND.
         for r in &records {
-            scratch.apply(r, 0);
+            scratch.fold(r);
             index.apply(r);
         }
         out.extend(records);

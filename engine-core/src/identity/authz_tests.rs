@@ -763,3 +763,40 @@ proptest! {
         prop_assert_eq!(got.is_ok(), want.is_ok());
     }
 }
+
+/// #2803: a stamped identity change committed before `Initialize` must not
+/// make the bootstrap's own planning fold reject the tenant and roles it just
+/// planned (revision-0 admission is for delivered records, not planning).
+#[test]
+fn initialize_after_a_stamped_command_is_accepted() {
+    let mut s = IdentityState::default();
+    let mut next = 100;
+    let records = s
+        .decide(
+            &IdentityCommand::CreateGroup {
+                group_id: "g".into(),
+                name: "g".into(),
+                description: String::new(),
+            },
+            false,
+            &mut || {
+                next += 1;
+                next
+            },
+        )
+        .expect("group accepted");
+    for r in &records {
+        assert!(s.apply(r, s.next_revision()));
+    }
+    let records = s
+        .decide(
+            &IdentityCommand::Initialize(crate::identity::IdentityInitialization::default()),
+            false,
+            &mut || {
+                next += 1;
+                next
+            },
+        )
+        .expect("initialization after a stamped command is accepted");
+    assert!(!records.is_empty());
+}
