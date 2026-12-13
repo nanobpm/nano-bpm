@@ -474,6 +474,29 @@ a slice that comes after it:
   decision are stored (`user_token_claims` filtered to the claims mapping rules reference), and
   exporters redact them unless explicitly configured. Records keep ids, not credentials.
 
+## Security review and Camunda parity verification (issue #2788)
+
+Review of the open points left by https://github.com/nanobpm/nano-bpm/pull/2740, tracked in
+https://github.com/nanobpm/nano-bpm/issues/2788:
+
+1. **Rolling-upgrade capability handshake and authorization cutover: signed off** by the decision
+   owner (@jwulf, 2026-12-10). The handshake is the single `CLUSTER_VERSION` event committed on
+   partition 0 and distributed like identity (Risks, rolling upgrade). A mixed-version cluster never
+   authorizes under the weaker policy because identity commands are refused before the event and
+   older nodes refuse to start on a log that contains it; the cutover is atomic per partition because
+   each partition switches at a deterministic position in its own log (section 4, rule 4). The
+   eventual cross-partition window for identity changes (a command racing a revocation on another
+   partition may pass once) is accepted, as in Camunda. Cutover implementation PRs are therefore no
+   longer blocked on this review.
+2. **Camunda parity verified** against `camunda/camunda` `main` at commit `586970bc8e`
+   (8.11.0-SNAPSHOT, 2026-12-09), by source reading
+   (https://github.com/nanobpm/nano-bpm/issues/2788#issuecomment-7570199801 and the comment before
+   it). Gaps found (search without read permission returns 200 with filtered results, not 403;
+   tenant rejection type chosen per command; `authorized_tenants` resolved in the engine, not sent by
+   the gateway; `CLAIM`/`COMPLETE` user-task permissions; re-checking of batch-operation and signal
+   copies; anonymous / `none` behaviour) were folded into this ADR as parity requirements by
+   https://github.com/nanobpm/nano-bpm/issues/2810.
+
 ## Open questions
 
 - Whether the read-model filtering (J) can share the engine kernel unchanged, or needs a batched
