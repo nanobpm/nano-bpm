@@ -3000,6 +3000,21 @@ impl Event {
         }
     }
 
+    /// Whether this record carries a process definition holding an
+    /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a `ProcessDeployed`
+    /// whose definition has one, or a staged install batch holding such a
+    /// record (at any nesting). The single record-level derivation behind
+    /// [`crate::Command::carries_receive_task`] and the receive-task latch.
+    pub fn carries_receive_task(&self) -> bool {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.carries_receive_task(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_receive_task)
+            }
+            _ => false,
+        }
+    }
+
     /// A cheap estimate of this record's payload inside an install command:
     /// the verbatim source a deployment record carries, else a small
     /// constant. The single estimate behind

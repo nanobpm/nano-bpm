@@ -5910,6 +5910,9 @@ const DEPLOY_INVALID: &str = "Invalid deployment";
 /// Title of a deployment partition 0's Raft leader could not take (503,
 /// retryable — #2224).
 const DEPLOY_PARTITION_UNAVAILABLE: &str = "Deployment partition unavailable";
+/// Title of a receive-task deployment refused while a peer does not advertise
+/// `receive-task-v1` (503, retryable — #2751).
+const DEPLOY_RECEIVE_TASK_UNAVAILABLE: &str = "Receive task unavailable";
 
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
@@ -5917,7 +5920,10 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED || title == DEPLOY_PARTITION_UNAVAILABLE {
+    if title == DEPLOY_OWNERS_SATURATED
+        || title == DEPLOY_PARTITION_UNAVAILABLE
+        || title == DEPLOY_RECEIVE_TASK_UNAVAILABLE
+    {
         503
     } else {
         400
@@ -21027,6 +21033,39 @@ impl ServerImpl {
         ))
     }
 
+    /// Rolling-upgrade gate of receive tasks (#2751): a deployment holding a
+    /// process definition with an `ElementKind::ReceiveTask` is refused 503
+    /// (retryable, before any proposal) while a peer does not advertise
+    /// [`FEATURE_RECEIVE_TASK`](nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK),
+    /// because a previous release cannot deserialize the variant in the
+    /// deploy entry, the install records or a snapshot. Enforced on the
+    /// deploy owner, so an older gateway forwarding to it is covered too. A
+    /// deployment without one needs nothing; trivially ready on a single
+    /// node.
+    async fn receive_task_cluster_ready(
+        &self,
+        processes: &[ProcessDefinition],
+    ) -> Result<(), (&'static str, String)> {
+        if !processes
+            .iter()
+            .any(ProcessDefinition::carries_receive_task)
+            || cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        Err((
+            DEPLOY_RECEIVE_TASK_UNAVAILABLE,
+            "receive tasks unavailable: a peer does not support them yet (rolling upgrade in \
+             progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
     /// Rolling-upgrade gate of failure variables (#2614): a variables-bearing
     /// `FailJob` is accepted only while every peer advertises
     /// [`FEATURE_FAIL_JOB_VARIABLES`](nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES),
@@ -23007,6 +23046,7 @@ impl ServerImpl {
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
         check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
             .map_err(|detail| ("Deployment too large", detail))?;
+        self.receive_task_cluster_ready(&processes).await?;
         // The owner returns, besides the emitted events and commit, the
         // resolved (key, version) for every *requested* resource, read from the
         // state the deployment's own apply produced (#2244). An idempotent redeploy emits no event but must still
@@ -26571,8 +26611,8 @@ impl ServerImpl {
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
@@ -26583,8 +26623,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 16] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
+        const FEATURES: [&str; 17] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, RT,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -26641,6 +26681,11 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
+                        // #2751: a (possibly retained) snapshot or log holding
+                        // a receive-task definition is undecodable by a
+                        // pre-#2751 peer; sticky, so a snapshot-only recovery
+                        // (deploy entries purged) still requires it.
+                        engine.receive_task_required(),
                     ]
                 }),
             )

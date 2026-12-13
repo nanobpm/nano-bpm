@@ -446,3 +446,104 @@ fn migrating_multi_instance_receive_task_reconciles_child_subscriptions() {
     engine.correlate_message("new", "y", BTreeMap::new(), 0);
     assert!(engine.is_completed(inst));
 }
+
+/// #2751 rolling-upgrade gate: a receive-task definition is an element kind a
+/// pre-#2751 binary cannot decode, so every command, record and state that
+/// holds one is classified (the host derives the `receive-task-v1` peer
+/// requirement and cluster-version stamp from it), and the partition latch is
+/// one-way and survives a snapshot round-trip. A messageRef-less pass-through
+/// `receiveTask` decodes everywhere and is never classified.
+#[test]
+fn receive_task_definitions_are_classified_for_the_rolling_upgrade_gate() {
+    let waiting = crate::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" messageRef="M" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", "=orderId")
+    ))
+    .unwrap()
+    .remove(0);
+    let inert = crate::bpmn::parse_bpmn(&format!(
+        r#"<bpmn:definitions {NS}>
+        <bpmn:process id="q">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+        </bpmn:process></bpmn:definitions>"#
+    ))
+    .unwrap()
+    .remove(0);
+    assert!(waiting.carries_receive_task());
+    assert!(!inert.carries_receive_task());
+
+    // Every deploy command shape.
+    assert!(Command::DeployProcess(waiting.clone()).carries_receive_task());
+    assert!(!Command::DeployProcess(inert.clone()).carries_receive_task());
+    assert!(Command::DeployResources(vec![inert.clone(), waiting.clone()]).carries_receive_task());
+    assert!(!Command::DeployResources(vec![inert.clone()]).carries_receive_task());
+    let bundle = |processes| {
+        Command::DeployBundle(crate::command::DeploymentBundle {
+            processes,
+            ..Default::default()
+        })
+    };
+    assert!(bundle(vec![waiting.clone()]).carries_receive_task());
+    assert!(!bundle(vec![inert.clone()]).carries_receive_task());
+    assert!(!Command::TriggerTimers { now: 1 }.carries_receive_task());
+
+    // Install records, published and staged (nested).
+    let mut source = Engine::new();
+    let deployed = source
+        .apply_command(Command::DeployProcess(waiting.clone()))
+        .unwrap();
+    let record = deployed
+        .iter()
+        .find(|e| matches!(e, Event::ProcessDeployed { .. }))
+        .unwrap()
+        .clone();
+    assert!(record.carries_receive_task());
+    let install = |events| Command::InstallDeployment {
+        events,
+        stage: crate::InstallStage::Publish,
+        fragment: None,
+    };
+    assert!(install(vec![record.clone()]).carries_receive_task());
+    let staged = Event::DeploymentInstallStaged {
+        records: vec![Event::DeploymentInstallStaged {
+            records: vec![record.clone()],
+            unit: 1,
+            seq: 0,
+            marked: false,
+        }],
+        unit: 1,
+        seq: 0,
+        marked: false,
+    };
+    assert!(staged.carries_receive_task());
+    assert!(install(vec![staged.clone()]).carries_receive_task());
+    assert!(!install(Vec::new()).carries_receive_task());
+
+    // The partition latch: off until a receive-task definition is applied or
+    // staged, then one-way through a snapshot round-trip.
+    assert!(!Engine::new().receive_task_required());
+    let mut inert_engine = Engine::new();
+    inert_engine
+        .apply_command(Command::DeployProcess(inert))
+        .unwrap();
+    assert!(!inert_engine.receive_task_required());
+    assert!(source.receive_task_required());
+    assert!(Engine::from_snapshot(source.snapshot()).receive_task_required());
+    let mut staging = Engine::new();
+    staging.state.receive_task_latched = false;
+    crate::state::apply(&mut staging.state, &staged);
+    assert!(staging.state.receive_task_latched);
+    assert!(staging.receive_task_required());
+    // A state restored from a snapshot written before the latch existed
+    // re-derives the requirement from its deployed definitions.
+    let mut legacy = source.snapshot();
+    legacy.state.receive_task_latched = false;
+    assert!(Engine::from_snapshot(legacy).receive_task_required());
+}

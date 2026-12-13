@@ -2010,6 +2010,17 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
+    /// A binary predating it cannot deserialize the variant, so the single
+    /// derivation behind [`crate::Command::carries_receive_task`], the
+    /// `receive_task_latched` state latch and the host's
+    /// `receive-task-v1` rolling-upgrade gate.
+    pub fn carries_receive_task(&self) -> bool {
+        self.elements
+            .values()
+            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+    }
+
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
     /// sequence flow in or out, `start_event` is a start event directly
     /// contained in it, error trigger interrupting). [`ProcessBuilder::build`]
