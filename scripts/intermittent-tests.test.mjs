@@ -1258,3 +1258,22 @@ test("classify: a repository-root npm app ties its Playwright spec (#2893)", () 
   assert.deepEqual(subjectDirs, ["", "lib"]);
   assert.equal(classify(t, ["src/App.tsx"], { repoFiles, subjectDirs }).intermittent, false);
 });
+
+test("classify: a spec in a testDir subfolder resolves to its source and is tied to its app (#2896)", () => {
+  // The real misfiling: PR 2887's own process-explorer change broke the
+  // mobile-studio Explorer spec, which Playwright names relative to testDir
+  // ("mobile/explorer.spec.ts"), not the repository root.
+  const t = {
+    name: "mobile/explorer.spec.ts > mobile Explorer › stacks list → detail and offers the filter chip row",
+    framework: "playwright",
+    file: "mobile/explorer.spec.ts",
+  };
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/explorer.spec.ts", "console/e2e/mobile/explorer.spec.ts", "process-explorer/package.json"];
+  const srcPath = testSourcePath(inferredIdentity(t, null), repoFiles);
+  assert.equal(srcPath, "console/e2e/mobile/explorer.spec.ts");
+  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `{ testDir: "./e2e" }` : null);
+  const subjectDirs = e2eSubjectDirs(srcPath, repoFiles, read);
+  assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
+  const changed = ["process-explorer/src/Explorer.tsx", "console/src/lib/explorerSource.ts", "console/e2e/fixtures.ts"];
+  assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false);
+});
