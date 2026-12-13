@@ -402,8 +402,12 @@ fn upload_body_limit_covers_only_the_upload_routes() {
 
 #[test]
 fn link_path_is_exempt_from_the_security_gate() {
-    assert!(crate::security_gate::remote_auth_exempt("/document-links/abc.def"));
-    assert!(!crate::security_gate::remote_auth_exempt("/v2/documents/abc"));
+    assert!(crate::security_gate::remote_auth_exempt(
+        "/document-links/abc.def"
+    ));
+    assert!(!crate::security_gate::remote_auth_exempt(
+        "/v2/documents/abc"
+    ));
 }
 
 // ---------------------------------------------------------------------------
