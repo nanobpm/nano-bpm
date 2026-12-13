@@ -77,70 +77,16 @@ pub fn plan_chunk(keys: &[u64], cursor: Option<u64>, watermark: Option<u64>, cap
     }
 }
 
-/// How many of the leading items a byte-bounded continuation (#2584) takes,
-/// given each candidate's own upper bound on its emitted bytes (`costs`, in
-/// chunk order): the longest prefix of at most `cap` items whose summed cost
-/// fits `budget` — but never fewer than one, so a chain always makes progress
-/// (one item whose output alone exceeds the budget still goes alone, in its
-/// own command). Costs are per item, so a recipient whose state amplifies its
-/// output (a large torn-down scope, many output mappings) is charged for it.
-/// A zero `cap` is treated as one; an empty `costs` yields one. Total: no
-/// panic, no overflow, no unchecked indexing.
-pub fn fit_prefix(costs: &[u64], cap: usize, budget: u64) -> usize {
-    let cap = if cap == 0 { 1 } else { cap };
-    let mut n = 0usize;
-    let mut spent = 0u64;
-    while n < costs.len() && n < cap {
-        let cost = match costs.get(n) {
-            Some(c) => *c,
-            None => break,
-        };
-        let next = spent.saturating_add(cost);
-        if n > 0 && next > budget {
-            break;
-        }
-        spent = next;
-        n += 1;
-    }
-    if n == 0 {
-        1
-    } else {
-        n
-    }
-}
-
-/// An upper bound on the journal bytes one signal recipient emits (#2584),
-/// for a payload whose serialized size is at most `payload` bytes: `copies`
-/// payload copies plus a fixed `overhead`. Saturating; total.
-pub fn recipient_bytes(payload: u64, copies: u64, overhead: u64) -> u64 {
-    payload.saturating_mul(copies).saturating_add(overhead)
-}
-
-/// The state-dependent upper bound on one signal recipient's journal bytes
-/// (#2584 review): [`recipient_bytes`] with `copies` raised by
-/// `copies_per_mapping` for each of the receiving elements' `mappings`
-/// (each can copy the whole payload, plus the existing `mapping_view`
-/// variables a mapping or a dotted target reads, into its own target) and
-/// `overhead`
-/// raised by `per_torn_down` for each of the `torn_down` element instances
-/// an interrupting trigger terminates. Saturating; total.
-#[allow(clippy::too_many_arguments)]
-pub fn signal_recipient_bytes(
-    payload: u64,
-    base_copies: u64,
-    mappings: u64,
-    copies_per_mapping: u64,
-    mapping_view: u64,
-    base_overhead: u64,
-    torn_down: u64,
-    per_torn_down: u64,
-) -> u64 {
-    let per_mapping = payload
-        .saturating_add(mapping_view)
-        .saturating_mul(copies_per_mapping);
-    let overhead = base_overhead.saturating_add(torn_down.saturating_mul(per_torn_down));
-    recipient_bytes(payload, base_copies, overhead)
-        .saturating_add(mappings.saturating_mul(per_mapping))
+/// Whether a byte-bounded broadcast chunk (#2584) admits its next recipient,
+/// given the journal bytes the command has MEASURABLY emitted so far
+/// (`spent`, every earlier recipient fully drained), the emitted-bytes
+/// `budget`, and how many recipients it has delivered. Admits while the
+/// budget is not yet reached, and always the first recipient so a chain
+/// makes progress (one recipient whose own output exceeds the budget still
+/// goes, alone). A chunk therefore emits at most `budget` plus its last
+/// recipient's output. Total.
+pub fn admit_recipient(spent: u64, budget: u64, delivered: usize) -> bool {
+    delivered == 0 || spent < budget
 }
 
 /// How many of `len` candidates a truncating fan-out processes under `cap`

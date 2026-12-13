@@ -27,32 +27,6 @@ use crate::state::{self, Key, ProcessInstanceState};
 pub const MAX_FANOUT_EMITTED_BYTES_PER_COMMAND: u64 =
     super::install_stage::MAX_ATOMIC_FRAME_BYTES / 8;
 
-/// How many copies of a signal's payload one recipient journals at most
-/// (#2584), with headroom: the payload variable records, a boundary's or
-/// event-based gateway's staged local copy and its propagation (measured at
-/// just over three for a gateway), plus the one copy the chunk's
-/// continuation record carries to the next chunk (a chunk has at least one
-/// recipient, so charging it per recipient covers it). Not assumed:
-/// `engine::tests::fanout_bytes` measures every receiving shape against it.
-pub const SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT: u64 = 6;
-
-/// The payload-independent journal bytes one signal recipient emits at most
-/// (#2584): its correlation, element and flow records. Measured by the same
-/// regression as [`SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT`].
-pub const SIGNAL_RECIPIENT_OVERHEAD_BYTES: u64 = 16 * 1024;
-
-/// The extra payload copies each input or output mapping of a receiving
-/// element can journal (#2584 review): a mapping may copy the whole payload
-/// into its own target, recorded where it is written and again where it
-/// propagates. Measured by `engine::tests::fanout_bytes`.
-pub const SIGNAL_PAYLOAD_COPIES_PER_MAPPING: u64 = 2;
-
-/// The payload-independent journal bytes one element instance an
-/// interrupting signal trigger tears down emits at most (#2584 review): its
-/// termination and the cancellation of its job, user task, timers and
-/// subscriptions. Measured by `engine::tests::fanout_bytes`.
-pub const SIGNAL_TORN_DOWN_ELEMENT_BYTES: u64 = 4 * 1024;
-
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
         && MAX_FANOUT_EMITTED_BYTES_PER_COMMAND < super::install_stage::MAX_ATOMIC_FRAME_BYTES
@@ -275,87 +249,129 @@ impl Engine {
         let lower = cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         // Collect: matching open subscriptions in key order, at most one past
         // the cap (enough for the kernel to see whether a chunk remains).
-        // #2584: a chunk takes only as many recipients as their output fits
-        // the emitted-bytes budget, so a large payload broadcast to many
-        // catches spans several journal frames. Each recipient is charged its
-        // own state-dependent bound (its mapping targets and the scope an
-        // interrupting trigger tears down); costs are gathered only until the
-        // budget is overrun, and the kernel picks the fitting prefix.
-        let payload = Value::json_map_upper_bound(variables);
-        let budget = self.fanout_byte_budget;
-        let limit = fanout_budget::truncate(usize::MAX, self.fanout_cap).saturating_add(1);
-        let mut matched: Vec<Key> = Vec::new();
-        let mut costs: Vec<u64> = Vec::new();
-        let mut spent = 0u64;
-        for (key, sub) in self
+        let limit = self.fanout_cap.saturating_add(1);
+        let matched: Vec<Key> = self
             .state
             .signal_subscriptions
             .range((lower, std::ops::Bound::Included(watermark)))
-        {
-            // Stop at the cap+1 lookahead, or once the budget is overrun and
-            // at least two keys are held: the kernel then takes at most the
-            // costed prefix, so one more key already shows a chunk remains
-            // (#2584 review: never rescan a 10k-key prefix per chunk).
-            if matched.len() >= limit || (spent > budget && matched.len() >= 2) {
-                break;
-            }
-            if sub.state != state::MessageSubscriptionState::Open
-                || sub.signal_name != signal_name
-                || self.cancel_is_pending(sub.instance_key)
-            {
-                continue;
-            }
-            matched.push(*key);
-            if spent <= budget {
-                let cost = self.signal_recipient_cost(sub, payload);
-                spent = spent.saturating_add(cost);
-                costs.push(cost);
-            }
-        }
-        let cap = fanout_budget::fit_prefix(&costs, self.fanout_cap, budget);
+            .filter(|(_, s)| {
+                s.state == state::MessageSubscriptionState::Open
+                    && s.signal_name == signal_name
+                    && !self.cancel_is_pending(s.instance_key)
+            })
+            .map(|(k, _)| *k)
+            .take(limit)
+            .collect();
         // Decide.
-        let chunk = fanout_budget::plan_chunk(&matched, cursor, Some(watermark), cap);
+        let chunk = fanout_budget::plan_chunk(&matched, cursor, Some(watermark), self.fanout_cap);
         let this_chunk: Vec<Key> = matched
             .get(chunk.start..chunk.end)
             .map(<[Key]>::to_vec)
             .unwrap_or_default();
-        // Gateway-owned subscriptions (#2004): one broadcast may match
-        // several catches of ONE waiting event-based gateway. The first
-        // (lowest subscription key) wins; the others stay open and are
-        // deleted by the gateway's trigger, never recorded as correlated.
+        if self.fanout_byte_budget != u64::MAX {
+            // #2584: byte-bounded. The recipients are delivered one at a time
+            // at quiescence, each drained to completion (downstream steps
+            // included) before the next, and the command's ACTUAL emitted
+            // bytes are measured before admitting each one; once they reach
+            // the budget the rest are deferred to the continuation
+            // (`deliver_next_signal_recipient`). Measuring, not estimating,
+            // covers every output a recipient can produce (mappings, gateway
+            // outputs, call activities, teardown).
+            self.pending_signal_delivery = Some(Box::new(PendingSignalDelivery {
+                signal_key,
+                signal_name: signal_name.to_owned(),
+                variables: variables.clone(),
+                watermark,
+                recipients: this_chunk.into(),
+                next_cursor: chunk.next_cursor,
+                last_taken: None,
+                delivered: 0,
+                measured_upto: 0,
+                spent: 0,
+                claimed_gateways: BTreeSet::new(),
+            }));
+            return;
+        }
+        // Unbounded (an entry a pre-#2584 leader wrote, or a tickless
+        // driver): the previous release's exact event order — every
+        // recipient triggered first, their follow-ups drained after.
         let mut claimed_gateways: BTreeSet<(Key, Key)> = BTreeSet::new();
         for subscription_key in this_chunk {
-            // An earlier boundary correlation in this batch may have
-            // interrupted an activity that cancelled this subscription;
-            // re-check it is still open.
-            let subscription = match self.state.signal_subscriptions.get(&subscription_key) {
-                Some(s) if s.state == state::MessageSubscriptionState::Open => s,
-                _ => continue,
-            };
-            let instance_key = subscription.instance_key;
-            let element_instance_key = subscription.element_instance_key;
-            let element_id: ElementId = subscription.element_id.clone();
-            let kind = subscription.kind.clone();
-            if self
-                .event_gateway_trigger_target(instance_key, element_instance_key, &element_id)
-                .is_some()
-                && !claimed_gateways.insert((instance_key, element_instance_key))
-            {
-                continue;
-            }
-            self.advance_signal_correlated_token(
+            self.deliver_signal_recipient(
                 log,
                 queue,
-                subscription_key,
                 signal_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                kind,
+                subscription_key,
                 variables,
+                &mut claimed_gateways,
             );
         }
-        match chunk.next_cursor {
+        self.finish_signal_chunk(
+            log,
+            signal_key,
+            signal_name,
+            variables,
+            watermark,
+            chunk.next_cursor,
+        );
+    }
+
+    /// Triggers the signal on one subscription of a broadcast chunk, if it is
+    /// still open. Gateway-owned subscriptions (#2004): one broadcast may
+    /// match several catches of ONE waiting event-based gateway. The first
+    /// (lowest subscription key) wins; the others are deleted by the
+    /// gateway's trigger, never recorded as correlated.
+    fn deliver_signal_recipient(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        signal_key: Key,
+        subscription_key: Key,
+        variables: &BTreeMap<String, Value>,
+        claimed_gateways: &mut BTreeSet<(Key, Key)>,
+    ) {
+        // An earlier recipient may have interrupted an activity that
+        // cancelled this subscription; re-check it is still open.
+        let subscription = match self.state.signal_subscriptions.get(&subscription_key) {
+            Some(s) if s.state == state::MessageSubscriptionState::Open => s,
+            _ => return,
+        };
+        let instance_key = subscription.instance_key;
+        let element_instance_key = subscription.element_instance_key;
+        let element_id: ElementId = subscription.element_id.clone();
+        let kind = subscription.kind.clone();
+        if self
+            .event_gateway_trigger_target(instance_key, element_instance_key, &element_id)
+            .is_some()
+            && !claimed_gateways.insert((instance_key, element_instance_key))
+        {
+            return;
+        }
+        self.advance_signal_correlated_token(
+            log,
+            queue,
+            subscription_key,
+            signal_key,
+            instance_key,
+            element_instance_key,
+            element_id,
+            kind,
+            variables,
+        );
+    }
+
+    /// Records the broadcast's continuation at `next` (or clears it when the
+    /// broadcast is done).
+    fn finish_signal_chunk(
+        &mut self,
+        log: &mut Vec<Event>,
+        signal_key: Key,
+        signal_name: &str,
+        variables: &BTreeMap<String, Value>,
+        watermark: Key,
+        next: Option<Key>,
+    ) {
+        match next {
             Some(next) => self.emit(
                 log,
                 Event::FanoutContinuationRecorded {
@@ -375,217 +391,90 @@ impl Engine {
         }
     }
 
-    /// The upper bound on the journal bytes delivering a signal to `sub`
-    /// emits (#2584 review): the per-recipient payload copies and overhead,
-    /// plus a payload copy per mapping of the receiving elements and a fixed
-    /// record budget per element instance an interrupting trigger tears down.
-    pub(super) fn signal_recipient_cost(
-        &self,
-        sub: &state::SignalSubscription,
-        payload: u64,
-    ) -> u64 {
-        fanout_budget::signal_recipient_bytes(
-            payload,
-            SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT,
-            self.signal_mapping_count(sub),
-            SIGNAL_PAYLOAD_COPIES_PER_MAPPING,
-            self.instance_variable_bytes(sub.instance_key),
-            SIGNAL_RECIPIENT_OVERHEAD_BYTES,
-            self.signal_teardown_count(sub),
-            SIGNAL_TORN_DOWN_ELEMENT_BYTES,
-        )
+    /// Whether a byte-bounded broadcast chunk still has recipients to admit
+    /// or its continuation to record (#2584).
+    pub(super) fn signal_delivery_pending(&self) -> bool {
+        self.pending_signal_delivery.is_some()
     }
 
-    /// An upper bound on the serialized size of every variable visible to
-    /// instance `instance_key` (root plus all scope-local variables): what a
-    /// mapping or a dotted target can read and copy even when the signal
-    /// payload is empty (#2584 review).
-    fn instance_variable_bytes(&self, instance_key: Key) -> u64 {
-        let Some(instance) = self.state.instances.get(&instance_key) else {
-            return 0;
+    /// Run by the fixpoint loop at quiescence while a byte-bounded broadcast
+    /// chunk is pending (#2584): measures the bytes the command has emitted
+    /// so far (every previous recipient fully drained), then either admits
+    /// the next recipient (its trigger's follow-ups are drained before the
+    /// next call) or — once the budget is reached, or the chunk is
+    /// exhausted — records the continuation and ends the chunk. Each call
+    /// either emits an event or ends the chunk, so the loop terminates.
+    pub(super) fn deliver_next_signal_recipient(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+    ) {
+        let Some(mut pending) = self.pending_signal_delivery.take() else {
+            return;
         };
-        let mut bytes = Value::json_map_upper_bound(&instance.variables);
-        for vars in instance.scope_variables.values() {
-            bytes = bytes.saturating_add(Value::json_map_upper_bound(vars));
-        }
-        bytes
-    }
-
-    /// The records an element instance of `element_id` emits when torn down:
-    /// its own termination plus one cancellation per boundary event attached
-    /// to it (each owns a timer or subscription) and one for a job or user
-    /// task it may own (#2584 review).
-    fn owned_teardown_records(process: &crate::model::ProcessDefinition, element_id: &str) -> u64 {
-        let mut n = 2u64;
-        for e in process.elements.values() {
-            if e.kind.attached_to() == Some(element_id) {
-                n = n.saturating_add(1);
-            }
-        }
-        n
-    }
-
-    /// How many input and output mappings the elements receiving a signal on
-    /// `sub` run: the catch event (or, for an event-based gateway, every
-    /// catch the gateway could trigger), the boundary event, or the event
-    /// sub-process and its start event.
-    fn signal_mapping_count(&self, sub: &state::SignalSubscription) -> u64 {
-        let Some(process) = self.process_of_instance(sub.instance_key) else {
-            return 0;
-        };
-        let io = |id: &str| {
-            process.element(id).map_or(0u64, |e| {
-                (e.io.inputs.len() as u64).saturating_add(e.io.outputs.len() as u64)
-            })
-        };
-        match &sub.kind {
-            state::MessageSubscriptionKind::IntermediateCatch => {
-                let gateway = self
-                    .state
-                    .instances
-                    .get(&sub.instance_key)
-                    .and_then(|i| i.active.get(&sub.element_instance_key))
-                    .filter(|id| {
-                        matches!(
-                            process.element(id).map(|e| &e.kind),
-                            Some(crate::model::ElementKind::EventBasedGateway)
-                        )
-                    });
-                match gateway {
-                    // Any one catch of the gateway may be the one triggered:
-                    // charge the most expensive.
-                    Some(gw) => process
-                        .element(gw)
-                        .map(|g| g.outgoing.iter().map(|f| io(&f.to)).max().unwrap_or(0))
-                        .unwrap_or(0)
-                        .max(io(&sub.element_id)),
-                    None => io(&sub.element_id),
-                }
-            }
-            state::MessageSubscriptionKind::InterruptingBoundary {
-                boundary_element_id,
-            }
-            | state::MessageSubscriptionKind::NonInterruptingBoundary {
-                boundary_element_id,
-            } => io(boundary_element_id),
-            state::MessageSubscriptionKind::EventSubProcess { esp_element_id, .. } => {
-                let start = match process.element(esp_element_id).map(|e| &e.kind) {
-                    Some(crate::model::ElementKind::EventSubProcess { start_event, .. }) => {
-                        io(start_event)
-                    }
-                    _ => 0,
-                };
-                io(esp_element_id).saturating_add(start)
-            }
-        }
-    }
-
-    /// How many teardown records delivering a signal on `sub` emits: for an
-    /// interrupting boundary, the attached activity and everything nested in
-    /// it; for an interrupting event sub-process, every other child of the
-    /// enclosing scope; for a catch behind an event-based gateway, every
-    /// sibling catch the gateway cancels — each including the live
-    /// call-activity instances (transitively) under them, and each element
-    /// charged for the resources it owns (attached boundaries' timers and
-    /// subscriptions, a job or user task; #2584 review). Zero for a
-    /// non-interrupting trigger.
-    fn signal_teardown_count(&self, sub: &state::SignalSubscription) -> u64 {
-        let Some(instance) = self.state.instances.get(&sub.instance_key) else {
-            return 0;
-        };
-        let Some(process) = self.process_of_instance(sub.instance_key) else {
-            return 0;
-        };
-        let torn: Vec<Key> = match &sub.kind {
-            state::MessageSubscriptionKind::InterruptingBoundary { .. } => {
-                let mut torn = self.scope_descendants(sub.instance_key, sub.element_instance_key);
-                torn.push(sub.element_instance_key);
-                torn
-            }
-            state::MessageSubscriptionKind::EventSubProcess {
-                interrupting: true, ..
-            } => {
-                if sub.element_instance_key == 0 {
-                    instance.active.keys().copied().collect()
+        let measured = log.get(pending.measured_upto..).unwrap_or_default();
+        pending.spent = pending.spent.saturating_add(journal_bytes(measured));
+        pending.measured_upto = log.len();
+        loop {
+            if !fanout_budget::admit_recipient(
+                pending.spent,
+                self.fanout_byte_budget,
+                pending.delivered,
+            ) {
+                // Budget reached: defer the rest to the continuation, which
+                // resumes after the last subscription taken.
+                let next = if pending.recipients.is_empty() {
+                    pending.next_cursor
                 } else {
-                    self.scope_descendants(sub.instance_key, sub.element_instance_key)
-                }
-            }
-            state::MessageSubscriptionKind::IntermediateCatch => {
-                // A gateway-owned catch: triggering it cancels every sibling
-                // catch's timer or subscription and completes the gateway.
-                return match instance.active.get(&sub.element_instance_key) {
-                    Some(gw) => {
-                        let siblings = process.event_gateway_targets(gw).len() as u64;
-                        if siblings == 0 {
-                            0
-                        } else {
-                            siblings.saturating_add(1)
-                        }
-                    }
-                    None => 0,
+                    pending.last_taken.or(pending.next_cursor)
                 };
+                return self.finish_pending_signal_chunk(log, &pending, next);
             }
-            _ => return 0,
-        };
-        let torn_set: BTreeSet<Key> = torn.iter().copied().collect();
-        let mut count = 0u64;
-        for eik in &torn {
-            let records = instance
-                .active
-                .get(eik)
-                .map_or(1, |id| Self::owned_teardown_records(process, id));
-            count = count.saturating_add(records);
-        }
-        // Call-activity instances under a torn-down element, transitively.
-        let mut frontier: Vec<Key> = self
-            .state
-            .children_by_parent
-            .get(&sub.instance_key)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|child| {
-                self.state.instances.get(child).is_some_and(|i| {
-                    Self::is_live_child(i)
-                        && i.parent_element_instance_key
-                            .is_some_and(|e| torn_set.contains(&e))
-                })
-            })
-            .collect();
-        let mut seen: BTreeSet<Key> = BTreeSet::new();
-        while let Some(child) = frontier.pop() {
-            if !seen.insert(child) {
-                continue;
-            }
-            let Some(inst) = self.state.instances.get(&child) else {
-                continue;
+            let Some(subscription_key) = pending.recipients.pop_front() else {
+                let next = pending.next_cursor;
+                return self.finish_pending_signal_chunk(log, &pending, next);
             };
-            // Its tokens (with what each owns) plus its own terminal record.
-            let child_process = self.process_of_instance(child);
-            for id in inst.active.values() {
-                let records = child_process.map_or(1, |p| Self::owned_teardown_records(p, id));
-                count = count.saturating_add(records);
-            }
-            count = count.saturating_add(1);
-            for grandchild in self
+            pending.last_taken = Some(subscription_key);
+            let from = log.len();
+            let skip = self
                 .state
-                .children_by_parent
-                .get(&child)
-                .into_iter()
-                .flatten()
-            {
-                if self
-                    .state
-                    .instances
-                    .get(grandchild)
-                    .is_some_and(Self::is_live_child)
-                {
-                    frontier.push(*grandchild);
-                }
+                .signal_subscriptions
+                .get(&subscription_key)
+                .is_some_and(|s| self.cancel_is_pending(s.instance_key));
+            if !skip {
+                let variables = std::mem::take(&mut pending.variables);
+                self.deliver_signal_recipient(
+                    log,
+                    queue,
+                    pending.signal_key,
+                    subscription_key,
+                    &variables,
+                    &mut pending.claimed_gateways,
+                );
+                pending.variables = variables;
+            }
+            if log.len() > from {
+                pending.delivered = pending.delivered.saturating_add(1);
+                self.pending_signal_delivery = Some(pending);
+                return;
             }
         }
-        count
+    }
+
+    fn finish_pending_signal_chunk(
+        &mut self,
+        log: &mut Vec<Event>,
+        pending: &PendingSignalDelivery,
+        next: Option<Key>,
+    ) {
+        self.finish_signal_chunk(
+            log,
+            pending.signal_key,
+            &pending.signal_name,
+            &pending.variables,
+            pending.watermark,
+            next,
+        );
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.
@@ -1324,4 +1213,51 @@ pub(super) fn earliest_first_within(mut items: Vec<(u64, Key)>, limit: usize) ->
     let mut keys: Vec<Key> = items.into_iter().map(|(_, key)| key).collect();
     keys.sort_unstable();
     keys
+}
+
+/// A byte-bounded broadcast chunk being delivered one recipient at a time
+/// (#2584). Per-command scratch on the engine, never persisted: the chunk's
+/// outcome is journaled as its recipients' events plus the continuation.
+#[derive(Clone, Debug)]
+pub(super) struct PendingSignalDelivery {
+    signal_key: Key,
+    signal_name: String,
+    variables: BTreeMap<String, Value>,
+    watermark: Key,
+    /// The chunk's candidates not yet taken, in key order.
+    recipients: VecDeque<Key>,
+    /// The count-capped plan's continuation cursor (`None`: the broadcast
+    /// ends with this chunk).
+    next_cursor: Option<Key>,
+    /// The last subscription key taken (delivered or skipped).
+    last_taken: Option<Key>,
+    /// Recipients whose delivery emitted anything.
+    delivered: usize,
+    /// How much of the command's log `spent` covers.
+    measured_upto: usize,
+    /// The measured journal bytes of `log[..measured_upto]`.
+    spent: u64,
+    claimed_gateways: BTreeSet<(Key, Key)>,
+}
+
+/// The journal bytes `events` occupy (#2584): each record's serialized JSON
+/// body plus its per-record framing. An unserializable record counts as the
+/// whole budget, so measurement fails closed.
+#[cfg(feature = "serde")]
+pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
+    let mut total = 0u64;
+    for event in events {
+        let body = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64);
+        total = total
+            .saturating_add(body)
+            .saturating_add(super::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES);
+    }
+    total
+}
+
+/// Without `serde` the engine journals nothing, so there is no frame to
+/// bound: every record measures zero bytes.
+#[cfg(not(feature = "serde"))]
+pub(crate) fn journal_bytes(_events: &[Event]) -> u64 {
+    0
 }

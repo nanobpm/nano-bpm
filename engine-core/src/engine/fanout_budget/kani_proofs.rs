@@ -1,7 +1,7 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{fit_prefix, plan_chunk, truncate};
+use super::{admit_recipient, plan_chunk, truncate};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -113,38 +113,21 @@ fn tick_budget_is_shared_and_bounded() {
     kani::cover!(sum == budget && g[0] < demand[0] && g[3] > 0);
 }
 
-/// #2584: for any up-to-3 per-item byte bounds, count cap and byte budget,
-/// `fit_prefix` is total, takes at least one item and at most `cap`, takes
-/// more than one item only when their summed bounds fit the budget, and stops
-/// only at the cap, the end, or the first item that would overflow it. Run
-/// with `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
+/// #2584: the byte-bounded admission kernel is total, always admits a
+/// chunk's first recipient (progress), and admits a later one only while the
+/// measured bytes are below the budget — so a chunk's measured output never
+/// exceeds the budget plus its last recipient's. Run with
+/// `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
 #[kani::proof]
-#[kani::unwind(5)]
 fn fanout_byte_cap_fits_the_budget() {
-    let len: usize = kani::any();
-    kani::assume(len <= 3);
-    let all: [u64; 3] = kani::any();
-    let costs = &all[..len];
-    let cap: usize = kani::any();
+    let spent: u64 = kani::any();
     let budget: u64 = kani::any();
-    let n = fit_prefix(costs, cap, budget);
-    assert!(n >= 1 && n <= cap.max(1));
-    let mut sum: u128 = 0;
-    let mut i = 0;
-    while i < n && i < len {
-        sum += all[i] as u128;
-        i += 1;
+    let delivered: usize = kani::any();
+    let admitted = admit_recipient(spent, budget, delivered);
+    if delivered == 0 {
+        assert!(admitted);
+    } else {
+        assert!(admitted == (spent < budget));
     }
-    if n > 1 {
-        assert!(n <= len);
-        // `u64::MAX` is the unbounded sentinel: the kernel's saturating sum
-        // never exceeds it, so only a finite budget bounds the true sum.
-        if budget < u64::MAX {
-            assert!(sum <= budget as u128);
-        }
-    }
-    if n < len && n < cap.max(1) {
-        assert!(sum + all[n] as u128 > budget as u128);
-    }
-    kani::cover!(n > 1 && n < len && n < cap);
+    kani::cover!(delivered > 0 && !admitted);
 }

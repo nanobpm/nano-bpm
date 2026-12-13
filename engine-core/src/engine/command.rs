@@ -273,6 +273,7 @@ impl Engine {
         self.boundary_payloads.clear();
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
+        self.pending_signal_delivery = None;
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
         self.buffer_requeue.clear();
@@ -5832,6 +5833,20 @@ impl Engine {
                         return Some(Paused { queue, cursor });
                     }
                 }
+            }
+            // Quiescent with a byte-bounded broadcast chunk pending (#2584):
+            // measure what the command has emitted, then admit the next
+            // recipient (drained to completion before the one after) or
+            // record the continuation.
+            if self.signal_delivery_pending() {
+                let delivered_from = log.len();
+                self.deliver_next_signal_recipient(log, &mut queue);
+                if log.len() > delivered_from {
+                    if let Drive::Pause = driver.after_step(&log[delivered_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                }
+                continue;
             }
             if let Some(fire) = self.pending_timer_fires.pop_front() {
                 let fired_from = log.len();

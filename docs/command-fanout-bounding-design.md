@@ -88,23 +88,31 @@ large payload times `MAX_FANOUT_PER_COMMAND` recipients could exceed the
 atomic journal frame (`MAX_ATOMIC_FRAME_BYTES`). The broadcast chunk is
 therefore also sized by bytes:
 
-- Each recipient is charged its own deterministic, state-dependent upper
-  bound, `signal_recipient_bytes`: `SIGNAL_PAYLOAD_COPIES_PER_RECIPIENT`
-  payload copies (from `Value::json_map_upper_bound`) plus
-  `SIGNAL_PAYLOAD_COPIES_PER_MAPPING` per input/output mapping of the
-  receiving elements, and `SIGNAL_RECIPIENT_OVERHEAD_BYTES` plus
-  `SIGNAL_TORN_DOWN_ELEMENT_BYTES` per element instance an interrupting
-  boundary or event sub-process tears down (call-activity descendants
-  included). One recipient whose own work exceeds the budget still goes alone;
-  splitting that work itself is https://github.com/nanobpm/nano-bpm/issues/3049.
-- The pure kernel `fanout_budget::fit_prefix` takes the longest prefix of
-  recipients whose summed bounds fit
-  `MAX_FANOUT_EMITTED_BYTES_PER_COMMAND` (`MAX_ATOMIC_FRAME_BYTES / 8`, the
-  `ENTRY_OUTPUT_AMPLIFICATION` the Raft admission bound assumes), and always at
-  least one so a chain makes progress. The rest go to the continuation.
+- The bound is **measured, not estimated**. A byte-bounded chunk delivers
+  its recipients one at a time at quiescence (the `TriggerTimers` pattern,
+  #1712): each recipient's trigger and everything downstream of it (mappings,
+  the waiting gateway's outputs, call activities, teardown) drains to
+  completion before the next. Before admitting each recipient the engine
+  measures the records the command has actually emitted
+  (`fanout::journal_bytes`: serialized JSON plus per-record framing) and the
+  pure kernel `fanout_budget::admit_recipient` admits it only while that is
+  below `MAX_FANOUT_EMITTED_BYTES_PER_COMMAND` (`MAX_ATOMIC_FRAME_BYTES / 8`,
+  the `ENTRY_OUTPUT_AMPLIFICATION` the Raft admission bound assumes), and
+  always the first so a chain makes progress. The rest go to the
+  continuation, deterministically (every replica measures the same records).
+  A chunk therefore emits at most the budget plus its last recipient's output
+  plus the continuation record. One recipient whose own work exceeds the
+  budget still goes alone; splitting that work itself is
+  https://github.com/nanobpm/nano-bpm/issues/3049.
+- Under the bound, recipients drain one at a time, so a chunk's records are
+  ordered per recipient instead of every trigger first. An unbounded budget
+  (`u64::MAX`, entries a pre-#2584 leader wrote) keeps the previous order
+  exactly.
 - Kani harness `fanout_byte_cap_fits_the_budget`; tests in
-  `engine-core/src/engine/tests/fanout_bytes.rs` measure the serialized
-  records actually emitted per recipient and per chunk.
+  `engine-core/src/engine/tests/fanout_bytes.rs` measure every chunk against
+  the budget plus one recipient's measured output, for every receiving shape
+  and for outputs no estimate covered (a call activity after an unmapped
+  catch, event-based gateway outputs, literal mappings).
 - Rolling upgrade: a separate replicated mark `fanout_byte_bounds`, gated on
   `FEATURE_FANOUT_BYTE_BOUNDS` (`fanout-byte-bounds-v1`) and stamped
   `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` (9). An unmarked entry applies with

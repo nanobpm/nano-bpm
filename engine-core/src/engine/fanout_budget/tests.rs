@@ -1,7 +1,4 @@
-use super::{
-    fit_prefix, plan_chunk, recipient_bytes, share_tick_budget, signal_recipient_bytes, truncate,
-    Chunk, TICK_SOURCES,
-};
+use super::{admit_recipient, plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -186,69 +183,16 @@ fn oldest_source_picks_the_oldest_head() {
     assert_eq!(oldest_source([None, Some(4), Some(2), Some(2)]), 2);
 }
 
-/// #2584: the byte-fitted prefix never exceeds the count cap, never drops
-/// below one, and never admits more items than fit the budget (unless one
-/// alone) — exhaustively over every cost vector of up to 4 items from 0..6.
+/// #2584: a chunk admits its first recipient unconditionally and every
+/// later one only while the measured bytes are below the budget.
 #[test]
-fn fit_prefix_matches_reference_exhaustively() {
-    fn reference(costs: &[u64], cap: usize, budget: u64) -> usize {
-        let cap = cap.max(1);
-        let mut best = 1;
-        for n in 1..=costs.len().min(cap) {
-            if costs[..n].iter().sum::<u64>() <= budget {
-                best = n;
-            }
-        }
-        best
-    }
-    let mut costs = Vec::new();
-    for len in 0..=4usize {
-        for code in 0..6usize.pow(len as u32) {
-            costs.clear();
-            let mut c = code;
-            for _ in 0..len {
-                costs.push((c % 6) as u64);
-                c /= 6;
-            }
-            for cap in 0usize..6 {
-                for budget in 0u64..20 {
-                    let got = fit_prefix(&costs, cap, budget);
-                    assert_eq!(
-                        got,
-                        reference(&costs, cap, budget),
-                        "costs {costs:?} cap {cap} budget {budget}"
-                    );
-                }
+fn admit_recipient_progresses_and_stops_at_the_budget() {
+    for spent in [0u64, 1, 9, 10, 11, u64::MAX] {
+        for budget in [0u64, 10, u64::MAX] {
+            assert!(admit_recipient(spent, budget, 0));
+            for delivered in [1usize, 2, usize::MAX] {
+                assert_eq!(admit_recipient(spent, budget, delivered), spent < budget);
             }
         }
     }
-    assert_eq!(fit_prefix(&[u64::MAX, u64::MAX], 10, u64::MAX), 2);
-    assert_eq!(fit_prefix(&[u64::MAX, 1], 10, u64::MAX - 1), 1);
-}
-
-/// #2584 review: per-mapping copies and per-torn-down overhead scale the
-/// recipient bound, saturating.
-#[test]
-fn signal_recipient_bytes_scales_with_state() {
-    assert_eq!(signal_recipient_bytes(10, 3, 0, 2, 1000, 5, 0, 7), 35);
-    assert_eq!(
-        signal_recipient_bytes(10, 3, 4, 2, 0, 5, 3, 7),
-        10 * 11 + 5 + 21
-    );
-    // Existing variables a mapping reads are charged per mapping copy,
-    // even for an empty payload (#2584 review).
-    assert_eq!(
-        signal_recipient_bytes(0, 3, 2, 2, 100, 5, 0, 7),
-        2 * 2 * 100 + 5
-    );
-    assert_eq!(
-        signal_recipient_bytes(u64::MAX, 1, u64::MAX, 2, 0, 0, u64::MAX, 2),
-        u64::MAX
-    );
-}
-
-#[test]
-fn recipient_bytes_saturates() {
-    assert_eq!(recipient_bytes(10, 3, 5), 35);
-    assert_eq!(recipient_bytes(u64::MAX, 2, 1), u64::MAX);
 }

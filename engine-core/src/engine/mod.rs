@@ -312,6 +312,11 @@ pub struct Engine {
     /// before the next, mirroring Zeebe's one-TRIGGER-command-per-timer
     /// processing. Per-command scratch: cleared by every `plan_command_at`.
     pending_timer_fires: VecDeque<PendingTimerFire>,
+    /// The byte-bounded `BroadcastSignal` chunk being delivered one
+    /// recipient at a time (#2584): the fixpoint loop admits its next
+    /// recipient at quiescence while the command's measured output is below
+    /// the budget. Per-command scratch: cleared by every `plan_command_at`.
+    pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
     /// yet — e.g. part of the instance's call-activity tree is unreadable in
