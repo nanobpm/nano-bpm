@@ -60,6 +60,12 @@ record `format` version is kept) indexed on `instance_key`, plus a `meta` table
   `sealFormat`, same segment name, segment length unchanged); otherwise it reads
   the gzip segment as before. Point lookups become one indexed query; scans
   read the sidecar in append order under the same `ColdBudget`.
+- Sidecar and gzip reads return identical records. Every row's
+  `instance_key` column must match the key in its payload (checked on open and
+  per streamed row; a mismatch makes the sidecar unusable, so the gzip segment
+  is read — never a silent miss). `record` keeps the line minus its `\n`
+  (including any `\r`), so the record-size cap measures the same bytes as the
+  gzip reader (`sealFormat` 2; format-1 sidecars are re-sealed).
 - Tools can attach sidecars directly:
   `ATTACH 'history-p1-20260101-0000.ndjson.gz.sqlite' AS seg; SELECT record FROM seg.records WHERE instance_key = 42;`
 - When pruning the archive, delete a segment's sidecar with it. A sidecar

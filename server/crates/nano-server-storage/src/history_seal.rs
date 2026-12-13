@@ -20,8 +20,19 @@
 //!   format INTEGER NOT NULL, record TEXT NOT NULL)` with an index on
 //!   `instance_key`. `ord` is the record's 0-based append position in the
 //!   segment (the manifest's batch counts date it); `record` is the archived
-//!   line verbatim, so the record's own `format` version is kept and it is
-//!   decoded by the same versioned decoder as the gzip path.
+//!   line verbatim minus its `\n` terminator (a trailing `\r` is kept), so
+//!   the record-size cap measures exactly what the gzip reader measures and
+//!   the record is decoded by the same versioned decoder as the gzip path.
+//!   Format 2 (#2677): format 1 stored the line with trailing `\r`s trimmed,
+//!   so a CRLF record at the cap boundary passed the sidecar's size check
+//!   while the gzip reader refused it; format-1 sidecars are ignored and
+//!   re-sealed.
+//!
+//! The `instance_key` column must equal the key inside `record`: point
+//! lookups select by the column, so a row whose column disagrees with its
+//! payload would make a lookup silently miss a record the gzip read finds.
+//! [`open_sealed`] checks every row and refuses (gzip fallback) a sidecar
+//! where they differ, and every streamed row is re-checked.
 //!
 //! Why SQLite and not Parquet: SQLite is already linked (`rusqlite`, bundled),
 //! gives indexed point lookups and `ATTACH` with no new dependency, and its
@@ -47,7 +58,7 @@ use crate::history_archive::MAX_RECORD_BYTES;
 
 /// The sidecar schema version. Bump when the schema changes; a sidecar of any
 /// other version is ignored (the gzip segment is read instead).
-pub const SEAL_FORMAT: u32 = 1;
+pub const SEAL_FORMAT: u32 = 2;
 
 /// Sidecar path of a segment: `<segment>.sqlite`.
 pub fn sidecar_path(segment: &Path) -> PathBuf {
@@ -205,9 +216,9 @@ fn write_sidecar(
                     "{name}: line {line_no} exceeds the record limit"
                 )));
             }
-            let text = std::str::from_utf8(&buf)
-                .map_err(|e| invalid(format!("{name}: line {line_no}: {e}")))?
-                .trim_end_matches(['\n', '\r']);
+            let body = std::str::from_utf8(body)
+                .map_err(|e| invalid(format!("{name}: line {line_no}: {e}")))?;
+            let text = crate::history_archive::record_text(body);
             if text.is_empty() {
                 continue;
             }
@@ -218,7 +229,7 @@ fn write_sidecar(
                 i64::try_from(n).unwrap_or(i64::MAX),
                 key,
                 i64::from(rec.format),
-                text
+                body
             ])
             .map_err(sql)?;
             n += 1;
@@ -347,6 +358,9 @@ pub fn open_sealed_until(segment: &Path, deadline: Option<std::time::Instant>) -
     if check != "ok" {
         return None;
     }
+    if !keys_match_payloads(&conn, deadline)? {
+        return None;
+    }
     // The progress handler stays installed: a lookup's query is bounded by
     // the same deadline, interrupting a slow step as an `Err` (unusable
     // sidecar, so the caller's gzip path reports the timeout).
@@ -355,6 +369,44 @@ pub fn open_sealed_until(segment: &Path, deadline: Option<std::time::Instant>) -
         records,
         deadline,
     })
+}
+
+/// The `instanceKey` of a stored record, read without decoding its tables.
+/// `None` for a record that does not parse (the reader counts it corrupt).
+fn payload_key(body: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Key {
+        #[serde(rename = "instanceKey")]
+        instance_key: u64,
+    }
+    serde_json::from_str::<Key>(crate::history_archive::record_text(body))
+        .ok()
+        .map(|k| k.instance_key)
+}
+
+/// Whether every row's `instance_key` column equals the key in its payload
+/// (#2677). Lookups select by the column, so a row filed under the wrong key
+/// would be silently missed by a point lookup that the gzip read serves.
+/// `Some(false)` on any mismatch; `None` when the scan could not finish
+/// (deadline, read error): both make the sidecar unusable.
+fn keys_match_payloads(conn: &Connection, deadline: Option<std::time::Instant>) -> Option<bool> {
+    let mut stmt = conn
+        .prepare("SELECT instance_key, record FROM records")
+        .ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        let col: i64 = row.get(0).ok()?;
+        let body = row.get_ref(1).ok()?.as_str().ok()?;
+        if let Some(k) = payload_key(body)
+            && key_to_sql(k) != col
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 impl Sealed {
@@ -373,7 +425,7 @@ impl Sealed {
     ) -> io::Result<()> {
         let k = key_to_sql(key);
         self.stream(
-            "SELECT ord, record FROM records WHERE instance_key = ?1 ORDER BY ord",
+            "SELECT ord, record, instance_key FROM records WHERE instance_key = ?1 ORDER BY ord",
             &[&k],
             max_record_bytes,
             on_row,
@@ -392,7 +444,7 @@ impl Sealed {
         on_row: impl FnMut(u64, Row) -> ControlFlow<()>,
     ) -> io::Result<()> {
         self.stream(
-            "SELECT ord, record FROM records ORDER BY ord",
+            "SELECT ord, record, instance_key FROM records ORDER BY ord",
             &[],
             max_record_bytes,
             on_row,
@@ -434,11 +486,24 @@ impl Sealed {
             let ord = u64::try_from(ord).map_err(|_| invalid(format!("negative ord {ord}")))?;
             // Borrowed from SQLite's row buffer: an oversized record is
             // rejected before it is copied or decoded.
-            let text = row.get_ref(1).map_err(sql)?.as_str().map_err(sql_from)?;
-            let item = if text.len() > max_record_bytes {
+            // `body` is the line minus `\n`, the length the gzip reader caps.
+            let body = row.get_ref(1).map_err(sql)?.as_str().map_err(sql_from)?;
+            let col: i64 = row.get(2).map_err(sql)?;
+            let item = if body.len() > max_record_bytes {
                 Row::Corrupt
             } else {
-                match nanobpmn_read_model::decode_archive_record(text) {
+                match nanobpmn_read_model::decode_archive_record(
+                    crate::history_archive::record_text(body),
+                ) {
+                    // A row filed under another key than its payload's is a
+                    // damaged index, never a record to skip or serve: the
+                    // caller reads the gzip segment instead.
+                    Ok(rec) if key_to_sql(rec.instance_key) != col => {
+                        return Err(invalid(format!(
+                            "sidecar row {ord}: column key {col} differs from payload key {}",
+                            rec.instance_key
+                        )));
+                    }
                     Ok(rec) => Row::Record(rec),
                     Err(_) => Row::Corrupt,
                 }

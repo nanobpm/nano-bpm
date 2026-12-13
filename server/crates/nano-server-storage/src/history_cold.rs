@@ -2402,4 +2402,118 @@ mod tests {
         assert!(cov.complete(), "{cov:?}");
         assert_eq!(found.unwrap().0.instance_key, 2);
     }
+
+    // #2677: a sealed sidecar must answer every read exactly as its gzip
+    // segment does — never silently skip a record the gzip read returns.
+
+    /// Everything a reader can observe for `keys` under `budget`.
+    type Observed = (
+        Vec<(u64, u64)>,
+        u64,
+        Option<Truncation>,
+        Vec<(Option<(u64, u64)>, bool)>,
+    );
+
+    fn observe(dir: &Path, keys: &[u64], budget: &ColdBudget) -> Observed {
+        let mut out = Vec::new();
+        let cov = scan(dir, budget, |r, at| {
+            out.push((r.instance_key, at.archived_at_ms));
+            ControlFlow::Continue(())
+        });
+        let hits = keys
+            .iter()
+            .map(|k| {
+                let (f, c) = find_instance(dir, *k, budget);
+                // A point lookup's corrupt count is not compared: the index
+                // reads only the key's rows, the gzip path the whole segment.
+                (
+                    f.map(|(r, at)| (r.instance_key, at.archived_at_ms)),
+                    c.complete(),
+                )
+            })
+            .collect();
+        (out, cov.corrupt_records, cov.truncated, hits)
+    }
+
+    /// Reads through the sidecar, then with it removed (the gzip path), and
+    /// requires identical answers.
+    fn assert_parity(dir: &Path, seg: &Path, keys: &[u64], budget: &ColdBudget) -> Observed {
+        let side = crate::history_seal::sidecar_path(seg);
+        assert!(side.exists());
+        let sealed = observe(dir, keys, budget);
+        std::fs::remove_file(&side).unwrap();
+        let gz = observe(dir, keys, budget);
+        assert_eq!(sealed, gz, "sidecar and gzip reads differ");
+        gz
+    }
+
+    /// A row filed under a key other than its payload's must never make a
+    /// point lookup miss (or a scan differ): the sidecar is refused.
+    #[test]
+    fn mismatched_payload_key_never_skips_a_record() {
+        for sql in [
+            // Moved to a key nothing else holds.
+            "UPDATE records SET instance_key = 9 WHERE instance_key = 2;",
+            // Moved onto another live key.
+            "UPDATE records SET instance_key = 1 WHERE instance_key = 2;",
+            // Two rows swap keys.
+            "UPDATE records SET instance_key = 4 - instance_key WHERE instance_key IN (1, 3);",
+        ] {
+            let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
+            sidecar_exec(&seg, sql);
+            assert!(crate::history_seal::open_sealed(&seg).is_none(), "{sql}");
+            let obs = assert_parity(d.path(), &seg, &[1, 2, 3, 9], &ColdBudget::default());
+            assert!(obs.3[1].0.is_some_and(|(k, _)| k == 2), "{sql}: {obs:?}");
+        }
+    }
+
+    /// Damage that lands after a sidecar was opened is caught per row: the
+    /// stream errors (gzip fallback), it does not skip or misattribute.
+    #[test]
+    fn a_row_key_mismatch_seen_while_streaming_is_an_error() {
+        let (_d, seg) = sealed_dir(&[&[1, 2]]);
+        let sealed = crate::history_seal::open_sealed(&seg).unwrap();
+        sidecar_exec(
+            &seg,
+            "UPDATE records SET instance_key = 1 WHERE instance_key = 2;",
+        );
+        let r = sealed.by_key(1, MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()));
+        assert!(r.is_err(), "by_key must refuse a misfiled row");
+        let r = sealed.each(MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()));
+        assert!(r.is_err(), "each must refuse a misfiled row");
+    }
+
+    /// CRLF-terminated records whose size lands on either side of the cap
+    /// are accepted or refused identically by both readers: the `\r` counts
+    /// toward the cap in both.
+    #[test]
+    fn crlf_records_at_the_size_boundary_read_identically() {
+        for tail in ["\r", "\r\r", ""] {
+            let d = tmp();
+            let lines: Vec<String> = [1u64, 2]
+                .iter()
+                .map(|k| format!("{}{tail}", record(*k)))
+                .collect();
+            let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+            a.append(&lines, 1_700_000_000_000).unwrap();
+            drop(a);
+            let seg = segments_of(d.path()).pop().unwrap();
+            let body = lines[0].len();
+            let text = record(1).len();
+            for cap in text.saturating_sub(1)..=body + 1 {
+                crate::history_seal::seal_segment(&seg, Some(2)).unwrap();
+                let budget = ColdBudget {
+                    max_record_bytes: cap,
+                    ..ColdBudget::default()
+                };
+                let obs = assert_parity(d.path(), &seg, &[1, 2], &budget);
+                let fits = body <= cap;
+                assert_eq!(
+                    obs.0.len(),
+                    if fits { 2 } else { 0 },
+                    "tail {tail:?} cap {cap}"
+                );
+            }
+        }
+    }
 }
