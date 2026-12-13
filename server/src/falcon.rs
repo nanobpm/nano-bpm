@@ -6767,7 +6767,9 @@ mod limits_tests {
     async fn assigned_tenant_scope_follows_membership_changes_while_connected() {
         // #2620: `ASSIGNED` eligibility is re-evaluated before each dispatch
         // pass, so granting default-tenant membership to an excluded subscriber
-        // serves it, and revoking it stops dispatch — without a resubscribe.
+        // serves it, and revoking it stops dispatch — without a resubscribe. Driven
+        // through `dispatch_jobs` itself (no manual refresh), so the test fails
+        // if the dispatcher stops refreshing ASSIGNED scopes.
         use nano_falcon_protocol::TenantFilter;
         use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
         use nanobpmn_engine_core::identity::{
@@ -6817,7 +6819,7 @@ mod limits_tests {
         )
         .await;
         let planned = |registry: &Registry| registry.dispatch_plan(0).len();
-        refresh_assigned_scopes(&server, &registry).await;
+        dispatch_jobs(&server, &registry).await;
         assert_eq!(planned(&registry), 0, "not a default-tenant member yet");
         let membership = Membership {
             target: MembershipTarget::Tenant,
@@ -6829,14 +6831,14 @@ mod limits_tests {
             .apply_identity_command(IdentityCommand::AddMember(membership.clone()))
             .await
             .expect("grant applies");
-        refresh_assigned_scopes(&server, &registry).await;
+        dispatch_jobs(&server, &registry).await;
         assert_eq!(planned(&registry), 1, "a grant while connected serves it");
         assert_eq!(registry.workers_per_type().get("alice"), Some(&1));
         server
             .apply_identity_command(IdentityCommand::RemoveMember(membership))
             .await
             .expect("revoke applies");
-        refresh_assigned_scopes(&server, &registry).await;
+        dispatch_jobs(&server, &registry).await;
         assert_eq!(
             planned(&registry),
             0,
