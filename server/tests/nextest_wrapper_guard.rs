@@ -40,7 +40,9 @@ fn default_profile_wraps_every_macos_test_in_the_pipe_closer() {
 
 /// The wrapper itself must close an inherited (non-CLOEXEC) pipe before it
 /// execs the test command, and must pass the command's exit status through.
-#[cfg(unix)]
+// macOS only: the wrapper is wired solely for macOS, where /bin/sh is bash
+// (dash rejects `exec N>&-` for N > 9, so the probe is meaningless there).
+#[cfg(target_os = "macos")]
 #[test]
 fn wrapper_closes_inherited_pipes_before_exec() {
     let script = config_dir().join("close-inherited-pipes.sh");
