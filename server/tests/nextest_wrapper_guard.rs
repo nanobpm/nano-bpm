@@ -40,9 +40,10 @@ fn default_profile_wraps_every_macos_test_in_the_pipe_closer() {
 
 /// The wrapper itself must close an inherited (non-CLOEXEC) pipe before it
 /// execs the test command, and must pass the command's exit status through.
-// macOS only: the wrapper is wired solely for macOS, where /bin/sh is bash
-// (dash rejects `exec N>&-` for N > 9, so the probe is meaningless there).
-#[cfg(target_os = "macos")]
+// The wrapper is wired solely for macOS, where /bin/sh is bash. Run it under
+// bash explicitly (dash rejects `exec N>&-` for N > 9) so the probe means the
+// same on every Unix host — and the code stays under the Linux clippy gate.
+#[cfg(unix)]
 #[test]
 fn wrapper_closes_inherited_pipes_before_exec() {
     let script = config_dir().join("close-inherited-pipes.sh");
@@ -51,7 +52,8 @@ fn wrapper_closes_inherited_pipes_before_exec() {
     // inheritable, exactly like the runner's racy window.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe()");
     let check = |probe: &str| {
-        std::process::Command::new(&script)
+        std::process::Command::new("bash")
+            .arg(&script)
             .args(["/bin/sh", "-c", probe])
             .stdin(std::process::Stdio::null())
             .status()
