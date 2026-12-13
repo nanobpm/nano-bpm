@@ -1578,15 +1578,19 @@ async fn app_view_proxy_inner(
     // closed). A missing endpoint, an unreadable manifest or report, or any
     // other value fails closed. Valid gateway credentials (an `Authorization`
     // the chain verified) also allow it; a console session alone does not.
+    // The run the mode probe vouched for (issue #2917): a credential-free
+    // remote upgrade is tunnelled only to that same port and run.
+    let mut pinned: Option<ProbedRun> = None;
     if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
         let credentialed = local_operator::has_gateway_credentials(principal.as_ref(), &headers);
         let declared = triggers::read_manifest(&name)
             .map(|m| local_operator::agentic_mode_of(&m))
             .unwrap_or(local_operator::AgenticMode::Undeclared);
-        let reported = if !credentialed && declared == local_operator::AgenticMode::Secure {
+        let (reported, probed) = if !credentialed && declared == local_operator::AgenticMode::Secure
+        {
             app_reported_agentic_mode(&name).await
         } else {
-            local_operator::AgenticMode::Undeclared
+            (local_operator::AgenticMode::Undeclared, None)
         };
         if !local_operator::remote_agentic_allowed(declared, reported, credentialed) {
             return (
@@ -1597,6 +1601,7 @@ async fn app_view_proxy_inner(
             )
                 .into_response();
         }
+        pinned = probed;
     }
 
     // Upgrade streams. Transparent WebSocket tunneling (ADR 0057 §3, issue
@@ -1620,7 +1625,7 @@ async fn app_view_proxy_inner(
         return match (is_websocket, ws) {
             (true, Some(ws)) => {
                 let session = session.map(|axum::Extension(h)| h);
-                app_view_ws_tunnel(ws, session, name, rest, query, headers).await
+                app_view_ws_tunnel(ws, session, name, rest, query, headers, pinned).await
             }
             (true, None) => (
                 StatusCode::BAD_REQUEST,
@@ -1731,12 +1736,22 @@ async fn app_view_proxy_inner(
 /// `GET /agentic/mode` (issue #2917). Any failure (app not running, no
 /// endpoint, non-200, oversized or unparsable body, timeout) is
 /// [`local_operator::AgenticMode::Undeclared`], so the caller fails closed.
-async fn app_reported_agentic_mode(name: &str) -> local_operator::AgenticMode {
-    const UNKNOWN: local_operator::AgenticMode = local_operator::AgenticMode::Undeclared;
+///
+/// Returns the report together with the [`ProbedRun`] it was read from, so the
+/// WebSocket upgrade can be bound to that same run. The run identity is read
+/// before and after the probe; a change in between (a restart) is unknown.
+async fn app_reported_agentic_mode(name: &str) -> (local_operator::AgenticMode, Option<ProbedRun>) {
+    const UNKNOWN: (local_operator::AgenticMode, Option<ProbedRun>) =
+        (local_operator::AgenticMode::Undeclared, None);
+    let sup = projects::supervisor();
+    let before = sup.run_identity(name).await;
     let Ok(port) = app_view_resolve_port(name).await else {
         return UNKNOWN;
     };
+    // `no_proxy`: the verdict must come from the loopback app the tunnel
+    // connects to directly, never from an `HTTP_PROXY`/`ALL_PROXY`.
     let Ok(client) = nano_tls::reqwest_client_builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
@@ -1756,9 +1771,28 @@ async fn app_reported_agentic_mode(name: &str) -> local_operator::AgenticMode {
     let Ok(body) = read_capped(resp, 4096).await else {
         return UNKNOWN;
     };
-    serde_json::from_slice::<serde_json::Value>(&body)
+    let mode = serde_json::from_slice::<serde_json::Value>(&body)
         .map(|v| local_operator::reported_agentic_mode_of(&v))
-        .unwrap_or(UNKNOWN)
+        .unwrap_or(local_operator::AgenticMode::Undeclared);
+    let after = sup.run_identity(name).await;
+    if !same_app_run(before, after) {
+        return UNKNOWN;
+    }
+    (mode, after.map(|run| ProbedRun { port, run }))
+}
+
+/// The app run a mode probe was answered by (issue #2917): its loopback port
+/// and its supervisor run identity (pid, start time).
+#[derive(Clone, Copy, Debug)]
+struct ProbedRun {
+    port: u16,
+    run: (u32, u64),
+}
+
+/// Whether two run identities name the same, known run. An unknown identity
+/// on either side is never the same run, so a binding check fails closed.
+fn same_app_run(a: Option<(u32, u64)>, b: Option<(u32, u64)>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 /// Resolve a running app's embedded-UI loopback port, or the error response the
@@ -1818,10 +1852,16 @@ async fn app_view_ws_tunnel(
     rest: String,
     query: Option<String>,
     headers: HeaderMap,
+    pinned: Option<ProbedRun>,
 ) -> Response {
-    let port = match app_view_resolve_port(&name).await {
-        Ok(p) => p,
-        Err(resp) => return *resp,
+    // A probed (credential-free remote agentic) upgrade goes to exactly the
+    // port the probe read; every other upgrade resolves it now.
+    let port = match pinned {
+        Some(p) => p.port,
+        None => match app_view_resolve_port(&name).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        },
     };
 
     let target = match query.as_deref() {
@@ -1882,6 +1922,23 @@ async fn app_view_ws_tunnel(
                 .into_response();
         }
     };
+
+    // Issue #2917: the upstream handshake must have reached the run the mode
+    // probe vouched for. A restart since the probe (a new run, possibly in
+    // LOCAL mode) means the SECURE verdict no longer applies: refuse.
+    if let Some(p) = pinned
+        && !same_app_run(
+            Some(p.run),
+            projects::supervisor().run_identity(&name).await,
+        )
+    {
+        drop(upstream);
+        return (
+            StatusCode::FORBIDDEN,
+            "the app restarted after its agentic mode was checked; retry",
+        )
+            .into_response();
+    }
 
     // Echo the app-selected subprotocol back to the browser. `WebSocketUpgrade`
     // only writes it into the 101 when the browser actually offered it, which it
@@ -6238,16 +6295,52 @@ mod app_view_ws_tests {
     /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
     /// `GET /agentic/mode` answers `{"mode": <reported>}` (the app's runtime
     /// report, issue #2917), or 404 when `reported` is `None`.
+    ///
+    /// `restart` simulates the supervised app restarting (a new run on the
+    /// same port) for project `.0`: during the `/agentic/mode` probe when `.1`
+    /// is [`RestartAt::ModeProbe`], or on the WebSocket handshake when it is
+    /// [`RestartAt::Upgrade`].
     async fn start_secure_agentic_upstream(reported: Option<&'static str>) -> u16 {
+        start_secure_agentic_upstream_with(reported, None).await
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RestartAt {
+        ModeProbe,
+        Upgrade,
+    }
+
+    async fn start_secure_agentic_upstream_with(
+        reported: Option<&'static str>,
+        restart: Option<(&'static str, RestartAt)>,
+    ) -> u16 {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut head = [0u8; 32];
-                    let n = stream.peek(&mut head).await.unwrap_or(0);
-                    if head[..n].starts_with(b"GET /agentic/mode ") {
+                    // Peek until the request line is complete (or the
+                    // buffer fills), so a fragmented request is classified
+                    // on its whole first line, not a partial read.
+                    let mut head = [0u8; 64];
+                    let mut n = 0;
+                    for _ in 0..200 {
+                        n = stream.peek(&mut head).await.unwrap_or(0);
+                        if n == 0 || n == head.len() || head[..n].windows(2).any(|w| w == b"\r\n") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let is_probe = head[..n].starts_with(b"GET /agentic/mode ");
+                    if let Some((project, at)) = restart
+                        && (at == RestartAt::ModeProbe) == is_probe
+                    {
+                        super::projects::supervisor()
+                            .test_force_running(project, port)
+                            .await;
+                    }
+                    if is_probe {
                         let resp = match reported {
                             Some(m) => {
                                 let body = format!(r#"{{"mode":"{m}"}}"#);
@@ -6472,6 +6565,44 @@ mod app_view_ws_tests {
     /// without gateway credentials, and the app authenticates it: the right
     /// token is held open, a wrong one gets 4401 from the app. Any other app
     /// path without gateway auth still gets 401.
+    /// Issue #2917: a SECURE verdict binds to the run that gave it. If the app
+    /// restarts during the mode probe, or between the probe and the upstream
+    /// handshake, the new run (which may be in LOCAL mode) is refused: 403.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_refused_when_the_app_restarts_after_the_probe() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        for (name, at) in [
+            ("ws_agentic_restart_probe", RestartAt::ModeProbe),
+            ("ws_agentic_restart_upgrade", RestartAt::Upgrade),
+        ] {
+            let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
+            let upstream =
+                start_secure_agentic_upstream_with(Some("secure"), Some((name, at))).await;
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            let console = start_gated_console().await;
+            let mut r = format!(
+                "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=app-secret"
+            )
+            .into_client_request()
+            .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            match tokio_tungstenite::connect_async(r).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    assert_eq!(resp.status(), 403, "{name}")
+                }
+                other => panic!(
+                    "{name}: expected 403, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+    }
+
     #[tokio::test]
     async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
         let _g = glock();
@@ -8953,5 +9084,22 @@ mod session_bound_sse_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probed_run_tests {
+    use super::same_app_run;
+
+    /// Issue #2917: a mode verdict binds only to the identical run; a restart
+    /// (new pid or start time) or an unknown identity never matches.
+    #[test]
+    fn same_app_run_requires_identical_known_runs() {
+        assert!(same_app_run(Some((7, 100)), Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((8, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((7, 101))));
+        assert!(!same_app_run(None, Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), None));
+        assert!(!same_app_run(None, None));
     }
 }
