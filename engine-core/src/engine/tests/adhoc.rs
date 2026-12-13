@@ -7575,3 +7575,95 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
     assert!(!engine.adhoc_script_tools_required());
     assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
 }
+
+/// Review of #2911: a seeded chain `head -> JobB`. `head` captures its result
+/// into its own (seeded) scope; the hand-off tears that scope down, so the
+/// follow-up must be seeded with the path-local variables or it loses them.
+fn ai_agent_seeded_chain_process(head: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            {head}
+            <bpmn:serviceTask id="JobB">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="toolB" />
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:sequenceFlow id="inner" sourceRef="Head" targetRef="JobB" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn assert_seeded_chain_follow_up_sees_result(engine: &mut Engine) {
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    assert_eq!(
+        job_b.variables.get("toolCallResult"),
+        Some(&Value::Int(24)),
+        "the follow-up tool keeps the path-local result across the hand-off"
+    );
+    engine
+        .apply_command(Command::complete_job(job_b.key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the chain drains");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+}
+
+#[test]
+fn adhoc_seeded_job_tool_chain_preserves_result_across_handoff() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    let job_a = engine
+        .activate_jobs("toolA", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Head job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job_a.key,
+            BTreeMap::from([("toolCallResult".to_string(), Value::Int(24))]),
+        ))
+        .unwrap();
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+#[test]
+fn adhoc_seeded_script_tool_chain_preserves_result_across_handoff() {
+    let mut engine = Engine::new();
+    let def = ai_agent_seeded_chain_process(
+        r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+             <zeebe:script expression="=3 * (toolCall.a + toolCall.b)" resultVariable="toolCallResult" />
+           </bpmn:extensionElements></bpmn:scriptTask>"#,
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}

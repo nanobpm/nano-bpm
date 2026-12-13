@@ -1612,6 +1612,18 @@ impl Engine {
         // container (#632 review — a queued activation is invisible to the
         // drain check). Activation reads only the container scope and the
         // catalog, neither of which this boundary's completion touches.
+        // Path-local variables (a seeded `result` the completed tool captured
+        // locally, or a script tool's local result copy) live in the completing
+        // tool's scope, which this hand-off tears down. Carry them into each
+        // follow-up's seed — one fresh copy per target, so parallel follow-ups
+        // never share a scope (#2906).
+        let path_locals: BTreeMap<String, Value> = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.scope_variables.get(&element_instance_key))
+            .cloned()
+            .unwrap_or_default();
         let mut followups = Vec::new();
         for target in targets {
             events.push(Event::SequenceFlowTaken {
@@ -1620,7 +1632,7 @@ impl Engine {
                 to: target.clone(),
             });
             let (more, steps) =
-                self.activate_adhoc_tool(instance_key, container_key, target, BTreeMap::new());
+                self.activate_adhoc_tool(instance_key, container_key, target, path_locals.clone());
             events.extend(more);
             followups.extend(steps);
         }
@@ -2310,6 +2322,18 @@ impl Engine {
             }
             Ok(AdHocPostTool::Continue) => {}
         }
+        // Path-local variables (a seeded `result` the completed tool captured
+        // locally, or a script tool's local result copy) live in the completing
+        // tool's scope, which this hand-off tears down. Carry them into each
+        // follow-up's seed — one fresh copy per target, so parallel follow-ups
+        // never share a scope (#2906).
+        let path_locals: BTreeMap<String, Value> = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.scope_variables.get(&child_eik))
+            .cloned()
+            .unwrap_or_default();
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
@@ -2323,7 +2347,7 @@ impl Engine {
                 instance_key,
                 container_key,
                 element_id: target,
-                variables: BTreeMap::new(),
+                variables: path_locals.clone(),
             });
         }
         (events, followups)

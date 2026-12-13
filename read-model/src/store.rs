@@ -6905,7 +6905,10 @@ fn definition_element_rows(
 /// deployed ad-hoc container contributes to `definition_elements`. An instance
 /// whose definition was deleted before the upgrade (its `definition_elements`
 /// rows are gone, its history is kept) is identified instead by a retained
-/// `<container>#innerInstance` child row scoped to it. Only the
+/// `<container>#innerInstance` child row scoped to it — matched by ONE
+/// uncorrelated subquery (a single scan of the `#innerInstance` rows plus a
+/// primary-key lookup of each parent), so the migration stays linear in the
+/// history size rather than rescanning it per `SERVICE_TASK` row. Only the
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
@@ -6925,11 +6928,13 @@ fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
            WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
              AND d.element_id = element_instances.element_id \
              AND d.element_type = 'AD_HOC_SUB_PROCESS') \
-         OR EXISTS ( \
-           SELECT 1 FROM element_instances inner_ei \
-           WHERE inner_ei.scope_key = element_instances.element_instance_key \
-             AND inner_ei.instance_key = element_instances.instance_key \
-             AND inner_ei.element_id = element_instances.element_id || ?1))",
+         OR element_instance_key IN ( \
+           SELECT p.element_instance_key FROM element_instances inner_ei \
+           JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
+           WHERE inner_ei.element_id LIKE '%' || ?1 \
+             AND p.element_type = 'SERVICE_TASK' \
+             AND inner_ei.instance_key = p.instance_key \
+             AND inner_ei.element_id = p.element_id || ?1))",
         params![postfix],
     )?;
     Ok(())
