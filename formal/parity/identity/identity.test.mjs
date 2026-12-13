@@ -378,7 +378,16 @@ test('a pending scenario whose request times out on Nano is still a failure', as
   const { playScenario } = await import('./lib.mjs');
   const backend = {
     baseUrl: 'http://x',
-    fetch: (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))),
+    // AbortSignal.timeout() is unreferenced, so keep the event loop alive with a referenced,
+    // bounded watchdog until the abort fires (otherwise Node can exit and cancel the test).
+    fetch: (url, init) =>
+      new Promise((_, reject) => {
+        const watchdog = setTimeout(() => reject(new Error('watchdog: abort never fired')), 5000);
+        init.signal.addEventListener('abort', () => {
+          clearTimeout(watchdog);
+          reject(init.signal.reason);
+        });
+      }),
   };
   const out = await playScenario({ name: 's', steps: [{ method: 'GET', path: '/v2/t', as: 'anonymous' }] }, backend, { run: 'r', actors: {}, bpmn: '', requestTimeoutMs: 20 });
   assert.equal(out.requestErrors.length, 1);
