@@ -5671,6 +5671,19 @@ fn spawn_adaptive_pruner(
                     Some(a) => {
                         // Bounded (#2304): a hung target times out instead of
                         // stalling this thread, which also reclaims the WAL below.
+                        // Registered before capture (#2716): the sweep must not
+                        // reclaim tombstones between capture and the append's own
+                        // in-flight registration.
+                        // Nonblocking: while a tombstone sweep holds the
+                        // archive directory, skip this pass (never capture
+                        // unregistered) but still reclaim the WAL.
+                        let _capture = match a.begin_capture() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                store.maybe_checkpoint_wal(&conn);
+                                continue;
+                            }
+                        };
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
@@ -7805,8 +7818,14 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     &dir,
                     nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
                 ) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
+                    // Deferred (#2716): an archive append is still in flight;
+                    // retry soon rather than skipping a whole interval.
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        continue;
+                    }
+                    Ok(Some(0)) => {}
+                    Ok(Some(n)) => tracing::info!(
                         dropped = n,
                         "dropped instance-history tombstones no archive segment still covers"
                     ),
