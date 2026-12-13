@@ -1727,11 +1727,6 @@ async fn app_view_proxy_inner(
     out
 }
 
-/// Resolve a running app's embedded-UI loopback port, or the error response the
-/// proxy should return. Shared by the HTTP and WebSocket paths so both enforce
-/// the ADR 0057 guards in the same order: `is_running` → 503, then the app must
-/// declare a reachable UI port → else 404 (headless). The safe-name check
-/// happens earlier, in `app_view_proxy_inner`.
 /// Ask the running app for its effective agentic mode on its loopback-only
 /// `GET /agentic/mode` (issue #2917). Any failure (app not running, no
 /// endpoint, non-200, oversized or unparsable body, timeout) is
@@ -1766,6 +1761,11 @@ async fn app_reported_agentic_mode(name: &str) -> local_operator::AgenticMode {
         .unwrap_or(UNKNOWN)
 }
 
+/// Resolve a running app's embedded-UI loopback port, or the error response the
+/// proxy should return. Shared by the HTTP and WebSocket paths so both enforce
+/// the ADR 0057 guards in the same order: `is_running` → 503, then the app must
+/// declare a reachable UI port → else 404 (headless). The safe-name check
+/// happens earlier, in `app_view_proxy_inner`.
 async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
     let sup = projects::supervisor();
     if !sup.is_running(name).await {
