@@ -3033,6 +3033,13 @@ fn a_call_activity_journals_the_child_seed_inline_before_the_child_activation() 
 // activate + complete does must not grow with the backlog. Every test-only
 // scan probe the engine carries is summed — a deterministic op count, not a
 // wall-clock — and compared at a 10x larger backlog.
+//
+// Limitation: the probes count SCANS, not entries examined. A whole-map scan
+// adds 1 whatever the map's size, so this guard catches a growing NUMBER of
+// scans but not a fixed number of O(backlog) scans. Teardown today does 4
+// whole-map resource scans per completion (`InstanceResources::collect`);
+// per-instance indexes plus an entries-examined probe are tracked in
+// https://github.com/nanobpm/nano-bpm/issues/3010.
 fn single_task_drain_scan_cost(backlog: usize) -> usize {
     let mut engine = Engine::new();
     deploy_orch_calling_leaf(&mut engine);
@@ -3086,8 +3093,9 @@ fn single_task_drain_scan_cost(backlog: usize) -> usize {
 fn per_completion_cost_does_not_grow_with_the_backlog() {
     let small = single_task_drain_scan_cost(100);
     let large = single_task_drain_scan_cost(1_000);
-    // k = 2 with a +2 floor so a constant-cost path at zero still passes, while
-    // any O(backlog) scan (>= 1,000 at the large size) fails.
+    // k = 2 with a +2 floor so a constant scan count still passes, while a
+    // scan count that grows with the backlog fails (scans, not entries — see
+    // the limitation note on `single_task_drain_scan_cost`).
     assert!(
         large <= small.saturating_mul(2).saturating_add(2),
         "per-completion scan cost grew with the backlog: {small} at 100 \
