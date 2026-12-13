@@ -2098,10 +2098,12 @@ fn now_ms() -> u64 {
 /// `(0, 0)`; execution-listener jobs store `(1, start=0/end=1)`; task-listener
 /// jobs store `(2, creating=0/assigning=1/updating=2/completing=3/canceling=4)`.
 /// The listener index/scope are not projected.
-/// The record instant of a terminal job event (#1440): the engine's command
-/// instant when the event carries one, else (a pre-field record, `0`) the batch
-/// observation time. Shared by both terminal projectors so the live projection
-/// and a snapshot reseed (`Job::terminal_end`) derive `endTime` identically.
+/// The record instant of a terminal job or user-task event (#1440, #3026): the
+/// engine's command instant when the event carries one, else (a pre-field
+/// record, `0`) the batch observation time. Shared by the terminal projectors
+/// so the live projection and a snapshot reseed (`Job::terminal_end`,
+/// `UserTask::terminal_at`) derive `endTime` / `completionDate` identically,
+/// and every projection of the same log agrees (never its own wall clock).
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
@@ -7750,11 +7752,15 @@ fn project_engine_state(
                 version,
                 ut.form_key.map(|k| k as i64),
                 ut.external_form_reference.as_ref(),
-                // The engine snapshot keeps no terminal instant for a user
-                // task; a terminal task reseeded here takes the batch time
-                // (bounded by creation), so its `completionDate` is never null
-                // (#2924). An already-projected instant is kept (ON CONFLICT).
-                (ut.state != UserTaskState::Created).then(|| now_ms.max(ut.created_at) as i64),
+                // A terminal task reseeded here takes its retained terminal
+                // instant (#3026), so the reseed agrees with the event-driven
+                // projection; a pre-field snapshot (no instant) falls back to
+                // the batch time. Bounded by creation, so its `completionDate`
+                // is never null nor before `creationDate` (#2924). An
+                // already-projected instant is kept (ON CONFLICT).
+                (ut.state != UserTaskState::Created).then(|| {
+                    terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at) as i64
+                }),
             ],
         )?;
     }
@@ -8763,7 +8769,7 @@ fn set_user_task_terminal(
     tx: &rusqlite::Transaction,
     user_task_key: Key,
     state: UserTaskState,
-    now_ms: u64,
+    at_ms: u64,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
         "UPDATE user_tasks SET state = ?2, \
@@ -8772,7 +8778,7 @@ fn set_user_task_terminal(
         params![
             user_task_key as i64,
             user_task_state_code(state),
-            now_ms as i64
+            at_ms as i64
         ],
     )?;
     Ok(())
@@ -10292,12 +10298,30 @@ fn project_event(
             }
         }
 
-        Event::UserTaskCompleted { user_task_key, .. } => {
-            set_user_task_terminal(tx, *user_task_key, UserTaskState::Completed, now_ms)?;
+        Event::UserTaskCompleted {
+            user_task_key,
+            completed_at,
+            ..
+        } => {
+            set_user_task_terminal(
+                tx,
+                *user_task_key,
+                UserTaskState::Completed,
+                terminal_instant(*completed_at, now_ms),
+            )?;
         }
 
-        Event::UserTaskCanceled { user_task_key, .. } => {
-            set_user_task_terminal(tx, *user_task_key, UserTaskState::Canceled, now_ms)?;
+        Event::UserTaskCanceled {
+            user_task_key,
+            canceled_at,
+            ..
+        } => {
+            set_user_task_terminal(
+                tx,
+                *user_task_key,
+                UserTaskState::Canceled,
+                terminal_instant(*canceled_at, now_ms),
+            )?;
         }
 
         Event::IncidentRaised {
@@ -21833,6 +21857,7 @@ mod read_surface_tests {
         let completed = Event::UserTaskCompleted {
             user_task_key: 101,
             instance_key: 1,
+            completed_at: 0,
         };
         store.export(&[&completed]).expect("project completion");
 
@@ -21880,10 +21905,12 @@ mod read_surface_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 100,
                     instance_key: 1,
+                    completed_at: 0,
                 },
                 &Event::UserTaskCanceled {
                     user_task_key: 101,
                     instance_key: 2,
+                    canceled_at: 0,
                 },
             ])
             .expect("project terminal transitions");
@@ -21914,6 +21941,7 @@ mod read_surface_tests {
             .export(&[&Event::UserTaskCompleted {
                 user_task_key: 100,
                 instance_key: 1,
+                completed_at: 0,
             }])
             .expect("replay completion");
         assert_eq!(task(100).completion_date_ms, Some(done_at));
@@ -21938,6 +21966,7 @@ mod read_surface_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 100,
                     instance_key: 1,
+                    completed_at: 0,
                 },
             ])
             .expect("replay full lifecycle");
@@ -21946,6 +21975,86 @@ mod read_surface_tests {
             task(100).completion_date_ms,
             Some(done_at),
             "date unchanged"
+        );
+    }
+
+    /// #3026: the completion instant is the engine's logical instant carried
+    /// on the terminal event, never the projecting store's wall clock, so two
+    /// independent projections of the same log (the server ReadModel and the
+    /// WASM store) agree on `completionDate`, and a snapshot reseed derives the
+    /// same value from `UserTask::terminal_at`.
+    #[test]
+    fn user_task_completion_date_is_the_event_instant_not_the_wall_clock() {
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        let log = [
+            created,
+            user_task_created(101, 2, "approve"),
+            Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+                completed_at: 5_000,
+            },
+            Event::UserTaskCanceled {
+                user_task_key: 101,
+                instance_key: 2,
+                canceled_at: 7_000,
+            },
+        ];
+        let project = || {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            store
+                .export(&log.iter().collect::<Vec<_>>())
+                .expect("project log");
+            store
+        };
+        let first = project();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = project();
+        for (k, want) in [(100, 5_000), (101, 7_000)] {
+            assert_eq!(first.user_task(k).unwrap().completion_date_ms, Some(want));
+            assert_eq!(second.user_task(k).unwrap().completion_date_ms, Some(want));
+        }
+
+        // A snapshot reseed derives the same instant from the engine state.
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st, at) in [
+            (100, UserTaskState::Completed, 5_000),
+            (101, UserTaskState::Canceled, 7_000),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 99,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at: 1_000,
+                    pending: None,
+                    terminal_at: Some(at),
+                },
+            );
+        }
+        let reseeded = ReadStore::open(None).expect("in-memory read store opens");
+        reseeded.seed_from_engine_state(&state).expect("reseed");
+        assert_eq!(
+            reseeded.user_task(100).unwrap().completion_date_ms,
+            Some(5_000)
+        );
+        assert_eq!(
+            reseeded.user_task(101).unwrap().completion_date_ms,
+            Some(7_000)
         );
     }
 
@@ -21965,6 +22074,7 @@ mod read_surface_tests {
         let done = |k| Event::UserTaskCompleted {
             user_task_key: k,
             instance_key: k - 99,
+            completed_at: 0,
         };
         store.export(&[&done(100), &done(101)]).expect("complete");
         let kept = store
@@ -21996,6 +22106,7 @@ mod read_surface_tests {
                     external_form_reference: None,
                     created_at: 1,
                     pending: None,
+                    terminal_at: None,
                 },
             );
         }

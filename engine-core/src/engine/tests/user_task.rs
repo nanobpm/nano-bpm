@@ -2196,3 +2196,65 @@ fn direct_mi_user_task_evaluates_creation_expressions_in_each_child_scope() {
         "each child's assignee resolves from its own mapped value"
     );
 }
+
+/// #3026: a user task's terminal events carry the command's logical instant,
+/// and state retains the first one, so every projection of the log (server
+/// ReadModel, WASM store, snapshot reseed) derives the same `completionDate`
+/// instead of stamping its own wall clock.
+#[test]
+fn user_task_terminal_events_carry_the_command_instant() {
+    let def = ProcessBuilder::new("approval")
+        .start_event("start")
+        .user_task("review")
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let task_of = |events: &[Event]| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .expect("user task created")
+    };
+
+    let created = engine
+        .apply_command_at(Command::create_instance("approval"), 1_000)
+        .unwrap();
+    let done_key = task_of(&created);
+    let done = engine
+        .apply_command_at(Command::complete_user_task(done_key), 5_000)
+        .unwrap();
+    assert!(done.iter().any(|e| matches!(
+        e,
+        Event::UserTaskCompleted { user_task_key, completed_at: 5_000, .. }
+            if *user_task_key == done_key
+    )));
+    assert_eq!(
+        engine.state().user_tasks[&done_key].terminal_at,
+        Some(5_000)
+    );
+
+    let created = engine
+        .apply_command_at(Command::create_instance("approval"), 6_000)
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let canceled_key = task_of(&created);
+    let canceled = engine
+        .apply_command_at(Command::cancel_instance(instance_key), 7_000)
+        .unwrap();
+    assert!(canceled.iter().any(|e| matches!(
+        e,
+        Event::UserTaskCanceled { user_task_key, canceled_at: 7_000, .. }
+            if *user_task_key == canceled_key
+    )));
+    assert_eq!(
+        engine.state().user_tasks[&canceled_key].terminal_at,
+        Some(7_000)
+    );
+}

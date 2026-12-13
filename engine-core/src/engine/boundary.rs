@@ -188,10 +188,11 @@ pub(super) fn conditional_cancel_event(
         element_id: s.element_id.clone(),
     }
 }
-pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key) -> Event {
+pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key, now: u64) -> Event {
     Event::UserTaskCanceled {
         user_task_key: t.key,
         instance_key,
+        canceled_at: now,
     }
 }
 
@@ -1324,6 +1325,7 @@ impl Engine {
             .map(|t| Event::UserTaskCanceled {
                 user_task_key: t.key,
                 instance_key: t.instance_key,
+                canceled_at: self.now,
             })
             .collect()
     }
@@ -2530,6 +2532,7 @@ impl Engine {
                 Event::UserTaskCanceled {
                     user_task_key,
                     instance_key,
+                    canceled_at: self.now,
                 },
             );
         }
