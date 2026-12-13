@@ -80,6 +80,10 @@ pub struct DocumentConfig {
     /// `NANOBPM_DOCUMENT_LINK_SECRET` for links that survive a restart or are
     /// served by any node of a cluster.
     pub link_secret: Vec<u8>,
+    /// Operator-configured external base URL (`NANOBPM_DOCUMENT_LINK_BASE_URL`)
+    /// that links are built on, e.g. when TLS terminates at a reverse proxy.
+    /// `None` derives the link from the request's `Host` and the listener.
+    pub link_base_url: Option<String>,
 }
 
 impl DocumentConfig {
@@ -89,6 +93,7 @@ impl DocumentConfig {
             backend: Backend::InMemory,
             max_size_bytes: DEFAULT_MAX_SIZE_BYTES,
             link_secret: random_secret(),
+            link_base_url: None,
         }
     }
 
@@ -98,7 +103,12 @@ impl DocumentConfig {
     /// * `NANOBPM_DOCUMENT_STORE_PATH` — the directory of the `local` store
     ///   (required for it);
     /// * `NANOBPM_DOCUMENT_MAX_SIZE_BYTES` — per-document limit (default 10 MiB);
-    /// * `NANOBPM_DOCUMENT_LINK_SECRET` — link signing secret (default random).
+    /// * `NANOBPM_DOCUMENT_LINK_SECRET` — link signing secret (default random);
+    ///   when set it must be randomly generated and at least
+    ///   [`MIN_API_TOKEN_LEN`](nano_server_net::remote_auth::MIN_API_TOKEN_LEN)
+    ///   characters, since anyone holding a link can attack it offline;
+    /// * `NANOBPM_DOCUMENT_LINK_BASE_URL` — external `http(s)://host[:port][/path]`
+    ///   links are advertised on (set it behind a TLS-terminating proxy).
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
@@ -139,15 +149,48 @@ impl DocumentConfig {
             },
         };
         let link_secret = match get("NANOBPM_DOCUMENT_LINK_SECRET") {
+            Some(s) if s.chars().count() < nano_server_net::remote_auth::MIN_API_TOKEN_LEN => {
+                return Err(format!(
+                    "NANOBPM_DOCUMENT_LINK_SECRET is too short: use at least {} randomly \
+                     generated characters (e.g. `openssl rand -hex 32`)",
+                    nano_server_net::remote_auth::MIN_API_TOKEN_LEN
+                ));
+            }
             Some(s) => s.into_bytes(),
             None => random_secret(),
+        };
+        let link_base_url = match get("NANOBPM_DOCUMENT_LINK_BASE_URL") {
+            None => None,
+            Some(v) => Some(parse_link_base_url(&v).ok_or_else(|| {
+                format!(
+                    "NANOBPM_DOCUMENT_LINK_BASE_URL={v:?} is not an absolute http(s) URL \
+                     without query or fragment"
+                )
+            })?),
         };
         Ok(Self {
             backend,
             max_size_bytes,
             link_secret,
+            link_base_url,
         })
     }
+}
+
+/// Validates an external link base URL, returning it without a trailing `/`.
+fn parse_link_base_url(v: &str) -> Option<String> {
+    let rest = v
+        .strip_prefix("https://")
+        .or_else(|| v.strip_prefix("http://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || v.contains(['?', '#'])
+        || v.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(v.trim_end_matches('/').to_string())
 }
 
 fn random_secret() -> Vec<u8> {
@@ -583,6 +626,23 @@ impl DocumentStore {
                 let mut removed = 0;
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    if is_staging_file(&path) {
+                        // Every staging write happens under the exclusive
+                        // lock, so a `.tmp-*` seen while holding it is an
+                        // interrupted (e.g. crashed) upload's leftover.
+                        match Self::lock_local(dir, true) {
+                            Ok(_lock) => match remove_if_present(&path) {
+                                Ok(()) => removed += 1,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "document store: could not remove an abandoned staging file; retrying next sweep")
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(error = %e.detail(), "document store: sweep could not lock the store; retrying next sweep")
+                            }
+                        }
+                        continue;
+                    }
                     let ext = path.extension().and_then(|e| e.to_str());
                     if ext != Some("json") && ext != Some("bin") {
                         continue;
@@ -692,7 +752,7 @@ impl DocumentStore {
         let (p, s) = token.split_once('.').ok_or_else(invalid)?;
         let payload = b64.decode(p).map_err(|_| invalid())?;
         let sig = b64.decode(s).map_err(|_| invalid())?;
-        if !constant_time_eq(&sig, &self.sign(&payload)) {
+        if !nano_server_net::secret_eq(&sig, &self.sign(&payload)) {
             return Err(invalid());
         }
         let claims: LinkClaims = serde_json::from_slice(&payload).map_err(|_| invalid())?;
@@ -715,17 +775,25 @@ struct LinkClaims {
     e: i64,
 }
 
+const STAGING_PREFIX: &str = ".tmp-";
+
+/// Whether `path` names a staging file written by [`write_atomic`].
+fn is_staging_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(STAGING_PREFIX))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // The temporary name is independent of the target's (and so of the id's
     // length); its leading `.` keeps it out of the id namespace.
-    let tmp = path.with_file_name(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let tmp = path.with_file_name(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     stage_and_publish(&tmp, path, |t| std::fs::write(t, bytes))
 }
 
 /// Stages via `stage` at `tmp`, then renames onto `path`. On ANY failure
 /// (a partial staging write as much as the rename) the staging file is
-/// removed: the sweeper only looks at `.json`/`.bin` entries, so a leaked `.tmp-*`
-/// would hold disk forever.
+/// removed at once; one a crash leaves behind is removed by the next sweep.
 fn stage_and_publish(
     tmp: &Path,
     path: &Path,
@@ -776,10 +844,6 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.update(k.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
     outer.finalize().into()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -936,7 +1000,13 @@ fn content_response(meta: &StoredMetadata, content: Vec<u8>) -> axum::response::
     let file_name: String = meta
         .file_name
         .chars()
-        .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if c == '"' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     Response::builder()
         .status(StatusCode::OK)
@@ -1025,10 +1095,17 @@ fn new_document(
         )));
     }
     if let Some(k) = &process_instance_key
-        && k.parse::<u64>().is_err()
+        && k.parse::<i64>().is_err()
     {
         return Err(DocumentError::InvalidInput(format!(
             "processInstanceKey '{k}' is not a valid key."
+        )));
+    }
+    if let Some(id) = &meta.process_definition_id
+        && !is_process_definition_id(id)
+    {
+        return Err(DocumentError::InvalidInput(format!(
+            "processDefinitionId '{id}' is not a valid process definition id."
         )));
     }
     Ok(NewDocument {
@@ -1041,6 +1118,13 @@ fn new_document(
         process_instance_key,
         custom_properties: meta.custom_properties.unwrap_or_default(),
     })
+}
+
+/// `ProcessDefinitionId` (spec/identifiers.yaml): `^[\p{L}_][\p{L}\p{N}_\-\.]*$`.
+fn is_process_definition_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// The `DocumentReference` answered for a stored document.
@@ -1072,7 +1156,19 @@ fn reference(store_id: &str, id: String, meta: StoredMetadata) -> models::Docume
 /// The link URL for `token`, on the host the client addressed.
 fn link_url(host: &str, token: &str) -> String {
     let tls = LINK_SCHEME.get().copied() == Some("https");
-    format!("{}://{host}{LINK_PREFIX}{token}", link_scheme(host, tls))
+    link_url_for(store().config.link_base_url.as_deref(), host, tls, token)
+}
+
+/// [`link_url`] over explicit inputs: an operator-configured base URL wins
+/// (TLS terminated at a proxy); otherwise the request host and listener.
+fn link_url_for(base: Option<&str>, host: &str, public_tls: bool, token: &str) -> String {
+    match base {
+        Some(base) => format!("{base}{LINK_PREFIX}{token}"),
+        None => format!(
+            "{}://{host}{LINK_PREFIX}{token}",
+            link_scheme(host, public_tls)
+        ),
+    }
 }
 
 /// The scheme a link on `host` is advertised with. Every loopback listener

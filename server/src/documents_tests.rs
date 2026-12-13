@@ -367,12 +367,16 @@ fn config_from_lookup() {
         ("NANOBPM_DOCUMENT_STORE", "local"),
         ("NANOBPM_DOCUMENT_STORE_PATH", "/x"),
         ("NANOBPM_DOCUMENT_MAX_SIZE_BYTES", "7"),
-        ("NANOBPM_DOCUMENT_LINK_SECRET", "s3cret"),
+        (
+            "NANOBPM_DOCUMENT_LINK_SECRET",
+            "0123456789abcdef0123456789abcdef",
+        ),
     ])
     .unwrap();
     assert_eq!(l.backend, Backend::Local(PathBuf::from("/x")));
     assert_eq!(l.max_size_bytes, 7);
-    assert_eq!(l.link_secret, b"s3cret");
+    assert_eq!(l.link_secret, b"0123456789abcdef0123456789abcdef");
+    assert_eq!(d.link_base_url, None);
     assert!(cfg(&[("NANOBPM_DOCUMENT_STORE", "local")]).is_err());
     assert!(cfg(&[("NANOBPM_DOCUMENT_STORE", "s3")]).is_err());
     assert!(cfg(&[("NANOBPM_DOCUMENT_MAX_SIZE_BYTES", "0")]).is_err());
@@ -1110,5 +1114,169 @@ fn link_scheme_is_https_for_remote_hosts_only_with_public_tls() {
     ] {
         assert_eq!(super::link_scheme(host, true), "https", "{host}");
         assert_eq!(super::link_scheme(host, false), "http", "{host}");
+    }
+}
+
+#[test]
+fn short_link_secrets_are_rejected() {
+    let cfg = |v: &str| {
+        let v = v.to_string();
+        DocumentConfig::from_lookup(move |k| {
+            (k == "NANOBPM_DOCUMENT_LINK_SECRET").then(|| v.clone())
+        })
+    };
+    for short in ["x", "s3cret", &"a".repeat(31)] {
+        assert!(cfg(short).is_err(), "{short}");
+    }
+    assert!(cfg(&"a".repeat(32)).is_ok());
+}
+
+#[test]
+fn link_base_url_is_validated_and_used() {
+    let cfg = |v: &str| {
+        let v = v.to_string();
+        DocumentConfig::from_lookup(move |k| {
+            (k == "NANOBPM_DOCUMENT_LINK_BASE_URL").then(|| v.clone())
+        })
+    };
+    assert_eq!(
+        cfg("https://docs.example.test/nano/")
+            .unwrap()
+            .link_base_url
+            .as_deref(),
+        Some("https://docs.example.test/nano")
+    );
+    for bad in [
+        "ftp://x",
+        "docs.example.test",
+        "https://",
+        "https://u@h",
+        "https://h/?q",
+        "https://h/#f",
+    ] {
+        assert!(cfg(bad).is_err(), "{bad}");
+    }
+    // Behind a TLS-terminating proxy the plaintext listener still links https.
+    assert_eq!(
+        super::link_url_for(
+            Some("https://docs.example.test"),
+            "10.0.0.5:8080",
+            false,
+            "T"
+        ),
+        format!("https://docs.example.test{}T", super::LINK_PREFIX)
+    );
+    assert_eq!(
+        super::link_url_for(None, "h:1", false, "T"),
+        format!("http://h:1{}T", super::LINK_PREFIX)
+    );
+}
+
+#[test]
+fn the_sweep_removes_staging_files_left_by_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    // A crash between staging and rename leaves the staging file behind.
+    let tmp = dir.path().join(format!("{}crashed", super::STAGING_PREFIX));
+    std::fs::write(&tmp, b"partial").unwrap();
+    store.sweep(Utc::now());
+    assert!(!tmp.exists());
+}
+
+#[test]
+fn backslashes_never_reach_the_content_disposition_filename() {
+    for name in [r"report\draft.txt", "trailing\\"] {
+        let meta = StoredMetadata {
+            content_type: "text/plain".into(),
+            file_name: name.into(),
+            expires_at: None,
+            size: 0,
+            process_definition_id: None,
+            process_instance_key: None,
+            custom_properties: Default::default(),
+            content_hash: String::new(),
+        };
+        let r = super::content_response(&meta, Vec::new());
+        let cd = r.headers()[axum::http::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(!cd.contains('\\'), "{cd}");
+        assert!(cd.ends_with('"'), "{cd}");
+    }
+}
+
+#[test]
+fn process_instance_keys_use_the_signed_java_long_range() {
+    let meta = |k: &str| {
+        super::parse_metadata(format!(r#"{{"processInstanceKey":"{k}"}}"#).as_bytes()).unwrap()
+    };
+    for ok in ["-1", "0", "9223372036854775807", "-9223372036854775808"] {
+        assert!(
+            super::new_document(None, vec![], None, None, meta(ok)).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["9223372036854775808", "-9223372036854775809", "abc"] {
+        assert!(
+            super::new_document(None, vec![], None, None, meta(bad)).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn process_definition_ids_follow_the_shared_schema() {
+    let meta = |id: &str| {
+        super::parse_metadata(
+            serde_json::json!({"processDefinitionId": id})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    for ok in ["proc", "_p", "Prozess-1.v2", "Ä_ü"] {
+        assert!(
+            super::new_document(None, vec![], None, None, meta(ok)).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["", "invalid id", "1abc", "-x", "a/b"] {
+        assert!(
+            super::new_document(None, vec![], None, None, meta(bad)).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_process_metadata_rejects_single_and_batch_uploads() {
+    let app = app();
+    for m in [
+        r#"{"processDefinitionId":"invalid id"}"#,
+        r#"{"processInstanceKey":"9223372036854775808"}"#,
+    ] {
+        let single = multipart(&[
+            ("file", Some("a"), None, &[], b"x"),
+            ("metadata", None, None, &[], m.as_bytes()),
+        ]);
+        let (status, _, _) = send(&app, "POST", "/v2/documents", Some(&mp_type()), single).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{m}");
+        let batch = multipart(&[(
+            "files",
+            Some("a"),
+            None,
+            &[("X-Document-Metadata", m)],
+            b"x",
+        )]);
+        let (status, bytes, _) =
+            send(&app, "POST", "/v2/documents/batch", Some(&mp_type()), batch).await;
+        let r = json(&bytes);
+        assert!(
+            status != StatusCode::CREATED
+                || r["failedDocuments"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+            "{m}: {status}"
+        );
     }
 }
