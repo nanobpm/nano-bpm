@@ -8285,3 +8285,42 @@ fn should_resolve_namespaces_in_a_large_wide_document() {
         }
     );
 }
+
+/// #2794: many bindings on a *shared ancestor* (the shape the old
+/// per-ancestor scanner was quadratic on), with the queried `bpmn` prefix
+/// declared last in that list, under a wide run of prefixed elements. The
+/// resolver must still find `bpmn` for every element, and a late-declared
+/// shadowing default namespace must not hide it.
+#[test]
+fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
+    let mut decls = String::new();
+    for i in 0..2_000 {
+        decls.push_str(&format!(r#" xmlns:a{i}="urn:a{i}""#));
+    }
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements><a{i}:messageEventDefinition /></bpmn:extensionElements>"#
+        ));
+    }
+    body.push_str(r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions{decls} xmlns="urn:not-bpmn" xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Wait">{body}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Wait" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    );
+    let defs = parse_bpmn(&xml).expect("shared-ancestor document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
