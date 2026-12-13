@@ -1436,12 +1436,19 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/cluster_vars.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),
+    // `AuthorizationIndex::by_owner` (initialization's duplicate index,
+    // #2823); not serialized, listed so the map-field coverage guard stays a
+    // superset.
+    include_str!("../../src/identity/validate.rs"),
     include_str!("../../src/engine/call_activity.rs"),
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),
     include_str!("../../src/engine/install_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
+    // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed
+    // so the map-field coverage guard stays a superset.
+    include_str!("../../src/bpmn/ns_scope.rs"),
     include_str!("../../src/validate/mod.rs"),
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),

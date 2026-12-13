@@ -18,7 +18,8 @@ fn signal_fanout_partial_failure_keeps_confirmed_key_and_partitions() {
         &[1, 2],
         &mut key,
         &mut done,
-        &mut unknown
+        &mut unknown,
+        &mut None
     ));
     assert_eq!(key, Some(77));
     assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![1]);
@@ -35,7 +36,8 @@ fn signal_fanout_partial_failure_keeps_confirmed_key_and_partitions() {
         &[5],
         &mut key,
         &mut done,
-        &mut unknown
+        &mut unknown,
+        &mut None
     ));
     assert_eq!(key, Some(9));
     assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![5]);
@@ -45,7 +47,15 @@ fn signal_fanout_partial_failure_keeps_confirmed_key_and_partitions() {
     let mut key = None;
     let mut done = std::collections::BTreeSet::new();
     let mut unknown = std::collections::BTreeSet::new();
-    assert!(absorb(503, None, &[1], &mut key, &mut done, &mut unknown));
+    assert!(absorb(
+        503,
+        None,
+        &[1],
+        &mut key,
+        &mut done,
+        &mut unknown,
+        &mut None
+    ));
     assert_eq!(key, None);
     assert!(done.is_empty());
     assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![1]);
@@ -69,7 +79,8 @@ fn signal_fanout_mixed_outcome_marks_only_failed_partitions() {
         &[0, 1, 2],
         &mut key,
         &mut done,
-        &mut unknown
+        &mut unknown,
+        &mut None
     ));
     assert_eq!(unknown.iter().copied().collect::<Vec<_>>(), vec![1]);
     assert!(owed(0, &done, &unknown), "skipped partition stays owed");
@@ -84,7 +95,8 @@ fn signal_fanout_mixed_outcome_marks_only_failed_partitions() {
         &[0, 1, 2],
         &mut key,
         &mut done,
-        &mut unknown
+        &mut unknown,
+        &mut None
     ));
     assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![0, 1]);
 }
@@ -114,6 +126,7 @@ fn signal_broadcast_reply_reserves_retry_for_confirmed_non_delivery() {
         O {
             signal_key,
             indeterminate,
+            rejected: None,
         }
         .reply()
     };
@@ -144,26 +157,31 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
 
     use super::{RoutedApply, apply_keyed_targets, signal_key_of};
     let mut handed: Vec<(u64, Option<u64>)> = Vec::new();
-    let (events, applied, failed) =
-        apply_keyed_targets(vec![0, 1, 2, 3], None, signal_key_of, |target, key| {
-            handed.push((target, key));
-            let outcome = if target == 1 {
-                RoutedApply::NotHere
-            } else {
-                RoutedApply::Applied(vec![Event::SignalBroadcast {
-                    signal_key: key.unwrap_or(100 + target),
-                    signal_name: "go".into(),
-                }])
-            };
-            async move { outcome }
-        })
-        .await;
+    let super::KeyedApply {
+        events,
+        applied,
+        failed,
+        rejected,
+    } = apply_keyed_targets(vec![0, 1, 2, 3], None, signal_key_of, |target, key| {
+        handed.push((target, key));
+        let outcome = if target == 1 {
+            RoutedApply::NotHere
+        } else {
+            RoutedApply::Applied(vec![Event::SignalBroadcast {
+                signal_key: key.unwrap_or(100 + target),
+                signal_name: "go".into(),
+            }])
+        };
+        async move { outcome }
+    })
+    .await;
     assert_eq!(
         handed,
         vec![(0, None), (1, Some(100)), (2, Some(100)), (3, Some(100))]
     );
     assert_eq!(applied, vec![0, 2, 3]);
     assert!(failed.is_empty());
+    assert!(rejected.is_none());
     assert_eq!(events.len(), 3);
     assert!(
         events
@@ -178,7 +196,7 @@ async fn a_failed_unkeyed_local_apply_blocks_every_later_target() {
     // FAILS; no later target may be applied (it would be unkeyed).
     use super::{RoutedApply, apply_publish_targets};
     let mut applied = Vec::new();
-    let (events, applied_targets, failed) =
+    let (events, applied_targets, failed, _) =
         apply_publish_targets(vec![3, 0], None, |target, key| {
             applied.push((target, key));
             std::future::ready(if target == 3 {
@@ -205,15 +223,16 @@ async fn a_failed_unkeyed_local_apply_blocks_every_later_target() {
 async fn a_keyed_publish_continues_past_a_failed_target() {
     use super::{RoutedApply, apply_publish_targets};
     let mut applied = Vec::new();
-    let (_, applied_targets, failed) = apply_publish_targets(vec![3, 0], Some(9), |target, key| {
-        applied.push((target, key));
-        std::future::ready(if target == 3 {
-            RoutedApply::Failed(503, "x".into())
-        } else {
-            RoutedApply::Applied(Vec::new())
+    let (_, applied_targets, failed, _) =
+        apply_publish_targets(vec![3, 0], Some(9), |target, key| {
+            applied.push((target, key));
+            std::future::ready(if target == 3 {
+                RoutedApply::Failed(503, "x".into())
+            } else {
+                RoutedApply::Applied(Vec::new())
+            })
         })
-    })
-    .await;
+        .await;
     assert!(failed);
     assert_eq!(applied, vec![(3, Some(9)), (0, Some(9))]);
     assert_eq!(
@@ -247,4 +266,152 @@ fn retries_only_on_definite_non_delivery() {
         "ambiguous outcome must not republish"
     );
     assert!(!retry(1, false, false, 8, 8), "bounded");
+}
+
+/// #2609: a 4xx from a target is a DEFINITE refusal (the engine rejected the
+/// command, nothing committed), not an indeterminate failure. The keyed loop
+/// reports it as `rejected`, never lists the target as `failed`, and stops —
+/// the same command would be refused again.
+#[tokio::test]
+async fn a_definite_rejection_is_not_an_indeterminate_failure() {
+    use super::{RoutedApply, apply_keyed_targets, signal_key_of};
+    let mut handed = Vec::new();
+    let out = apply_keyed_targets(vec![0, 1], None, signal_key_of, |target, key| {
+        handed.push((target, key));
+        std::future::ready(RoutedApply::Failed(400, "too deep".into()))
+    })
+    .await;
+    assert!(out.failed.is_empty(), "a 4xx is not indeterminate");
+    assert_eq!(out.rejected, Some((400, "too deep".to_string())));
+    assert!(out.applied.is_empty());
+    assert_eq!(handed, vec![(0, None)], "the loop stops at the rejection");
+
+    // A 5xx stays indeterminate.
+    let out = apply_keyed_targets(vec![0], None, signal_key_of, |_, _| {
+        std::future::ready(RoutedApply::Failed(500, "timed out".into()))
+    })
+    .await;
+    assert_eq!(out.failed, vec![0]);
+    assert!(out.rejected.is_none());
+}
+
+/// #2609: the message publish loop surfaces a rejection of a publication that
+/// applied nowhere, but a rejection AFTER a target applied is a partial
+/// delivery and stays the ambiguous `failed` outcome.
+#[tokio::test]
+async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
+    use super::{RoutedApply, apply_publish_targets};
+    let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], None, |_, _| {
+        std::future::ready(RoutedApply::Failed(400, "bad".into()))
+    })
+    .await;
+    assert!(!failed);
+    assert!(applied.is_empty());
+    assert_eq!(rejected, Some((400, "bad".to_string())));
+
+    let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), |t, _| {
+        std::future::ready(if t == 3 {
+            RoutedApply::Applied(Vec::new())
+        } else {
+            RoutedApply::Failed(409, "dup".into())
+        })
+    })
+    .await;
+    assert!(failed, "partial delivery stays ambiguous");
+    assert_eq!(applied, vec![3]);
+    assert!(rejected.is_none());
+
+    // #3001 review: a 503 (may have committed under the supplied key) then a
+    // 400 must stay ambiguous, never surface as a rejection.
+    for status in [400u16, 409] {
+        let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), |t, _| {
+            std::future::ready(if t == 3 {
+                RoutedApply::Failed(503, "unavailable".into())
+            } else {
+                RoutedApply::Failed(status, "bad".into())
+            })
+        })
+        .await;
+        assert!(failed, "an ambiguous failure keeps the outcome unknown");
+        assert!(applied.is_empty());
+        assert!(
+            rejected.is_none(),
+            "{status} after a 503 is not a rejection"
+        );
+    }
+}
+
+/// #2609: a peer's 4xx `BroadcastSignal` reply is a definite refusal: it is
+/// recorded (with the peer's detail), is NOT ambiguous, and marks nothing
+/// indeterminate. A 5xx still does.
+#[test]
+fn signal_fanout_peer_rejection_is_definite() {
+    use super::{SIGNAL_REJECTION_FIELD, absorb_signal_fanout_reply as absorb};
+    let body = serde_json::json!({
+        "signalKey": null, "appliedPartitions": [], "failedPartitions": [],
+        SIGNAL_REJECTION_FIELD: "too deep"
+    });
+    let mut key = None;
+    let mut done = std::collections::BTreeSet::new();
+    let mut unknown = std::collections::BTreeSet::new();
+    let mut rejected = None;
+    assert!(!absorb(
+        400,
+        Some(&body),
+        &[1, 2],
+        &mut key,
+        &mut done,
+        &mut unknown,
+        &mut rejected
+    ));
+    assert!(
+        unknown.is_empty(),
+        "nothing committed on a definite refusal"
+    );
+    assert_eq!(rejected, Some((400, "too deep".to_string())));
+
+    // A plain-string 4xx body (e.g. an invalid key frame) is read as detail.
+    let mut rejected = None;
+    let plain = serde_json::json!("invalid signalKey");
+    assert!(!absorb(
+        400,
+        Some(&plain),
+        &[1],
+        &mut None,
+        &mut std::collections::BTreeSet::new(),
+        &mut std::collections::BTreeSet::new(),
+        &mut rejected
+    ));
+    assert_eq!(rejected, Some((400, "invalid signalKey".to_string())));
+}
+
+/// #2609: a rejection with no key and nothing indeterminate answers a
+/// rejection (400), never `Unknown` (500) or `NotDelivered` (503); an
+/// indeterminate partition still wins, and a known key still delivers.
+#[test]
+fn signal_broadcast_reply_maps_a_definite_rejection_to_rejected() {
+    use super::{SignalBroadcastOutcome as O, SignalBroadcastReply as R};
+    let rej = Some((400, "too deep".to_string()));
+    let o = |signal_key, indeterminate, rejected| {
+        O {
+            signal_key,
+            indeterminate,
+            rejected,
+        }
+        .reply()
+    };
+    assert_eq!(o(None, false, rej.clone()), R::Rejected("too deep".into()));
+    assert_eq!(o(None, true, rej.clone()), R::Unknown);
+    assert_eq!(o(Some(3), false, rej), R::Delivered(3));
+}
+
+/// #2609: a peer answers a definite rejection with its own 4xx, an
+/// ambiguous failure with a 503 (which wins), else 200.
+#[test]
+fn signal_peer_reply_status_reports_definite_rejections() {
+    use super::signal_peer_reply_status as status;
+    assert_eq!(status(false, None), 200);
+    assert_eq!(status(false, Some(400)), 400);
+    assert_eq!(status(true, Some(400)), 503);
+    assert_eq!(status(true, None), 503);
 }

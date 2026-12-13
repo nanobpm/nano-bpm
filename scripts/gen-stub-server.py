@@ -143,6 +143,13 @@ OVERRIDES: dict[tuple[str, str], str] = {
     # --- BEGIN issue-909 ad-hoc activities delegations ---
     ("ad_hoc_sub_process", "activate_ad_hoc_sub_process_activities"): "self.activate_ad_hoc_sub_process_activities_impl(path_params, body).await",
     # --- END issue-909 ad-hoc activities delegations ---
+    # --- BEGIN issue-2905 documents delegations ---
+    ("document", "create_document"): "self.create_document_impl(query_params, body).await",
+    ("document", "create_documents"): "self.create_documents_impl(query_params, body).await",
+    ("document", "get_document"): "self.get_document_impl(path_params, query_params).await",
+    ("document", "delete_document"): "self.delete_document_impl(path_params, query_params).await",
+    ("document", "create_document_link"): "self.create_document_link_impl(host, path_params, query_params, body).await",
+    # --- END issue-2905 documents delegations ---
 }
 
 # #2702: every operation of the identity tags delegates to its hand-written

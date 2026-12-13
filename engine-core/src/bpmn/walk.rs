@@ -205,7 +205,7 @@ pub(crate) fn parse_with_captures(
     // to its namespace URI. Only BPMN-namespace `*EventDefinition` children
     // count as event definitions (#2710): a `zeebe:`/`camunda:`/custom element
     // with a matching local name is foreign metadata.
-    let mut ns_stack: Vec<Vec<(String, String)>> = Vec::new();
+    let mut ns_stack = super::ns_scope::NsScopes::default();
 
     for token in &tokens {
         match token {
@@ -2376,10 +2376,14 @@ const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 
 /// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
 /// namespace, resolving its prefix against the element's own bindings and then
-/// the open ancestors' (innermost first). An unbound prefix is treated as BPMN,
+/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix is treated as BPMN,
 /// keeping the parser lenient for namespace-less fragments; a prefix bound to
 /// any other URI is foreign.
-fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, String)>]) -> bool {
+fn is_bpmn_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+) -> bool {
     let prefix = match name.split_once(':') {
         Some((p, _)) => p,
         None => "",
@@ -2394,7 +2398,7 @@ fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, 
     }
     let uri: Option<&str> = match lookup(own, prefix) {
         Some(u) => Some(u),
-        None => scopes.iter().rev().find_map(|b| lookup(b, prefix)),
+        None => scopes.resolve(prefix),
     };
     match uri {
         Some(uri) => uri == BPMN_MODEL_NS,

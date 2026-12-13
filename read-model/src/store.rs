@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 33;
+const SCHEMA_VERSION: i64 = 34;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -104,6 +104,12 @@ const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
 /// a post-catch-up reconciliation from the engine snapshot
 /// ([`DELETION_RECONCILE_KEY`]).
 const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
+/// The schema version that added `user_tasks.completion_date_ms` (#2924). A
+/// store migrated across it holds terminal user tasks with no completion
+/// instant; the migration backfills them from the task's element-instance end
+/// (else its creation), so a terminal task never reports a null
+/// `completionDate`.
+const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -134,7 +140,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7352382843506394616;
+const SCHEMA_FINGERPRINT: i64 = -5015902091554088886;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -357,7 +363,10 @@ CREATE TABLE user_tasks (
     process_definition_key TEXT NOT NULL,
     process_definition_version INTEGER NOT NULL,
     form_key               INTEGER,
-    external_form_reference TEXT
+    external_form_reference TEXT,
+    -- Epoch ms of the terminal (COMPLETED/CANCELED) transition (#2924); set in
+    -- the same write that makes `state` terminal, NULL while the task is open.
+    completion_date_ms     INTEGER
 );
 CREATE TABLE variables (
     key                    INTEGER PRIMARY KEY,
@@ -2534,6 +2543,9 @@ pub struct UserTaskRow {
     /// The owning process instance's `businessId` as it stood when this
     /// artifact was created (snapshot — a later assignment does not enrich it).
     pub business_id: Option<String>,
+    /// Epoch ms of the terminal (COMPLETED/CANCELED) transition (#2924).
+    /// Always `Some` when `state` is terminal, `None` while the task is open.
+    pub completion_date_ms: Option<u64>,
 }
 
 pub struct IncidentRow {
@@ -3641,6 +3653,11 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// Last active-instance count read under `conn` (#2836). Republished after
+    /// every export commit and every blocking count, so `GET /metrics` can
+    /// report it via [`Self::active_instance_count_nonblocking`] without
+    /// queueing behind an export batch that holds `conn`.
+    active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
     /// evict on an independent schedule, rather than competing for CPU with
@@ -3718,6 +3735,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
         };
@@ -3762,6 +3780,9 @@ impl ReadStore {
             // [`Self::establish_correlation_gc_floor`] once catch-up is done,
             // and the GC deletes nothing until then (fail closed).
         }
+        // #2836: seed the scrape snapshot so a reopened store with active
+        // instances never reports 0 while the first export holds `conn`.
+        store.active_instance_count();
         Ok(store)
     }
 
@@ -4011,6 +4032,16 @@ impl ReadStore {
                 params![DELETION_RECONCILE_KEY],
             )?;
         }
+        if stored_version.is_none_or(|v| v < USER_TASK_COMPLETION_DATE_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE user_tasks SET completion_date_ms = MAX(created_at_ms, COALESCE( \
+                 (SELECT end_date_ms FROM element_instances e \
+                  WHERE e.element_instance_key = user_tasks.element_instance_key), \
+                 created_at_ms)) \
+                 WHERE state != 0 AND completion_date_ms IS NULL",
+                [],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -4165,6 +4196,12 @@ impl ReadStore {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
         let (terminal_keys, inflight_delta) = result?;
+        // #2836: publish the post-commit count (an O(1) trigger-maintained
+        // read) so a metrics scrape never has to wait on `conn` for it.
+        if let Ok((n, _)) = active_count_on(&conn) {
+            self.active_count_snapshot
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+        }
         if has_deletion
             && let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref())
         {
@@ -4917,11 +4954,32 @@ impl ReadStore {
     /// change and self-heals if a rebuild dropped the table and its triggers.
     pub fn active_instance_count(&self) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        active_count_on(&conn).map(|(n, _)| n).unwrap_or_else(|_| {
+        self.count_active_on(&conn)
+    }
+
+    fn count_active_on(&self, conn: &Connection) -> usize {
+        let n = active_count_on(conn).map(|(n, _)| n).unwrap_or_else(|_| {
             conn.query_row(ACTIVE_COUNT_SCAN, [], |r| r.get::<_, i64>(0))
                 .map(|n| n.max(0) as usize)
                 .unwrap_or(0)
-        })
+        });
+        self.active_count_snapshot
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// [`Self::active_instance_count`] for scrape paths that must never block
+    /// (#2836): reads the live count when `conn` is free, otherwise returns
+    /// the count published by the last export commit. An export batch holding
+    /// `conn` during a job-completion burst therefore never stalls `/metrics`.
+    pub fn active_instance_count_nonblocking(&self) -> usize {
+        match self.conn.try_lock() {
+            Ok(conn) => self.count_active_on(&conn),
+            Err(std::sync::TryLockError::Poisoned(e)) => self.count_active_on(&e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .active_count_snapshot
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// The SQLite VM steps one [`Self::active_instance_count`] costs: the
@@ -5010,6 +5068,8 @@ impl ReadStore {
         if tx.commit().is_err() {
             return 0;
         }
+        // #2836: republish the scrape snapshot after retiring orphans.
+        self.count_active_on(&conn);
         reconciled
     }
 
@@ -6375,17 +6435,19 @@ fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
 const USER_TASK_COLS: &str = "key, instance_key, element_instance_key, element_id, state, \
      assignee, candidate_groups, candidate_users, due_date, follow_up_date, \
      priority, created_at_ms, process_definition_id, process_definition_key, \
-     process_definition_version, form_key, external_form_reference, business_id";
+     process_definition_version, form_key, external_form_reference, business_id, \
+     completion_date_ms";
 
 fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
     let candidate_groups: String = r.get(6)?;
     let candidate_users: String = r.get(7)?;
+    let state = user_task_state_from(r.get(4)?);
     Ok(UserTaskRow {
         key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
         element_instance_key: r.get::<_, i64>(2)? as Key,
         element_id: r.get(3)?,
-        state: user_task_state_from(r.get(4)?),
+        state,
         assignee: r.get(5)?,
         candidate_groups: serde_json::from_str(&candidate_groups).unwrap_or_default(),
         candidate_users: serde_json::from_str(&candidate_users).unwrap_or_default(),
@@ -6399,6 +6461,14 @@ fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
         form_key: r.get::<_, Option<i64>>(15)?.map(|k| k as Key),
         external_form_reference: r.get(16)?,
         business_id: r.get(17)?,
+        // The column retains the FIRST terminal instant across a replayed
+        // creation (#2924), so a full lifecycle replay never moves it; an open
+        // (reopened) task masks it here, the single read path, and never
+        // projects a `completionDate`.
+        completion_date_ms: match state {
+            UserTaskState::Created => None,
+            _ => r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+        },
     })
 }
 
@@ -7655,10 +7725,13 @@ fn project_engine_state(
             "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
              state, assignee, candidate_groups, candidate_users, due_date, follow_up_date, \
              priority, created_at_ms, process_definition_id, process_definition_key, \
-             process_definition_version, form_key, external_form_reference, business_id) \
+             process_definition_version, form_key, external_form_reference, business_id, \
+             completion_date_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             (SELECT business_id FROM process_instances WHERE key = ?2)) \
-             ON CONFLICT(key) DO UPDATE SET state = excluded.state",
+             (SELECT business_id FROM process_instances WHERE key = ?2), ?18) \
+             ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
+             completion_date_ms = COALESCE(user_tasks.completion_date_ms, \
+             excluded.completion_date_ms)",
             params![
                 ut.key as i64,
                 ut.instance_key as i64,
@@ -7677,6 +7750,11 @@ fn project_engine_state(
                 version,
                 ut.form_key.map(|k| k as i64),
                 ut.external_form_reference.as_ref(),
+                // The engine snapshot keeps no terminal instant for a user
+                // task; a terminal task reseeded here takes the batch time
+                // (bounded by creation), so its `completionDate` is never null
+                // (#2924). An already-projected instant is kept (ON CONFLICT).
+                (ut.state != UserTaskState::Created).then(|| now_ms.max(ut.created_at) as i64),
             ],
         )?;
     }
@@ -8673,6 +8751,31 @@ fn drg_owner(
         Some(owner) => Ok(Some(owner)),
         None => row("SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1"),
     }
+}
+
+/// Moves a user task to a terminal state (#2924). The single canonical write
+/// for every terminal user-task transition: `state` and `completion_date_ms`
+/// change in ONE statement, so a terminal state never projects without its
+/// `completionDate`. The first terminal instant is kept (a replayed transition
+/// never moves it) and is bounded below by the task's creation, so
+/// `completionDate >= creationDate` holds even under a backward clock.
+fn set_user_task_terminal(
+    tx: &rusqlite::Transaction,
+    user_task_key: Key,
+    state: UserTaskState,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "UPDATE user_tasks SET state = ?2, \
+         completion_date_ms = COALESCE(completion_date_ms, MAX(created_at_ms, ?3)) \
+         WHERE key = ?1",
+        params![
+            user_task_key as i64,
+            user_task_state_code(state),
+            now_ms as i64
+        ],
+    )?;
+    Ok(())
 }
 
 fn project_event(
@@ -10190,23 +10293,11 @@ fn project_event(
         }
 
         Event::UserTaskCompleted { user_task_key, .. } => {
-            tx.cexecute(
-                "UPDATE user_tasks SET state = ?2 WHERE key = ?1",
-                params![
-                    *user_task_key as i64,
-                    user_task_state_code(UserTaskState::Completed)
-                ],
-            )?;
+            set_user_task_terminal(tx, *user_task_key, UserTaskState::Completed, now_ms)?;
         }
 
         Event::UserTaskCanceled { user_task_key, .. } => {
-            tx.cexecute(
-                "UPDATE user_tasks SET state = ?2 WHERE key = ?1",
-                params![
-                    *user_task_key as i64,
-                    user_task_state_code(UserTaskState::Canceled)
-                ],
-            )?;
+            set_user_task_terminal(tx, *user_task_key, UserTaskState::Canceled, now_ms)?;
         }
 
         Event::IncidentRaised {
@@ -21767,6 +21858,219 @@ mod read_surface_tests {
         assert_eq!(completed_only, vec![101]);
     }
 
+    /// #2924: a terminal user task (COMPLETED or CANCELED) always carries its
+    /// completion instant, written in the same projection step as the terminal
+    /// state, bounded below by creation, and never moved by a replayed
+    /// transition. An open task has none.
+    #[test]
+    fn terminal_user_task_carries_its_completion_date() {
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("project tasks");
+        store
+            .export(&[&user_task_created(102, 3, "open")])
+            .expect("project open task");
+        store
+            .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 100,
+                    instance_key: 1,
+                },
+                &Event::UserTaskCanceled {
+                    user_task_key: 101,
+                    instance_key: 2,
+                },
+            ])
+            .expect("project terminal transitions");
+
+        let task = |k| store.user_task(k).expect("task projected");
+        let done = task(100);
+        assert_eq!(done.state, UserTaskState::Completed);
+        let done_at = done.completion_date_ms.expect("COMPLETED has a date");
+        assert!(done_at >= done.created_at_ms);
+        let canceled = task(101);
+        assert_eq!(canceled.state, UserTaskState::Canceled);
+        assert!(
+            canceled.completion_date_ms.expect("CANCELED has a date") >= canceled.created_at_ms
+        );
+        assert_eq!(task(102).completion_date_ms, None, "open task has no date");
+
+        // Every terminal row in the scan carries a date (the invariant).
+        assert!(
+            store
+                .user_tasks()
+                .iter()
+                .all(|t| (t.state == UserTaskState::Created) == t.completion_date_ms.is_none())
+        );
+
+        // A replayed completion keeps the first terminal instant.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+            }])
+            .expect("replay completion");
+        assert_eq!(task(100).completion_date_ms, Some(done_at));
+
+        // A replayed creation-only prefix reopens the task: the reopened row
+        // must not keep a completion date (state CREATED <=> no date).
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("replay creation prefix");
+        for k in [100, 101] {
+            let t = task(k);
+            assert_eq!(t.state, UserTaskState::Created);
+            assert_eq!(t.completion_date_ms, None, "reopened task {k} has no date");
+        }
+
+        // Replaying the FULL lifecycle (creation then terminal transition)
+        // restores the ORIGINAL completion date, never the replay instant.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .export(&[
+                &created,
+                &Event::UserTaskCompleted {
+                    user_task_key: 100,
+                    instance_key: 1,
+                },
+            ])
+            .expect("replay full lifecycle");
+        assert_eq!(task(100).state, UserTaskState::Completed);
+        assert_eq!(
+            task(100).completion_date_ms,
+            Some(done_at),
+            "date unchanged"
+        );
+    }
+
+    /// #2924: a snapshot reseed that holds a task as CREATED over an existing
+    /// terminal row (an older snapshot, rollback/replay) reopens the row, so it
+    /// must clear the completion date (state CREATED <=> no date); a terminal
+    /// snapshot keeps the first terminal instant.
+    #[test]
+    fn reseed_reopening_a_terminal_user_task_clears_its_completion_date() {
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        store
+            .export(&[
+                &user_task_created(100, 1, "review"),
+                &user_task_created(101, 2, "approve"),
+            ])
+            .expect("project tasks");
+        let done = |k| Event::UserTaskCompleted {
+            user_task_key: k,
+            instance_key: k - 99,
+        };
+        store.export(&[&done(100), &done(101)]).expect("complete");
+        let kept = store
+            .user_task(101)
+            .unwrap()
+            .completion_date_ms
+            .expect("dated");
+
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st) in [
+            (100, UserTaskState::Created),
+            (101, UserTaskState::Completed),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 99,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at: 1,
+                    pending: None,
+                },
+            );
+        }
+        store.seed_from_engine_state(&state).expect("reseed");
+        let reopened = store.user_task(100).unwrap();
+        assert_eq!(reopened.state, UserTaskState::Created);
+        assert_eq!(
+            reopened.completion_date_ms, None,
+            "reopened task has no date"
+        );
+        assert_eq!(store.user_task(101).unwrap().completion_date_ms, Some(kept));
+    }
+
+    /// #2924: upgrading a pre-v34 store (no `completion_date_ms` column)
+    /// adds the column and backfills every terminal task: the element's end
+    /// instant when known, else creation, never before creation. Open tasks
+    /// stay NULL.
+    #[test]
+    fn v34_upgrade_backfills_terminal_user_task_completion_date() {
+        let store = ReadStore::open(None).unwrap();
+        let tasks: Vec<Event> = (100..104)
+            .map(|k| {
+                let mut e = user_task_created(k, k - 99, "t");
+                if let Event::UserTaskCreated { created_at, .. } = &mut e {
+                    *created_at = 1_000;
+                }
+                e
+            })
+            .collect();
+        store.export(&tasks.iter().collect::<Vec<_>>()).unwrap();
+        let eik = |k| store.user_task(k).unwrap().element_instance_key;
+        let (eik100, eik103) = (eik(100), eik(103));
+        {
+            // Legacy (v33) shape: column absent, states already terminal.
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("ALTER TABLE user_tasks DROP COLUMN completion_date_ms")
+                .unwrap();
+            // 100 COMPLETED with an element end, 101 CANCELED without, 102
+            // open, 103 COMPLETED with an element end before creation.
+            conn.execute(
+                "UPDATE user_tasks SET state = CASE key \
+                 WHEN 100 THEN 1 WHEN 101 THEN 2 WHEN 103 THEN 1 ELSE state END",
+                [],
+            )
+            .unwrap();
+            for (key, end) in [(eik100, 5_000_i64), (eik103, 10)] {
+                conn.execute(
+                    "INSERT OR REPLACE INTO element_instances (element_instance_key, \
+                     instance_key, process_definition_id, process_definition_key, \
+                     element_id, element_type, state, start_date_ms, end_date_ms) \
+                     VALUES (?1, 1, 'p', '1', 't', 'userTask', 1, 900, ?2)",
+                    rusqlite::params![key as i64, end],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::USER_TASK_COMPLETION_DATE_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let task = |k| store.user_task(k).unwrap();
+        assert_eq!(task(100).state, UserTaskState::Completed);
+        assert_eq!(task(100).completion_date_ms, Some(5_000));
+        assert_eq!(task(101).state, UserTaskState::Canceled);
+        assert_eq!(task(101).completion_date_ms, Some(1_000));
+        assert_eq!(task(102).completion_date_ms, None, "open task stays NULL");
+        assert_eq!(
+            task(103).completion_date_ms,
+            Some(1_000),
+            "clamped to creation"
+        );
+    }
+
     /// Issue #1095 (mirrors #977 for user tasks): the root of a user task is
     /// derived from the **single** existing resolver walking the task's
     /// `processInstanceKey` up the call-activity parent chain — a task parked on a
@@ -25969,5 +26273,59 @@ mod active_counter_tests {
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
         store.reconcile_orphaned_active(&live);
         assert_eq!(store.active_count_pair(), (7, 7));
+    }
+
+    /// #2836: a metrics scrape must not wait for an export batch holding the
+    /// store connection; it reports the count the last commit published.
+    #[test]
+    fn nonblocking_count_never_waits_on_a_held_connection() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=12u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.active_instance_count_nonblocking(), 12);
+        let held = store.conn.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(store.active_instance_count_nonblocking(), 12);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 1 }])
+            .unwrap();
+        let _held = store.conn.lock().unwrap();
+        // Republished by the export commit, not only by a blocking read.
+        assert_eq!(store.active_instance_count_nonblocking(), 11);
+    }
+
+    /// #2836: a reopened store seeds the snapshot at open, and orphan
+    /// reconciliation republishes it, so a contended scrape is never stale.
+    #[test]
+    fn nonblocking_snapshot_is_seeded_at_open_and_after_reconcile() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-2836-snapshot-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for k in 1..=5u64 {
+                store.export(&[&created(k)]).unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        {
+            let _held = store.conn.lock().unwrap();
+            assert_eq!(store.active_instance_count_nonblocking(), 5);
+        }
+        let live: std::collections::BTreeSet<u64> = [1, 2].into_iter().collect();
+        assert_eq!(store.reconcile_orphaned_active(&live), 3);
+        let _held = store.conn.lock().unwrap();
+        assert_eq!(store.active_instance_count_nonblocking(), 2);
+        drop(_held);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }
