@@ -2303,6 +2303,42 @@ fn a_delayed_unstamped_upsert_of_an_existing_entity_is_rejected_after_activation
     assert_eq!(replicated(&p1), replicated(&p0));
 }
 
+/// #2803 review: Bob is created, deleted and re-created unstamped; then an
+/// unrelated stamped change lands. A delayed revision-0 `UserDeleted(bob)`
+/// must not delete the re-created account (and a delayed re-applied create
+/// must not change anything either): every unstamped entity delta, removals
+/// included, is rejected after activation.
+#[test]
+fn a_delayed_unstamped_delete_is_rejected_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let delete_bob = unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    install_on(&mut p1, delete_bob.clone());
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, delete_bob);
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
 /// #2803 review (fail closed, decision A): a replica that MISSED Bob's
 /// unstamped create, then saw a stamped change, cannot tell a missed legacy
 /// create from a deleted one. A revision-0 seed holding Bob is therefore not

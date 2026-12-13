@@ -925,10 +925,12 @@ impl IdentityState {
         // stamped history, a revision-0 create/update cannot be told apart
         // from a stale record, whether the entity is absent (it would be
         // resurrected) or present (a delayed legacy update would restore an
-        // older value, e.g. a superseded password hash). Every unstamped
-        // upsert is rejected; a legacy change this replica genuinely missed
-        // is repaired only by an authoritative full sync.
-        if revision == 0 && self.revision != 0 && record.removal().is_some() {
+        // older value, e.g. a superseded password hash). The same holds for
+        // a delayed unstamped delete/member-remove, which would undo a later
+        // legacy re-create/re-add. Every unstamped entity delta is rejected;
+        // a legacy change this replica genuinely missed is repaired only by
+        // an authoritative full sync.
+        if revision == 0 && self.revision != 0 && entity.is_some() {
             return false;
         }
         let (current, incoming, shape) = match (record, &entity) {
