@@ -5,6 +5,7 @@
   "name": "Home Heating",
   "codename": "Urban",
   "runtime": { "engine": "embedded", "node": "single" },
+  "agentic": { "mode": "secure" },
 
   "models": {
     "processes": ["processes/*.bpmn"],

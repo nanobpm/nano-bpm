@@ -66,6 +66,10 @@ pub struct RequestParts<'a> {
     pub path: &'a str,
     /// The request URI's authority (HTTP/2 `:authority`, absolute-form target).
     pub uri_authority: Option<&'a str>,
+    /// The request method, when the caller knows it (the gate layer always
+    /// sets it via [`RequestParts::with_method`]). `None` fails closed for
+    /// method-scoped exemptions such as the app-view agentic WebSocket.
+    pub method: Option<&'a axum::http::Method>,
 }
 
 impl<'a> RequestParts<'a> {
@@ -82,7 +86,14 @@ impl<'a> RequestParts<'a> {
             peer_is_loopback: peer.is_some_and(crate::remote_auth::ip_is_loopback),
             path,
             uri_authority,
+            method: None,
         }
+    }
+
+    /// The same parts, carrying the request `method`.
+    pub fn with_method(mut self, method: &'a axum::http::Method) -> Self {
+        self.method = Some(method);
+        self
     }
 
     /// The `Authorization` header value, if present and valid UTF-8.

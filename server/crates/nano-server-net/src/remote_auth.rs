@@ -119,10 +119,11 @@ pub struct RemoteAuth {
     /// `/cluster` without a bearer). It never stands in for the API token on
     /// any other path.
     pub cluster_secret: Option<(&'static str, Arc<crate::secret::SharedClusterSecrets>)>,
-    /// Paths that authenticate themselves and stay reachable without the
-    /// bearer (the webhook ingresses, which carry their own secret, and the
+    /// Requests that authenticate themselves and stay reachable without the
+    /// bearer (the webhook ingresses, which carry their own secret, an app's
+    /// agentic WebSocket upgrade, which the app authenticates, and the
     /// liveness probe).
-    pub exempt: fn(&str) -> bool,
+    pub exempt: fn(&RequestParts<'_>) -> bool,
     /// Browser origins the operator allowed cross-origin
     /// (`NANOBPM_CORS_ORIGINS`; `*` = any). A loopback request whose `Origin`
     /// is neither loopback nor listed is a foreign page in a local browser
@@ -308,12 +309,12 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    fn no_exempt(_: &str) -> bool {
+    fn no_exempt(_: &RequestParts<'_>) -> bool {
         false
     }
 
-    fn hooks_exempt(p: &str) -> bool {
-        p.starts_with("/hooks/")
+    fn hooks_exempt(r: &RequestParts<'_>) -> bool {
+        r.path.starts_with("/hooks/")
     }
 
     fn gated(router: axum::Router, auth: RemoteAuth) -> axum::Router {
