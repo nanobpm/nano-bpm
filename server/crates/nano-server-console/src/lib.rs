@@ -1559,12 +1559,14 @@ async fn app_view_proxy_inner(
     // Issue #2917 review: a remote peer may reach an app's `/agentic` channel
     // only when the app declares SECURE agentic mode. A LOCAL-mode app accepts
     // the well-known `nano-local` token, which must never authorise a remote
-    // connection; a missing or unreadable declaration fails closed.
+    // connection; a missing or unreadable declaration fails closed. Only the
+    // auth exemption is gated: a peer with a live console session already
+    // authenticated to the gateway and keeps its access to any mode.
     if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
         let mode = triggers::read_manifest(&name)
             .map(|m| local_operator::agentic_mode_of(&m))
             .unwrap_or(local_operator::AgenticMode::Undeclared);
-        if !local_operator::remote_agentic_allowed(mode) {
+        if !local_operator::remote_agentic_allowed(mode, session.is_some()) {
             return (
                 StatusCode::FORBIDDEN,
                 "remote access to this app's agentic channel requires the app to \

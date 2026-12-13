@@ -146,10 +146,13 @@ pub fn agentic_mode_of(manifest: &serde_json::Value) -> AgenticMode {
 }
 
 /// Whether a remote (non-loopback) peer may reach an app's `/agentic`
-/// WebSocket: only when the app declares SECURE mode. LOCAL and undeclared
+/// WebSocket. A peer that already authenticated to the gateway (a live
+/// console session) is allowed whatever the mode, as before the gateway
+/// exemption existed. An unauthenticated peer relies on the exemption, so it
+/// is allowed only when the app declares SECURE mode; LOCAL and undeclared
 /// are refused (fail closed).
-pub fn remote_agentic_allowed(mode: AgenticMode) -> bool {
-    mode == AgenticMode::Secure
+pub fn remote_agentic_allowed(mode: AgenticMode, gateway_authenticated: bool) -> bool {
+    gateway_authenticated || mode == AgenticMode::Secure
 }
 
 /// An app's own webhook ingress reached through the app-view proxy:
@@ -780,7 +783,12 @@ mod tests {
         ];
         for (m, want) in cases {
             assert_eq!(agentic_mode_of(&m), want, "{m}");
-            assert_eq!(remote_agentic_allowed(want), want == AgenticMode::Secure);
+            assert_eq!(
+                remote_agentic_allowed(want, false),
+                want == AgenticMode::Secure
+            );
+            // An authenticated remote operator is never refused by mode.
+            assert!(remote_agentic_allowed(want, true), "{m}");
         }
     }
 
