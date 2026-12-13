@@ -71,10 +71,10 @@ pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::
         // offsets/precision still order chronologically.
         "dueDate" => query::opt_num_sort_val(rfc3339_ns(task.due_date.as_deref())),
         "followUpDate" => query::opt_num_sort_val(rfc3339_ns(task.follow_up_date.as_deref())),
-        // Constant in Nano: `user_task_result` always projects `name` and
-        // `completionDate` as null, so every row ties and the task-key
-        // tiebreak orders them.
-        "name" | "completionDate" => query::SortVal::Num(0),
+        "completionDate" => query::opt_num_sort_val(task.completion_date_ms.map(|v| v as i128)),
+        // Constant in Nano: `user_task_result` always projects `name` as null,
+        // so every row ties and the task-key tiebreak orders them.
+        "name" => query::SortVal::Num(0),
         _ => query::SortVal::Num(task.key as i128),
     }
 }
@@ -84,7 +84,7 @@ pub fn user_task_sort_val(task: &readstore::UserTaskRow, field: &str) -> query::
 ///
 /// Every advertised field is matched against what the row actually projects.
 /// Fields Nano never projects onto a user task — `name` (the result's `name`
-/// is always null), `completionDate` (always null) and `tags` (always empty) —
+/// is always null) and `tags` (always empty) —
 /// match against an absent value: value operators exclude the row (honest,
 /// never silently widening the search) while `$exists: false` still matches.
 /// `tenantId` matches the `<default>` the result projects (single-tenant Nano),
@@ -147,8 +147,10 @@ pub fn match_user_task_fields(
         && query::match_date_time_ms(&f.creation_date, Some(task.created_at_ms as i64))
         && query::match_date_time_ms(&f.due_date, parse_ms(&task.due_date))
         && query::match_date_time_ms(&f.follow_up_date, parse_ms(&task.follow_up_date))
-        // Never projected: completion date (result is always null).
-        && query::match_date_time_ms(&f.completion_date, None)
+        && query::match_date_time_ms(
+            &f.completion_date,
+            task.completion_date_ms.map(|v| v as i64),
+        )
         // Never projected: task name (result is always null).
         && query::match_string_opt(&f.name, None)
         // Never projected: task tags (result is always empty), so any listed
@@ -385,7 +387,11 @@ pub fn user_task_result(
         candidate_users: task.candidate_users.clone(),
         process_definition_id: task.process_definition_id.clone(),
         creation_date,
-        completion_date: types::Nullable::Null,
+        // Set exactly when the task is terminal (#2924).
+        completion_date: match task.completion_date_ms {
+            Some(ms) => types::Nullable::Present(crate::convert::ms_to_datetime(ms)),
+            None => types::Nullable::Null,
+        },
         follow_up_date: parse_date(&task.follow_up_date),
         due_date: parse_date(&task.due_date),
         tenant_id: "<default>".to_string(),
@@ -514,5 +520,82 @@ mod suspension_tests {
         assert!(!instance_row_suspended(&row));
         // The bulk index the `isSuspended` filter uses shares the derivation.
         assert!(store.suspended_process_instance_keys().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod completion_date_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::Event;
+
+    use super::{models, query, readstore, types};
+
+    fn created(key: u64, instance: u64) -> Event {
+        Event::UserTaskCreated {
+            user_task_key: key,
+            instance_key: instance,
+            element_instance_key: instance,
+            element_id: "t".to_string(),
+            created_at: 1_000,
+            assignee: None,
+            candidate_groups: Vec::new(),
+            candidate_users: Vec::new(),
+            due_date: None,
+            follow_up_date: None,
+            priority: 50,
+            form_key: None,
+            external_form_reference: None,
+        }
+    }
+
+    /// #2924: a COMPLETED or CANCELED task projects a non-null
+    /// `completionDate` >= `creationDate` (GET and search share this mapper);
+    /// an open task projects null. The filter and sort read the same value.
+    #[test]
+    fn terminal_tasks_project_completion_date_into_result_filter_and_sort() {
+        let store = readstore::ReadStore::open(None).unwrap();
+        store
+            .export(&[&created(1, 10), &created(2, 20), &created(3, 30)])
+            .unwrap();
+        store
+            .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 1,
+                    instance_key: 10,
+                },
+                &Event::UserTaskCanceled {
+                    user_task_key: 2,
+                    instance_key: 20,
+                },
+            ])
+            .unwrap();
+        let roots = readstore::RootResolver::new(|k| store.process_instance(k));
+        let exists: models::UserTaskFilterFields =
+            serde_json::from_value(serde_json::json!({"completionDate": {"$exists": true}}))
+                .unwrap();
+        let vars = super::UserTaskVariableIndex::default();
+        for (key, state) in [
+            (1, models::UserTaskStateEnum::Completed),
+            (2, models::UserTaskStateEnum::Canceled),
+        ] {
+            let row = store.user_task(key).unwrap();
+            let r = super::user_task_result(&row, &roots);
+            assert_eq!(r.state, state);
+            match r.completion_date {
+                types::Nullable::Present(d) => assert!(d >= r.creation_date),
+                types::Nullable::Null => panic!("terminal task {key} has null completionDate"),
+            }
+            assert!(super::match_user_task_fields(&row, &exists, &vars));
+            assert!(matches!(
+                super::user_task_sort_val(&row, "completionDate"),
+                query::SortVal::Num(_)
+            ));
+        }
+        let open = store.user_task(3).unwrap();
+        assert!(matches!(
+            super::user_task_result(&open, &roots).completion_date,
+            types::Nullable::Null
+        ));
+        assert!(!super::match_user_task_fields(&open, &exists, &vars));
     }
 }
