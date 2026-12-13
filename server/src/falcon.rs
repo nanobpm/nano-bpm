@@ -6832,7 +6832,10 @@ mod subscription_caller_tests {
     const SERVICE_TASK_BPMN: &str = r#"
   <bpmn:definitions
       xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
-      xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+      xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+      xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+      xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
     <bpmn:process id="sub-caller">
       <bpmn:startEvent id="s" />
       <bpmn:serviceTask id="t">
@@ -6842,6 +6845,15 @@ mod subscription_caller_tests {
       <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="t" />
       <bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
     </bpmn:process>
+    <bpmndi:BPMNDiagram id="d">
+      <bpmndi:BPMNPlane id="p" bpmnElement="sub-caller">
+        <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+      </bpmndi:BPMNPlane>
+    </bpmndi:BPMNDiagram>
   </bpmn:definitions>"#;
 
     #[tokio::test]
