@@ -262,7 +262,8 @@ async fn gate_layer(
             peer,
             req.uri().path(),
             req.uri().authority().map(|a| a.as_str()),
-        );
+        )
+        .with_method(req.method());
         gate.is_expensive(&parts)
     };
     let verdict = if expensive {
@@ -282,7 +283,8 @@ async fn gate_layer(
         // while the verification still runs.
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let parts = RequestParts::new(&headers, peer, &path, authority.as_deref());
+            let parts =
+                RequestParts::new(&headers, peer, &path, authority.as_deref()).with_method(&method);
             g.check(&method, &parts)
         })
         .await;
@@ -297,7 +299,8 @@ async fn gate_layer(
             peer,
             req.uri().path(),
             req.uri().authority().map(|a| a.as_str()),
-        );
+        )
+        .with_method(req.method());
         gate.check(req.method(), &parts)
     };
     match verdict {

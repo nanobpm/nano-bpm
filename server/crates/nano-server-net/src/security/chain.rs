@@ -215,7 +215,7 @@ mod tests {
         let basic: Arc<dyn AuthProvider> =
             Arc::new(BasicProvider::new(Arc::new(UsersFile::default())).unwrap());
         let exempt: Arc<dyn AuthProvider> = Arc::new(ExemptPaths {
-            exempt: Box::new(|p| p == "/health"),
+            exempt: Box::new(|r: &RequestParts<'_>| r.path == "/health"),
         });
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Basic YTpi".parse().unwrap());
