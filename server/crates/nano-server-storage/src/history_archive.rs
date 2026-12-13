@@ -54,6 +54,16 @@ pub struct DirArchive {
     /// succeeded. Kept across failed appends so a retry (which sees the file
     /// already present) still syncs the directory before acknowledging.
     dir_sync_pending: bool,
+    /// Background sealer of closed segments into their indexed sidecar
+    /// (#2677). Fed on rotation, on an abandoned (uncertain) segment, and on
+    /// [`DirArchive::open`] with every earlier segment left unsealed (a
+    /// previous writer's open segment at shutdown or crash). It runs off the
+    /// append path, so sealing never delays or fails an acknowledgement.
+    /// Declared before `_lock` so it is drained (joined) while the writer
+    /// lock is still held.
+    sealer: Sealer,
+    /// Records this writer acknowledged per segment, for the seal check.
+    acked: std::collections::BTreeMap<PathBuf, u64>,
     /// Exclusive `flock` on `.lock-p<partition>`, held for the writer's
     /// lifetime so a second process cannot interleave appends to the same
     /// segments and manifest (released when the file is dropped/closed).
@@ -87,7 +97,12 @@ impl DirArchive {
     pub fn open(dir: &Path, partition: u64, max_segment_bytes: u64) -> io::Result<Self> {
         create_dir_all_synced(dir)?;
         let lock = acquire_writer_lock(dir, partition)?;
-        repair_manifest_tail(&dir.join(format!("manifest-p{partition}.ndjson")))?;
+        let manifest = dir.join(format!("manifest-p{partition}.ndjson"));
+        repair_manifest_tail(&manifest)?;
+        let sealer = Sealer::spawn();
+        for (seg, expected) in unsealed_segments(dir, &manifest) {
+            sealer.queue(seg, expected);
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             partition,
@@ -95,6 +110,8 @@ impl DirArchive {
             current: None,
             manifest_tainted: false,
             dir_sync_pending: false,
+            sealer,
+            acked: std::collections::BTreeMap::new(),
             _lock: lock,
             io: IoHooks::default(),
         })
@@ -188,7 +205,15 @@ impl DirArchive {
             repair_manifest_tail(&self.manifest_path())?;
             self.manifest_tainted = false;
         }
+        let before = self.current.clone();
         let path = self.segment_for(now_ms)?;
+        if let Some((day, seq)) = before {
+            let old = self.segment_path(&day, seq);
+            if old != path {
+                let expected = self.acked.remove(&old);
+                self.sealer.queue(old, expected);
+            }
+        }
         if !path.exists() {
             self.dir_sync_pending = true;
         }
@@ -209,8 +234,14 @@ impl DirArchive {
         if uncertain {
             // The torn member could not be truncated away: never append behind
             // it (a gzip reader stops there). The next batch starts a fresh
-            // segment after the highest existing sequence.
-            self.current = None;
+            // segment after the highest existing sequence. The abandoned
+            // segment is closed: queue it (its torn tail fails the seal's
+            // read-back unless the rollback in fact left it clean).
+            if let Some((day, seq)) = self.current.take() {
+                let old = self.segment_path(&day, seq);
+                let expected = self.acked.remove(&old);
+                self.sealer.queue(old, expected.or(Some(0)));
+            }
         }
         res?;
         self.sync_dir_if_pending()?;
@@ -246,7 +277,16 @@ impl DirArchive {
         }
         res?;
         self.sync_dir_if_pending()?;
+        let n = self.acked.entry(path).or_insert(0);
+        *n = n.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
         Ok(())
+    }
+
+    /// Blocks until every segment queued for sealing so far has been sealed
+    /// (or its seal failed). For tests and orderly shutdown; appends never
+    /// wait for it.
+    pub fn flush_seals(&self) {
+        self.sealer.flush();
     }
 
     /// Fsyncs the archive directory if any created entry is not yet durable.
@@ -259,6 +299,136 @@ impl DirArchive {
         }
         Ok(())
     }
+}
+
+enum SealMsg {
+    Seal(PathBuf, Option<u64>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// A thread sealing closed segments one at a time, off the append path.
+/// Best effort: a failed seal leaves the gzip segment, which stays
+/// authoritative and readable. Dropping it finishes the seal in progress,
+/// abandons the rest of the queue and joins: an abandoned segment stays
+/// unsealed and `unsealed_segments` queues it again on the next open, so
+/// shutdown (with the writer lock held) never waits on a backlog.
+struct Sealer {
+    tx: Option<std::sync::mpsc::Sender<SealMsg>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sealer {
+    fn spawn() -> Self {
+        Self::spawn_with(|seg, expected| {
+            if let Err(e) = crate::history_seal::seal_segment(seg, expected) {
+                tracing::warn!(segment = %seg.display(), error = %e, "history segment not sealed");
+            }
+        })
+    }
+
+    fn spawn_with(seal: fn(&Path, Option<u64>)) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<SealMsg>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = std::sync::Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("history-sealer".into())
+            .spawn(move || {
+                for msg in rx {
+                    match msg {
+                        SealMsg::Seal(seg, expected) => {
+                            if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                continue;
+                            }
+                            seal(&seg, expected);
+                        }
+                        SealMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        match handle {
+            Ok(h) => Self {
+                tx: Some(tx),
+                stop,
+                handle: Some(h),
+            },
+            Err(e) => {
+                // No thread, no sealing: the gzip segments serve every read.
+                tracing::warn!(error = %e, "history sealer not started");
+                Self {
+                    tx: None,
+                    stop,
+                    handle: None,
+                }
+            }
+        }
+    }
+
+    fn queue(&self, seg: PathBuf, expected: Option<u64>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SealMsg::Seal(seg, expected));
+        }
+    }
+
+    fn flush(&self) {
+        let Some(tx) = &self.tx else { return };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if tx.send(SealMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
+}
+
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Every segment `manifest` lists that still exists, with its
+/// acknowledged record count (summed over its manifest lines; `None` if any
+/// line lacks a count). Called on open, when no segment is being appended to,
+/// so all of them are closed. Best effort: an unreadable manifest queues
+/// nothing (the gzip segments stay readable).
+fn unsealed_segments(
+    dir: &Path,
+    manifest: &Path,
+) -> std::collections::BTreeMap<PathBuf, Option<u64>> {
+    let mut counts: std::collections::BTreeMap<PathBuf, Option<u64>> =
+        std::collections::BTreeMap::new();
+    let Ok(f) = File::open(manifest) else {
+        return counts;
+    };
+    for line in std::io::BufRead::lines(std::io::BufReader::new(f)) {
+        let Ok(line) = line else { break };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(file) = v.get("file").and_then(|f| f.as_str()) else {
+            continue;
+        };
+        if file.contains(['/', '\\']) || file.is_empty() {
+            continue;
+        }
+        let n = v.get("instances").and_then(serde_json::Value::as_u64);
+        let slot = counts.entry(dir.join(file)).or_insert(Some(0));
+        *slot = match (*slot, n) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            _ => None,
+        };
+    }
+    // Only a cheap existence check here: this runs synchronously on startup,
+    // so validating each sidecar (count + integrity check) would make a
+    // restart cost a full scan of the archive. The background sealer's
+    // `seal_segment` skips an already-valid sidecar (`AlreadySealed`).
+    counts.retain(|seg, _| seg.exists());
+    counts
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -1765,5 +1935,26 @@ mod tests {
         assert!(a.append(&lines).is_err());
         let req = r1.recv().unwrap();
         assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
+    }
+
+    static SLOW_SEALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn slow_seal(_: &Path, _: Option<u64>) {
+        SLOW_SEALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn dropping_sealer_abandons_queued_backlog() {
+        let sealer = Sealer::spawn_with(slow_seal);
+        for i in 0..200 {
+            sealer.queue(PathBuf::from(format!("seg-{i}")), None);
+        }
+        let start = std::time::Instant::now();
+        drop(sealer);
+        // Draining would take 200 * 50ms = 10s; abandoning takes at most
+        // the one seal in progress.
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(SLOW_SEALS.load(std::sync::atomic::Ordering::SeqCst) < 200);
     }
 }

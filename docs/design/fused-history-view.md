@@ -38,6 +38,37 @@ its archived copy decode identically (pinned by
 `archived_rows_decode_identically_to_the_live_rows`). Records of an unknown
 `format` are counted as corrupt, never guessed at.
 
+### Sealed segments (https://github.com/nanobpm/nano-bpm/issues/2677)
+
+The NDJSON.gz segment and its manifest line stay the source of truth. When the
+writer rotates away from a segment (day change or size limit) it seals the
+closed segment into a SQLite sidecar `<segment>.ndjson.gz.sqlite`. A
+restarted writer never reopens an existing segment, so on open it also queues
+every manifest-listed segment that has no valid sidecar yet (the previous
+writer's open segment) with the manifest's acknowledged count
+(`server/crates/nano-server-storage/src/history_seal.rs`): a `records` table
+(`ord`, `instance_key`, `format`, `record` — the archived line verbatim, so the
+record `format` version is kept) indexed on `instance_key`, plus a `meta` table
+(`sealFormat`, `segment`, `segmentBytes`, `records`).
+
+- A segment is sealed only when it reads back clean and its record count equals
+  what the manifest acknowledges; sealing is best effort and runs after the
+  acknowledgement, so it never fails an append or delays its durability. It
+  does add latency to the append that runs it (a re-read of one segment plus a
+  SQLite write): queued seals are drained one segment per append.
+- The bounded cold read uses a sidecar only while it is valid (known
+  `sealFormat`, same segment name, segment length unchanged); otherwise it reads
+  the gzip segment as before. Point lookups become one indexed query; scans
+  read the sidecar in append order under the same `ColdBudget`.
+- Tools can attach sidecars directly:
+  `ATTACH 'history-p1-20260101-0000.ndjson.gz.sqlite' AS seg; SELECT record FROM seg.records WHERE instance_key = 42;`
+- When pruning the archive, delete a segment's sidecar with it. A sidecar
+  without its segment is never read.
+
+SQLite over Parquet: SQLite is already linked and gives indexed point lookups
+and `ATTACH` with no new dependency; Parquet would add an arrow/parquet stack
+for a columnar-scan win that whole-record, per-key history reads do not use.
+
 ## Surfaces (console API)
 
 > **Experimental: deletion coverage incomplete.** Cold reads (both surfaces
@@ -83,7 +114,7 @@ nothing. The archive format is unchanged.
 
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
 - ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
-- Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677
+- Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677 (done: SQLite sidecars, see above)
 - Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
 - Backfill deletion tombstones on the v31->v32 upgrade: https://github.com/nanobpm/nano-bpm/issues/2715
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716

@@ -529,7 +529,9 @@ fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
 /// instances to `on_record` newest first: segments in the given order and,
 /// within a segment, last-appended first, with only the newest copy of a key
 /// that one segment holds twice (retention can re-archive an updated instance
-/// into the open segment). Only records whose key passes `want` are buffered.
+/// into the open segment). With `key` (a point lookup) only that key's records
+/// are buffered, and a sealed segment answers from its index (#2677) instead
+/// of being scanned; `None` buffers every record.
 /// `on_record` returns `Break` to stop (found, or caller satisfied) — that is
 /// not a truncation. The deadline runs from `started`.
 fn read_segments(
@@ -538,9 +540,10 @@ fn read_segments(
     budget: &ColdBudget,
     started: Instant,
     coverage: &mut Coverage,
-    want: impl Fn(u64) -> bool,
+    key: Option<u64>,
     mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) {
+    let want = |k: u64| key.is_none_or(|w| w == k);
     let mut per_partition: BTreeMap<u64, PartitionCoverage> = BTreeMap::new();
     for seg in segments {
         per_partition
@@ -591,40 +594,105 @@ fn read_segments(
         let mut wanted: Vec<(u64, ArchivedInstance)> = Vec::new();
         let mut incomplete: bool;
         let mut over_retained = false;
-        let report = read_segment_until(
-            &path,
-            budget.max_record_bytes.min(MAX_RECORD_BYTES),
-            |tick| {
-                let (lines, line_start) = match tick {
-                    Tick::BeforeRead { lines } => (lines, false),
-                    Tick::LineStart { lines } => (lines, true),
-                };
-                scanned = base.saturating_add(lines);
+        let retained_base = retained;
+        let record_cap = budget.max_record_bytes.min(MAX_RECORD_BYTES);
+        // Indexed path (#2677): no decompression of the segment. A sidecar
+        // that fails mid-read is an unusable cache, not a damaged segment:
+        // its partial rows are discarded and the gzip segment is read instead.
+        let sealed_report = crate::history_seal::open_sealed_until(&path, started.checked_add(budget.timeout))
+            .and_then(|sealed| {
+            let mut corrupt = 0u64;
+            let on_row = |ord: u64, row: crate::history_seal::Row| -> ControlFlow<()> {
+                scanned = scanned.saturating_add(1);
                 if started.elapsed() >= budget.timeout {
                     stop = Some(Truncation::Timeout);
-                    ControlFlow::Break(())
-                } else if line_start && scanned >= max_lines {
-                    // Only a line that exists past the budget truncates: a
-                    // segment ending exactly at the budget was read in full.
-                    stop = Some(Truncation::Records);
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
+                    return ControlFlow::Break(());
                 }
-            },
-            |rec| {
-                index += 1;
+                if scanned > max_lines {
+                    stop = Some(Truncation::Records);
+                    return ControlFlow::Break(());
+                }
+                let rec = match row {
+                    crate::history_seal::Row::Record(rec) => rec,
+                    crate::history_seal::Row::Corrupt => {
+                        corrupt = corrupt.saturating_add(1);
+                        return ControlFlow::Continue(());
+                    }
+                };
                 if want(rec.instance_key) {
                     retained = retained.saturating_add(retained_size(&rec));
                     if retained > budget.max_retained_bytes {
                         over_retained = true;
                         return ControlFlow::Break(());
                     }
-                    wanted.push((index.saturating_sub(1), rec));
+                    wanted.push((ord, rec));
                 }
                 ControlFlow::Continue(())
-            },
-        );
+            };
+            let res = match key {
+                Some(k) => sealed.by_key(k, record_cap, on_row),
+                None => sealed.each(record_cap, on_row),
+            };
+            match res {
+                Ok(()) => {
+                    // The sidecar was verified complete against the manifest
+                    // when sealed: every acknowledged record is accounted for.
+                    index = sealed.records().saturating_sub(corrupt);
+                    Some(crate::history_archive::ReadReport {
+                        corrupt,
+                        ..Default::default()
+                    })
+                }
+                Err(e) => {
+                    tracing::warn!(segment = %seg.file, error = %e, "history sidecar unreadable; reading the gzip segment");
+                    None
+                }
+            }
+        });
+        let report = if let Some(report) = sealed_report {
+            Ok(report)
+        } else {
+            scanned = base;
+            retained = retained_base;
+            wanted.clear();
+            over_retained = false;
+            stop = None;
+            index = 0;
+            read_segment_until(
+                &path,
+                record_cap,
+                |tick| {
+                    let (lines, line_start) = match tick {
+                        Tick::BeforeRead { lines } => (lines, false),
+                        Tick::LineStart { lines } => (lines, true),
+                    };
+                    scanned = base.saturating_add(lines);
+                    if started.elapsed() >= budget.timeout {
+                        stop = Some(Truncation::Timeout);
+                        ControlFlow::Break(())
+                    } else if line_start && scanned >= max_lines {
+                        // Only a line that exists past the budget truncates: a
+                        // segment ending exactly at the budget was read in full.
+                        stop = Some(Truncation::Records);
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+                |rec| {
+                    index += 1;
+                    if want(rec.instance_key) {
+                        retained = retained.saturating_add(retained_size(&rec));
+                        if retained > budget.max_retained_bytes {
+                            over_retained = true;
+                            return ControlFlow::Break(());
+                        }
+                        wanted.push((index.saturating_sub(1), rec));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+        };
         if over_retained {
             stop = Some(Truncation::Bytes);
         }
@@ -764,7 +832,7 @@ pub fn find_instance(
             budget,
             started,
             &mut coverage,
-            |k| k == key,
+            Some(key),
             |rec, at| {
                 found = Some((rec, at));
                 ControlFlow::Break(())
@@ -796,7 +864,7 @@ pub fn scan(
         budget,
         started,
         &mut coverage,
-        |_| true,
+        None,
         |rec, at| {
             if !seen.insert(rec.instance_key) {
                 return ControlFlow::Continue(());
@@ -979,6 +1047,10 @@ mod tests {
         let mut b = DirArchive::open(dir, 2, 1 << 20).unwrap();
         b.append(&[record(30)], 1_700_000_000_000 + 2 * DAY)
             .unwrap();
+        // Seals are queued to a background worker whose Drop abandons
+        // backlog: flush so sidecar-dependent tests are deterministic.
+        a.flush_seals();
+        b.flush_seals();
     }
 
     #[test]
@@ -1750,5 +1822,474 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn segments_of(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Rotation seals the closed segment (#2677); the open one is not sealed.
+    #[test]
+    fn rotation_seals_the_closed_segment_only() {
+        let d = tmp();
+        seeded(d.path());
+        let sealed: Vec<_> = segments_of(d.path())
+            .into_iter()
+            .filter(|p| crate::history_seal::open_sealed(p).is_some())
+            .collect();
+        assert_eq!(sealed.len(), 1, "{sealed:?}");
+        assert!(sealed[0].to_string_lossy().contains("history-p1-"));
+        let s = crate::history_seal::open_sealed(&sealed[0]).unwrap();
+        assert_eq!(s.records(), 2);
+    }
+
+    /// Sidecar row validation is bounded by the cold-read deadline (#2677):
+    /// an expired deadline abandons it instead of scanning the whole index.
+    #[test]
+    fn sealed_validation_honours_the_deadline() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        let now = Instant::now();
+        assert!(crate::history_seal::open_sealed_until(&seg, Some(now)).is_none());
+        let later = now + std::time::Duration::from_secs(60);
+        let s = crate::history_seal::open_sealed_until(&seg, Some(later)).expect("in budget");
+        assert_eq!(s.records(), 2);
+    }
+
+    /// Keys of partition 4096+ exceed `i64::MAX` (#2677): they seal, and the
+    /// indexed lookup finds them, as do low keys beside them.
+    #[test]
+    fn high_partition_keys_seal_and_are_found() {
+        let d = tmp();
+        let high = [
+            (4096u64 << 51) | 7,
+            (8191u64 << 51) | 9,
+            u64::MAX,
+            i64::MAX as u64 + 1,
+        ];
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let recs: Vec<String> = high.iter().chain(&[5u64]).map(|k| record(*k)).collect();
+        a.append(&recs, 1_700_000_000_000).unwrap();
+        a.append(&[record(6)], 1_700_000_000_000 + DAY).unwrap();
+        a.flush_seals();
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .expect("segment with high keys sealed");
+        let s = crate::history_seal::open_sealed(&seg).unwrap();
+        assert_eq!(s.records(), 5);
+        for k in high.iter().chain(&[5u64]) {
+            let mut hits = 0;
+            s.by_key(*k, MAX_RECORD_BYTES, |_, row| {
+                match row {
+                    crate::history_seal::Row::Record(r) => assert_eq!(r.instance_key, *k),
+                    crate::history_seal::Row::Corrupt => panic!("corrupt"),
+                }
+                hits += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert_eq!(hits, 1, "key {k}");
+            let (found, cov) = find_instance(d.path(), *k, &ColdBudget::default());
+            assert_eq!(found.unwrap().0.instance_key, *k);
+            assert!(cov.complete());
+        }
+    }
+
+    /// Re-sealing over an unusable sidecar replaces it (the rename-over
+    /// path Windows takes with `MOVEFILE_REPLACE_EXISTING`), and a rename
+    /// that cannot replace — a directory in the way, as a sidecar held open
+    /// is on Windows — fails the seal without leaking the temp file, leaving
+    /// the gzip segment readable.
+    #[test]
+    fn seal_rename_replaces_or_fails_cleanly() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        let side = crate::history_seal::sidecar_path(&seg);
+        let tmp_side = std::path::PathBuf::from(format!("{}.tmp", side.display()));
+        std::fs::write(&side, b"not sqlite").unwrap();
+        assert!(crate::history_seal::open_sealed(&seg).is_none());
+        assert_eq!(
+            crate::history_seal::seal_segment(&seg, Some(2)).unwrap(),
+            crate::history_seal::SealOutcome::Sealed(2)
+        );
+        assert!(crate::history_seal::open_sealed(&seg).is_some());
+        assert!(!tmp_side.exists());
+        std::fs::remove_file(&side).unwrap();
+        std::fs::create_dir_all(side.join("blocker")).unwrap();
+        assert!(crate::history_seal::seal_segment(&seg, Some(2)).is_err());
+        assert!(!tmp_side.exists(), "temp sidecar leaked");
+        assert!(crate::history_seal::open_sealed(&seg).is_none());
+        let (found, cov) = find_instance(d.path(), 10, &ColdBudget::default());
+        assert_eq!(found.unwrap().0.instance_key, 10);
+        assert!(cov.complete());
+    }
+
+    /// Sealing works under a directory whose path has spaces and non-ASCII
+    /// characters (Windows profile paths, macOS Application Support).
+    #[test]
+    fn sealing_handles_spaced_unicode_paths() {
+        let d = tmp();
+        let dir = d.path().join("Application Support ü");
+        std::fs::create_dir_all(&dir).unwrap();
+        seeded(&dir);
+        let sealed = segments_of(&dir)
+            .into_iter()
+            .filter(|p| crate::history_seal::open_sealed(p).is_some())
+            .count();
+        assert_eq!(sealed, 1);
+        let (found, _) = find_instance(&dir, 20, &ColdBudget::default());
+        assert_eq!(found.unwrap().0.instance_key, 20);
+    }
+
+    /// Indexed lookups are bounded by the cold-read deadline (#2677): a
+    /// sidecar opened in budget refuses to stream once the deadline passes,
+    /// and a cold lookup with an exhausted budget reports a timeout.
+    #[test]
+    fn sealed_lookup_honours_the_deadline() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        // Open with no deadline (no timing-sensitive setup budget), then
+        // expire the handle deterministically.
+        let mut s = crate::history_seal::open_sealed(&seg).expect("sealed");
+        s.set_deadline_for_test(Some(Instant::now()));
+        let err = s
+            .by_key(10, MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let err = s
+            .each(MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let budget = ColdBudget {
+            timeout: Duration::ZERO,
+            ..ColdBudget::default()
+        };
+        let (found, cov) = find_instance(d.path(), 10, &budget);
+        assert!(found.is_none());
+        assert_eq!(cov.truncated, Some(Truncation::Timeout));
+    }
+
+    /// A restarted writer never reopens the previous writer's open segment,
+    /// so it seals it from the manifest's acknowledged count (#2677).
+    #[test]
+    fn reopen_seals_the_previous_writers_open_segment() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        a.append(&[record(2), record(3)], 1_700_000_000_001)
+            .unwrap();
+        drop(a);
+        let first = segments_of(d.path()).pop().unwrap();
+        assert!(crate::history_seal::open_sealed(&first).is_none());
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(4)], 1_700_000_000_002).unwrap();
+        a.flush_seals();
+        let s = crate::history_seal::open_sealed(&first).expect("sealed on reopen");
+        assert_eq!(s.records(), 3);
+        // The new writer's open segment stays unsealed.
+        let open = segments_of(d.path()).pop().unwrap();
+        assert_ne!(open, first);
+        assert!(crate::history_seal::open_sealed(&open).is_none());
+    }
+
+    /// A sealed segment answers point lookups from its index, without
+    /// decompressing the gzip segment: with the gzip bytes scrambled (same
+    /// length) the lookup still hits and is complete.
+    #[test]
+    fn sealed_segment_serves_point_lookups_from_the_index() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        let (before, _) = find_instance(d.path(), 11, &ColdBudget::default());
+        let len = std::fs::metadata(&seg).unwrap().len();
+        std::fs::write(&seg, vec![0u8; usize::try_from(len).unwrap()]).unwrap();
+        let (found, cov) = find_instance(d.path(), 11, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(found, before);
+        let (rec, at) = found.unwrap();
+        assert_eq!(rec.instance_key, 11);
+        assert_eq!(at.archived_at_ms, 1_700_000_000_000);
+        // Scans read the sidecar too.
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+            keys.push(r.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        keys.sort_unstable();
+        assert_eq!(keys, vec![10, 11, 20, 21, 30]);
+    }
+
+    /// A sidecar whose segment changed length is stale and ignored: the gzip
+    /// segment is read (and its damage reported), never the stale index.
+    #[test]
+    fn stale_sidecar_is_ignored() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        std::fs::write(&seg, b"garbage").unwrap();
+        assert!(crate::history_seal::open_sealed(&seg).is_none());
+        let (found, cov) = find_instance(d.path(), 11, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete());
+    }
+
+    /// Sealed and gzip reads agree record for record, including duplicate
+    /// precedence and archive times.
+    #[test]
+    fn sealed_and_gzip_reads_agree() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1), record(2)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record(2), record(3)], 1_700_000_000_100)
+            .unwrap();
+        drop(a);
+        let collect = |dir: &Path| {
+            let mut out = Vec::new();
+            let cov = scan(dir, &ColdBudget::default(), |r, at| {
+                out.push((r, at));
+                ControlFlow::Continue(())
+            });
+            assert!(cov.complete());
+            let hits: Vec<_> = (1..=3)
+                .map(|k| find_instance(dir, k, &ColdBudget::default()).0)
+                .collect();
+            (out, hits)
+        };
+        let gz = collect(d.path());
+        let seg = segments_of(d.path()).pop().unwrap();
+        assert_eq!(
+            crate::history_seal::seal_segment(&seg, Some(4)).unwrap(),
+            crate::history_seal::SealOutcome::Sealed(4)
+        );
+        // An existing seal is re-checked against a supplied count.
+        assert_eq!(
+            crate::history_seal::seal_segment(&seg, Some(4)).unwrap(),
+            crate::history_seal::SealOutcome::AlreadySealed
+        );
+        assert!(crate::history_seal::seal_segment(&seg, Some(5)).is_err());
+        assert!(crate::history_seal::sidecar_path(&seg).exists());
+        assert_eq!(collect(d.path()), gz);
+        assert_eq!(
+            gz.1[1].as_ref().unwrap().1.archived_at_ms,
+            1_700_000_000_100
+        );
+    }
+
+    /// A segment whose record count disagrees with the manifest is not sealed.
+    #[test]
+    fn seal_refuses_an_unverifiable_segment() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let seg = segments_of(d.path()).pop().unwrap();
+        assert!(crate::history_seal::seal_segment(&seg, Some(2)).is_err());
+        assert!(crate::history_seal::seal_segment(&seg, None).is_err());
+        assert!(!crate::history_seal::sidecar_path(&seg).exists());
+    }
+
+    /// Seals the single segment of a fresh archive holding `batches`.
+    fn sealed_dir(batches: &[&[u64]]) -> (TmpDir, std::path::PathBuf) {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        let mut n = 0u64;
+        for (i, b) in batches.iter().enumerate() {
+            let lines: Vec<String> = b.iter().map(|k| record(*k)).collect();
+            n += lines.len() as u64;
+            a.append(&lines, 1_700_000_000_000 + i as u64).unwrap();
+        }
+        drop(a);
+        let seg = segments_of(d.path()).pop().unwrap();
+        crate::history_seal::seal_segment(&seg, Some(n)).unwrap();
+        assert!(crate::history_seal::open_sealed(&seg).is_some());
+        (d, seg)
+    }
+
+    fn sidecar_exec(seg: &Path, sql: &str) {
+        let c = rusqlite::Connection::open(crate::history_seal::sidecar_path(seg)).unwrap();
+        c.execute_batch(sql).unwrap();
+    }
+
+    /// The sealed path enforces the caller's record-size cap like the gzip
+    /// path: an oversized record is counted corrupt, never returned (#2677).
+    #[test]
+    fn sealed_reads_enforce_the_record_size_cap() {
+        let (d, _seg) = sealed_dir(&[&[1, 2]]);
+        let budget = ColdBudget {
+            max_record_bytes: 8,
+            ..ColdBudget::default()
+        };
+        let (found, cov) = find_instance(d.path(), 1, &budget);
+        assert!(found.is_none());
+        assert_eq!(cov.corrupt_records, 1, "{cov:?}");
+        let mut n = 0;
+        let cov = scan(d.path(), &budget, |_, _| {
+            n += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!((n, cov.corrupt_records), (0, 2), "{cov:?}");
+    }
+
+    /// Indexed lookups stream under the record budget: many copies of one
+    /// key stop at `max_records`, reported as a records truncation.
+    #[test]
+    fn sealed_point_lookup_is_bounded_by_the_record_budget() {
+        let (d, _seg) = sealed_dir(&[&[7, 7, 7, 7, 7]]);
+        let budget = ColdBudget {
+            max_records: 1,
+            ..ColdBudget::default()
+        };
+        let (_, cov) = find_instance(d.path(), 7, &budget);
+        assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
+    }
+
+    /// Corrupt sidecar rows count against the record budget too.
+    #[test]
+    fn sealed_corrupt_rows_count_against_the_record_budget() {
+        let (d, seg) = sealed_dir(&[&[3, 3, 3, 4]]);
+        sidecar_exec(&seg, "UPDATE records SET record = 'not json';");
+        let budget = ColdBudget {
+            max_records: 1,
+            ..ColdBudget::default()
+        };
+        let cov = scan(d.path(), &budget, |_, _| ControlFlow::Continue(()));
+        assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
+        assert!(cov.corrupt_records <= 1, "{cov:?}");
+        let (_, cov) = find_instance(d.path(), 3, &budget);
+        assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
+    }
+
+    /// A sidecar whose records table is unreadable (metadata intact) falls
+    /// back to the healthy gzip segment instead of skipping it.
+    #[test]
+    fn unreadable_sidecar_falls_back_to_the_gzip_segment() {
+        let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
+        sidecar_exec(&seg, "DROP TABLE records;");
+        assert!(crate::history_seal::open_sealed(&seg).is_none());
+        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(found.unwrap().0.instance_key, 2);
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+            keys.push(r.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        keys.sort_unstable();
+        assert_eq!(keys, vec![1, 2, 3]);
+    }
+
+    /// A newline-terminated record one byte over the limit is refused by the
+    /// sealer, as the gzip reader refuses it.
+    #[test]
+    fn seal_refuses_an_oversized_newline_terminated_record() {
+        use std::io::Write;
+        let d = tmp();
+        let seg = d.path().join("history-p1-20260101-0000.ndjson.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![b'a'; MAX_RECORD_BYTES + 1]).unwrap();
+        gz.write_all(b"\n").unwrap();
+        std::fs::write(&seg, gz.finish().unwrap()).unwrap();
+        let err = crate::history_seal::seal_segment(&seg, Some(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the record limit"),
+            "{err}"
+        );
+        assert!(!crate::history_seal::sidecar_path(&seg).exists());
+    }
+
+    /// A sidecar that lost a row while its metadata stayed intact is not
+    /// trusted: both scans and indexed lookups read the gzip copy (#2677).
+    #[test]
+    fn sidecar_with_deleted_rows_falls_back_to_the_gzip_segment() {
+        for sql in [
+            "DELETE FROM records WHERE instance_key = 2;",
+            "UPDATE records SET ord = ord + 10 WHERE instance_key = 1;",
+        ] {
+            let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
+            sidecar_exec(&seg, sql);
+            assert!(crate::history_seal::open_sealed(&seg).is_none(), "{sql}");
+            let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+            assert!(cov.complete(), "{cov:?}");
+            assert_eq!(found.unwrap().0.instance_key, 2);
+            let mut keys = Vec::new();
+            let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+                keys.push(r.instance_key);
+                ControlFlow::Continue(())
+            });
+            assert!(cov.complete(), "{cov:?}");
+            keys.sort_unstable();
+            assert_eq!(keys, vec![1, 2, 3]);
+        }
+    }
+
+    /// A sidecar whose secondary index disagrees with its table (index-only
+    /// damage) is not trusted: a lookup must not report a complete miss for a
+    /// record the table and gzip segment still hold (#2677).
+    #[test]
+    fn sidecar_with_a_stale_index_falls_back_to_the_gzip_segment() {
+        let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
+        // Index says key 1 where the table says key 2: move the rows to key 1
+        // through the index, hide the index, move them back behind its back,
+        // then restore it.
+        sidecar_exec(
+            &seg,
+            "UPDATE records SET instance_key = 1 WHERE instance_key = 2;",
+        );
+        let c = rusqlite::Connection::open(crate::history_seal::sidecar_path(&seg)).unwrap();
+        let (root, ddl): (i64, String) = c
+            .query_row(
+                "SELECT rootpage, sql FROM sqlite_schema WHERE name = 'records_by_key'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        c.execute_batch(
+            "PRAGMA writable_schema = ON; \
+             DELETE FROM sqlite_schema WHERE name = 'records_by_key';",
+        )
+        .unwrap();
+        drop(c);
+        sidecar_exec(&seg, "UPDATE records SET instance_key = 2 WHERE ord = 1;");
+        let c = rusqlite::Connection::open(crate::history_seal::sidecar_path(&seg)).unwrap();
+        c.execute_batch("PRAGMA writable_schema = ON;").unwrap();
+        c.execute(
+            "INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) \
+             VALUES ('index', 'records_by_key', 'records', ?1, ?2)",
+            rusqlite::params![root, ddl],
+        )
+        .unwrap();
+        drop(c);
+        assert!(crate::history_seal::open_sealed(&seg).is_none());
+        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        assert!(cov.complete(), "{cov:?}");
+        assert_eq!(found.unwrap().0.instance_key, 2);
     }
 }
