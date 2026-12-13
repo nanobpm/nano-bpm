@@ -247,8 +247,15 @@ an archived row only once its instance is **provably** gone: the instance's
 owning shard holds it neither live nor in its archive, and has already
 projected a newer instance of the same partition (so projection lag, a journal
 replay or a reseed in progress never qualifies). Rows whose owning partition
-is not hosted on this node, and rows the live store still holds, are kept.
-Each pass examines at most 512 archived instances per shard.
+is not hosted on this node are kept. Once the owner proves an instance gone
+(for example after its history was deleted on the owning shard), the GC removes
+**both** copies of its correlation rows on the message shard: the live row
+first, then the archived row (#2645). Otherwise the surviving live row would
+keep the archived copy forever and a below-floor recovery would restore it.
+Rows of an instance whose process instance the shard itself still holds live
+are never deleted. The scan covers keys from the live store and from the
+archive, so a cleanup interrupted between the two stores finishes on a later
+pass. Each pass examines at most 512 instances per shard.
 
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the export-time capture is best-effort, so
