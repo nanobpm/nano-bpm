@@ -21776,6 +21776,68 @@ mod read_surface_tests {
         assert_eq!(task(100).completion_date_ms, Some(done_at));
     }
 
+    /// #2924: upgrading a pre-v34 store (no `completion_date_ms` column)
+    /// adds the column and backfills every terminal task: the element's end
+    /// instant when known, else creation, never before creation. Open tasks
+    /// stay NULL.
+    #[test]
+    fn v34_upgrade_backfills_terminal_user_task_completion_date() {
+        let store = ReadStore::open(None).unwrap();
+        let tasks: Vec<Event> = (100..104)
+            .map(|k| {
+                let mut e = user_task_created(k, k - 99, "t");
+                if let Event::UserTaskCreated { created_at, .. } = &mut e {
+                    *created_at = 1_000;
+                }
+                e
+            })
+            .collect();
+        store.export(&tasks.iter().collect::<Vec<_>>()).unwrap();
+        let eik = |k| store.user_task(k).unwrap().element_instance_key;
+        let (eik100, eik103) = (eik(100), eik(103));
+        {
+            // Legacy (v33) shape: column absent, states already terminal.
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("ALTER TABLE user_tasks DROP COLUMN completion_date_ms")
+                .unwrap();
+            // 100 COMPLETED with an element end, 101 CANCELED without, 102
+            // open, 103 COMPLETED with an element end before creation.
+            conn.execute(
+                "UPDATE user_tasks SET state = CASE key \
+                 WHEN 100 THEN 1 WHEN 101 THEN 2 WHEN 103 THEN 1 ELSE state END",
+                [],
+            )
+            .unwrap();
+            for (key, end) in [(eik100, 5_000_i64), (eik103, 10)] {
+                conn.execute(
+                    "INSERT OR REPLACE INTO element_instances (element_instance_key, \
+                     instance_key, process_definition_id, process_definition_key, \
+                     element_id, element_type, state, start_date_ms, end_date_ms) \
+                     VALUES (?1, 1, 'p', '1', 't', 'userTask', 1, 900, ?2)",
+                    rusqlite::params![key as i64, end],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::USER_TASK_COMPLETION_DATE_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let task = |k| store.user_task(k).unwrap();
+        assert_eq!(task(100).state, UserTaskState::Completed);
+        assert_eq!(task(100).completion_date_ms, Some(5_000));
+        assert_eq!(task(101).state, UserTaskState::Canceled);
+        assert_eq!(task(101).completion_date_ms, Some(1_000));
+        assert_eq!(task(102).completion_date_ms, None, "open task stays NULL");
+        assert_eq!(
+            task(103).completion_date_ms,
+            Some(1_000),
+            "clamped to creation"
+        );
+    }
+
     /// Issue #1095 (mirrors #977 for user tasks): the root of a user task is
     /// derived from the **single** existing resolver walking the task's
     /// `processInstanceKey` up the call-activity parent chain — a task parked on a
