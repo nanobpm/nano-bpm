@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   e2eSubjectDirs,
   rustPathDepDirs,
+  parseCargoDeps,
   harnessSource,
   changeSource,
   classify,
@@ -1501,4 +1502,13 @@ test("rustPathDepDirs keeps root packages and honours the crate's own patches (#
   assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
   // The root dir is not a directory-name fallback match for unknown crates.
   assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
+});
+
+test("parseCargoDeps accepts TOML literal (single-quoted) strings (#2816)", () => {
+  const { deps, patches } = parseCargoDeps(
+    ["[dependencies]", "a = { path = '../a' }", "b = { path = '../b', package = 'bee' }", "[patch.'https://x']", "c = { path = '../c' }"].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "a").path, "../a");
+  assert.equal(deps.find((d) => d.key === "b").pkg, "bee");
+  assert.equal(patches.find((d) => d.key === "c").path, "../c");
 });

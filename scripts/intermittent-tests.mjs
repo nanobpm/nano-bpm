@@ -746,8 +746,8 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   const byName = [];
   for (const d of dirs) {
     const text = readFile(inDir(d, "Cargo.toml"));
-    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*"([^"]+)"/m) : null;
-    if (pkg && norm(pkg[1]) === norm(crate)) byName.push(d);
+    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m) : null;
+    if (pkg && norm(pkg[1] ?? pkg[2]) === norm(crate)) byName.push(d);
   }
   const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
   if (roots.length === 0) return undefined;
@@ -838,10 +838,10 @@ export function parseCargoDeps(text) {
     return e;
   };
   const fill = (e, body) => {
-    const p = body.match(/\bpath\s*=\s*"([^"]+)"/);
-    if (p) e.path = p[1];
-    const pk = body.match(/\bpackage\s*=\s*"([^"]+)"/);
-    if (pk) e.pkg = pk[1];
+    const p = body.match(/\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (p) e.path = p[1] ?? p[2];
+    const pk = body.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (pk) e.pkg = pk[1] ?? pk[2];
     if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
   };
   const DEP = "(?:dev-|build-)?dependencies";
@@ -857,10 +857,10 @@ export function parseCargoDeps(text) {
       let m;
       if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
       else if (name === "workspace.dependencies") table = workspaceDeps;
-      else if (/^patch\.[^.]+$/.test(name) || /^patch\."[^"]+"$/.test(name)) table = patches;
+      else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
       else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.([A-Za-z0-9_-]+)$`)))) sub = entry(deps, m[1]);
       else if ((m = name.match(/^workspace\.dependencies\.([A-Za-z0-9_-]+)$/))) sub = entry(workspaceDeps, m[1]);
-      else if ((m = name.match(/^patch\.(?:"[^"]+"|[^.]+)\.([A-Za-z0-9_-]+)$/))) sub = entry(patches, m[1]);
+      else if ((m = name.match(/^patch\.(?:"[^"]+"|'[^']+'|[^.]+)\.([A-Za-z0-9_-]+)$/))) sub = entry(patches, m[1]);
       continue;
     }
     if (line.startsWith("[")) {
