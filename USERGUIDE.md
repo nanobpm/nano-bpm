@@ -586,7 +586,8 @@ the document commands of the Camunda SDKs use for file inputs and outputs.
 | `NANOBPM_DOCUMENT_STORE` | `in-memory` (default, store id `in-memory`; lost on restart) or `local` (store id `local`). |
 | `NANOBPM_DOCUMENT_STORE_PATH=<dir>` | Directory of the `local` store (required for it). Point every node of a cluster at the same shared directory so any node can serve any document. |
 | `NANOBPM_DOCUMENT_MAX_SIZE_BYTES=<n>` | Largest accepted document (default 10 MiB); a batch carries at most 16 files. |
-| `NANOBPM_DOCUMENT_LINK_SECRET=<secret>` | Key that signs document links. Defaults to a random per-process key, so links die on restart and only work on the node that made them; set it (the same on every node) to avoid both. |
+| `NANOBPM_DOCUMENT_LINK_SECRET=<secret>` | Key that signs document links. Defaults to a random per-process key, so links die on restart and only work on the node that made them; set it (the same on every node) to avoid both. When set it must be at least 32 randomly generated characters (e.g. `openssl rand -hex 32`); a shorter value fails startup. |
+| `NANOBPM_DOCUMENT_LINK_BASE_URL=<url>` | External base URL that document links are advertised on, as `http(s)://host[:port][/path]` (no userinfo, query or fragment; a trailing `/` is dropped). Set it when the server sits behind a TLS-terminating proxy or is reached under another host name; an invalid value fails startup. By default links use the request's own scheme and host. |
 
 Every document gets a SHA-256 `contentHash`; a download or link request that
 passes `contentHash` must match it. A document whose `metadata.expiresAt` has
