@@ -6306,12 +6306,13 @@ const USER_TASK_COLS: &str = "key, instance_key, element_instance_key, element_i
 fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
     let candidate_groups: String = r.get(6)?;
     let candidate_users: String = r.get(7)?;
+    let state = user_task_state_from(r.get(4)?);
     Ok(UserTaskRow {
         key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
         element_instance_key: r.get::<_, i64>(2)? as Key,
         element_id: r.get(3)?,
-        state: user_task_state_from(r.get(4)?),
+        state,
         assignee: r.get(5)?,
         candidate_groups: serde_json::from_str(&candidate_groups).unwrap_or_default(),
         candidate_users: serde_json::from_str(&candidate_users).unwrap_or_default(),
@@ -6325,7 +6326,14 @@ fn map_user_task(r: &rusqlite::Row) -> rusqlite::Result<UserTaskRow> {
         form_key: r.get::<_, Option<i64>>(15)?.map(|k| k as Key),
         external_form_reference: r.get(16)?,
         business_id: r.get(17)?,
-        completion_date_ms: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+        // The column retains the FIRST terminal instant across a replayed
+        // creation (#2924), so a full lifecycle replay never moves it; an open
+        // (reopened) task masks it here, the single read path, and never
+        // projects a `completionDate`.
+        completion_date_ms: match state {
+            UserTaskState::Created => None,
+            _ => r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+        },
     })
 }
 
@@ -7587,8 +7595,8 @@ fn project_engine_state(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
              (SELECT business_id FROM process_instances WHERE key = ?2), ?18) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
-             completion_date_ms = CASE WHEN excluded.state = 0 THEN NULL \
-             ELSE COALESCE(user_tasks.completion_date_ms, excluded.completion_date_ms) END",
+             completion_date_ms = COALESCE(user_tasks.completion_date_ms, \
+             excluded.completion_date_ms)",
             params![
                 ut.key as i64,
                 ut.instance_key as i64,
@@ -10072,8 +10080,7 @@ fn project_event(
                  process_definition_version, form_key, external_form_reference, business_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
                  (SELECT business_id FROM process_instances WHERE key = ?2)) \
-                 ON CONFLICT(key) DO UPDATE SET state = excluded.state, \
-                 completion_date_ms = NULL",
+                 ON CONFLICT(key) DO UPDATE SET state = excluded.state",
                 params![
                     *user_task_key as i64,
                     *instance_key as i64,
@@ -21786,6 +21793,25 @@ mod read_surface_tests {
             assert_eq!(t.state, UserTaskState::Created);
             assert_eq!(t.completion_date_ms, None, "reopened task {k} has no date");
         }
+
+        // Replaying the FULL lifecycle (creation then terminal transition)
+        // restores the ORIGINAL completion date, never the replay instant.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .export(&[
+                &created,
+                &Event::UserTaskCompleted {
+                    user_task_key: 100,
+                    instance_key: 1,
+                },
+            ])
+            .expect("replay full lifecycle");
+        assert_eq!(task(100).state, UserTaskState::Completed);
+        assert_eq!(
+            task(100).completion_date_ms,
+            Some(done_at),
+            "date unchanged"
+        );
     }
 
     /// #2924: a snapshot reseed that holds a task as CREATED over an existing
