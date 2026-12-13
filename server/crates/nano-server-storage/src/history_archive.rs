@@ -425,8 +425,10 @@ pub struct BoundedArchive {
 /// reclaim tombstones for that directory while any such append is pending.
 ///
 /// A directory may also be claimed by a running tombstone sweep (see
-/// [`exclusive_sweep`]); registering a new capture or append then blocks until
-/// the sweep finishes, so a capture can never start mid-sweep.
+/// [`exclusive_sweep`]); registering a new capture or append is then refused
+/// (never waited for: the pruner thread must keep checkpointing even when a
+/// sweep is stuck on a stalled archive mount), so a capture can never start
+/// mid-sweep.
 #[derive(Default)]
 struct InFlight {
     counts: std::collections::BTreeMap<PathBuf, usize>,
@@ -449,27 +451,37 @@ fn in_flight_key(dir: &Path) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
-fn in_flight_adjust(key: &Path, up: bool) {
+/// Registers one capture/append against `key`, or refuses (`false`) without
+/// waiting while a tombstone sweep holds the directory (#2716): admission is
+/// nonblocking so a sweep stuck in archive filesystem calls can never stall
+/// the pruner thread's WAL checkpoint.
+fn in_flight_try_register(key: &Path) -> bool {
     let mut st = in_flight_lock();
-    if up {
-        // Never start a capture/append while a sweep holds the directory.
-        while st.sweeping.contains(key) {
-            st = IN_FLIGHT_CHANGED
-                .wait(st)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        let n = st.counts.entry(key.to_path_buf()).or_insert(0);
-        *n = n.saturating_add(1);
-    } else {
-        if let Some(n) = st.counts.get_mut(key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                st.counts.remove(key);
-            }
-        }
-        drop(st);
-        IN_FLIGHT_CHANGED.notify_all();
+    if st.sweeping.contains(key) {
+        return false;
     }
+    let n = st.counts.entry(key.to_path_buf()).or_insert(0);
+    *n = n.saturating_add(1);
+    true
+}
+
+fn in_flight_release(key: &Path) {
+    let mut st = in_flight_lock();
+    if let Some(n) = st.counts.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            st.counts.remove(key);
+        }
+    }
+    drop(st);
+    IN_FLIGHT_CHANGED.notify_all();
+}
+
+fn sweep_in_progress() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "history archive directory is held by a tombstone sweep",
+    )
 }
 
 /// Runs `sweep` with `dir` claimed exclusively against archive captures and
@@ -521,19 +533,23 @@ pub struct CaptureGuard {
 
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        in_flight_adjust(&self.key, false);
+        in_flight_release(&self.key);
     }
 }
 
 impl BoundedArchive {
     /// Registers a capture window (see [`CaptureGuard`]) for a tracked
-    /// archive; `None` for untracked targets. Take it **before** capturing
-    /// records and hold it until the pass's appends have returned.
-    pub fn begin_capture(&self) -> Option<CaptureGuard> {
-        self.tracked.as_ref().map(|key| {
-            in_flight_adjust(key, true);
-            CaptureGuard { key: key.clone() }
-        })
+    /// archive; `Ok(None)` for untracked targets. Take it **before** capturing
+    /// records and hold it until the pass's appends have returned. Never
+    /// blocks: while a tombstone sweep holds the directory it returns
+    /// [`io::ErrorKind::WouldBlock`], and the caller must skip the prune pass
+    /// (never capture unregistered) but keep checkpointing.
+    pub fn begin_capture(&self) -> io::Result<Option<CaptureGuard>> {
+        match &self.tracked {
+            None => Ok(None),
+            Some(key) if in_flight_try_register(key) => Ok(Some(CaptureGuard { key: key.clone() })),
+            Some(_) => Err(sweep_in_progress()),
+        }
     }
 
     /// Wraps a [`DirArchive`]; each batch is stamped with `now_ms()` when the
@@ -601,7 +617,7 @@ impl BoundedArchive {
                     let result = append(&lines);
                     // Finished (acknowledged or not): no longer in flight.
                     if let Some(key) = &worker_tracked {
-                        in_flight_adjust(key, false);
+                        in_flight_release(key);
                     }
                     if worker_results.send(result).is_err() {
                         break;
@@ -644,12 +660,14 @@ impl BoundedArchive {
         }
         // Registered before the hand-off so the sweep can never observe the
         // batch neither in flight nor manifest-listed (#2716).
-        if let Some(key) = &self.tracked {
-            in_flight_adjust(key, true);
+        if let Some(key) = &self.tracked
+            && !in_flight_try_register(key)
+        {
+            return Err(sweep_in_progress());
         }
         if self.requests.send(lines.to_vec()).is_err() {
             if let Some(key) = &self.tracked {
-                in_flight_adjust(key, false);
+                in_flight_release(key);
             }
             return Err(worker_gone());
         }

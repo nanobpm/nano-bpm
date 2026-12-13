@@ -1661,10 +1661,11 @@ mod tests {
         assert!(!shard.try_is_instance_history_deleted(99).unwrap());
     }
 
-    /// #2716: a capture that starts while a sweep is running blocks until
-    /// the sweep has finished, so it can never overlap the reclamation.
+    /// #2716: a capture or append attempted while a sweep is running is
+    /// refused at once (never waits), so it can neither overlap the
+    /// reclamation nor stall the pruner's WAL checkpoint behind a stuck sweep.
     #[test]
-    fn capture_started_mid_sweep_waits_for_the_sweep() {
+    fn capture_started_mid_sweep_is_refused_without_blocking() {
         use std::sync::mpsc;
 
         use crate::history_archive::{BoundedArchive, exclusive_sweep, in_flight_appends};
@@ -1686,22 +1687,25 @@ mod tests {
         )
         .unwrap();
         let (captured, captured_rx) = mpsc::channel();
+        // Refused at once, never waited for: a sweep stuck on a stalled
+        // archive mount must not stall the pruner's WAL checkpoint.
         let capturer = std::thread::spawn(move || {
-            let g = archive.begin_capture();
-            captured.send(()).unwrap();
-            drop(g);
+            let mut archive = archive;
+            let refused = archive.begin_capture().map(|_| ()).map_err(|e| e.kind());
+            let appended = archive.append(&["x".to_string()]).map_err(|e| e.kind());
+            captured.send((refused, appended)).unwrap();
+            archive
         });
-        assert!(
-            captured_rx
-                .recv_timeout(Duration::from_millis(200))
-                .is_err(),
-            "capture registered while the sweep held the directory"
-        );
+        let (refused, appended) = captured_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture admission blocked while the sweep held the directory");
+        assert_eq!(refused, Err(std::io::ErrorKind::WouldBlock));
+        assert_eq!(appended, Err(std::io::ErrorKind::WouldBlock));
         assert_eq!(in_flight_appends(d.path()), 0);
         finish.send(()).unwrap();
         assert_eq!(sweeper.join().unwrap(), Some(()));
-        captured_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        capturer.join().unwrap();
+        let archive = capturer.join().unwrap();
+        assert!(archive.begin_capture().unwrap().is_some());
     }
 
     /// #2716: the window between capturing records and handing them to the
@@ -1725,7 +1729,7 @@ mod tests {
             Some(d.path()),
         )
         .unwrap();
-        let capture = archive.begin_capture();
+        let capture = archive.begin_capture().unwrap();
         assert!(capture.is_some());
         assert_eq!(in_flight_appends(d.path()), 1);
         assert_eq!(
@@ -1743,6 +1747,7 @@ mod tests {
             BoundedArchive::spawn(Box::new(|_: &[String]| Ok(())), Duration::from_secs(1))
                 .unwrap()
                 .begin_capture()
+                .unwrap()
                 .is_none()
         );
     }

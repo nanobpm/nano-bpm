@@ -5669,7 +5669,16 @@ fn spawn_adaptive_pruner(
                         // Registered before capture (#2716): the sweep must not
                         // reclaim tombstones between capture and the append's own
                         // in-flight registration.
-                        let _capture = a.begin_capture();
+                        // Nonblocking: while a tombstone sweep holds the
+                        // archive directory, skip this pass (never capture
+                        // unregistered) but still reclaim the WAL.
+                        let _capture = match a.begin_capture() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                store.maybe_checkpoint_wal(&conn);
+                                continue;
+                            }
+                        };
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
