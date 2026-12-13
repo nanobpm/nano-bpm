@@ -1985,6 +1985,7 @@ impl Engine {
             events.push(Event::UserTaskCanceled {
                 user_task_key,
                 instance_key,
+                canceled_at: self.now,
             });
         }
         // Resolve any incident parked on the child ROOT itself before completing

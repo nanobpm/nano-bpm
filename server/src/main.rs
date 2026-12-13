@@ -5671,6 +5671,19 @@ fn spawn_adaptive_pruner(
                     Some(a) => {
                         // Bounded (#2304): a hung target times out instead of
                         // stalling this thread, which also reclaims the WAL below.
+                        // Registered before capture (#2716): the sweep must not
+                        // reclaim tombstones between capture and the append's own
+                        // in-flight registration.
+                        // Nonblocking: while a tombstone sweep holds the
+                        // archive directory, skip this pass (never capture
+                        // unregistered) but still reclaim the WAL.
+                        let _capture = match a.begin_capture() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                store.maybe_checkpoint_wal(&conn);
+                                continue;
+                            }
+                        };
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
@@ -7805,8 +7818,14 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     &dir,
                     nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
                 ) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
+                    // Deferred (#2716): an archive append is still in flight;
+                    // retry soon rather than skipping a whole interval.
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        continue;
+                    }
+                    Ok(Some(0)) => {}
+                    Ok(Some(n)) => tracing::info!(
                         dropped = n,
                         "dropped instance-history tombstones no archive segment still covers"
                     ),
@@ -30646,6 +30665,15 @@ impl ServerImpl {
     /// maintained for admission control. Used as a per-node backlog proxy for
     /// Stage 2 fairness routing (piggybacked to peers on activation responses). A
     /// relaxed atomic load; no engine round-trip.
+    ///
+    /// It counts PROJECTED instances: the read-model exporter moves it by each
+    /// batch's net create/terminal delta, so it trails the engine by the
+    /// exporter queue (#2847). During a large drain with the exporter still
+    /// projecting a pre-created backlog, the gauge holds while jobs complete,
+    /// then falls stepwise as their terminals are projected; it is not a
+    /// missed decrement (each completed single-task instance moves it by -1,
+    /// pinned by the read model's
+    /// `export_inflight_delta_falls_by_one_per_completed_single_task_instance`).
     pub(crate) fn active_backlog(&self) -> i64 {
         self.inflight.load(Ordering::Relaxed) as i64
     }
@@ -36695,25 +36723,28 @@ fn build_security_gate_or_exit(
     }
 }
 
-/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, and the webhook ingresses, which authenticate producers with their
-/// own per-trigger secret.
-fn remote_auth_exempt(path: &str) -> bool {
-    // A signed document link carries its own credential (#2905).
-    path == "/health" || is_webhook_ingress_path(path) || path.starts_with(documents::LINK_PREFIX)
+/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, a signed document link, which carries its own credential (#2905),
+/// and the self-authenticating console routes (the webhook ingresses, which
+/// carry their own per-trigger secret, and an app's agentic WebSocket upgrade,
+/// which the app authenticates, issue #2917).
+fn remote_auth_exempt(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    req.path == "/health"
+        || req.path.starts_with(documents::LINK_PREFIX)
+        || is_self_authenticating_request(req)
 }
 
-/// Webhook ingresses exist only with the `console` feature. Gating a helper
+/// Those routes exist only with the `console` feature. Gating a helper
 /// (rather than a statement inside `remote_auth_exempt`) keeps both feature
 /// builds a single boolean expression, which `clippy::needless_bool` (Rust
 /// 1.100, #2540) otherwise flags in the default build.
 #[cfg(feature = "console")]
-fn is_webhook_ingress_path(path: &str) -> bool {
-    nano_server_console::local_operator::is_webhook_ingress_path(path)
+fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    nano_server_console::local_operator::is_self_authenticating_request(req)
 }
 
 #[cfg(not(feature = "console"))]
-fn is_webhook_ingress_path(_path: &str) -> bool {
+fn is_self_authenticating_request(_req: &nano_server_net::security::RequestParts<'_>) -> bool {
     false
 }
 
