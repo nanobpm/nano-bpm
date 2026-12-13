@@ -8449,3 +8449,47 @@ fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
     assert!(def.element("b_rule").is_some());
     assert!(def.element("b_manual").is_none());
 }
+
+#[test]
+fn should_treat_is_executable_zero_as_non_executable() {
+    // given: `0` is the other XML Schema spelling of boolean false (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="z" isExecutable="0">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
+}
+
+#[test]
+fn should_not_validate_children_of_a_non_executable_process() {
+    // given: the non-executable process holds a user task that would fail the
+    // parser's eager `MissingUserTaskFormId` check; it must be skipped whole,
+    // so the executable sibling still deploys (#2771)
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="doc" isExecutable="false">
+        <bpmn:userTask id="u">
+          <bpmn:extensionElements>
+            <zeebe:formDefinition bindingType="deployment" />
+          </bpmn:extensionElements>
+        </bpmn:userTask>
+      </bpmn:process>
+      <bpmn:process id="run" isExecutable="true">
+        <bpmn:startEvent id="s" /><bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("the executable process deploys");
+
+    // then
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["run"]
+    );
+}

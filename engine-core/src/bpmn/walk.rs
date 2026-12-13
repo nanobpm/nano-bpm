@@ -234,6 +234,11 @@ pub(crate) fn parse_with_captures(
                 if ignored_depth > 0
                     || foreign_def
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
+                    // A non-executable process is skipped whole, before any of
+                    // its children are dispatched or validated (Zeebe parity,
+                    // #2771); a resource left with no executable process is
+                    // then rejected as `NoProcess`.
+                    || (local_name(name) == "process" && crate::xml::attr_is_false(attrs, "isExecutable"))
                 {
                     if !*self_closing {
                         ignored_depth += 1;
@@ -275,8 +280,6 @@ pub(crate) fn parse_with_captures(
                         let id = attr(attrs, "id").ok_or(ParseError::ProcessWithoutId)?;
                         let mut acc = ProcessAcc::new(id.to_string());
                         acc.name = attr(attrs, "name").map(str::to_string);
-                        acc.executable = !attr(attrs, "isExecutable")
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
                         current = Some(acc);
                     }
                     // Definitions-level error declarations live outside <process>.
@@ -1970,10 +1973,9 @@ pub(crate) fn parse_with_captures(
             }
             Token::End { name } => match local_name(name) {
                 "process" => {
-                    // A non-executable process is skipped, not built or
-                    // validated (Zeebe parity, #2771); a resource left with no
-                    // executable process is then rejected as `NoProcess`.
-                    if let Some(acc) = current.take().filter(|acc| acc.executable) {
+                    // Non-executable processes never reach here: their whole
+                    // subtree is ignored at the start tag (#2771).
+                    if let Some(acc) = current.take() {
                         processes.push(acc);
                     }
                     cur_service_task = None;
