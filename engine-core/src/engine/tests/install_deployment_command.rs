@@ -852,6 +852,7 @@ fn fragmented(
                 bytes: bytes.to_string(),
                 last,
                 identity: false,
+                model_capabilities: Vec::new(),
             }),
         })
         .expect("an install is never rejected")
@@ -1054,12 +1055,14 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
         seq: 0,
         bytes: "{\"Ident".into(),
         identity: true,
+        model_capabilities: Vec::new(),
     };
     let other_fragment = Event::DeploymentInstallFragmentStaged {
         unit: 7,
         seq: 0,
         bytes: "{\"IdentityChanged\":".into(),
         identity: false,
+        model_capabilities: Vec::new(),
     };
     // A non-identity fragment never latches, whatever its bytes look like.
     let mut engine = Engine::new();

@@ -78,6 +78,7 @@ mod event;
 pub mod identity;
 mod json;
 mod model;
+pub mod model_capability;
 mod problem;
 mod read_query;
 mod state;

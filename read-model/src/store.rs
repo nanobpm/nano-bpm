@@ -25999,6 +25999,7 @@ mod staged_install_marker_tests {
                         bytes: bytes.to_string(),
                         last,
                         identity: false,
+                        model_capabilities: Vec::new(),
                     }),
                 })
                 .unwrap(),
