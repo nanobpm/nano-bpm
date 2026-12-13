@@ -17176,16 +17176,6 @@ mod tests {
         }
     }
 
-    /// #2751 previous-release decoder regression: an entry carrying a
-    /// receive-task definition (a deploy command, or an install whose records
-    /// hold one, staged ones included) is stamped
-    /// `CLUSTER_VERSION_RECEIVE_TASK` whatever other latch or mark is set, so
-    /// a release supporting at most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`
-    /// refuses it on log reload (fail closed; see
-    /// `receive_task_entry_fails_closed_on_a_decoder_without_the_variant`
-    /// for the actual rejection). An entry
-    /// without one keeps its previous stamp, a stripped stamp is refused,
-    /// and the entry's size charge covers the stamp it adds.
     /// #2751 review: a decoder without the `ReceiveTask` variant refuses a
     /// receive-task entry. The previous release decodes the command first, so
     /// it fails closed with the unknown-variant error (simulated by renaming
@@ -17228,6 +17218,16 @@ mod tests {
         );
     }
 
+    /// #2751 previous-release decoder regression: an entry carrying a
+    /// receive-task definition (a deploy command, or an install whose records
+    /// hold one, staged ones included) is stamped
+    /// `CLUSTER_VERSION_RECEIVE_TASK` whatever other latch or mark is set, so
+    /// a release supporting at most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`
+    /// refuses it on log reload (fail closed; see
+    /// `receive_task_entry_fails_closed_on_a_decoder_without_the_variant`
+    /// for the actual rejection). An entry
+    /// without one keeps its previous stamp, a stripped stamp is refused,
+    /// and the entry's size charge covers the stamp it adds.
     #[test]
     fn receive_task_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::{Event, InstallStage};
