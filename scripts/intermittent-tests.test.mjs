@@ -1301,6 +1301,16 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   }
   // A commented-out testDir alone means the default (config dir).
   assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(`{ // testDir: "./e2e"\n }`)), ["console"]);
+  // Operator review of PR 2920: a testDir we cannot read exactly (multiline
+  // concatenation, shorthand, computed) classifies as a unit test (not tied).
+  for (const c of [`{ testDir: "./e2e"\n  + suffix }`, `{ testDir: './src'\n + '/../e2e',\n }`, `const testDir = "./e2e";\nexport default { testDir };`,
+    `export default { testDir, workers: 1 };`, `{ ["testDir"]: "./e2e" }`, `{ testDir: process.env.DIR ?? "./e2e" }`, `{ testDir: dir }`,
+    `const base = { testDir: "./src" };\nexport default { ...base, testDir: "./e2e" };`, `export default { ...base };`]) {
+    assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), [], c);
+    assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
+  }
+  // A plain literal over several lines (trailing newline before `}`) still parses.
+  assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(`{\n  testDir: "./e2e"\n}`)), ["console"]);
   // Two active testDir values are ambiguous: fail closed.
   assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(`{ projects: [{ testDir: "./e2e" }, { testDir: "./src" }] }`)), []);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);

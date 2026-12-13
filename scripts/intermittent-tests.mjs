@@ -765,18 +765,24 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // ambiguous: fail closed.
   const code = stripJsComments(cfgText);
   const masked = stripJsComments(cfgText, { maskStrings: true });
-  const tdRe = /(?:\btestDir|(["'])testDir\1)\s*:\s*(?:(["'`])([^"'`$\n]*)\2(?=\s*(?:[,}\n]|$))|(\S))/g;
+  const tdRe = /(?:\btestDir|(["'])testDir\1)\s*:\s*(?:(["'`])([^"'`$\n]*)\2(?=\s*[,}])|(\S))/g;
   // Match on the string-masked text (so `testDir` inside an unrelated string
   // value is not a property), then re-run on the unmasked text at the same
   // offset to read the literal value.
   const all = [...masked.matchAll(tdRe)];
   if (all.length > 1) return [];
+  // Fail safe (misclassification must not suppress a unit failure): any other
+  // `testDir` mention (shorthand `{ testDir }`, a computed `["testDir"]` key, a
+  // variable) or, with no explicit testDir, an object spread that could carry
+  // one, means the value is not a plain literal we parsed.
+  if ((masked.match(/\btestDir\b/g) ?? []).length !== all.length) return [];
+  if (all.length === 0 && masked.includes("...")) return [];
   const m = all[0] ? new RegExp(tdRe.source, "y") : null;
   if (m) m.lastIndex = all[0].index;
   const hit = m ? m.exec(code) : null;
   if (all[0] && !hit) return [];
   const td = hit ? [hit[0], undefined, hit[3], hit[4]] : null;
-  // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
+  // A literal followed by anything but `,`/`}` (e.g. `"./a"\n + x`) is an
   // expression we cannot evaluate: fail closed.
   if (td && td[3] !== undefined) return [];
   const testDir = resolveRel(d, td ? td[2] : ".");
