@@ -875,19 +875,27 @@ fn range_contains(ranges: &[(u64, u64)], k: u64) -> bool {
 /// is still in flight (#2716). Such an append may have captured a record
 /// before its deletion and can still make it manifest-listed after its caller
 /// timed out; reclaiming the tombstone first would make the deleted history
-/// readable again. The check precedes reading the retained ranges, so an
-/// append that finishes later was captured after this sweep began, when every
-/// tombstone old enough to drop was already in force.
+/// readable again. The whole sweep runs under
+/// [`crate::history_archive::exclusive_sweep`], so no capture can register
+/// between the in-flight check and the reclamation: a capture that starts
+/// after the sweep sees every tombstone the sweep kept, and none it dropped
+/// can be re-exposed by an append it never overlapped.
 pub fn sweep_instance_history_tombstones(
     model: &crate::readstore::ReadModel,
     dir: &Path,
     min_age_ms: u64,
 ) -> rusqlite::Result<Option<usize>> {
-    if crate::history_archive::in_flight_appends(dir) > 0 {
-        return Ok(None);
-    }
+    crate::history_archive::exclusive_sweep(dir, || sweep_unguarded(model, dir, min_age_ms))
+        .transpose()
+}
+
+fn sweep_unguarded(
+    model: &crate::readstore::ReadModel,
+    dir: &Path,
+    min_age_ms: u64,
+) -> rusqlite::Result<usize> {
     let Some(ranges) = retained_key_ranges(dir) else {
-        return Ok(Some(0));
+        return Ok(0);
     };
     let ranges = coalesce_ranges(ranges);
     let retained = |k: u64| range_contains(&ranges, k);
@@ -896,7 +904,7 @@ pub fn sweep_instance_history_tombstones(
         dropped =
             dropped.saturating_add(shard.prune_instance_history_tombstones(min_age_ms, retained)?);
     }
-    Ok(Some(dropped))
+    Ok(dropped)
 }
 
 #[cfg(test)]
@@ -1651,6 +1659,49 @@ mod tests {
             Some(1)
         );
         assert!(!shard.try_is_instance_history_deleted(99).unwrap());
+    }
+
+    /// #2716: a capture that starts while a sweep is running blocks until
+    /// the sweep has finished, so it can never overlap the reclamation.
+    #[test]
+    fn capture_started_mid_sweep_waits_for_the_sweep() {
+        use std::sync::mpsc;
+
+        use crate::history_archive::{BoundedArchive, exclusive_sweep, in_flight_appends};
+        let d = tmp();
+        let path = d.path().to_path_buf();
+        let (in_sweep, sweep_entered) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let sweeper = std::thread::spawn(move || {
+            exclusive_sweep(&path, || {
+                in_sweep.send(()).unwrap();
+                finish_rx.recv().unwrap();
+            })
+        });
+        sweep_entered.recv().unwrap();
+        let archive = BoundedArchive::spawn_tracked(
+            Box::new(|_: &[String]| Ok(())),
+            Duration::from_secs(5),
+            Some(d.path()),
+        )
+        .unwrap();
+        let (captured, captured_rx) = mpsc::channel();
+        let capturer = std::thread::spawn(move || {
+            let g = archive.begin_capture();
+            captured.send(()).unwrap();
+            drop(g);
+        });
+        assert!(
+            captured_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "capture registered while the sweep held the directory"
+        );
+        assert_eq!(in_flight_appends(d.path()), 0);
+        finish.send(()).unwrap();
+        assert_eq!(sweeper.join().unwrap(), Some(()));
+        captured_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        capturer.join().unwrap();
     }
 
     /// #2716: the window between capturing records and handing them to the

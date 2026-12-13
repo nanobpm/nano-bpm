@@ -423,8 +423,25 @@ pub struct BoundedArchive {
 /// its timeout can still acknowledge its batch later, so a record deleted in
 /// the meantime may yet become manifest-listed: the tombstone sweep must not
 /// reclaim tombstones for that directory while any such append is pending.
-static IN_FLIGHT_APPENDS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+///
+/// A directory may also be claimed by a running tombstone sweep (see
+/// [`exclusive_sweep`]); registering a new capture or append then blocks until
+/// the sweep finishes, so a capture can never start mid-sweep.
+#[derive(Default)]
+struct InFlight {
+    counts: std::collections::BTreeMap<PathBuf, usize>,
+    sweeping: std::collections::BTreeSet<PathBuf>,
+}
+
+static IN_FLIGHT: std::sync::Mutex<InFlight> = std::sync::Mutex::new(InFlight {
+    counts: std::collections::BTreeMap::new(),
+    sweeping: std::collections::BTreeSet::new(),
+});
+static IN_FLIGHT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn in_flight_lock() -> std::sync::MutexGuard<'static, InFlight> {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The registry key for `dir`: canonical when resolvable, so the pruner and
 /// the sweeper agree however each spelled the path.
@@ -433,28 +450,63 @@ fn in_flight_key(dir: &Path) -> PathBuf {
 }
 
 fn in_flight_adjust(key: &Path, up: bool) {
-    let mut map = IN_FLIGHT_APPENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = in_flight_lock();
     if up {
-        let n = map.entry(key.to_path_buf()).or_insert(0);
+        // Never start a capture/append while a sweep holds the directory.
+        while st.sweeping.contains(key) {
+            st = IN_FLIGHT_CHANGED
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        let n = st.counts.entry(key.to_path_buf()).or_insert(0);
         *n = n.saturating_add(1);
-    } else if let Some(n) = map.get_mut(key) {
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            map.remove(key);
+    } else {
+        if let Some(n) = st.counts.get_mut(key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.counts.remove(key);
+            }
+        }
+        drop(st);
+        IN_FLIGHT_CHANGED.notify_all();
+    }
+}
+
+/// Runs `sweep` with `dir` claimed exclusively against archive captures and
+/// appends (#2716): `None` (and `sweep` not run) when any is in flight;
+/// otherwise no new one can register until `sweep` returns, so the zero check,
+/// the retained-range read and the tombstone reclamation are one atomic step
+/// with respect to captures. Concurrent sweeps of one directory serialize.
+pub fn exclusive_sweep<R>(dir: &Path, sweep: impl FnOnce() -> R) -> Option<R> {
+    let key = in_flight_key(dir);
+    {
+        let mut st = in_flight_lock();
+        while st.sweeping.contains(&key) {
+            st = IN_FLIGHT_CHANGED
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if st.counts.get(&key).copied().unwrap_or(0) > 0 {
+            return None;
+        }
+        st.sweeping.insert(key.clone());
+    }
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            in_flight_lock().sweeping.remove(&self.0);
+            IN_FLIGHT_CHANGED.notify_all();
         }
     }
+    let _release = Release(key);
+    Some(sweep())
 }
 
 /// How many archive appends to the directory `dir` are captured but not yet
 /// finished (#2716), including ones whose caller already gave up on timeout.
 pub fn in_flight_appends(dir: &Path) -> usize {
     let key = in_flight_key(dir);
-    IN_FLIGHT_APPENDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .copied()
-        .unwrap_or(0)
+    in_flight_lock().counts.get(&key).copied().unwrap_or(0)
 }
 
 /// RAII registration of a prune pass's capture window as in flight against
