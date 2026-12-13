@@ -36723,25 +36723,28 @@ fn build_security_gate_or_exit(
     }
 }
 
-/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, and the webhook ingresses, which authenticate producers with their
-/// own per-trigger secret.
-fn remote_auth_exempt(path: &str) -> bool {
-    // A signed document link carries its own credential (#2905).
-    path == "/health" || is_webhook_ingress_path(path) || path.starts_with(documents::LINK_PREFIX)
+/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, a signed document link, which carries its own credential (#2905),
+/// and the self-authenticating console routes (the webhook ingresses, which
+/// carry their own per-trigger secret, and an app's agentic WebSocket upgrade,
+/// which the app authenticates, issue #2917).
+fn remote_auth_exempt(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    req.path == "/health"
+        || req.path.starts_with(documents::LINK_PREFIX)
+        || is_self_authenticating_request(req)
 }
 
-/// Webhook ingresses exist only with the `console` feature. Gating a helper
+/// Those routes exist only with the `console` feature. Gating a helper
 /// (rather than a statement inside `remote_auth_exempt`) keeps both feature
 /// builds a single boolean expression, which `clippy::needless_bool` (Rust
 /// 1.100, #2540) otherwise flags in the default build.
 #[cfg(feature = "console")]
-fn is_webhook_ingress_path(path: &str) -> bool {
-    nano_server_console::local_operator::is_webhook_ingress_path(path)
+fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    nano_server_console::local_operator::is_self_authenticating_request(req)
 }
 
 #[cfg(not(feature = "console"))]
-fn is_webhook_ingress_path(_path: &str) -> bool {
+fn is_self_authenticating_request(_req: &nano_server_net::security::RequestParts<'_>) -> bool {
     false
 }
 
