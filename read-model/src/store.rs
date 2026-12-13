@@ -1423,6 +1423,23 @@ mod commit_or_rollback_tests {
     }
 }
 
+/// Whether the terminal archive file at `archive` exists (#2478 review),
+/// failing closed: a metadata error (e.g. `EACCES` on its directory) is an
+/// error, never "no archive". `Path::exists()` folds such errors into
+/// `false`, which would let a deletion path skip the archive and later
+/// replay resurrect deleted history.
+fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
+    archive.try_exists().map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!(
+                "terminal archive {} metadata unreadable: {e}",
+                archive.display()
+            )),
+        )
+    })
+}
+
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
 /// path escaping is needed.
@@ -1675,7 +1692,11 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
     if keys.is_empty() && evaluations.is_empty() {
         return Ok(());
     }
-    if let Some(a) = archive.filter(|a| a.exists()) {
+    let present = match archive {
+        Some(a) => archive_present(a)?,
+        None => false,
+    };
+    if let Some(a) = archive.filter(|_| present) {
         attach_archive(conn, a)?;
         let result = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -2012,7 +2033,7 @@ fn delete_history_from_archive(
         return Ok(());
     }
     let archived = match archive {
-        Some(a) if a.exists() => {
+        Some(a) if archive_present(a)? => {
             attach_archive(conn, a)?;
             true
         }
@@ -4361,7 +4382,7 @@ impl ReadStore {
         let has_deletion =
             has_history_deletion || !decision_deletions(events.iter().copied()).is_empty();
         let archived = match self.archive_path.as_deref() {
-            Some(a) if a.exists() && has_history_deletion => {
+            Some(a) if has_history_deletion && archive_present(a)? => {
                 attach_archive(&conn, a)?;
                 true
             }
@@ -4624,7 +4645,7 @@ impl ReadStore {
         let Some(archive) = &self.archive_path else {
             return Ok(0);
         };
-        if !archive.exists() {
+        if !archive_present(archive)? {
             return Ok(0);
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6062,9 +6083,12 @@ impl ReadStore {
         if !live.is_empty() {
             return Ok(live);
         }
-        let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) else {
+        let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };
+        if !archive_present(archive)? {
+            return Ok(live);
+        }
         let pending = self.pending_decision_retraction_evaluations()?;
         if pending.contains(&decision_evaluation_key) {
             return Ok(Vec::new());
@@ -6101,7 +6125,11 @@ impl ReadStore {
             .decision_evaluation_keys_by_requirements(decision_requirements_key)
             .into_iter()
             .collect();
-        if let Some(archive) = self.archive_path.as_deref().filter(|a| a.exists()) {
+        let archive = match self.archive_path.as_deref() {
+            Some(a) if archive_present(a)? => Some(a),
+            _ => None,
+        };
+        if let Some(archive) = archive {
             let pending = self.pending_decision_retraction_evaluations()?;
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -17730,6 +17758,48 @@ mod decision_deletion_tests {
                     .try_decision_evaluation_keys_by_requirements(77)
                     .unwrap(),
                 vec![200]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: an archive whose metadata cannot be read (here: a path
+    /// under a regular file, ENOTDIR; EACCES behaves the same) is an error on
+    /// every deletion-related archive path, never "no archive" — else the
+    /// outbox drain clears without retracting, lookups answer a false 404 and
+    /// the DRD batch omits archived evaluations.
+    #[cfg(feature = "native")]
+    #[test]
+    fn unreadable_archive_metadata_fails_closed() {
+        let dir = temp_dir("archive-meta");
+        let path = dir.join("read-model.sqlite");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("archive.sqlite");
+        assert!(super::archive_present(&bad).is_err());
+        assert!(!super::archive_present(&dir.join("absent.sqlite")).unwrap());
+        {
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            store.archive_path = Some(bad);
+            assert!(store.try_decision_instances_by_evaluation_key(100).is_err());
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .is_err()
+            );
+            assert!(store.replay_terminal_archive().is_err());
+            let deleted = [Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: 100,
+            }];
+            assert!(store.retract_deleted_history(deleted.iter()).is_err());
+            assert_eq!(
+                store
+                    .pending_decision_retraction_evaluations()
+                    .unwrap()
+                    .len(),
+                1,
+                "outbox cleared although the archive was never retracted"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
