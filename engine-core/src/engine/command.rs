@@ -1263,6 +1263,7 @@ impl Engine {
                         Event::UserTaskCompleted {
                             user_task_key,
                             instance_key,
+                            completed_at: self.now,
                         },
                     );
                     if !variables.is_empty() {

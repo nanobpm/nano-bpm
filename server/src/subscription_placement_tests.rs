@@ -5812,7 +5812,7 @@ fn serve_cluster_node(server: ServerImpl, listener: tokio::net::TcpListener) {
 
 /// Two real in-process nodes (4 partitions, RF1) serving each other's
 /// intra-cluster falcon endpoint.
-async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
+pub(super) async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
     let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind node 0");
@@ -5843,7 +5843,7 @@ async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
     (n0, n1)
 }
 
-const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+pub(super) const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="d" targetNamespace="t">
   <bpmn:process id="straight-through" isExecutable="true">
     <bpmn:startEvent id="s" />

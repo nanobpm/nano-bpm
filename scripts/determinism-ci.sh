@@ -308,7 +308,14 @@ mixed_binary_split() {
   # exactly as it would have on that release (the exclusion only applies to
   # instances started under HEAD). It is erased from instance state only;
   # any behavioural difference would still surface in the compared events.
-  local inert='if .state.state.instances then
+  # Likewise a pre-#3026 binary never records a user task's `terminal_at`: a
+  # task the previous release completed or canceled carries none on the
+  # upgraded replica. It is erased from user-task state only; the terminal
+  # events (and their instants) stay compared strictly.
+  local inert='(if .state.state.user_tasks then
+      .state.state.user_tasks |= map_values(del(.terminal_at))
+    else . end)
+    | if .state.state.instances then
       .state.state.instances |= map_values(
         del(.start_message_key)
         | if (.active // {}) != {} then del(.last_root_completed) else . end)

@@ -1140,6 +1140,14 @@ pub(crate) const fn above_correlation_gc_floor(key: i64, floor: Option<i64>) -> 
     }
 }
 
+/// Which copy of the correlation history one orphan-GC chunk collects
+/// (#2645): the live (main) store or the durable terminal archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorrelationGcStore {
+    Live,
+    Archive,
+}
+
 /// Maximum archived correlation rows the orphan GC deletes per write-lock
 /// hold (#2291), so a GC page never blocks projection for an unbounded time.
 const CORRELATION_GC_ROWS_PER_LOCK: usize = 256;
@@ -1218,6 +1226,39 @@ fn correlation_gc_floor_is_set(archive: &Path) -> rusqlite::Result<bool> {
     }
     let conn = Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(read_correlation_gc_floors(&conn)?.is_some())
+}
+
+/// One index seek for the next distinct correlation instance key after `?1`
+/// (#2645 review): `idx_correlated_message_subscriptions_instance` answers it
+/// in O(log n), whereas `SELECT DISTINCT … LIMIT n` walks every duplicate
+/// index entry of each returned key, so one instance with many correlation
+/// rows would stretch a single GC page (and the live connection hold).
+const CORRELATION_GC_SEEK_SQL: &str = "SELECT instance_key FROM correlated_message_subscriptions \
+                                       WHERE instance_key > ?1 ORDER BY instance_key LIMIT 1";
+
+/// Up to `limit` distinct correlation instance keys strictly after `after`,
+/// ascending, fetched with one keyset seek per key so the work is bounded by
+/// `limit`, not by how many rows each instance owns.
+fn seek_distinct_correlation_keys(
+    stmt: &mut rusqlite::Statement<'_>,
+    after: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::with_capacity(limit.min(1024));
+    let mut last = after;
+    while out.len() < limit {
+        match stmt
+            .query_row(params![last], |r| r.get::<_, i64>(0))
+            .optional()?
+        {
+            Some(k) => {
+                out.push(k);
+                last = k;
+            }
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Reads the correlation-GC floors from an archive connection; `None` when the
@@ -2137,10 +2178,12 @@ fn now_ms() -> u64 {
 /// `(0, 0)`; execution-listener jobs store `(1, start=0/end=1)`; task-listener
 /// jobs store `(2, creating=0/assigning=1/updating=2/completing=3/canceling=4)`.
 /// The listener index/scope are not projected.
-/// The record instant of a terminal job event (#1440): the engine's command
-/// instant when the event carries one, else (a pre-field record, `0`) the batch
-/// observation time. Shared by both terminal projectors so the live projection
-/// and a snapshot reseed (`Job::terminal_end`) derive `endTime` identically.
+/// The record instant of a terminal job or user-task event (#1440, #3026): the
+/// engine's command instant when the event carries one, else (a pre-field
+/// record, `0`) the batch observation time. Shared by the terminal projectors
+/// so the live projection and a snapshot reseed (`Job::terminal_end`,
+/// `UserTask::terminal_at`) derive `endTime` / `completionDate` identically,
+/// and every projection of the same log agrees (never its own wall clock).
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
@@ -5343,14 +5386,17 @@ impl ReadStore {
     /// from discarded history (a journal-start replay after a truncated log) and
     /// rows on a message shard whose instance lives on another shard (and was
     /// later history-deleted there) would be retained forever. This scans at
-    /// most `limit` distinct instance keys of this shard's archived correlation
-    /// rows, strictly after `cursor`, asks `provably_absent` — which must route
-    /// each key to its OWNING shard's [`Self::instances_provably_absent`] and
-    /// answer `false` for any shard it cannot consult — and deletes the archived
-    /// rows of the instances it reports provably absent. A row the live store
-    /// still holds is never deleted (it is not the archive's sole copy anyway
-    /// and is re-archived on the next reseed). The predicate is called without
-    /// this store's locks held, so it may consult this very store.
+    /// most `limit` distinct instance keys from the union of this shard's live
+    /// and archived correlation rows (#2645), strictly after `cursor`, asks
+    /// `provably_absent` — which must route each key to its OWNING shard's
+    /// [`Self::instances_provably_absent`] and answer `false` for any shard it
+    /// cannot consult — and deletes both the live and the archived correlation
+    /// rows of the instances it reports provably absent. Only instances whose
+    /// process instance this shard holds live are kept (the owner veto); a live
+    /// correlation row of a proven orphan is deleted, since a message shard's
+    /// row for an instance owned and history-deleted elsewhere would otherwise
+    /// be re-archived forever. The predicate is called without this store's
+    /// locks held, so it may consult this very store.
     ///
     /// `next` is `None` once the scan reached the last key (the caller restarts
     /// from the beginning on its next cycle).
@@ -5370,17 +5416,33 @@ impl ReadStore {
             return Ok(CorrelationGcPage::default());
         }
         let after = cursor.map(|c| c.0).unwrap_or(i64::MIN);
-        let (raw, floors): (Vec<i64>, Option<std::collections::BTreeMap<u64, i64>>) = {
+        let (archived_keys, floors): (Vec<i64>, Option<std::collections::BTreeMap<u64, i64>>) = {
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let floors = read_correlation_gc_floors(&conn)?;
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT instance_key FROM correlated_message_subscriptions \
-                 WHERE instance_key > ?1 ORDER BY instance_key LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after, limit as i64], |r| r.get::<_, i64>(0))?;
-            (rows.collect::<rusqlite::Result<Vec<i64>>>()?, floors)
+            let mut stmt = conn.prepare(CORRELATION_GC_SEEK_SQL)?;
+            (
+                seek_distinct_correlation_keys(&mut stmt, after, limit)?,
+                floors,
+            )
         };
+        // #2645: the scan covers the LIVE store's correlation keys too. A live
+        // row of a provably orphaned instance is deleted alongside its archived
+        // copy; since the two stores are separate files, a crash can leave the
+        // live row without its archived copy, and only a union scan finds it.
+        let live_keys: Vec<i64> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn.prepare_cached(CORRELATION_GC_SEEK_SQL)?;
+            seek_distinct_correlation_keys(&mut stmt, after, limit)?
+        };
+        // Each side is the first `limit` keys after the cursor on its store, so
+        // the first `limit` keys of their sorted union are exactly the first
+        // `limit` keys of the union of both stores.
+        let mut raw: Vec<i64> = archived_keys;
+        raw.extend(live_keys);
+        raw.sort_unstable();
+        raw.dedup();
+        raw.truncate(limit);
         let next = if raw.len() < limit {
             None
         } else {
@@ -5414,15 +5476,25 @@ impl ReadStore {
         // `CORRELATION_GC_ROWS_PER_LOCK` rows (vetoed or not, via a rowid
         // cursor) and then releases write_lock +
         // conn, letting projection and queries interleave between chunks.
+        //
+        // #2645: the owner's proof covers the instance, not just the archive,
+        // so the live (main) rows go too — the live copy is what vetoes the
+        // archived delete and what a below-floor recovery would re-archive or
+        // re-restore. Live rows first: a crash in between leaves only archived
+        // rows, which the archive pass of the next cycle collects (the union
+        // scan finds a live-only remainder in the opposite order too).
         for k in &orphans {
-            let mut cursor: i64 = i64::MIN;
-            loop {
-                let (n, examined, last) = self.gc_correlation_chunk(archive, *k, cursor)?;
-                deleted = deleted.saturating_add(n);
-                if examined < CORRELATION_GC_ROWS_PER_LOCK {
-                    break;
+            for schema in [CorrelationGcStore::Live, CorrelationGcStore::Archive] {
+                let mut cursor: i64 = i64::MIN;
+                loop {
+                    let (n, examined, last) =
+                        self.gc_correlation_chunk(archive, schema, *k, cursor)?;
+                    deleted = deleted.saturating_add(n);
+                    if examined < CORRELATION_GC_ROWS_PER_LOCK {
+                        break;
+                    }
+                    cursor = last;
                 }
-                cursor = last;
             }
         }
         Ok(CorrelationGcPage {
@@ -5439,12 +5511,23 @@ impl ReadStore {
     /// make one lock hold rescan an unbounded retained prefix: the caller
     /// advances a rowid cursor past every examined row. Returns
     /// `(deleted, examined, last_examined_rowid)`.
+    ///
+    /// `store` selects the live (main) or archived table (#2645). Rows of an
+    /// instance the live store still holds as a process instance are never
+    /// deleted from either table (defence in depth against a wrong verdict),
+    /// and archived rows with a live copy are kept (the live pass runs first,
+    /// so after it the veto only bites if the instance is live again).
     fn gc_correlation_chunk(
         &self,
         archive: &Path,
+        store: CorrelationGcStore,
         key: i64,
         after: i64,
     ) -> rusqlite::Result<(usize, usize, i64)> {
+        let schema = match store {
+            CorrelationGcStore::Live => "main",
+            CorrelationGcStore::Archive => "terminal_archive",
+        };
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         attach_archive(&conn, archive)?;
@@ -5452,10 +5535,10 @@ impl ReadStore {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let r = (|| -> rusqlite::Result<(usize, usize, i64)> {
                 let page: Vec<i64> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT rowid FROM terminal_archive.correlated_message_subscriptions \
-                         WHERE instance_key = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3",
-                    )?;
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT rowid FROM {schema}.correlated_message_subscriptions \
+                         WHERE instance_key = ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3"
+                    ))?;
                     let rows = stmt.query_map(
                         params![key, after, CORRELATION_GC_ROWS_PER_LOCK as i64],
                         |r| r.get::<_, i64>(0),
@@ -5465,13 +5548,22 @@ impl ReadStore {
                 let Some(&last) = page.last() else {
                     return Ok((0, 0, after));
                 };
+                let live_copy_veto = match store {
+                    CorrelationGcStore::Live => "",
+                    CorrelationGcStore::Archive => {
+                        " AND NOT EXISTS ( \
+                           SELECT 1 FROM main.correlated_message_subscriptions m \
+                           WHERE m.message_key = a.message_key \
+                             AND m.subscription_key = a.subscription_key)"
+                    }
+                };
                 let n = conn.execute(
-                    "DELETE FROM terminal_archive.correlated_message_subscriptions AS a \
-                     WHERE a.instance_key = ?1 AND a.rowid > ?2 AND a.rowid <= ?3 \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM main.correlated_message_subscriptions m \
-                         WHERE m.message_key = a.message_key \
-                           AND m.subscription_key = a.subscription_key)",
+                    &format!(
+                        "DELETE FROM {schema}.correlated_message_subscriptions AS a \
+                         WHERE a.instance_key = ?1 AND a.rowid > ?2 AND a.rowid <= ?3 \
+                           AND NOT EXISTS (SELECT 1 FROM main.process_instances p \
+                                           WHERE p.key = ?1){live_copy_veto}"
+                    ),
                     params![key, after, last],
                 )?;
                 Ok((n, page.len(), last))
@@ -7845,11 +7937,15 @@ fn project_engine_state(
                 version,
                 ut.form_key.map(|k| k as i64),
                 ut.external_form_reference.as_ref(),
-                // The engine snapshot keeps no terminal instant for a user
-                // task; a terminal task reseeded here takes the batch time
-                // (bounded by creation), so its `completionDate` is never null
-                // (#2924). An already-projected instant is kept (ON CONFLICT).
-                (ut.state != UserTaskState::Created).then(|| now_ms.max(ut.created_at) as i64),
+                // A terminal task reseeded here takes its retained terminal
+                // instant (#3026), so the reseed agrees with the event-driven
+                // projection; a pre-field snapshot (no instant) falls back to
+                // the batch time. Bounded by creation, so its `completionDate`
+                // is never null nor before `creationDate` (#2924). An
+                // already-projected instant is kept (ON CONFLICT).
+                (ut.state != UserTaskState::Created).then(|| {
+                    terminal_instant(ut.terminal_at.unwrap_or(0), now_ms).max(ut.created_at) as i64
+                }),
             ],
         )?;
     }
@@ -8858,7 +8954,7 @@ fn set_user_task_terminal(
     tx: &rusqlite::Transaction,
     user_task_key: Key,
     state: UserTaskState,
-    now_ms: u64,
+    at_ms: u64,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
         "UPDATE user_tasks SET state = ?2, \
@@ -8867,7 +8963,7 @@ fn set_user_task_terminal(
         params![
             user_task_key as i64,
             user_task_state_code(state),
-            now_ms as i64
+            at_ms as i64
         ],
     )?;
     Ok(())
@@ -10387,12 +10483,30 @@ fn project_event(
             }
         }
 
-        Event::UserTaskCompleted { user_task_key, .. } => {
-            set_user_task_terminal(tx, *user_task_key, UserTaskState::Completed, now_ms)?;
+        Event::UserTaskCompleted {
+            user_task_key,
+            completed_at,
+            ..
+        } => {
+            set_user_task_terminal(
+                tx,
+                *user_task_key,
+                UserTaskState::Completed,
+                terminal_instant(*completed_at, now_ms),
+            )?;
         }
 
-        Event::UserTaskCanceled { user_task_key, .. } => {
-            set_user_task_terminal(tx, *user_task_key, UserTaskState::Canceled, now_ms)?;
+        Event::UserTaskCanceled {
+            user_task_key,
+            canceled_at,
+            ..
+        } => {
+            set_user_task_terminal(
+                tx,
+                *user_task_key,
+                UserTaskState::Canceled,
+                terminal_instant(*canceled_at, now_ms),
+            )?;
         }
 
         Event::IncidentRaised {
@@ -18929,13 +19043,15 @@ mod element_instance_tests {
     }
 
     #[test]
-    fn gc_never_deletes_an_archived_row_the_live_store_still_holds() {
-        // #2291: even under a (wrong) absent verdict, a row the live store
-        // holds is not the archive's sole copy and must stay archived.
+    fn gc_never_deletes_rows_of_an_instance_this_shard_holds_live() {
+        // #2291/#2645: even under a (wrong) absent verdict, the correlation
+        // rows of an instance whose process instance this shard still holds
+        // live stay in both the live store and the archive.
         let base = temp_base("2291-live");
         let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
         shard.establish_correlation_gc_floor().unwrap();
-        let events = remote_correlation_events(7_100_004, 64);
+        let mut events = vec![deploy(), created()];
+        events.extend(remote_correlation_events(7_100_004, 64));
         shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
         let page = shard
@@ -18943,6 +19059,73 @@ mod element_instance_tests {
             .unwrap();
         assert_eq!((page.scanned, page.deleted), (1, 0));
         assert_eq!(archived_sub_keys(&shard), vec![7_100_004]);
+        assert_eq!(shard.correlated_message_subscriptions().len(), 1);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_collects_the_message_shards_live_row_after_owner_history_deletion() {
+        // #2645: the message shard (B) still holds the cross-shard correlation
+        // row LIVE when the owner (A) deletes the instance's history. That
+        // live row used to veto the archived delete forever, and a below-floor
+        // recovery re-restored it via `replay_terminal_archive`. The owner's
+        // proof must now collect both copies, and no step of the recovery
+        // sequence (reseed, archive replay) may resurrect them.
+        let base = temp_base("2645-live-row");
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a.establish_correlation_gc_floor().unwrap();
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_007, 67);
+        shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(shard_b.correlated_message_subscriptions().len(), 1);
+        assert_eq!(archived_sub_keys(&shard_b), vec![7_100_007]);
+
+        // Owner holds the instance live: both copies kept.
+        shard_a
+            .export(&[&deploy(), &created(), &created_key(INST + 5)])
+            .unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 0);
+        assert_eq!(shard_b.correlated_message_subscriptions().len(), 1);
+
+        shard_a
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: INST }])
+            .unwrap();
+        assert_eq!(gc_all(&shard_b, &shard_a, 16), 2, "live + archived row");
+        assert!(shard_b.correlated_message_subscriptions().is_empty());
+        assert!(archived_sub_keys(&shard_b).is_empty());
+
+        // Full below-floor recovery sequence of the message shard.
+        shard_b.reset_for_reseed().unwrap();
+        shard_b.replay_terminal_archive().unwrap();
+        assert!(shard_b.correlated_message_subscriptions().is_empty());
+        assert!(archived_sub_keys(&shard_b).is_empty());
+        drop((shard_a, shard_b));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gc_collects_a_live_only_remainder_of_an_orphan() {
+        // #2645: live and archive are separate files, so an interrupted
+        // cleanup (or a row not yet archived) can leave a live row with no
+        // archived copy; the scan must still find and collect it.
+        let base = temp_base("2645-live-only");
+        let shard = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard.establish_correlation_gc_floor().unwrap();
+        let events = remote_correlation_events(7_100_008, 68);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let archive = shard.archive_path.clone().unwrap();
+        rusqlite::Connection::open(&archive)
+            .unwrap()
+            .execute("DELETE FROM correlated_message_subscriptions", [])
+            .unwrap();
+        assert_eq!(shard.correlated_message_subscriptions().len(), 1);
+        let page = shard
+            .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
+            .unwrap();
+        assert_eq!((page.scanned, page.deleted), (1, 1));
+        assert!(shard.correlated_message_subscriptions().is_empty());
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -19034,14 +19217,25 @@ mod element_instance_tests {
         let total = 2 * chunk + 1 + 5;
         assert_eq!(archived_sub_keys(&shard).len() as i64, total);
         let (n, examined, _) = shard
-            .gc_correlation_chunk(&archive, INST as i64, i64::MIN)
+            .gc_correlation_chunk(
+                &archive,
+                super::CorrelationGcStore::Archive,
+                INST as i64,
+                i64::MIN,
+            )
             .unwrap();
         assert_eq!((n, examined as i64), (0, chunk));
         let page = shard
             .gc_orphaned_archived_correlations(None, 16, |keys| Ok(vec![true; keys.len()]))
             .unwrap();
-        assert_eq!((page.scanned, page.deleted), (1, 5));
-        assert_eq!(archived_sub_keys(&shard).len() as i64, 2 * chunk + 1);
+        // #2645: a proven orphan loses its live rows too, after which none of
+        // its archived rows is vetoed any more.
+        assert_eq!(
+            (page.scanned, page.deleted as i64),
+            (1, (2 * chunk + 1) + total)
+        );
+        assert!(archived_sub_keys(&shard).is_empty());
+        assert!(shard.correlated_message_subscriptions().is_empty());
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -21981,6 +22175,7 @@ mod read_surface_tests {
         let completed = Event::UserTaskCompleted {
             user_task_key: 101,
             instance_key: 1,
+            completed_at: 0,
         };
         store.export(&[&completed]).expect("project completion");
 
@@ -22028,10 +22223,12 @@ mod read_surface_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 100,
                     instance_key: 1,
+                    completed_at: 0,
                 },
                 &Event::UserTaskCanceled {
                     user_task_key: 101,
                     instance_key: 2,
+                    canceled_at: 0,
                 },
             ])
             .expect("project terminal transitions");
@@ -22062,6 +22259,7 @@ mod read_surface_tests {
             .export(&[&Event::UserTaskCompleted {
                 user_task_key: 100,
                 instance_key: 1,
+                completed_at: 0,
             }])
             .expect("replay completion");
         assert_eq!(task(100).completion_date_ms, Some(done_at));
@@ -22086,6 +22284,7 @@ mod read_surface_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 100,
                     instance_key: 1,
+                    completed_at: 0,
                 },
             ])
             .expect("replay full lifecycle");
@@ -22094,6 +22293,86 @@ mod read_surface_tests {
             task(100).completion_date_ms,
             Some(done_at),
             "date unchanged"
+        );
+    }
+
+    /// #3026: the completion instant is the engine's logical instant carried
+    /// on the terminal event, never the projecting store's wall clock, so two
+    /// independent projections of the same log (the server ReadModel and the
+    /// WASM store) agree on `completionDate`, and a snapshot reseed derives the
+    /// same value from `UserTask::terminal_at`.
+    #[test]
+    fn user_task_completion_date_is_the_event_instant_not_the_wall_clock() {
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        let log = [
+            created,
+            user_task_created(101, 2, "approve"),
+            Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+                completed_at: 5_000,
+            },
+            Event::UserTaskCanceled {
+                user_task_key: 101,
+                instance_key: 2,
+                canceled_at: 7_000,
+            },
+        ];
+        let project = || {
+            let store = ReadStore::open(None).expect("in-memory read store opens");
+            store
+                .export(&log.iter().collect::<Vec<_>>())
+                .expect("project log");
+            store
+        };
+        let first = project();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = project();
+        for (k, want) in [(100, 5_000), (101, 7_000)] {
+            assert_eq!(first.user_task(k).unwrap().completion_date_ms, Some(want));
+            assert_eq!(second.user_task(k).unwrap().completion_date_ms, Some(want));
+        }
+
+        // A snapshot reseed derives the same instant from the engine state.
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st, at) in [
+            (100, UserTaskState::Completed, 5_000),
+            (101, UserTaskState::Canceled, 7_000),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 99,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at: 1_000,
+                    pending: None,
+                    terminal_at: Some(at),
+                },
+            );
+        }
+        let reseeded = ReadStore::open(None).expect("in-memory read store opens");
+        reseeded.seed_from_engine_state(&state).expect("reseed");
+        assert_eq!(
+            reseeded.user_task(100).unwrap().completion_date_ms,
+            Some(5_000)
+        );
+        assert_eq!(
+            reseeded.user_task(101).unwrap().completion_date_ms,
+            Some(7_000)
         );
     }
 
@@ -22113,6 +22392,7 @@ mod read_surface_tests {
         let done = |k| Event::UserTaskCompleted {
             user_task_key: k,
             instance_key: k - 99,
+            completed_at: 0,
         };
         store.export(&[&done(100), &done(101)]).expect("complete");
         let kept = store
@@ -22144,6 +22424,7 @@ mod read_surface_tests {
                     external_form_reference: None,
                     created_at: 1,
                     pending: None,
+                    terminal_at: None,
                 },
             );
         }
@@ -26582,5 +26863,56 @@ mod active_counter_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+}
+
+#[cfg(test)]
+mod correlation_gc_seek_tests {
+    use super::*;
+
+    #[test]
+    fn seek_returns_distinct_keys_in_order_and_respects_cursor_and_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE correlated_message_subscriptions(instance_key INTEGER);
+             CREATE INDEX i ON correlated_message_subscriptions(instance_key);",
+        )
+        .unwrap();
+        for (k, n) in [(5i64, 300), (2, 1), (9, 50), (7, 2)] {
+            for _ in 0..n {
+                conn.execute(
+                    "INSERT INTO correlated_message_subscriptions VALUES (?1)",
+                    params![k],
+                )
+                .unwrap();
+            }
+        }
+        let mut stmt = conn.prepare(CORRELATION_GC_SEEK_SQL).unwrap();
+        assert_eq!(
+            seek_distinct_correlation_keys(&mut stmt, i64::MIN, 10).unwrap(),
+            vec![2, 5, 7, 9]
+        );
+        assert_eq!(
+            seek_distinct_correlation_keys(&mut stmt, 2, 2).unwrap(),
+            vec![5, 7]
+        );
+        assert!(
+            seek_distinct_correlation_keys(&mut stmt, 9, 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            seek_distinct_correlation_keys(&mut stmt, i64::MIN, 0)
+                .unwrap()
+                .is_empty()
+        );
+        let plan: String = conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {CORRELATION_GC_SEEK_SQL}"),
+                params![0],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("USING COVERING INDEX"), "{plan}");
     }
 }
