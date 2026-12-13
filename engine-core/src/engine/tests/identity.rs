@@ -1154,6 +1154,51 @@ fn a_delayed_delta_cannot_overwrite_a_newer_change_to_the_same_entity() {
     );
 }
 
+/// #2803: the revision is per entity, not one global high-water mark: a
+/// delayed delta for an UNRELATED entity still installs, so two independent
+/// creates delivered out of order are both present.
+#[test]
+fn out_of_order_deltas_for_independent_entities_both_install() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let alice = ok(&mut p0, user("alice"));
+    let bob = ok(&mut p0, user("bob"));
+    let team = ok(&mut p0, group("team"));
+    install_on(&mut p1, team);
+    install_on(&mut p1, bob);
+    install_on(&mut p1, alice);
+    assert!(p1.state().identity.users.contains_key("alice"));
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity, p0.state().identity);
+}
+
+/// #2803: a delete leaves a tombstone revision, so a delayed create of the
+/// deleted entity cannot resurrect it.
+#[test]
+fn a_delayed_create_cannot_resurrect_a_deleted_entity() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let created = ok(&mut p0, user("bob"));
+    let deleted = ok(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    install_on(&mut p1, deleted);
+    install_on(&mut p1, created);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity, p0.state().identity);
+}
+
 /// #2803: unstamped (pre-revision) records still install, so old journals
 /// and old-binary seeds replay unchanged.
 #[test]

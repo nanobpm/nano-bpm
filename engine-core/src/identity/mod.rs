@@ -588,6 +588,42 @@ impl IdentityRecord {
         }
     }
 
+    /// The identity of the entity a delta changes (#2803), shared by its
+    /// create, update and delete (and a membership's add and remove), so
+    /// their revisions are compared per entity. `None` for whole-state and
+    /// monotonic records.
+    pub fn entity_key(&self) -> Option<String> {
+        Some(match self {
+            IdentityRecord::UserCreated(u)
+            | IdentityRecord::UserUpdated(u)
+            | IdentityRecord::UserDeleted(u) => format!("user\u{0}{}", u.username),
+            IdentityRecord::GroupCreated(e)
+            | IdentityRecord::GroupUpdated(e)
+            | IdentityRecord::GroupDeleted(e) => format!("group\u{0}{}", e.id),
+            IdentityRecord::RoleCreated(e)
+            | IdentityRecord::RoleUpdated(e)
+            | IdentityRecord::RoleDeleted(e) => format!("role\u{0}{}", e.id),
+            IdentityRecord::TenantCreated(e)
+            | IdentityRecord::TenantUpdated(e)
+            | IdentityRecord::TenantDeleted(e) => format!("tenant\u{0}{}", e.id),
+            IdentityRecord::MappingRuleCreated(m)
+            | IdentityRecord::MappingRuleUpdated(m)
+            | IdentityRecord::MappingRuleDeleted(m) => {
+                format!("mapping-rule\u{0}{}", m.mapping_rule_id)
+            }
+            IdentityRecord::AuthorizationCreated(a)
+            | IdentityRecord::AuthorizationUpdated(a)
+            | IdentityRecord::AuthorizationDeleted(a) => format!("authorization\u{0}{}", a.key),
+            IdentityRecord::MemberAdded(m) | IdentityRecord::MemberRemoved(m) => format!(
+                "member\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{}",
+                m.target, m.target_id, m.entity_type, m.entity_id
+            ),
+            IdentityRecord::Initialized
+            | IdentityRecord::Synced(_)
+            | IdentityRecord::EnforcementPolicySet(_) => return None,
+        })
+    }
+
     /// The entity key this record carries (0 for keyless records).
     pub fn key(&self) -> Key {
         match self {
@@ -721,6 +757,17 @@ pub struct IdentityState {
         serde(default, skip_serializing_if = "revision_is_unstamped")
     )]
     pub revision: u64,
+    /// Partition 0's revision of the last stamped change to each entity
+    /// (#2803), keyed by [`IdentityRecord::entity_key`]. A delta is admitted
+    /// only when newer than ITS entity's revision, so deltas for unrelated
+    /// entities may arrive in any order; a delete keeps its entry (a
+    /// tombstone), so a delayed create cannot resurrect the entity. Omitted
+    /// when empty, so states written before it keep their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub entity_revisions: BTreeMap<String, u64>,
 }
 
 #[cfg(feature = "serde")]
@@ -793,19 +840,34 @@ impl IdentityState {
     /// Returns whether the record was applied.
     pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
         use revision::{admit, Admission, RecordShape};
-        let (incoming, shape) = match record {
-            IdentityRecord::Synced(state) => (state.revision, RecordShape::Sync),
-            IdentityRecord::Initialized | IdentityRecord::EnforcementPolicySet(_) => {
-                (revision, RecordShape::Monotonic)
+        let entity = record.entity_key();
+        let (current, incoming, shape) = match (record, &entity) {
+            (IdentityRecord::Synced(state), _) => {
+                (self.revision, state.revision, RecordShape::Sync)
             }
-            _ => (revision, RecordShape::Delta),
+            (_, Some(key)) => (
+                self.entity_revisions.get(key).copied().unwrap_or(0),
+                revision,
+                RecordShape::Delta,
+            ),
+            (_, None) => (self.revision, revision, RecordShape::Monotonic),
         };
-        let next = match admit(self.revision, incoming, shape) {
+        let next = match admit(current, incoming, shape) {
             Admission::Apply(next) => next,
             Admission::Stale => return false,
         };
         self.fold(record);
-        self.revision = next;
+        match entity {
+            // A delta moves its entity's revision; the partition revision is
+            // the high-water mark over every admitted change.
+            Some(key) => {
+                if next != 0 {
+                    self.entity_revisions.insert(key, next);
+                }
+                self.revision = self.revision.max(next);
+            }
+            None => self.revision = next,
+        }
         true
     }
 
