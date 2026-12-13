@@ -11766,7 +11766,15 @@ impl ServerImpl {
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
+        // Classify without I/O first; led groups start pessimistic
+        // (`LeaderWithoutQuorum`) and are only probed when the cheap
+        // classification is not already UP, so a healthy follower view answers
+        // with no quorum round-trip. Led groups are then probed concurrently
+        // under ONE shared deadline, so a call is bounded by a single
+        // `write_forward_timeout()` regardless of how many partitions this
+        // node leads (#2925 adversarial review).
         let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
+        let mut led: Vec<(usize, _)> = Vec::new();
         for p in 0..n {
             let Some(part) = self.raft.get(p) else {
                 hosted.push(PartitionLeaderHealth::NotHosted);
@@ -11783,20 +11791,30 @@ impl ServerImpl {
                 None => PartitionLeaderHealth::Leaderless,
                 Some(_) if !is_leader => PartitionLeaderHealth::FollowerOfLiveLeader,
                 Some(_) => {
-                    match tokio::time::timeout(
-                        write_forward_timeout(),
-                        part.raft.ensure_linearizable(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => PartitionLeaderHealth::LeaderQuorumConfirmed,
-                        _ => PartitionLeaderHealth::LeaderWithoutQuorum,
-                    }
+                    led.push((hosted.len(), part));
+                    PartitionLeaderHealth::LeaderWithoutQuorum
                 }
             };
             hosted.push(health);
         }
-        if cluster_status_up_decision(&hosted, self.raft_replicated()) {
+        let replicated = self.raft_replicated();
+        if !led.is_empty() && !cluster_status_up_decision(&hosted, replicated) {
+            let deadline = tokio::time::Instant::now() + write_forward_timeout();
+            let probes = led.iter().map(|(idx, part)| async move {
+                let ok = matches!(
+                    tokio::time::timeout_at(deadline, part.raft.ensure_linearizable()).await,
+                    Ok(Ok(_))
+                );
+                (*idx, ok)
+            });
+            let confirmed = futures_util::future::join_all(probes).await;
+            for (idx, _) in confirmed.into_iter().filter(|(_, ok)| *ok) {
+                if let Some(h) = hosted.get_mut(idx) {
+                    *h = PartitionLeaderHealth::LeaderQuorumConfirmed;
+                }
+            }
+        }
+        if cluster_status_up_decision(&hosted, replicated) {
             Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
         } else {
             Ok(Resp::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader)
