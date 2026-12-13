@@ -855,6 +855,18 @@ export function trackedFile(issue) {
 }
 
 /**
+ * Whether a recurrence reopens this issue (#2537). Closed as fixed
+ * (`COMPLETED`, or a legacy/unknown reason) means the fix did not hold:
+ * reopen. Closed as `NOT_PLANNED` or `DUPLICATE` is a deliberate human
+ * dismissal: the run is still recorded, but the issue stays closed.
+ */
+export function reopensOnRecurrence(issue) {
+  if (String(issue.state).toUpperCase() !== "CLOSED") return false;
+  const reason = String(issue.stateReason ?? "").toUpperCase();
+  return reason !== "NOT_PLANNED" && reason !== "DUPLICATE";
+}
+
+/**
  * Pure upsert decision for one failure. `issues` are the existing
  * `intermittent-test` issues (any state) as { number, state, body }.
  * Returns one of:
@@ -862,7 +874,8 @@ export function trackedFile(issue) {
  *   { action: "update", number, body }   — the run is appended, or (for a
  *     run already listed) only the Test file line is adopted
  *   { action: "noop", number, reason }   — the run is already listed
- * A closed issue for the same test is reopened (`reopen: true`) only when a
+ * A closed issue for the same test is reopened (`reopen: true`) only when it
+ * was closed as fixed (see reopensOnRecurrence) and a
  * new run is appended: the fix did not hold. Adopting the file alone does
  * not reopen.
  */
@@ -894,7 +907,7 @@ export function planUpsert(issues, t, run) {
   const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
   // Only a NEW failing run reopens a closed issue: drain/backfill revisits
   // historical runs, and recording a file must not resurrect a resolved issue.
-  return { action: "update", number: existing.number, body: next, reopen: !listed && String(existing.state).toUpperCase() === "CLOSED" };
+  return { action: "update", number: existing.number, body: next, reopen: !listed && reopensOnRecurrence(existing) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,7 +1016,7 @@ function fileAt(repo, path, sha) {
 }
 
 function trackedIssues(repo) {
-  return ghJson(["issue", "list", "-R", repo, "--label", LABEL, "--state", "all", "--limit", "1000", "--json", "number,state,body,title"]);
+  return ghJson(["issue", "list", "-R", repo, "--label", LABEL, "--state", "all", "--limit", "1000", "--json", "number,state,stateReason,body,title"]);
 }
 
 function ensureLabel(repo) {
