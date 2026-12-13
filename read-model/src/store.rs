@@ -14489,6 +14489,59 @@ mod definition_xml_tests {
         assert_eq!(after.end_ms, completed.end_ms);
     }
 
+    /// #2847: the `nanobpm_active_backlog` gauge is the sum of these deltas,
+    /// so with REAL engine events (not hand-built ones) every completed
+    /// single-service-task instance must move it by exactly -1 and its
+    /// activation by 0 — the backlog falls one per completion once projected.
+    #[test]
+    fn export_inflight_delta_falls_by_one_per_completed_single_task_instance() {
+        use nanobpmn_engine_core::{Command, Engine};
+        let def = ProcessBuilder::new("one-task")
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        let mut engine = Engine::new();
+        let export = |events: Vec<Event>| {
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap().inflight_delta
+        };
+        assert_eq!(
+            export(engine.apply_command(Command::DeployProcess(def)).unwrap()),
+            0
+        );
+        let n: i64 = 5;
+        let mut backlog = 0i64;
+        for _ in 0..n {
+            backlog += export(
+                engine
+                    .apply_command(Command::create_instance("one-task"))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(backlog, n);
+        for job in engine.activate_jobs("work", "w", n as usize, 30_000, 0) {
+            backlog += export(
+                engine
+                    .apply_command(Command::complete_job(job.key))
+                    .unwrap(),
+            );
+            let remaining = engine
+                .state()
+                .instances
+                .values()
+                .filter(|i| i.state == nanobpmn_engine_core::ProcessInstanceState::Active)
+                .count() as i64;
+            assert_eq!(backlog, remaining, "gauge tracks the engine per completion");
+        }
+        assert_eq!(backlog, 0);
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
     #[test]
     fn export_inflight_delta_is_exact_under_idempotent_redelivery() {
         let store = ReadStore::open(None).unwrap();
