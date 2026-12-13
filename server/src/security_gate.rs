@@ -210,12 +210,9 @@ impl RequestGate for SecurityGate {
     }
 }
 
-/// `security hash --kind token|password`: hashes `secret` with the owning
-/// module's `hash_secret` (`static_tokens` for tokens, `basic` for passwords).
-/// `args` are the words after `security`.
 /// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, the public `/v2/status` health check (#2925), and the webhook ingresses, which authenticate producers with their
-/// own per-trigger secret.
+/// probe, the public `/v2/status` health check (#2925), and the webhook
+/// ingresses, which authenticate producers with their own per-trigger secret.
 pub(crate) fn remote_auth_exempt(path: &str) -> bool {
     // A signed document link carries its own credential (#2905).
     path == "/health"
@@ -247,6 +244,9 @@ fn is_webhook_ingress_path(_path: &str) -> bool {
     false
 }
 
+/// `security hash --kind token|password`: hashes `secret` with the owning
+/// module's `hash_secret` (`static_tokens` for tokens, `basic` for passwords).
+/// `args` are the words after `security`.
 #[cfg(test)]
 pub fn hash_cli(args: &[String], secret: &str) -> Result<String, String> {
     hash_with(parse_hash_args(args)?, secret)
