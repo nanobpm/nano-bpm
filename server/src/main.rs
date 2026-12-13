@@ -23179,8 +23179,14 @@ impl ServerImpl {
         generic_resources: Vec<nanobpmn_engine_core::GenericResource>,
         tenant_id: &str,
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
-        check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
-            .map_err(|detail| (DEPLOY_TOO_LARGE, detail))?;
+        if let Err(detail) =
+            check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
+        {
+            // A size refusal is permanent and refuses the command: audit it
+            // where it is decided (#2815).
+            self.audit_gateway_deploy_rejection();
+            return Err((DEPLOY_TOO_LARGE, detail));
+        }
         self.receive_task_cluster_ready(&processes).await?;
         // #2750: a model shape newer than a peer's release would stall its
         // replication, so admission refuses it (retryable) until every peer
@@ -23287,12 +23293,35 @@ impl ServerImpl {
                             INSTALL_RECORD_HEADROOM_BYTES,
                         )
                     {
+                        // Audited HERE, in the caller-preserving owner, so a
+                        // cancelled request still records it (#2815).
+                        owner.audit_gateway_deploy_rejection();
                         return Err((
                             DEPLOY_TOO_LARGE,
                             format!(
                                 "a deployed resource's install record (~{need} bytes) \
                                          exceeds the replicated command limit of {} bytes \
                                          (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)",
+                                crate::raft::replicated_command_limit_bytes()
+                            ),
+                        ));
+                    }
+                    // The whole deploy command must itself fit the Raft
+                    // command limit, whatever the partition count: otherwise
+                    // the batcher refuses it untyped, which would read as a
+                    // retryable 503 and go unaudited (#2815). Refuse it as a
+                    // permanent size refusal, audited once, here.
+                    if let Some(need) = crate::raft::oversized_replicated_command(
+                        &command,
+                        crate::raft::replicated_command_limit_bytes(),
+                    ) {
+                        owner.audit_gateway_deploy_rejection();
+                        return Err((
+                            DEPLOY_TOO_LARGE,
+                            format!(
+                                "the deployment command (~{need} bytes) exceeds the \
+                                 replicated command limit of {} bytes (derived from \
+                                 NANOBPMN_RAFT_MAX_RPC_BYTES)",
                                 crate::raft::replicated_command_limit_bytes()
                             ),
                         ));
@@ -23526,7 +23555,9 @@ impl ServerImpl {
     /// handler and the forwarded `Deploy` frame. A deployment the gateway
     /// itself refuses — its resources do not parse, or it is too large to
     /// replicate — never reaches an engine, so it records its `FAIL` audit
-    /// entry here (#2815); an engine rejection records its own
+    /// entry where the refusal is decided (#2815): here for a parse failure,
+    /// and inside the caller-preserving deploy owner for a size refusal, so
+    /// a cancelled request still records it; an engine rejection records its own
     /// ([`Journal::apply_command_attributed_at`]). A transient refusal (a
     /// saturated owner queue, no partition leader) refuses no command and is
     /// not audited.
@@ -23555,12 +23586,10 @@ impl ServerImpl {
             .await
         {
             Ok((result, _events)) => Ok(result),
-            Err((title, detail)) => {
-                if title == DEPLOY_TOO_LARGE {
-                    self.audit_gateway_deploy_rejection();
-                }
-                Err((deploy_error_status(title), detail))
-            }
+            // A size refusal was audited where it was decided — the owner
+            // task for the Raft checks, so a cancelled caller still records
+            // it — never again here (#2815).
+            Err((title, detail)) => Err((deploy_error_status(title), detail)),
         }
     }
 

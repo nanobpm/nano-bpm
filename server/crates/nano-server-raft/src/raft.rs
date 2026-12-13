@@ -4981,6 +4981,16 @@ pub fn oversized_install_record(
     (need > limit).then_some(need)
 }
 
+/// The size of `command` as [`admit_submission`] measures it, when that
+/// exceeds `limit` (#2815): such a command could never be proposed, so the
+/// caller refuses it as a permanent size refusal BEFORE proposing instead of
+/// surfacing the batcher's untyped (retryable-looking) propose error. Sized
+/// with the widest timestamp, so it never under-measures the real proposal.
+pub fn oversized_replicated_command(command: &Command, limit: u64) -> Option<u64> {
+    let need = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+    (need > limit).then_some(need)
+}
+
 /// One queued command awaiting placement into a batched Raft entry, plus the
 /// one-shot the batcher fulfils with that command's [`ReplicatedItem`] (or a
 /// propose error) once the entry commits and applies.
@@ -7370,6 +7380,23 @@ mod tests {
             size
         );
         assert_eq!(subs.len(), 1);
+    }
+
+    /// #2815: the deploy preflight refuses exactly what admission would reject.
+    #[test]
+    fn oversized_replicated_command_matches_admission() {
+        let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
+        let need = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+        assert_eq!(oversized_replicated_command(&command, need), None);
+        assert_eq!(oversized_replicated_command(&command, need - 1), Some(need));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut subs = Vec::new();
+        let item = ReplicatedCommand::new(command, u64::MAX);
+        assert_eq!(
+            admit_submission(Submission { item, resp: tx }, need - 1, &mut subs),
+            0
+        );
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
     }
 
     /// #2302 adversarial review: admission measures the exact serialized size,
